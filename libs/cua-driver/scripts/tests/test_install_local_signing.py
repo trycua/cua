@@ -1,0 +1,285 @@
+from pathlib import Path
+import os
+import subprocess
+
+import pytest
+
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+SIGNING_HELPER = SCRIPTS_DIR / "_local-signing.sh"
+
+
+def run_signing_policy(shell_body: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["SIGNING_HELPER"] = str(SIGNING_HELPER)
+    return subprocess.run(
+        ["/bin/bash", "-c", 'set -euo pipefail; source "$SIGNING_HELPER"; ' + shell_body],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def test_local_installer_accepts_untrusted_self_signed_identity() -> None:
+    """The installer-created self-signed cert is usable even before trust-chain validation."""
+    script = (SIGNING_HELPER).read_text()
+
+    assert "security find-identity -v -p codesigning" not in script
+    assert script.count("security find-identity -p codesigning") >= 2
+
+
+def test_strict_local_signing_fails_before_ad_hoc_fallback() -> None:
+    result = run_signing_policy(
+        r"""
+        OS=Darwin
+        RED= GREEN= YELLOW= NORMAL=
+        CUA_DRIVER_REQUIRE_STABLE_SIGNING=1
+        ensure_local_signing_identity() { printf '%s' -; }
+        clean_partial_bundle_signature() { :; }
+        codesign_bounded() { echo "unexpected ad-hoc signing" >&2; return 99; }
+        if sign_staged_local_app /staged.app /live.app; then exit 90; fi
+        """
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "stable macOS signing is required" in result.stderr
+    assert "live installation was not changed" in result.stderr
+    assert "--require-stable-signing" in result.stderr
+    assert "unexpected ad-hoc signing" not in result.stderr
+
+
+def test_ad_hoc_fallback_is_prominent_and_reports_cdhash() -> None:
+    result = run_signing_policy(
+        r"""
+        OS=Darwin
+        RED= GREEN= YELLOW= NORMAL=
+        CUA_DRIVER_REQUIRE_STABLE_SIGNING=0
+        ensure_local_signing_identity() { printf '%s' -; }
+        clean_partial_bundle_signature() { :; }
+        codesign_bounded() { return 0; }
+        codesign() {
+            if [ "$1" = "-d" ]; then
+                echo '# designated => cdhash H"0123456789ABCDEF"'
+            fi
+            return 0
+        }
+        sign_staged_local_app /staged.app /missing-live.app
+        """
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: CuaDriverLocal.app was signed ad-hoc" in result.stderr
+    assert "WILL become invalid on the next rebuild" in result.stderr
+    assert "designated requirement uses cdhash" in result.stderr
+
+
+@pytest.mark.parametrize("certificate", ["leaf", "root"])
+def test_certificate_requirement_is_classified_as_stable(certificate: str) -> None:
+    result = run_signing_policy(
+        r"""
+        OS=Darwin
+        RED= GREEN= YELLOW= NORMAL=
+        CUA_DRIVER_REQUIRE_STABLE_SIGNING=1
+        ensure_local_signing_identity() { printf '%s' ABCDEF; }
+        codesign_bounded() { return 0; }
+        codesign() {
+            if [ "$1" = "-d" ]; then
+                echo 'designated => identifier "com.trycua.driver.local" and certificate CERTIFICATE = H"662061ed4588ed82dd4c0999adaf5e8014abd46f"' >&2
+            fi
+            return 0
+        }
+        sign_staged_local_app /staged.app /missing-live.app
+        """.replace("CERTIFICATE", certificate)
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "stable local identity" in result.stdout
+
+
+@pytest.mark.parametrize("password", ["test-password", None])
+def test_generated_signing_key_authorization(tmp_path: Path, password: str | None) -> None:
+    keychain = tmp_path / "signing.keychain-db"
+    keychain.touch()
+    result = run_signing_policy(
+        rf"""
+        OS=Darwin
+        TMPDIR='{tmp_path}'
+        CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN='{keychain}'
+        unset CUA_DRIVER_LOCAL_SIGNING_IDENTITY CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD
+        {('CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD=' + password) if password else ':'}
+        codesign() {{ :; }}
+        openssl() {{ :; }}
+        security() {{
+            printf '%s\n' "$*" >> '{tmp_path}/security.log'
+            case "$1" in
+                find-identity)
+                    if [ -f '{tmp_path}/imported' ]; then
+                        echo '  1) 71B7D45889593C1B77459FCB981D9460CC929431 "CuaDriver Local Signing (cua-driver-rs)"'
+                    fi
+                    ;;
+                import) touch '{tmp_path}/imported' ;;
+            esac
+        }}
+        ensure_local_signing_identity
+        """
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "71B7D45889593C1B77459FCB981D9460CC929431"
+    calls = (tmp_path / "security.log").read_text()
+    if password:
+        assert (
+            "set-key-partition-list -S apple-tool:,apple:,codesign: "
+            "-t private -s -l CuaDriver Local Signing (cua-driver-rs) "
+            f"-k {password} {keychain}"
+        ) in calls
+    else:
+        assert "set-key-partition-list" not in calls
+        assert "set-key-partition-list" in result.stderr
+        assert "errSecInternalComponent" in result.stderr
+
+
+@pytest.mark.parametrize("password", ["", "wrong-password"])
+def test_manual_authorization_command_targets_the_new_key(tmp_path: Path, password: str) -> None:
+    keychain = tmp_path / "local $signing.keychain-db"
+    result = run_signing_policy(
+        rf"""
+        CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD='{password}'
+        security() {{ return 1; }}
+        open_codesign_partition_list '{keychain}'
+        """
+    )
+    assert result.returncode == 0, result.stderr
+    if password:
+        assert "could not authorize" in result.stderr
+        assert password not in result.stderr
+    command = next(line for line in result.stderr.splitlines() if "set-key-partition-list" in line)
+    retry = subprocess.run(
+        ["/bin/bash", "-eu", "-c", 'security() { printf "%s\\n" "$@"; }\n' + command],
+        input="test password\n",
+        capture_output=True,
+        text=True,
+    )
+    assert retry.returncode == 0, retry.stderr
+    assert retry.stdout.splitlines() == [
+        "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
+        "-t", "private", "-s", "-l", "CuaDriver Local Signing (cua-driver-rs)",
+        "-k", "test password", str(keychain),
+    ]
+
+
+def test_changed_ad_hoc_requirement_resets_only_local_driver_services() -> None:
+    result = run_signing_policy(
+        r"""
+        RED= YELLOW= NORMAL=
+        calls=""
+        tccutil() { calls="${calls}${1}:${2}:${3}"$'\n'; }
+        reset_local_tcc_after_ad_hoc_change \
+            'cdhash H"OLD"' 'cdhash H"NEW"'
+        printf '%s' "$calls"
+        """
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        "reset:Accessibility:com.trycua.driver.local\n"
+        "reset:ScreenCapture:com.trycua.driver.local\n"
+    )
+    assert "cleared stale Accessibility and Screen Recording rows" in result.stderr
+    assert "cua-driver-local permissions grant" in result.stderr
+
+
+def test_unchanged_or_certificate_requirements_preserve_tcc_rows() -> None:
+    result = run_signing_policy(
+        r"""
+        RED= YELLOW= NORMAL=
+        tccutil() { echo unexpected >&2; return 99; }
+        reset_local_tcc_after_ad_hoc_change '' 'cdhash H"FIRST"'
+        reset_local_tcc_after_ad_hoc_change \
+            'cdhash H"SAME"' 'cdhash H"SAME"'
+        reset_local_tcc_after_ad_hoc_change \
+            'certificate leaf = H"OLD"' 'certificate leaf = H"NEW"'
+        """
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "unexpected" not in result.stderr
+
+
+def test_ad_hoc_tcc_reset_failure_is_actionable_and_fails_closed() -> None:
+    result = run_signing_policy(
+        r"""
+        RED= YELLOW= NORMAL=
+        tccutil() { [ "$2" != ScreenCapture ]; }
+        if reset_local_tcc_after_ad_hoc_change \
+            'cdhash H"OLD"' 'cdhash H"NEW"'; then
+            exit 90
+        fi
+        """
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "could not reset these TCC services" in result.stderr
+    assert "tccutil reset Accessibility com.trycua.driver.local" in result.stderr
+    assert "tccutil reset ScreenCapture com.trycua.driver.local" in result.stderr
+
+
+def test_local_installer_uses_a_separate_macos_identity() -> None:
+    """Local rebuilds never replace or reset the release app identity (#2230)."""
+    script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
+
+    assert 'APP_DEST="/Applications/CuaDriverLocal.app"' in script
+    assert 'CFBundleIdentifier -string "com.trycua.driver.local"' in script
+    assert 'CFBundleExecutable -string "cua-driver-local"' in script
+    assert "tccutil reset" not in script
+
+
+def test_unix_local_installer_uses_separate_paths_and_autostart() -> None:
+    """Local install state, command, and service names coexist with release."""
+    script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
+
+    assert "stop_cua_driver_daemons" not in script
+
+
+def test_sign_local_bundle_signs_nested_binaries_before_outer_app(tmp_path: Path) -> None:
+    app = tmp_path / "CuaDriverLocal.app"
+    helper = app / "Contents/Helpers/cua-launch-helper"
+    driver = app / "Contents/MacOS/cua-driver-local"
+    nested = app / "Contents/MacOS/nested-tool"
+    for path in (helper, driver, nested):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"bin")
+        path.chmod(0o755)
+    log = tmp_path / "codesign.log"
+    result = run_signing_policy(
+        rf"""
+        codesign_bounded() {{
+            printf '%s\n' "$*" >> '{log}'
+        }}
+        sign_local_bundle ABCDEF '{app}'
+        """
+    )
+    assert result.returncode == 0, result.stderr
+    calls = log.read_text().splitlines()
+    assert len(calls) == 3
+    assert calls[0] == (
+        f"20 --force --options runtime,library --identifier com.trycua.driver.launch-helper "
+        f"--sign ABCDEF {helper}"
+    )
+    assert calls[1] == f"20 --force --sign ABCDEF {nested}"
+    assert calls[2] == f"20 --force --sign ABCDEF {app}"
+
+
+def test_windows_local_installer_uses_separate_paths_and_autostart() -> None:
+    script = (SCRIPTS_DIR / "install-local.ps1").read_text()
+
+    assert "Repair-CuaDriverStaleDaemon" not in script
+
+
+def test_release_installers_do_not_target_local_product_artifacts() -> None:
+    for name in ("_install-rust.sh", "install.ps1"):
+        script = (SCRIPTS_DIR / name).read_text()
+        assert "CuaDriverLocal" not in script
+        assert ".cua-driver-local" not in script
+        assert "cua-driver-local-serve" not in script

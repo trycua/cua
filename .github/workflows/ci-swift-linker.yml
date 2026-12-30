@@ -1,0 +1,88 @@
+name: "CI: macOS Swift linker"
+
+on:
+  pull_request:
+    paths:
+      # The duplicate-symbol regression comes from native Swift/Objective-C
+      # bridges linked into the macOS binary. Rebuild only when the macOS
+      # adapter, a manifest, a build script, the lockfile, or the toolchain
+      # can change what the linker sees.
+      - "libs/cua-driver/rust/.cargo/**"
+      - "libs/cua-driver/rust/Cargo.toml"
+      - "libs/cua-driver/rust/Cargo.lock"
+      - "libs/cua-driver/rust/rust-toolchain.toml"
+      - "libs/cua-driver/rust/crates/*/Cargo.toml"
+      - "libs/cua-driver/rust/crates/*/build.rs"
+      - "libs/cua-driver/rust/crates/platform-macos/**"
+      - "scripts/ci/macos/test-swift-linker-symbols.sh"
+      - ".github/workflows/ci-swift-linker.yml"
+  merge_group:
+  push:
+    branches: [main]
+    paths:
+      - "libs/cua-driver/rust/.cargo/**"
+      - "libs/cua-driver/rust/Cargo.toml"
+      - "libs/cua-driver/rust/Cargo.lock"
+      - "libs/cua-driver/rust/rust-toolchain.toml"
+      - "libs/cua-driver/rust/crates/*/Cargo.toml"
+      - "libs/cua-driver/rust/crates/*/build.rs"
+      - "libs/cua-driver/rust/crates/platform-macos/**"
+      - "scripts/ci/macos/test-swift-linker-symbols.sh"
+      - ".github/workflows/ci-swift-linker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swift-linker-${{ github.ref }}
+  # Only superseded pull request runs are cancelled. Let the running main build
+  # finish and save its rust-cache while newer pushes coalesce to the latest commit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  # Cua programs and packages run here never send usage telemetry.
+  CUA_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  quick:
+    name: quick
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    uses: ./.github/workflows/ci-quick.yml
+
+  link:
+    needs: quick
+    if: ${{ !failure() && !cancelled() && (!startsWith(github.head_ref, 'release-please--branches--')) && needs.quick.outputs.skip != 'true' }}
+    name: Fresh macOS link without duplicate symbols
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      # Cache compilation only. The probe links the shipping profile in a
+      # fresh target directory with linker diagnostics enabled.
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: macos-swift-linker
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify native linker output
+        env:
+          TMPDIR: ${{ runner.temp }}/
+        run: bash scripts/ci/macos/test-swift-linker-symbols.sh
+      - name: Preserve linker evidence
+        if: always()
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: swift-linker-evidence
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/cua-swift-linker.*/environment.txt
+            ${{ runner.temp }}/cua-swift-linker.*/build.log
+            ${{ runner.temp }}/cua-swift-linker.*/duplicate-symbols.txt

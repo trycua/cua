@@ -1,5 +1,8 @@
 #!/bin/sh
 
+# A failed step must not go on to sign and ship what an earlier build left.
+set -e
+
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -24,6 +27,7 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 if [ -d ".build/release/lume_lume.bundle" ]; then
   cp -rf .build/release/lume_lume.bundle "$APP_BUNDLE/Contents/Resources/"
 fi
+cp -f ./resources/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 # Stamp Info.plist with version from VERSION file
 VERSION=$(cat VERSION 2>/dev/null || echo "0.0.0")
@@ -34,9 +38,11 @@ if [ -f "./resources/embedded.provisionprofile" ]; then
   cp "./resources/embedded.provisionprofile" "$APP_BUNDLE/Contents/embedded.provisionprofile"
 fi
 
-# Ad-hoc sign the bundle
-codesign --force --entitlements ./resources/lume.entitlements --sign - "$APP_BUNDLE/Contents/MacOS/lume"
-codesign --force --sign - "$APP_BUNDLE"
+# Ad-hoc sign the bundle. This also signs its executable, so the entitlements
+# belong here: signing the bundle without them removes them. macOS kills an
+# ad-hoc signed binary that has the restricted com.apple.vm.networking
+# entitlement, so use the local entitlements.
+codesign --force --entitlements ./resources/lume.local.entitlements --sign - "$APP_BUNDLE"
 
 # Create wrapper script
 mkdir -p .release

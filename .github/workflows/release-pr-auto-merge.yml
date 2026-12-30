@@ -1,0 +1,112 @@
+name: "Release: Auto-merge release PRs"
+
+# CUA-3559. Enable squash auto-merge behind the required checks. Only the
+# cua-driver-rs PR waits for 16:00 UTC. Label it release-ready for an immediate
+# attempt. The release-hold and hold labels always win. See docs/release-hold.md.
+#
+# A merge made with the release App token starts the release pipeline (release-please.yml);
+# one made with GITHUB_TOKEN would not. Same App as release-please.yml.
+#
+# The sweep also posts a ReleasePRStuck alert (Alertmanager, same path as
+# workflow-failure-alerts.yml) when a release PR has been eligible and green for more than 6 h and is
+# still open and not on hold.
+#
+# Runs on pull_request (same-repo release-please branches only: the job is skipped for forks),
+# and the script always comes from main, never from the PR's checkout.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+    branches: [main]
+  push:
+    branches: [main]
+  # Wake the sweep promptly. The script verifies the full matrix on the
+  # Driver PR's exact parent, which can be behind the current tip of main.
+  workflow_run:
+    workflows: ["E2E: Cua Driver release gate"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    # Retain 48 sweeps/day. Every invocation checks the full 16:00–16:59 UTC
+    # window. Leave time for a missing full gate requested at 16:00 to finish
+    # before the second sweep. No runner waits for the desktop jobs.
+    - cron: "17,47 0-15,17-23 * * *"
+    - cron: "0,50 16 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  actions: write # read full gate attempts and dispatch the missing main run
+  contents: read
+  pull-requests: read
+
+concurrency:
+  # Driver label events and successful gates share the sweep lock. A skipped
+  # completion must not replace a pending sweep.
+  group: >-
+    release-pr-auto-merge-${{
+    github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion != 'success' ||
+    github.event.workflow_run.head_repository.full_name != github.repository) && github.run_id ||
+    github.event.pull_request.head.ref != 'release-please--branches--main--components--cua-driver-rs' &&
+    github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    if: >-
+      github.repository == 'trycua/cua' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)) &&
+      (github.event_name != 'pull_request' ||
+       (startsWith(github.event.pull_request.head.ref, 'release-please--branches--') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate release GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: |
+            .github/scripts
+            release-please-config.json
+            .release-please-manifest.json
+          persist-credentials: false
+
+      # Release Please tags from the merged PR body. A body edit (an agent adding
+      # user-impact notes above the version heading) made #6350 tag 15 stray
+      # components. Install the pinned engine so the script can check each body.
+      - name: Install the pinned Release Please engine
+        env:
+          NPM_CONFIG_IGNORE_SCRIPTS: "true"
+        run: |
+          set -euo pipefail
+          EXPECTED_INTEGRITY='sha512-dB7HsFUpAvU1Wj9RGCINUz8Zi2qQDZiGbDEEVnJ7baNfJmk5XdYhuUFL6RcuDGjReGhp1gzY8Tc2g7vHlM4zpg=='
+          test "$(npm view release-please@17.3.0 dist.integrity)" = "$EXPECTED_INTEGRITY"
+          npm install --prefix "$RUNNER_TEMP/release-please-engine" --ignore-scripts --no-audit --no-fund release-please@17.3.0 > /dev/null
+
+      - name: Enable or disable auto-merge, and alert on stale green release PRs
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GATE_TOKEN: ${{ github.token }}
+          ALERTMANAGER_INTAKE_TOKEN: ${{ secrets.ALERTMANAGER_INTAKE_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          export NODE_PATH="$RUNNER_TEMP/release-please-engine/node_modules"
+          args=(--repo "$GITHUB_REPOSITORY" --guard .github/scripts/release_please_tag_guard.cjs)
+          if [ -n "$PR_NUMBER" ]; then
+            args+=(--pr "$PR_NUMBER")
+          fi
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            args+=(--alert)
+          fi
+          python3 .github/scripts/release_pr_automerge.py "${args[@]}"

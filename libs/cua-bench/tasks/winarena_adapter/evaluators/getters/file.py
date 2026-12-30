@@ -1,10 +1,12 @@
 import logging
 import os
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
 
 import pandas as pd
-import requests
+
+from ...downloads import copy_reference
 
 logger = logging.getLogger("desktopenv.getters.file")
 
@@ -55,18 +57,7 @@ def get_cloud_file(env, config: Dict[str, Any]) -> Union[str, List[str]]:
         if i in gives:
             cache_paths.append(_path)
 
-        if os.path.exists(_path):
-            # return _path
-            continue
-
-        url = p
-        response = requests.get(url, stream=True)
-        response.raise_for_status()
-
-        with open(_path, "wb") as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
+        copy_reference(p, Path(_path))
 
     return cache_paths[0] if len(cache_paths) == 1 else cache_paths
 

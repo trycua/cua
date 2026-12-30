@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 #![recursion_limit = "256"]
 
 //! cua-driver-rs — cross-platform background computer-use automation daemon.
@@ -5,274 +8,117 @@
 //! Runs a daemon-backed MCP JSON-RPC 2.0 proxy over stdio. The platform
 //! backend lives in the `serve` daemon selected at compile time.
 //!
-//! Extra CLI flags (consumed here, not by MCP):
-//!   --cursor-theme <installed-theme-id>   installed cursor theme
-//!   --cursor-reduced-motion <auto|on|off> accessibility motion preference
-//!   --no-overlay                          start with overlay disabled
-//!   --glide-ms     <f64>                  glide duration override
-//!   --dwell-ms     <f64>                  post-click dwell override
-//!   --idle-hide-ms <f64>                  idle-hide timeout override
-//!
-//! On macOS, `serve` keeps AppKit work on the main thread while its socket loop
-//! runs in the background. MCP and CLI client processes never initialize the
-//! platform tool registry.
+//! Every OS runs the same `main` and command dispatch; `platform_main` holds
+//! the per-OS hooks. On macOS, `serve` keeps AppKit work on the main thread
+//! while its socket loop runs in the background. MCP and CLI client processes
+//! never initialize the platform tool registry.
 
 mod autostart;
+mod broken_pipe;
 mod bundle;
 mod check_update_tool;
 mod cli;
+mod connect;
 mod doctor;
-mod mcp_http;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod duplicate_copies;
+mod env_vars;
+mod grant;
+mod perception_cli;
+mod perception_install;
+mod platform_main;
 mod private_worker;
-mod proxy;
+mod release_channel;
+mod release_source;
 mod responsibility;
-mod sdk_adapter;
 mod serve;
 mod skills;
+mod stop;
 mod telemetry;
+#[cfg(test)]
+mod test_support;
 mod updater;
 mod version_check;
+mod vnc;
 
+use cua_driver_core::ipc::lanes::Surface;
+use platform_main::{Platform, PlatformMainHooks};
 use std::sync::Arc;
+#[cfg(test)]
+use test_support::{probe_sdk, test_runtime_lock};
+use tracing_subscriber::EnvFilter;
 
 fn init_logging() {
-    use tracing_subscriber::EnvFilter;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(EnvFilter::from_env("CUA_LOG").add_directive(tracing::Level::WARN.into()))
+        .with_env_filter(log_filter(&std::env::var("CUA_LOG").unwrap_or_default()))
         .init();
-    telemetry::register_stdio_observer();
+    telemetry::register_observer();
 }
 
-fn configure_startup_permission_mode(
-    permission_mode: Option<&str>,
-    dangerously_bypass_approvals: bool,
-    allow_legacy_existing_profile_approval: bool,
-    session_policy: Option<&str>,
-    approve_session_policy: bool,
-) -> anyhow::Result<()> {
-    if let Some(mode) = permission_mode {
-        std::env::set_var(cua_driver_core::authorization::PERMISSION_MODE_ENV, mode);
-    } else if dangerously_bypass_approvals
-        && std::env::var_os(cua_driver_core::authorization::PERMISSION_MODE_ENV).is_none()
+fn log_filter(cua_log: &str) -> EnvFilter {
+    EnvFilter::builder().parse_lossy(format!("warn,{cua_log}"))
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::log_filter;
+
+    #[test]
+    fn cua_log_sets_the_level_and_warn_is_the_default() {
+        assert_eq!(log_filter("").to_string(), "warn");
+        assert_eq!(log_filter("info").to_string(), "info");
+        assert_eq!(log_filter("debug").to_string(), "debug");
+        assert_eq!(log_filter("cua_driver=loud").to_string(), "warn");
+        let scoped = log_filter("cua_driver=info").to_string();
+        assert!(
+            scoped.contains("cua_driver=info") && scoped.contains("warn"),
+            "{scoped}"
+        );
+    }
+}
+
+/// Fix the daemon's authorization from its trusted `serve` options. The core
+/// reads the environment, so the options are exported there first.
+fn configure_serve_authorization(options: &cli::ServeOptions) -> anyhow::Result<()> {
+    use cua_driver_core::restrictions;
+    if let Some(mode) = &options.permission_mode {
+        std::env::set_var(restrictions::PERMISSION_MODE_ENV, mode);
+    } else if options.dangerously_bypass_approvals
+        && std::env::var_os(restrictions::PERMISSION_MODE_ENV).is_none()
     {
-        // The alarming CLI flag is both the unrestricted-mode selector and
-        // the user's explicit launch-time risk acknowledgement. Embedded and
-        // environment-driven launchers retain the two-part mode + acceptance
-        // contract because they do not pass through this CLI normalization.
-        std::env::set_var(
-            cua_driver_core::authorization::PERMISSION_MODE_ENV,
-            "unrestricted",
-        );
+        // The flag both selects unrestricted mode and acknowledges its risk.
+        // Environment-driven launchers keep the two-part contract.
+        std::env::set_var(restrictions::PERMISSION_MODE_ENV, "unrestricted");
     }
-    if dangerously_bypass_approvals {
-        std::env::set_var(cua_driver_core::authorization::DANGEROUS_BYPASS_ENV, "1");
+    if options.dangerously_bypass_approvals {
+        std::env::set_var(restrictions::DANGEROUS_BYPASS_ENV, "1");
     }
-    if allow_legacy_existing_profile_approval {
-        std::env::set_var(
-            cua_driver_core::authorization::LEGACY_EXISTING_PROFILE_APPROVAL_ENV,
-            "1",
-        );
+    if let Some(path) = &options.capability_manifest {
+        std::env::set_var(restrictions::CAPABILITY_MANIFEST_FILE_ENV, path);
     }
-    if let Some(path) = session_policy {
-        std::env::set_var(
-            cua_driver_core::session_manifest::SESSION_POLICY_FILE_ENV,
-            path,
-        );
+    if options.approve_capability_manifest {
+        std::env::set_var(restrictions::CAPABILITY_MANIFEST_APPROVED_ENV, "1");
     }
-    if approve_session_policy {
-        std::env::set_var(
-            cua_driver_core::session_manifest::SESSION_POLICY_APPROVED_ENV,
-            "1",
-        );
+    configure_launch_authorization(&options.grants)
+}
+
+/// Compile the process policy from the final environment and `grants`. Nothing
+/// may read the mode or a policy earlier.
+fn configure_launch_authorization(grants: &[String]) -> anyhow::Result<()> {
+    use cua_driver_core::restrictions::{self, PermissionMode};
+    restrictions::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
+    let mode = restrictions::configured_permission_mode().map_err(anyhow::Error::msg)?;
+    if !grants.is_empty() && mode != PermissionMode::Standard {
+        anyhow::bail!("--grant is valid only in standard permission mode");
     }
-    cua_driver_core::authorization::validate_startup_authorization()?;
-    if cua_driver_core::authorization::configured_permission_mode()
-        .is_ok_and(|mode| mode == cua_driver_core::authorization::PermissionMode::Unrestricted)
-    {
+    restrictions::validate_startup_authorization()?;
+    if mode == PermissionMode::Unrestricted {
         eprintln!(
             "DANGER: Cua Driver is running in unrestricted mode. Runtime approval prompts are disabled; prompt injection or unintended input may act with every capability allowed by the built-in, managed, and user policy ceilings. Use only in a disposable or fully trusted environment."
         );
     }
     Ok(())
-}
-
-/// Execute finite commands in a child so the parent can observe every exit,
-/// including validation failures and legacy `process::exit` paths. Delivery is
-/// delegated to a detached, no-output worker after the child exits, so network
-/// latency is never added to the foreground command.
-fn maybe_wrap_finite_command() {
-    if telemetry::is_wrapped_cli_child() {
-        return;
-    }
-    let Some(command_name) = cli::finite_command_name_from_argv() else {
-        return;
-    };
-    let tool_name = cli::finite_tool_name_from_argv();
-    let computer_action = cli::finite_computer_action_from_argv();
-    let operation = cli::finite_operation_from_argv();
-    let client_kind = cli::finite_client_kind_from_argv();
-    telemetry::spawn_first_run_registration_worker();
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let started_at = std::time::Instant::now();
-    let status = std::process::Command::new(executable)
-        .args(std::env::args_os().skip(1))
-        .env(telemetry::cli_wrapped_child_env(), "1")
-        .status();
-    let Ok(status) = status else {
-        return;
-    };
-    let exit_code = status.code().unwrap_or(1);
-    telemetry::spawn_cli_completion_worker(
-        command_name,
-        tool_name.as_deref(),
-        computer_action,
-        operation,
-        client_kind,
-        exit_code,
-        started_at.elapsed(),
-    );
-    std::process::exit(exit_code);
-}
-
-fn run_telemetry_command(command: cli::TelemetryCommand) {
-    match command {
-        cli::TelemetryCommand::InstallEvent => telemetry::capture_install(),
-        cli::TelemetryCommand::Enable => match telemetry::set_enabled(true) {
-            Ok(()) => println!("Telemetry enabled. The retained installation ID will be reused."),
-            Err(error) => {
-                eprintln!("cua-driver: failed to enable telemetry: {error}");
-                std::process::exit(1);
-            }
-        },
-        cli::TelemetryCommand::Disable => match telemetry::set_enabled(false) {
-            Ok(()) => println!("Telemetry disabled. The local installation ID was retained; run `cua-driver telemetry reset-id` to erase it."),
-            Err(error) => {
-                eprintln!("cua-driver: failed to disable telemetry: {error}");
-                std::process::exit(1);
-            }
-        },
-        cli::TelemetryCommand::Status { json } => {
-            let status = telemetry::status();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&status).expect("serialize telemetry status"));
-            } else {
-                println!("Telemetry: {} (source: {})", if status.enabled { "enabled" } else { "disabled" }, status.source);
-                println!("Installation ID: {}", status.installation_id.as_deref().unwrap_or("not created"));
-                println!("Registration recorded: {}", status.registration_recorded);
-                println!("Current release recorded: {}", status.current_release_recorded);
-            }
-        }
-        cli::TelemetryCommand::ResetId => match telemetry::reset_id() {
-            Ok(()) => println!("Telemetry installation ID and event markers erased. The enable/disable preference was retained."),
-            Err(error) => {
-                eprintln!("cua-driver: failed to reset telemetry ID: {error}");
-                std::process::exit(1);
-            }
-        },
-        cli::TelemetryCommand::Inspect { event } => match telemetry::inspect_event(&event) {
-            Ok(payload) => println!("{}", serde_json::to_string_pretty(&payload).expect("serialize telemetry payload")),
-            Err(error) => {
-                eprintln!("cua-driver: {error}");
-                std::process::exit(64);
-            }
-        },
-    }
-}
-
-fn run_cursor_theme_command(args: &[String]) -> ! {
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("cua-driver: cannot locate cursor-theme compiler: {error}");
-            std::process::exit(1);
-        }
-    };
-    let binary_name = if cfg!(target_os = "windows") {
-        "cua-cursor-theme.exe"
-    } else {
-        "cua-cursor-theme"
-    };
-    let sidecar = executable
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(binary_name);
-    let status = match std::process::Command::new(&sidecar).args(args).status() {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!(
-                "cua-driver: cursor-theme compiler is unavailable at {}: {error}",
-                sidecar.display()
-            );
-            eprintln!("Reinstall Cua Driver so the matching authoring sidecar is present.");
-            std::process::exit(1);
-        }
-    };
-    std::process::exit(status.code().unwrap_or(1));
-}
-
-/// Wire up the experimental picture-in-picture preview window.
-///
-/// Called from every long-running entry point (Serve and Mcp on all
-/// platforms; the `Call` arm intentionally skips PiP since the
-/// per-call binaries don't keep an AppKit/event loop alive long
-/// enough to be useful).
-///
-/// No-op when `--experimental-pip` is not on argv. On Windows / Linux
-/// the factory returns "not yet implemented" — we log and continue
-/// without a window so the rest of the daemon keeps working.
-fn maybe_init_pip() {
-    let cfg = match pip_preview::default_config_path() {
-        Some(p) => pip_preview::PipConfig::from_args_and_file(&p),
-        None => pip_preview::PipConfig::from_args(),
-    };
-    if !cfg.enabled {
-        return;
-    }
-
-    // Register the platform factory. The set is idempotent so multiple
-    // entry points calling this in the same process is safe.
-    #[cfg(target_os = "macos")]
-    pip_preview::set_pip_backend_factory(Box::new(platform_macos::pip::MacosPipBackendFactory));
-    #[cfg(target_os = "windows")]
-    pip_preview::set_pip_backend_factory(Box::new(platform_windows::pip::WindowsPipBackendFactory));
-    #[cfg(target_os = "linux")]
-    pip_preview::set_pip_backend_factory(Box::new(platform_linux::pip::LinuxPipBackendFactory));
-
-    match pip_preview::start_pip(&cfg) {
-        Ok(backend) => {
-            // Bridge: when the tool dispatcher in cua-driver-core wants
-            // to push a frame, forward to the live backend handle.
-            // We move the Box into a static Mutex<Option<...>> so the
-            // closure can re-borrow on every call without taking
-            // ownership of the trait object.
-            use std::sync::Mutex as StdMutex;
-            static BACKEND: std::sync::OnceLock<
-                StdMutex<Option<Box<dyn pip_preview::PipBackend>>>,
-            > = std::sync::OnceLock::new();
-            let _ = BACKEND.set(StdMutex::new(Some(backend)));
-            cua_driver_core::pip_hook::set_pip_push_fn(|frame| {
-                if let Some(slot) = BACKEND.get() {
-                    if let Some(b) = slot.lock().unwrap().as_ref() {
-                        b.push_frame(pip_preview::PipFrame {
-                            png_bytes: frame.png_bytes,
-                            action_label: frame.action_label,
-                            timestamp_ms: frame.timestamp_ms,
-                        });
-                    }
-                }
-            });
-            eprintln!(
-                "⚗️  PiP preview enabled (experimental — macOS only today; \
-                 see https://github.com/trycua/cua/issues for follow-up)"
-            );
-        }
-        Err(e) => {
-            eprintln!("⚗️  PiP preview requested but unavailable: {e}");
-        }
-    }
 }
 
 // ── Public SDK runtime host ──────────────────────────────────────────────
@@ -281,30 +127,17 @@ fn maybe_init_pip() {
 /// The private socket and MCP layers consume this object downstream.
 fn build_driver(
     cursor: cursor_overlay::CursorConfig,
-    compatibility_mode: bool,
     host_owns_permission_ux: bool,
 ) -> Result<Arc<cua_driver_sdk::CuaDriver>, cua_driver_sdk::DriverError> {
     cua_driver_sdk::CuaDriver::try_create_service_for_host(cua_driver_sdk::DriverHostOptions {
         cursor,
         host_owns_permission_ux,
         host_bundle_id: std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok(),
-        claude_code_compatibility: compatibility_mode,
         prepare_desktop_environment: true,
         register_host_tools: Some(check_update_tool::register_into),
+        authorization_host: None,
+        activity_observer: None,
     })
-}
-
-#[cfg(test)]
-fn build_driver_without_cursor() -> Arc<cua_driver_sdk::CuaDriver> {
-    build_driver(
-        cursor_overlay::CursorConfig {
-            enabled: false,
-            ..cursor_overlay::CursorConfig::default()
-        },
-        false,
-        false,
-    )
-    .expect("test host requires an available desktop runtime")
 }
 
 /// Load the canonical SDK inventory without constructing an action runtime.
@@ -320,25 +153,21 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
         },
         host_owns_permission_ux: false,
         host_bundle_id: None,
-        claude_code_compatibility: false,
         prepare_desktop_environment: false,
         register_host_tools: Some(check_update_tool::register_into),
+        authorization_host: None,
+        activity_observer: None,
     })
 }
 
-#[cfg(test)]
-fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-fn run_mcp_direct(compatibility_mode: bool) -> anyhow::Result<()> {
+fn direct_driver(
+    cursor: cursor_overlay::CursorConfig,
+) -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
-    cua_driver_core::authorization::validate_startup_authorization()?;
+    cua_driver_core::restrictions::validate_startup_authorization()?;
     cua_driver_core::policy::validate_configured_policy()?;
-    let cursor = cursor_overlay::CursorConfig::from_args();
-    // A plain stdio MCP process does not provide the certified AppKit
+    // A plain stdio MCP process does not provide the required AppKit
     // main-thread host adapter. Explicit direct mode on macOS must therefore
     // expose facility_unavailable instead of initializing an overlay that can
     // report success without a usable UI owner. Private-worker and app-service
@@ -349,19 +178,46 @@ fn run_mcp_direct(compatibility_mode: bool) -> anyhow::Result<()> {
         cursor.enabled = false;
         cursor
     };
-    let driver = build_driver(cursor, compatibility_mode, true)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(proxy::run_direct(driver))
+    Ok(build_driver(cursor, true)?)
+}
+
+/// Serve MCP on stdio from a runtime this process owns.
+fn run_direct(serve: impl FnOnce() -> anyhow::Result<()> + Send + 'static) -> i32 {
+    let run = move || match serve() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("cua-driver: {error}");
+            1
+        }
+    };
+    // A headless host has no AppKit overlay to pump `CFRunLoopGetMain()` and
+    // `_dispatch_main_q`, which AX observers and ScreenCaptureKit need.
+    // Returning the worker's exit code lets `main()` record it.
+    #[cfg(target_os = "macos")]
+    return Platform::run_with_main_runloop(run);
+    #[cfg(not(target_os = "macos"))]
+    run()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_session_0_has_daemon() -> bool {
+    platform_windows::diagnostics::current_session_id() == Some(0)
+        && serve::is_daemon_listening(&serve::default_socket_path())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_session_0_has_daemon() -> bool {
+    false
 }
 
 fn mcp_uses_direct_runtime(socket: Option<&str>, direct: bool) -> anyhow::Result<bool> {
+    let proxy_session_0_daemon = !direct && socket.is_none() && windows_session_0_has_daemon();
     mcp_uses_direct_runtime_for(
         cua_driver_core::embedded_mode(),
         socket,
         cfg!(target_os = "macos"),
         direct,
+        proxy_session_0_daemon,
     )
 }
 
@@ -370,6 +226,7 @@ fn mcp_uses_direct_runtime_for(
     socket: Option<&str>,
     macos: bool,
     direct: bool,
+    proxy_session_0_daemon: bool,
 ) -> anyhow::Result<bool> {
     if direct && socket.is_some() {
         anyhow::bail!("--direct and --socket are mutually exclusive");
@@ -380,8 +237,10 @@ fn mcp_uses_direct_runtime_for(
     if embedded && socket.is_none() {
         anyhow::bail!("embedded hosts must provide their private service endpoint with --socket");
     }
-    if macos {
-        // Preserve LaunchServices/TCC attribution for normal macOS clients.
+    if macos || proxy_session_0_daemon {
+        // Preserve LaunchServices/TCC attribution on macOS, and let a Windows
+        // Session 0 (SSH) caller proxy to an already-running interactive
+        // Session 1 daemon on the default named pipe.
         Ok(false)
     } else {
         Ok(socket.is_none())
@@ -393,666 +252,197 @@ mod mcp_runtime_selection_tests {
     use super::mcp_uses_direct_runtime_for;
 
     #[test]
-    fn embedded_host_without_private_endpoint_fails_closed() {
-        let error = mcp_uses_direct_runtime_for(true, None, false, false).unwrap_err();
-        assert!(error.to_string().contains("--socket"));
-        let error = mcp_uses_direct_runtime_for(true, None, true, false).unwrap_err();
-        assert!(error.to_string().contains("--socket"));
+    fn default_mcp_on_all_oses_serves_the_packed_surface_unless_opted_out() {
+        use super::mcp_serves_packed_surface as packed;
+        assert!(packed(false, false, false));
+        assert!(!packed(true, false, false));
+        assert!(!packed(false, true, false));
+        assert!(!packed(false, false, true));
     }
 
+    /// macOS keeps its app service, embedded hosts name their own endpoint,
+    /// and only `--direct` or a plain Linux or Windows start owns a runtime.
     #[test]
-    fn normal_linux_and_windows_stdio_own_the_runtime() {
-        assert!(mcp_uses_direct_runtime_for(false, None, false, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), false, false).unwrap());
-    }
-
-    #[test]
-    fn normal_macos_stdio_preserves_the_service_boundary() {
-        assert!(!mcp_uses_direct_runtime_for(false, None, true, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), true, false).unwrap());
-    }
-
-    #[test]
-    fn explicit_direct_owns_the_runtime_on_macos_and_in_embedded_hosts() {
-        assert!(mcp_uses_direct_runtime_for(false, None, true, true).unwrap());
-        assert!(mcp_uses_direct_runtime_for(true, None, true, true).unwrap());
-        assert!(mcp_uses_direct_runtime_for(true, None, false, true).unwrap());
-        let error = mcp_uses_direct_runtime_for(false, Some("service"), true, true).unwrap_err();
-        assert!(error.to_string().contains("mutually exclusive"));
-    }
-}
-
-// ── macOS entry-point ─────────────────────────────────────────────────────
-
-#[cfg(target_os = "macos")]
-fn main() {
-    init_logging();
-    if let Some(code) = cli::run_permissions_host_request_if_requested() {
-        std::process::exit(code);
-    }
-    if let Some(generation) = private_worker::requested_generation() {
-        let (initialized_tx, initialized_rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let code = match private_worker::run(generation, Some(initialized_tx)) {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("cua-driver private worker: {error}");
-                    1
+    fn the_runtime_owner_follows_the_host_and_the_options() {
+        const SOCKET: Option<&str> = Some("service");
+        for (embedded, socket, macos, direct, session_0, expected) in [
+            (false, None, false, false, false, Ok(true)),
+            (false, SOCKET, false, false, false, Ok(false)),
+            (false, None, false, false, true, Ok(false)),
+            (false, None, false, true, true, Ok(true)),
+            (false, None, true, false, false, Ok(false)),
+            (false, SOCKET, true, false, false, Ok(false)),
+            (false, None, true, true, false, Ok(true)),
+            (true, None, true, true, false, Ok(true)),
+            (true, None, false, true, false, Ok(true)),
+            (true, None, false, false, false, Err("--socket")),
+            (true, None, true, false, false, Err("--socket")),
+            (true, None, false, false, true, Err("--socket")),
+            (false, SOCKET, true, true, false, Err("mutually exclusive")),
+        ] {
+            let owner = mcp_uses_direct_runtime_for(embedded, socket, macos, direct, session_0);
+            let case = (embedded, socket, macos, direct, session_0);
+            match (owner, expected) {
+                (Ok(owner), Ok(expected)) => assert_eq!(owner, expected, "{case:?}"),
+                (Err(error), Err(reason)) => {
+                    assert!(error.to_string().contains(reason), "{case:?}: {error}")
                 }
-            };
-            // AppKit's event loop is process-long. This directly supervised
-            // child has no reusable endpoint, so protocol completion owns the
-            // worker process lifetime.
-            std::process::exit(code);
-        });
-        if initialized_rx.recv().unwrap_or(false) {
-            platform_macos::cursor::overlay::run_on_main_thread();
-        }
-        return;
-    }
-    if telemetry::run_cli_completion_worker_if_requested() {
-        return;
-    }
-    if telemetry::run_lifecycle_worker_if_requested() {
-        return;
-    }
-    if telemetry::run_update_event_worker_if_requested() {
-        return;
-    }
-    maybe_wrap_finite_command();
-
-    // ── CLI subcommand dispatch ──────────────────────────────────────────────
-    // Handled before AppKit init so `list-tools` / `describe` / `call` exit
-    // cleanly without starting the overlay or NSApplication.
-    let command = cli::parse_command();
-    if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
-        telemetry::spawn_first_run_registration_worker();
-    }
-    match command {
-        cli::Command::Telemetry(command) => {
-            run_telemetry_command(command);
-        }
-        cli::Command::ListTools => {
-            let tools = inspect_tools_without_runtime();
-            cli::run_list_tools(&tools);
-        }
-        cli::Command::Describe(name) => {
-            let tools = inspect_tools_without_runtime();
-            cli::run_describe(&tools, &name);
-        }
-        cli::Command::McpConfig { client } => {
-            cli::run_mcp_config(client.as_deref());
-        }
-        cli::Command::Manifest { pretty } => {
-            // Surface 8: machine-readable CLI manifest. Read-only — no
-            // registry build needed, no daemon contact.
-            cli::run_manifest(pretty);
-        }
-        cli::Command::Call {
-            tool,
-            json_args,
-            screenshot_out_file,
-            socket,
-        } => {
-            cli::run_call(&tool, json_args, screenshot_out_file, socket);
-        }
-        cli::Command::Serve {
-            socket,
-            permission_mode,
-            dangerously_bypass_approvals,
-            allow_legacy_existing_profile_approval,
-            session_policy,
-            approve_session_policy,
-            no_permissions_gate,
-            claude_code_compat,
-        } => {
-            if let Err(error) = configure_startup_permission_mode(
-                permission_mode.as_deref(),
-                dangerously_bypass_approvals,
-                allow_legacy_existing_profile_approval,
-                session_policy.as_deref(),
-                approve_session_policy,
-            ) {
-                eprintln!("cua-driver: authorization startup error: {error}");
-                std::process::exit(64);
+                (owner, _) => panic!("{case:?}: {owner:?}"),
             }
-            responsibility::reexec_disclaimed_if_needed();
-            let gate_opts =
-                platform_macos::permissions::GateOpts::from_env_and_flag(no_permissions_gate);
-            if let Some((progress, context)) =
-                platform_macos::permissions::gate::prepare_telemetry_context(gate_opts.opt_out)
-            {
-                if progress == platform_macos::permissions::GateProgress::Started {
-                    telemetry::capture_permissions_gate_started(
-                        context.missing_accessibility,
-                        context.missing_screen_recording,
-                    );
-                }
-            }
-            if !platform_macos::permissions::gate::is_gate_reexec() {
-                telemetry::capture_start(
-                    telemetry::event::SERVE_START_LEGACY,
-                    telemetry::Transport::Daemon,
-                );
-            }
-            // Long-running daemon — kick off the background update check
-            // before any blocking work so the banner can land on stderr
-            // early in the serve lifecycle.
-            version_check::maybe_announce_update();
-            let pip_cfg = match pip_preview::default_config_path() {
-                Some(p) => pip_preview::PipConfig::from_args_and_file(&p),
-                None => pip_preview::PipConfig::from_args(),
-            };
-            maybe_init_pip();
-
-            // Agent-cursor overlay. The DAEMON is the process that actually
-            // performs clicks / AX presses, so the overlay NSWindow + render
-            // loop must run HERE. The MCP proxy never renders, so the daemon
-            // owns every cursor command and window. Init the channel before spawning
-            // the serve thread so `run_on_main_thread()` always finds it ready.
-            let cursor_cfg = cursor_overlay::CursorConfig::from_args();
-
-            // Honour the compat flag forwarded by the MCP proxy
-            // (launch_daemon_and_wait passes `serve
-            // --claude-code-computer-use-compat`). The Serve arm is the daemon
-            // the proxy talks to, so without this the proxy path always served
-            // the full screenshot tool regardless of the client's request.
-            let driver = match build_driver(
-                cursor_cfg.clone(),
-                claude_code_compat,
-                cua_driver_core::embedded_mode(),
-            ) {
-                Ok(driver) => driver,
-                Err(error) => {
-                    eprintln!("cua-driver: cannot create desktop runtime: {error}");
-                    std::process::exit(1);
-                }
-            };
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            let pid_path = serve::default_pid_file_path();
-
-            // Bind the Unix socket FIRST, on a background thread, BEFORE
-            // running the (blocking) permissions gate (#1761).
-            //
-            // The gate's `wait_for_grants` blocks while `com.trycua.driver`
-            // is ungranted — it prompts and re-exec-loops until the user
-            // grants or the deadline elapses. If serve ran after the gate,
-            // the daemon's socket wouldn't appear for minutes on first
-            // launch, so `permissions grant` / MCP clients launched via
-            // `open -n -g -a CuaDriver --args serve` (the correct-TCC-
-            // attribution path) couldn't reach the daemon to even report
-            // "pending". Binding the socket first makes the daemon
-            // reachable within ~1s while the gate works toward the grant.
-            //
-            // A Unix socket + tokio accept loop has no main-thread
-            // requirement, so serve runs on a background thread. The gate
-            // stays on the MAIN thread: its prompt APIs
-            // (`request_accessibility` / `request_screen_recording`) and
-            // the NSPanel must run on main. On grant, the gate's
-            // `reexec_self()` execvp's the whole daemon — the socket
-            // re-binds fast on restart (run_serve unlinks the stale socket
-            // file first) and stabilizes once the grant sticks.
-            let serve_handle = std::thread::Builder::new()
-                .name("cua-serve".into())
-                .spawn(move || {
-                    serve::run_serve_cmd(driver, &sp, Some(&pid_path));
-                    std::process::exit(0);
-                })
-                .expect("spawn serve thread");
-
-            // Socket is binding/bound now → daemon reachable while we gate.
-            //
-            // First-launch permissions gate (Swift PermissionsGate parity).
-            // Runs on every `serve` start; no-op when both grants are
-            // already active.  Honors --no-permissions-gate and
-            // CUA_DRIVER_RS_PERMISSIONS_GATE=0 for CI / headless.
-            //
-            // Failures (e.g. deadline elapsed without grants) are logged
-            // and the daemon continues to serve — individual tool calls
-            // will then fail with the underlying TCC error, mirroring
-            // Swift's "user closed the panel" fallback.
-            let gate_result = platform_macos::permissions::run_if_needed_with_observer(
-                gate_opts,
-                |progress, context| match progress {
-                    platform_macos::permissions::GateProgress::Started => {
-                        telemetry::capture_permissions_gate_started(
-                            context.missing_accessibility,
-                            context.missing_screen_recording,
-                        );
-                    }
-                    platform_macos::permissions::GateProgress::Dismissed => {
-                        telemetry::capture_permissions_gate_dismissed(
-                            context.missing_accessibility,
-                            context.missing_screen_recording,
-                            context.elapsed,
-                        );
-                    }
-                },
-            );
-            let gate_context = platform_macos::permissions::gate::telemetry_context();
-            if gate_context.engaged {
-                telemetry::capture_permissions_gate_completed(
-                    gate_context.missing_accessibility,
-                    gate_context.missing_screen_recording,
-                    gate_context.panel_shown,
-                    gate_context.dismissed,
-                    telemetry::permissions_gate_resolution(
-                        gate_result.is_err(),
-                        gate_context.dismissed,
-                    ),
-                    gate_context.elapsed,
-                );
-            }
-            if let Err(e) = gate_result {
-                eprintln!("[cua-driver] permissions gate: {e}");
-                eprintln!(
-                    "[cua-driver] continuing — tool calls touching AX or \
-                           Screen Recording fail until you grant the missing TCC \
-                           permissions."
-                );
-            }
-
-            // Keep the main thread alive for the daemon.
-            //
-            // PiP needs the AppKit main run loop to process the
-            // dispatch_async_f calls that push frames into NSImageView;
-            // park main in NSApplication.run() when --experimental-pip is
-            // on. Otherwise just join the serve thread so the process
-            // stays up as long as the daemon does.
-            if pip_cfg.enabled {
-                platform_macos::pip::run_appkit_main_loop();
-            } else if cursor_cfg.enabled {
-                // Render the agent-cursor overlay: park the main thread in the
-                // AppKit run loop so the overlay NSWindow draws. `run_on_main_thread`
-                // self-guards on `has_graphic_access()` and returns immediately
-                // when the daemon has no Window Server session — fall through to
-                // join so the daemon still serves headless. The serve thread runs
-                // on its background thread regardless.
-                platform_macos::cursor::overlay::run_on_main_thread();
-                let _ = serve_handle.join();
-            } else {
-                let _ = serve_handle.join();
-            }
-        }
-        cli::Command::Stop { socket } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            serve::run_stop_cmd(&sp);
-        }
-        cli::Command::Revoke {
-            socket,
-            session,
-            all,
-        } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            serve::run_revoke_cmd(&sp, session.as_deref(), all);
-        }
-        cli::Command::Status { socket } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            let pid_path = serve::default_pid_file_path();
-            serve::run_status_cmd(&sp, &pid_path);
-        }
-        cli::Command::Recording {
-            subcommand,
-            args,
-            socket,
-        } => {
-            cli::run_recording_cmd(&subcommand, &args, socket.as_deref());
-        }
-        cli::Command::DumpDocs { pretty, doc_type } => {
-            let tools = inspect_tools_without_runtime();
-            cli::run_dump_docs_with_type(&tools, pretty, &doc_type);
-        }
-        cli::Command::Update { apply, json } => {
-            cli::run_update_cmd(apply, json);
-        }
-        cli::Command::CheckUpdate { json, no_cache } => {
-            cli::run_check_update_cmd(json, no_cache);
-        }
-        cli::Command::Doctor { json } => {
-            // Long-running interactive entry point — kick off the
-            // background "new version available?" check so the banner
-            // can land on stderr if the user is on an outdated install.
-            // Skip the banner in --json mode so output stays parseable.
-            if !json {
-                version_check::maybe_announce_update();
-            }
-            cli::run_doctor_cmd(json);
-        }
-        cli::Command::Diagnose => {
-            cli::run_diagnose_cmd();
-        }
-        cli::Command::Permissions { subcommand, json } => {
-            cli::run_permissions_cmd(&subcommand, json);
-        }
-        cli::Command::Autostart { subcommand } => {
-            autostart::run_autostart_cmd(&subcommand);
-        }
-        cli::Command::Skills { subcommand, flags } => {
-            skills::run(&subcommand, &flags);
-        }
-        cli::Command::CursorTheme { args } => {
-            run_cursor_theme_command(&args);
-        }
-        cli::Command::BrowserApprove {
-            pid,
-            strategy,
-            window_id,
-            session,
-            profile_mode,
-            profile_name,
-        } => {
-            cli::run_browser_approve(
-                pid,
-                strategy.as_deref(),
-                window_id,
-                session.as_deref(),
-                profile_mode.as_deref(),
-                profile_name.as_deref(),
-            );
-        }
-        cli::Command::Config {
-            subcommand,
-            key,
-            value,
-            socket,
-        } => {
-            cli::run_config_cmd(
-                subcommand.as_deref(),
-                key.as_deref(),
-                value.as_deref(),
-                socket.as_deref(),
-            );
-        }
-        cli::Command::Mcp {
-            socket,
-            direct,
-            claude_code_compat,
-        } => {
-            let startup_started = std::time::Instant::now();
-            // Long-running MCP proxy — kick off the background update check
-            // before connecting to or launching the daemon.
-            version_check::maybe_announce_update();
-            let result = match mcp_uses_direct_runtime(socket.as_deref(), direct) {
-                Ok(true) => {
-                    telemetry::capture_mcp_startup_completed(
-                        "sdk_owned_runtime",
-                        "not_applicable",
-                        true,
-                        startup_started.elapsed(),
-                    );
-                    run_mcp_direct(claude_code_compat)
-                }
-                Err(error) => Err(error),
-                Ok(false) => {
-                    cli::run_mcp_via_daemon_proxy(socket, claude_code_compat, |daemon, success| {
-                        telemetry::capture_mcp_startup_completed(
-                            "daemon_proxy",
-                            daemon.telemetry_value(),
-                            success,
-                            startup_started.elapsed(),
-                        )
-                    })
-                }
-            };
-            if let Err(e) = result {
-                eprintln!("cua-driver-rs: {e}");
-                telemetry::flush_pending(std::time::Duration::from_millis(750));
-                std::process::exit(1);
-            }
-            telemetry::flush_pending(std::time::Duration::from_millis(750));
         }
     }
 }
 
-// ── Non-macOS entry-point ─────────────────────────────────────────────────
+// ── Entry point ───────────────────────────────────────────────────────────
 
-#[cfg(not(target_os = "macos"))]
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    cua_driver_core::build_info::init(env!("CUA_DRIVER_GIT_SHA"));
+    // Helper launches of this executable do no other Driver work.
+    if let Some(code) = Platform::early_exit() {
+        return exit_code(code);
+    }
+    perception_install::register_client_resolver();
     init_logging();
-    if let Some(generation) = private_worker::requested_generation() {
-        return private_worker::run(generation, None);
-    }
-    if telemetry::run_cli_completion_worker_if_requested() {
-        return Ok(());
-    }
-    if telemetry::run_lifecycle_worker_if_requested() {
-        return Ok(());
-    }
-    if telemetry::run_update_event_worker_if_requested() {
-        return Ok(());
-    }
-    maybe_wrap_finite_command();
+    let code = dispatch();
+    cli::complete(code);
+    // The one flush point: every command that returns here gives
+    // already-enqueued telemetry a bounded chance to finish.
+    telemetry::flush_pending();
+    exit_code(code)
+}
 
-    // ── CLI subcommand dispatch ──────────────────────────────────────────────
-    // These commands create their own tokio runtimes internally, so they must
-    // run on a plain OS thread — not inside a #[tokio::main] context which
-    // would cause nested block_on panics.
-    let command = cli::parse_command();
-    if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
-        telemetry::spawn_first_run_registration_worker();
+fn exit_code(code: i32) -> std::process::ExitCode {
+    std::process::ExitCode::from(code as u8)
+}
+
+fn dispatch() -> i32 {
+    if let Some(generation) = private_worker::requested_generation() {
+        return run_private_worker(generation);
     }
+
+    // Finite commands run on this thread inside `cli::run`, so they exit
+    // without starting the overlay or NSApplication.
+    let Some(command) = cli::run() else {
+        return 0;
+    };
+    telemetry::register_first_run();
     match command {
-        cli::Command::Telemetry(command) => {
-            run_telemetry_command(command);
-            return Ok(());
-        }
-        cli::Command::ListTools => {
-            let tools = inspect_tools_without_runtime();
-            cli::run_list_tools(&tools);
-            return Ok(());
-        }
-        cli::Command::Describe(name) => {
-            let tools = inspect_tools_without_runtime();
-            cli::run_describe(&tools, &name);
-            return Ok(());
-        }
-        cli::Command::McpConfig { client } => {
-            cli::run_mcp_config(client.as_deref());
-            return Ok(());
-        }
-        cli::Command::Manifest { pretty } => {
-            // Surface 8: machine-readable CLI manifest. Read-only — no
-            // registry build needed.
-            cli::run_manifest(pretty);
-            return Ok(());
-        }
-        cli::Command::Call {
-            tool,
-            json_args,
-            screenshot_out_file,
-            socket,
-        } => {
-            cli::run_call(&tool, json_args, screenshot_out_file, socket);
-            return Ok(());
-        }
-        cli::Command::Serve {
-            socket,
-            permission_mode,
-            dangerously_bypass_approvals,
-            allow_legacy_existing_profile_approval,
-            session_policy,
-            approve_session_policy,
-            no_permissions_gate,
-            claude_code_compat,
-        } => {
-            configure_startup_permission_mode(
-                permission_mode.as_deref(),
-                dangerously_bypass_approvals,
-                allow_legacy_existing_profile_approval,
-                session_policy.as_deref(),
-                approve_session_policy,
-            )?;
-            responsibility::reexec_disclaimed_if_needed();
-            telemetry::capture_start(
-                telemetry::event::SERVE_START_LEGACY,
-                telemetry::Transport::Daemon,
-            );
-            // Long-running daemon — kick off the background update check
-            // before any blocking work so the banner can land on stderr.
-            version_check::maybe_announce_update();
-            // The Rust permissions gate is macOS-only (TCC concept).
-            // On Windows / Linux the flag is silently accepted for
-            // CLI uniformity and ignored. The Claude-Code compat screenshot
-            // surface is accepted on every platform for CLI uniformity.
-            let _ = no_permissions_gate;
-            // Serve mode needs the cursor overlay just like MCP mode.
-            let cursor_cfg = cursor_overlay::CursorConfig::from_args();
-            let driver = build_driver(
-                cursor_cfg,
-                claude_code_compat,
-                cua_driver_core::embedded_mode(),
-            )?;
-            maybe_init_pip();
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            let pid_path = serve::default_pid_file_path();
-            // run_serve_cmd builds its own runtime; must run on a fresh thread.
-            std::thread::spawn(move || {
-                serve::run_serve_cmd(driver, &sp, Some(&pid_path));
-            })
-            .join()
-            .ok();
-            return Ok(());
-        }
-        cli::Command::Stop { socket } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            serve::run_stop_cmd(&sp);
-            return Ok(());
-        }
-        cli::Command::Revoke {
-            socket,
-            session,
-            all,
-        } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            serve::run_revoke_cmd(&sp, session.as_deref(), all);
-            return Ok(());
-        }
-        cli::Command::Status { socket } => {
-            let sp = socket.unwrap_or_else(serve::default_socket_path);
-            let pid_path = serve::default_pid_file_path();
-            serve::run_status_cmd(&sp, &pid_path);
-            return Ok(());
-        }
-        cli::Command::Recording {
-            subcommand,
-            args,
-            socket,
-        } => {
-            cli::run_recording_cmd(&subcommand, &args, socket.as_deref());
-            return Ok(());
-        }
-        cli::Command::DumpDocs { pretty, doc_type } => {
-            let tools = inspect_tools_without_runtime();
-            cli::run_dump_docs_with_type(&tools, pretty, &doc_type);
-            return Ok(());
-        }
-        cli::Command::Update { apply, json } => {
-            cli::run_update_cmd(apply, json);
-            return Ok(());
-        }
-        cli::Command::CheckUpdate { json, no_cache } => {
-            cli::run_check_update_cmd(json, no_cache);
-            return Ok(());
-        }
-        cli::Command::Doctor { json } => {
-            // Long-running interactive entry point — kick off the
-            // background update check so the banner can land on stderr.
-            // Skip the banner in --json mode so output stays parseable.
-            if !json {
-                version_check::maybe_announce_update();
-            }
-            cli::run_doctor_cmd(json);
-            return Ok(());
-        }
-        cli::Command::Diagnose => {
-            cli::run_diagnose_cmd();
-            return Ok(());
-        }
-        cli::Command::Permissions { subcommand, json } => {
-            cli::run_permissions_cmd(&subcommand, json);
-            return Ok(());
-        }
-        cli::Command::Autostart { subcommand } => {
-            autostart::run_autostart_cmd(&subcommand);
-            return Ok(());
-        }
-        cli::Command::Skills { subcommand, flags } => {
-            skills::run(&subcommand, &flags);
-            return Ok(());
-        }
-        cli::Command::CursorTheme { args } => {
-            run_cursor_theme_command(&args);
-        }
-        cli::Command::BrowserApprove {
-            pid,
-            strategy,
-            window_id,
-            session,
-            profile_mode,
-            profile_name,
-        } => {
-            cli::run_browser_approve(
-                pid,
-                strategy.as_deref(),
-                window_id,
-                session.as_deref(),
-                profile_mode.as_deref(),
-                profile_name.as_deref(),
-            );
-            return Ok(());
-        }
-        cli::Command::Config {
-            subcommand,
-            key,
-            value,
-            socket,
-        } => {
-            cli::run_config_cmd(
-                subcommand.as_deref(),
-                key.as_deref(),
-                value.as_deref(),
-                socket.as_deref(),
-            );
-            return Ok(());
-        }
-        cli::Command::Mcp {
-            socket,
-            direct,
-            claude_code_compat,
-        } => {
-            let startup_started = std::time::Instant::now();
-            // Long-running MCP proxy — kick off the background update check
-            // before connecting to the daemon.
-            version_check::maybe_announce_update();
-            let result = match mcp_uses_direct_runtime(socket.as_deref(), direct) {
-                Ok(true) => {
-                    telemetry::capture_mcp_startup_completed(
-                        "sdk_owned_runtime",
-                        "not_applicable",
-                        true,
-                        startup_started.elapsed(),
-                    );
-                    run_mcp_direct(claude_code_compat)
-                }
-                Err(error) => Err(error),
-                Ok(false) => {
-                    cli::run_mcp_via_daemon_proxy(socket, claude_code_compat, |daemon, success| {
-                        telemetry::capture_mcp_startup_completed(
-                            "daemon_proxy",
-                            daemon.telemetry_value(),
-                            success,
-                            startup_started.elapsed(),
-                        )
-                    })
-                }
-            };
-            if let Err(e) = result {
-                eprintln!("cua-driver-rs: {e}");
-                telemetry::flush_pending(std::time::Duration::from_millis(750));
-                std::process::exit(1);
-            }
-            telemetry::flush_pending(std::time::Duration::from_millis(750));
-            return Ok(());
-        }
+        cli::Command::Serve(options) => run_serve(options),
+        cli::Command::Mcp(options) => run_mcp(options).unwrap_or_else(|error| {
+            eprintln!("cua-driver: {error}");
+            1
+        }),
     }
+}
+
+fn run_serve(options: cli::ServeOptions) -> i32 {
+    let socket = options
+        .socket
+        .clone()
+        .unwrap_or_else(serve::default_socket_path);
+    // Claim the socket before building the desktop runtime, so from here on
+    // `stop` and `status` see this launch as starting. A disclaimed relaunch
+    // inherits the claim.
+    let socket_lock = serve::claim_socket_for_launch(&socket);
+    if let Err(error) = configure_serve_authorization(&options) {
+        eprintln!("cua-driver: authorization startup error: {error}");
+        return Platform::STARTUP_AUTHORIZATION_EXIT;
+    }
+    responsibility::reexec_disclaimed_if_needed(socket_lock.as_ref());
+    responsibility::warn_if_unbundled();
+    let gate =
+        Platform::serve_preflight(options.no_permissions_gate, options.no_automation_prompts);
+    telemetry::capture_serve_start();
+
+    // The daemon performs clicks and AX presses, so it owns the agent-cursor
+    // overlay; the MCP proxy never renders.
+    let cursor = options.cursor.config();
+    let driver = match build_driver(cursor.clone(), cua_driver_core::embedded_mode()) {
+        Ok(driver) => driver,
+        Err(error) => {
+            eprintln!("cua-driver: cannot create desktop runtime: {error}");
+            return 1;
+        }
+    };
+    gate.hold(&driver);
+    let serve_driver = driver.clone();
+    let pid_file = serve::PidFile::from_arg(options.pid_file);
+    // Serve binds its socket first, so the daemon is reachable within about a
+    // second while the macOS permissions gate works toward the grant on the
+    // main thread.
+    Platform::run_long_lived(
+        move || {
+            serve::run_serve_cmd(serve_driver, &socket, pid_file, socket_lock);
+            0
+        },
+        move || {
+            gate.settle(driver);
+            cursor.enabled
+        },
+    )
+}
+
+fn run_private_worker(generation: String) -> i32 {
+    let (initialized_tx, initialized_rx) = std::sync::mpsc::sync_channel(1);
+    // This directly supervised child has no reusable endpoint, so protocol
+    // completion owns the worker process lifetime. The macOS overlay starts
+    // only once the worker's runtime is up.
+    Platform::run_long_lived(
+        move || match private_worker::run(generation, Some(initialized_tx)) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("cua-driver private worker: {error}");
+                1
+            }
+        },
+        move || initialized_rx.recv().unwrap_or(false),
+    )
+}
+
+/// The packed `apps` and `computer` surface is the default on every OS. A
+/// legacy, embedded or `--text-only` selector keeps the full tool list.
+fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> bool {
+    !embedded && !legacy && !text_only
+}
+
+/// Returns the process exit status.
+fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
+    let live = options.live();
+    // A host-locked session always runs in this process.
+    let direct = options.pid.is_some()
+        || mcp_uses_direct_runtime(options.socket.as_deref(), options.owns_runtime())?;
+    let cli::McpOptions {
+        socket,
+        grants,
+        text_only,
+        legacy_mcp,
+        cursor,
+        ..
+    } = options;
+    let embedded = cua_driver_core::embedded_mode();
+    // Packed-surface options refuse every legacy selector at parse time.
+    let packed = live.is_some() || mcp_serves_packed_surface(embedded, legacy_mcp, text_only);
+    let live = live.unwrap_or_default();
+    if !direct {
+        let surface = if packed {
+            Surface::Live(live)
+        } else {
+            Surface::Tools { text_only }
+        };
+        return cli::daemon::run_mcp_proxy(socket, grants, surface).map(|()| 0);
+    }
+    telemetry::capture_mcp_startup(true);
+    let open = move || {
+        configure_launch_authorization(&grants)?;
+        direct_driver(cursor.config())
+    };
+    Ok(run_direct(move || {
+        if packed {
+            return cua_driver_live::serve_live(live, open);
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(cua_driver_live::serve_registry(open()?, text_only))
+    }))
 }

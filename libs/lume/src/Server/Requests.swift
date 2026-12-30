@@ -2,10 +2,29 @@ import ArgumentParser
 import Foundation
 import Virtualization
 
+extension SharedDirectory {
+    /// A host directory that a macOS guest mounts by itself in
+    /// `/Volumes/My Shared Files`; it does not mount one with any other tag.
+    static func automounted(hostPath: String, readOnly: Bool) throws -> SharedDirectory {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: hostPath, isDirectory: &isDirectory),
+            isDirectory.boolValue
+        else {
+            throw ValidationError(
+                "Host path does not exist or is not a directory: \(hostPath)")
+        }
+        return SharedDirectory(
+            hostPath: hostPath,
+            tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
+            readOnly: readOnly
+        )
+    }
+}
+
 private func parseNetworkModeString(_ value: String) throws -> NetworkMode {
     guard let mode = NetworkMode.parse(value) else {
         throw ValidationError(
-            "Invalid network mode '\(value)'. Expected 'nat', 'bridged', or 'bridged:<interface>'."
+            "Invalid network mode '\(value)'. Expected 'nat', 'bridged', 'bridged:<interface>' or 'gateway:<socket path>'."
         )
     }
     return mode
@@ -20,6 +39,27 @@ struct RunVMRequest: Codable {
     let nvramPath: String?
     let network: String?
     let clipboard: Bool?
+    /// "enabled" (default) or "disabled". Absent keeps the historic behavior of
+    /// always starting a VNC server.
+    let vnc: String?
+    /// Who can reach the VNC server: "loopback" (default; this host only) or
+    /// "all" (every interface, including the guest and the LAN).
+    var vncListen: String? = nil
+    /// Guest ports to publish on host loopback ports over vsock (the VM
+    /// gets a virtio socket device; the guest needs Cua's vsock agent).
+    /// `get` reports the host ports under `forwards` once the agent answers.
+    var forwards: [UInt16]? = nil
+    /// Sound device for the guest: "host" (default), "null-output", or "none".
+    var audioDevice: String? = nil
+    /// Leave the virtio sound device out of the VM; an alias for
+    /// `audioDevice: "none"` that cannot be combined with `audioDevice`.
+    var noAudioDevice: Bool? = nil
+    /// Leave the clipboard-sharing device out of the VM and turn off
+    /// clipboard sync; cannot be combined with `clipboard: true`.
+    var noClipboardDevice: Bool? = nil
+    /// Vsock port on which the host serves its UTC time to the guest
+    /// ([`GuestTimeService`]); absent leaves the service off.
+    var timeVsockPort: UInt32? = nil
 
     struct SharedDirectoryRequest: Codable {
         let hostPath: String
@@ -30,20 +70,7 @@ struct RunVMRequest: Codable {
         guard let sharedDirectories = sharedDirectories else { return [] }
 
         return try sharedDirectories.map { dir -> SharedDirectory in
-            // Validate that the host path exists and is a directory
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: dir.hostPath, isDirectory: &isDirectory),
-                isDirectory.boolValue
-            else {
-                throw ValidationError(
-                    "Host path does not exist or is not a directory: \(dir.hostPath)")
-            }
-
-            return SharedDirectory(
-                hostPath: dir.hostPath,
-                tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
-                readOnly: dir.readOnly ?? false
-            )
+            try SharedDirectory.automounted(hostPath: dir.hostPath, readOnly: dir.readOnly ?? false)
         }
     }
 
@@ -52,6 +79,69 @@ struct RunVMRequest: Codable {
             return nil
         }
         return try parseNetworkModeString(network)
+    }
+
+    func parseVNCPolicy() throws -> VNCPolicy {
+        guard let vnc else {
+            return .enabled
+        }
+        guard let policy = VNCPolicy(rawValue: vnc) else {
+            throw ValidationError(
+                "Invalid vnc policy '\(vnc)'. Expected 'enabled' or 'disabled'.")
+        }
+        return policy
+    }
+
+    /// The host devices this run attaches; rejects an unknown audio device,
+    /// `audioDevice` together with `noAudioDevice`, and clipboard sync with
+    /// the clipboard device turned off.
+    func validatedHostDevices() throws -> HostDeviceOptions {
+        var requested: AudioDevice?
+        if let audioDevice {
+            guard let device = AudioDevice(rawValue: audioDevice) else {
+                throw ValidationError(
+                    "Invalid audioDevice '\(audioDevice)'. Expected 'host', 'null-output', or 'none'.")
+            }
+            requested = device
+        }
+        let options = HostDeviceOptions(
+            audio: try AudioDevice.resolve(
+                audioDevice: requested, noAudioDevice: noAudioDevice ?? false),
+            clipboard: !(noClipboardDevice ?? false))
+        try options.validate(clipboardSync: clipboard ?? false)
+        return options
+    }
+
+    func validatedTimeVsockPort() throws -> UInt32? {
+        guard let timeVsockPort else { return nil }
+        guard GuestTimeService.isValidPort(timeVsockPort) else {
+            throw ValidationError(
+                "Invalid timeVsockPort \(timeVsockPort). Expected 1 to \(GuestTimeService.validPorts.upperBound).")
+        }
+        return timeVsockPort
+    }
+
+    func parsedVNCListen() throws -> VNCListen {
+        guard let vncListen else { return .loopback }
+        guard let listen = VNCListen(rawValue: vncListen) else {
+            throw ValidationError("Invalid vncListen '\(vncListen)'. Expected 'loopback' or 'all'.")
+        }
+        return listen
+    }
+
+    func validatedVNCPolicy(noDisplayDefault: Bool) throws -> VNCPolicy {
+        let policy = try parseVNCPolicy()
+        let noDisplay = self.noDisplay ?? noDisplayDefault
+        if let option = VNCPolicy.conflictingOption(
+            policy: policy,
+            displayMode: noDisplay ? .none : .vnc,
+            vncPort: 0,
+            vncPassword: nil,
+            vncListen: try parsedVNCListen()
+        ) {
+            throw VMError.vncDisabledConflict(option)
+        }
+        return policy
     }
 }
 
@@ -74,6 +164,12 @@ struct PullRequest: Codable {
         organization = try container.decodeIfPresent(String.self, forKey: .organization) ?? "trycua"
         storage = try container.decodeIfPresent(String.self, forKey: .storage)
     }
+}
+
+struct PullCancelRequest: Codable {
+    let name: String
+    /// Tells apart pulls into VMs that share a name.
+    let storage: String?
 }
 
 struct CreateVMRequest: Codable {
@@ -101,7 +197,9 @@ struct CreateVMRequest: Codable {
         guard let network else {
             return .nat
         }
-        return try parseNetworkModeString(network)
+        let mode = try parseNetworkModeString(network)
+        try mode.checkStorable()
+        return mode
     }
 }
 
@@ -135,6 +233,24 @@ struct CloneRequest: Codable {
     let newName: String
     let sourceLocation: String?
     let destLocation: String?
+    /// Clone the source's saved machine state too (`POST /lume/vms/:name/suspend`).
+    let withSavedState: Bool?
+}
+
+struct StopVMRequest: Codable {
+    var storage: String? = nil
+    var force: Bool? = nil
+    /// Seconds to wait for a graceful shutdown.
+    var timeout: Double? = nil
+}
+
+struct SuspendVMRequest: Codable {
+    var storage: String? = nil
+}
+
+struct RenameVMRequest: Codable {
+    let newName: String
+    let storage: String?
 }
 
 struct SetupVMRequest: Codable {

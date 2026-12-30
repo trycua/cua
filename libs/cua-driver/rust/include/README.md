@@ -11,6 +11,13 @@ callbacks for asynchronous work. Call `cua_driver_abi_version_v1` and
 operation release functions accept pointer-to-pointer values and are
 idempotent after clearing them.
 
+ABI 1.2 adds `cua_driver_default_apps_v1` for the current driver's permitted
+default and preferred apps. It uses the same completion callback, operation
+handle and buffer ownership rules as `cua_driver_invoke_v1`. Read
+`default_apps` from the structured `list_apps` result. The inventory arrays
+are empty for this call. To use a particular session's policy, call
+`cua_driver_session_invoke_v1` with `list_apps` and `{"defaults_only":true}`.
+
 Applications should normally use the safe Rust, Python, or TypeScript SDK.
 The C ABI exists for native embedding and to keep those SDKs independent of the
 private language used to implement the core.

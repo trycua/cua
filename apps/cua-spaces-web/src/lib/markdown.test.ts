@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: FSL-1.1-MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+import { describe, expect, it } from "vitest";
+
+import { parseBlocks, parseInline } from "./markdown";
+
+describe("parseBlocks", () => {
+  it("reads the blocks agents write", () => {
+    const blocks = parseBlocks(
+      "## Plan\n\nFirst a paragraph\nthat wraps.\n\n1. one\n2. two\n\n- a\n- b\n\n> quoted\n\n```ts\nconst a = 1;\n```\n\n---\nEnd.",
+    ).map((b) => b.block);
+    expect(blocks).toEqual([
+      { type: "heading", level: 2, text: "Plan" },
+      { type: "paragraph", text: "First a paragraph\nthat wraps." },
+      { type: "list", ordered: true, start: 1, items: ["one", "two"] },
+      { type: "list", ordered: false, start: 1, items: ["a", "b"] },
+      { type: "quote", text: "quoted" },
+      { type: "code", lang: "ts", code: "const a = 1;", open: false },
+      { type: "rule" },
+      { type: "paragraph", text: "End." },
+    ]);
+  });
+
+  it("keeps a fence that is still streaming open, and earlier blocks unchanged", () => {
+    const done = parseBlocks("Intro.\n\n```diff\n- old\n+ new\n```");
+    const streaming = parseBlocks("Intro.\n\n```diff\n- old\n+ ne");
+    expect(streaming[0]!.source).toBe(done[0]!.source);
+    expect(streaming[1]!.block).toEqual({ type: "code", lang: "diff", code: "- old\n+ ne", open: true });
+  });
+
+  it("ends a paragraph where a list starts", () => {
+    expect(parseBlocks("Two things:\n- a\n- b").map((b) => b.block.type)).toEqual(["paragraph", "list"]);
+  });
+});
+
+describe("parseInline", () => {
+  it("reads code, bold, italics and links", () => {
+    expect(parseInline("Run `pnpm test`, **then** _commit_ ([docs](https://cua.ai/docs)).")).toEqual([
+      { type: "text", text: "Run " },
+      { type: "code", text: "pnpm test" },
+      { type: "text", text: ", " },
+      { type: "strong", children: [{ type: "text", text: "then" }] },
+      { type: "text", text: " " },
+      { type: "em", children: [{ type: "text", text: "commit" }] },
+      { type: "text", text: " (" },
+      { type: "link", href: "https://cua.ai/docs", children: [{ type: "text", text: "docs" }] },
+      { type: "text", text: ")." },
+    ]);
+  });
+
+  it("leaves unclosed marks, snake_case and unsafe links as text", () => {
+    expect(parseInline("half **bold")).toEqual([{ type: "text", text: "half **bold" }]);
+    expect(parseInline("a snake_case_name")).toEqual([{ type: "text", text: "a snake_case_name" }]);
+    expect(parseInline("[x](javascript:alert(1))")).toEqual([{ type: "text", text: "[x](javascript:alert(1))" }]);
+  });
+
+  it("links bare URLs without trailing punctuation", () => {
+    expect(parseInline("See https://cua.ai/docs.")).toEqual([
+      { type: "text", text: "See " },
+      { type: "link", href: "https://cua.ai/docs", children: [{ type: "text", text: "https://cua.ai/docs" }] },
+      { type: "text", text: "." },
+    ]);
+  });
+});
+
+describe("hostile and half-typed text", () => {
+  const SIZE = 32 * 1024;
+  const fill = (unit: string) => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  /** The best of a few runs: a busy machine slows one down, a quadratic pass slows all of them (seconds, not ms). */
+  const bestMs = (run: () => unknown) =>
+    Math.min(
+      ...Array.from({ length: 5 }, () => {
+        const start = performance.now();
+        run();
+        return performance.now() - start;
+      }),
+    );
+
+  it.each([
+    ["[", fill("[")],
+    ["[](", fill("[](")],
+    ["[x](", fill("[x](")],
+    ["[x](https://a", fill("[x](https://a")],
+    ["[[...]]", "[".repeat(SIZE / 2) + "]".repeat(SIZE / 2)],
+    ["[[...](https://a...", `${"[".repeat(SIZE / 2)}](https://${"a".repeat(SIZE / 2)}`],
+    ["`", fill("`")],
+    ["`` then words", "`".repeat(SIZE / 2) + "a".repeat(SIZE / 2)],
+  ])("reads 32 KiB of %s in linear time, as typed", (_name, text) => {
+    expect(bestMs(() => parseInline(text))).toBeLessThan(50);
+    if (!/https/.test(text)) expect(parseInline(text)).toEqual([{ type: "text", text }]);
+  });
+
+  it("reads a long heading of spaces or #s in linear time", () => {
+    for (const c of [" ", "#", " #"]) expect(bestMs(() => parseBlocks(`# ${c.repeat(SIZE)}x`))).toBeLessThan(50);
+    expect(parseBlocks("# Title ##\n## ##\n### C# notes").map((b) => b.block)).toEqual([
+      { type: "heading", level: 1, text: "Title" },
+      { type: "heading", level: 2, text: "" },
+      { type: "heading", level: 3, text: "C# notes" },
+    ]);
+  });
+
+  it("still finds the links among stray brackets", () => {
+    const docs = (words: string) => ({ type: "link", href: "https://cua.ai", children: [{ type: "text", text: words }] });
+    expect(parseInline("[ ] [a] [](x) [b](https://cua.ai) [c](https://cua.ai)")).toEqual([
+      { type: "text", text: "[ ] [a] [](x) " },
+      docs("b"),
+      { type: "text", text: " " },
+      docs("c"),
+    ]);
+    expect(parseInline("[[b](https://cua.ai)")).toEqual([docs("[b")]);
+    expect(parseInline(`${"[x](".repeat(3)}[b](https://cua.ai)`).at(-1)).toEqual(docs("b"));
+    expect(parseInline("[b](https://cua.ai not a target) [c](mailto:a@b.co)").at(-1)).toMatchObject({ type: "link", href: "mailto:a@b.co" });
+  });
+
+  it("closes a code span at the next run of backticks at least as long", () => {
+    expect(parseInline("``a`b``` c")).toEqual([
+      { type: "code", text: "a`b" },
+      { type: "text", text: "` c" },
+    ]);
+  });
+});

@@ -1,370 +1,453 @@
-//! The platform-adapter contract for the browser-tool surface.
-//!
-//! Core owns schemas, semantics, CDP handling, the target/ref store,
-//! lifecycle cleanup, and correlation. Platform crates own everything
-//! that requires OS identity: process fingerprints, native window
-//! metadata, browser classification, loopback-endpoint ownership, and
-//! explicit endpoint setup. This trait is the entire boundary — a
-//! platform crate implements it without depending on core internals,
-//! and core never reaches into a platform crate.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
 
+//! What only the operating system knows about browsers: where they are
+//! installed, and which processes and windows are one.
+
+use crate::process::ManagedChild;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use super::refusal::BrowserRefusal;
-use super::types::{
-    BrowserClassification, BrowserProduct, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
-};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrepareProfileMode {
-    IsolatedNew,
-    IsolatedNamed,
+/// A browser the driver started. Dropping it ends the browser.
+pub trait BrowserChild: Send {
+    /// How the process failed, or `None` while it runs. A launcher that
+    /// handed off to another process and exited cleanly has not failed.
+    fn failure(&mut self) -> Option<String>;
+    /// The browser runs as `pid`, which is not the started process when that
+    /// one handed over to another.
+    fn ran_as(&mut self, _pid: i64) {}
+    /// Ask the browser to exit, then wait briefly so it can save its profile.
+    fn close(&mut self) {}
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrepareProfile {
-    pub mode: PrepareProfileMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+impl BrowserChild for ManagedChild {
+    fn failure(&mut self) -> Option<String> {
+        match self.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(status.to_string()),
+            Err(error) => Some(error.to_string()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn close(&mut self) {
+        // SAFETY: the child is unreaped, so its pid is still its own.
+        unsafe { libc::kill(self.id() as i32, libc::SIGTERM) };
+        for _ in 0..100 {
+            if self.failure().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }
 
-/// Acting strategy for browser preparation that is not a driver-owned profile
-/// lifecycle operation. Existing profiles remain owned by the user/browser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PrepareStrategy {
-    ExistingProfile,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrepareAuthorization {
-    McpHost,
-    ApprovalArtifact(String),
-}
-
-/// Caller context for an explicit `browser_prepare` call. Prepare is never
-/// implicit: `get_browser_state` must not trigger it.
-#[derive(Debug, Clone)]
-pub struct PrepareRequest {
-    pub pid: i64,
-    /// Exact native window used as the visible approval and ownership anchor
-    /// for existing-profile attachment.
-    pub window_id: Option<u64>,
-    pub session: String,
-    /// Private transport lifecycle owner. A daemon-backed MCP proxy supplies
-    /// this independently from the public capability session so either proxy
-    /// disconnect or explicit `end_session` can reap a spawned browser.
-    pub transport_session: Option<String>,
-    pub authorization: Option<PrepareAuthorization>,
-    /// Omitted for the legacy isolated-profile compatibility form.
-    pub strategy: Option<PrepareStrategy>,
-    pub profile: Option<PrepareProfile>,
-    /// Allows launching a separate driver-owned isolated browser process.
-    /// It never authorizes terminating or modifying the requested process.
-    pub allow_launch: bool,
-}
-
-/// What a platform adapter actually did (or found) during prepare.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrepareAction {
-    /// An owned endpoint already existed; nothing was changed.
-    AlreadyPrepared,
-    /// The adapter enabled an endpoint on the running process.
-    EnabledEndpoint,
-    /// The adapter (re)launched the browser with an endpoint.
-    RelaunchedBrowser,
-    /// The driver launched a separate isolated browser process.
-    LaunchedIsolatedBrowser,
-    /// Attached to a user-owned, already-running profile under a live grant.
-    AttachedExistingProfile,
-    /// Nothing was done — see `message` on the outcome.
-    NoOp,
-}
-
-/// Result of an explicit prepare. `endpoint` is present iff an owned
-/// endpoint is now available.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrepareOutcome {
-    pub action: PrepareAction,
-    pub endpoint: Option<OwnedEndpoint>,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prepared_pid: Option<i64>,
-    #[serde(default)]
-    pub side_effects: PrepareSideEffects,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachment: Option<PrepareAttachment>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrepareAttachment {
-    pub kind: PrepareAttachmentKind,
-    pub browser: String,
-    pub capabilities_invalidated: bool,
-    pub next_action: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrepareAttachmentKind {
-    ExistingProfile,
-}
-
-#[derive(Debug, Clone)]
-pub struct BrowserConsentRequest {
-    pub pid: i64,
-    pub window_id: u64,
-    pub attempt: u8,
-}
-
-/// Exact, already-approved browser/window scope for enabling an existing
-/// Chromium profile's own DevTools endpoint. Core consumes the approval and
-/// validates this native window before invoking the platform adapter.
-#[derive(Debug, Clone)]
-pub struct ExistingProfileSetupRequest {
-    pub pid: i64,
-    pub window_id: u64,
-    /// Product identity attested immediately before approval-bound setup.
-    pub browser: BrowserProduct,
-}
-
-/// Declared user-visible effects of one bounded existing-profile setup.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct ExistingProfileSetupOutcome {
-    pub opened_setup_page: bool,
-    pub closed_setup_page: bool,
-    pub enabled_remote_debugging: bool,
-    pub used_bounded_pixel_fallback: bool,
-    pub focused_setup_address_field: bool,
-    pub foregrounded_window: bool,
-    pub injected_global_input: bool,
-    /// Endpoint proven as part of an exact setup transition. This is needed
-    /// for Chrome's in-browser toggle, whose listener does not expose the
-    /// classic `/json/version` discovery surface.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<OwnedEndpoint>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrowserConsentOutcome {
-    /// One exact browser-owned consent action was semantically pressed.
-    Accepted,
-    /// The adapter proved no consent prompt was present in the approved scope.
-    NotPresent,
-}
-
-/// Visual-only feedback for an already-authorized browser mutation.
-///
-/// This is deliberately separate from input delivery: platform adapters may
-/// animate an agent cursor, but must never synthesize input, activate a
-/// browser, or change whether the browser action succeeds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrowserVisualActionKind {
-    Click,
-    Type,
-    Hover,
-    RightClick,
-    DoubleClick,
-    Scroll,
-    Drag,
-}
-
-#[derive(Debug, Clone)]
-pub struct BrowserVisualAction {
-    pub session: String,
-    pub window_id: u64,
-    /// Real CDP page target that owns this cursor. Platform adapters may use
-    /// it to keep several session cursors associated with separate tabs.
-    pub cdp_target_id: String,
-    /// Live, non-activating page-visibility proof collected immediately
-    /// before the action. False also covers an unavailable proof so visual
-    /// feedback fails closed instead of appearing over the wrong tab.
-    pub tab_is_active: bool,
-    /// Screen coordinates in the platform-normalized device-independent
-    /// space used by [`NativeWindowInfo::bounds`]. Child-frame or
-    /// untrustworthy geometry intentionally produces no visual point while
-    /// still allowing the platform to update active-tab visibility.
-    pub screen_x: Option<f64>,
-    pub screen_y: Option<f64>,
-    pub kind: BrowserVisualActionKind,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PrepareSideEffects {
-    pub launched_browser: bool,
-    pub restarted_browser: bool,
-    pub created_profile: bool,
-    pub reused_driver_profile: bool,
-    pub copied_profile_data: bool,
-    pub changed_preferences: bool,
-    pub displayed_consent_prompt: bool,
-    pub opened_setup_page: bool,
-    pub closed_setup_page: bool,
-    pub enabled_remote_debugging: bool,
-    pub used_bounded_pixel_fallback: bool,
-    pub focused_setup_address_field: bool,
-    pub foregrounded_window: bool,
-    pub injected_global_input: bool,
-}
-
-/// OS-identity services a platform crate provides to the browser-tool
-/// core. All methods are point-in-time queries; core re-invokes them
-/// for revalidation before every mutation rather than caching.
-///
-/// Error convention: methods return `Err(BrowserRefusal)` for
-/// conditions the calling agent should see as a structured refusal
-/// (including infrastructure failures, which map naturally onto
-/// `browser_route_unavailable`).
+/// Facts about a process are `None` once it ended.
 #[async_trait]
 pub trait BrowserPlatform: Send + Sync {
-    /// Explain why a trusted CDP Input route cannot preserve background
-    /// posture for a standalone browser on this platform. Embedded Chromium
-    /// routes are independently proven and do not consult this capability.
-    fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
-        None
+    /// System-wide Chromium installations, preferred first.
+    fn executables(&self) -> Vec<PathBuf>;
+
+    /// The profile directory a product uses unless its command line names one.
+    fn default_profile(&self, product: BrowserProduct) -> Option<PathBuf>;
+
+    async fn process(&self, pid: i64) -> Option<BrowserProcess>;
+
+    async fn process_fingerprint(&self, pid: i64) -> Option<ProcessFingerprint>;
+
+    /// The top-level windows of `pid`.
+    async fn windows(&self, pid: i64) -> Option<Vec<NativeWindow>>;
+
+    /// Loopback TCP ports `pid` listens on.
+    async fn listening_ports(&self, pid: i64) -> Vec<u16>;
+
+    /// Start an isolated browser, without activating it where possible.
+    fn launch(&self, mut command: Command) -> std::io::Result<Box<dyn BrowserChild>> {
+        let owned = ManagedChild::builder().kill_with_owner().reap_on_drop();
+        Ok(Box::new(owned.spawn(&mut command)?))
     }
 
-    /// Best-effort, visual-only feedback for an authorized browser action.
-    /// The default is a no-op so platforms without an agent-cursor overlay do
-    /// not change behavior. Implementations must not deliver input or alter
-    /// focus/z-order; failures are intentionally not part of browser results.
-    async fn visualize_browser_action(&self, _action: BrowserVisualAction) {}
-
-    /// Classify `pid`: is it a browser, which engine family, can it do
-    /// CDP at all. Must not have side effects.
-    async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal>;
-
-    /// Resolve native metadata (title, normalized bounds, ownership
-    /// proof) for one window of `pid`. Must fail — not guess — when the
-    /// window does not exist or is not attributable to `pid`.
-    async fn native_window(
-        &self,
-        pid: i64,
-        window_id: u64,
-    ) -> Result<NativeWindowInfo, BrowserRefusal>;
-
-    /// Prove whether `window_id` is the only native top-level window owned by
-    /// `pid`. `Some(true)` is an exact platform-attested cardinality proof;
-    /// `Some(false)` means another window exists; `None` means this window
-    /// system cannot prove cardinality. Used for embedded Chromium endpoints
-    /// that omit Browser.getWindowForTarget and standalone browsers whose
-    /// bounds were overridden by a tiling compositor.
-    async fn is_only_exact_native_window(
-        &self,
-        pid: i64,
-        window_id: u64,
-    ) -> Result<Option<bool>, BrowserRefusal>;
-
-    /// Discover a loopback DevTools endpoint owned by `pid`, with an
-    /// explicit ownership proof. `Ok(None)` means "no endpoint right
-    /// now" (core maps that to `browser_requires_setup`); it must NOT
-    /// silently start one — setup belongs to [`Self::prepare_endpoint`].
-    async fn discover_owned_endpoint(
-        &self,
-        pid: i64,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal>;
-
-    /// Attest the exact private-profile endpoint emitted by a browser process
-    /// that core just spawned. The default keeps ordinary exact-pid ownership.
-    /// Platforms with launcher-stub handoffs may override this narrowly; they
-    /// must match `expected_ws_url` and retain the exact listener pid so core
-    /// can promote the live runtime identity.
-    async fn discover_spawned_endpoint(
-        &self,
-        pid: i64,
-        expected_ws_url: &str,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        Ok(self
-            .discover_owned_endpoint(pid)
-            .await?
-            .filter(|endpoint| endpoint.ws_url == expected_ws_url))
+    /// Whether trusted CDP input raises a standalone browser's window.
+    fn input_activates(&self) -> bool {
+        false
     }
 
-    /// Discover an endpoint while handling an explicitly approved
-    /// existing-profile request. The default is the ordinary side-effect-free
-    /// discovery path. Platforms may additionally return a uniquely proven
-    /// browser-level route that does not expose HTTP discovery, but must not
-    /// open its WebSocket or interact with consent UI here.
-    async fn discover_existing_profile_endpoint(
-        &self,
-        pid: i64,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        self.discover_owned_endpoint(pid).await
+    /// Whether the browser's own remote-debugging prompt would come up in
+    /// front of the app the user is working in.
+    fn prompt_activates(&self, _pid: i64) -> bool {
+        false
+    }
+}
+
+/// Window bounds in the device-independent pixels CDP reports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    /// Absorbs the shadow and inset differences between the window server
+    /// and Chromium.
+    pub fn near(&self, other: &Rect) -> bool {
+        let sides = |r: &Rect| [r.x, r.y, r.width, r.height];
+        let mut pairs = sides(self).into_iter().zip(sides(other));
+        pairs.all(|(a, b)| (a - b).abs() <= 8.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeWindow {
+    pub id: u64,
+    pub title: String,
+    pub bounds: Rect,
+}
+
+/// Identifies one process instance, so a reused pid is noticed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProcessFingerprint {
+    pub pid: i64,
+    /// Start time in platform units. Only equality matters.
+    pub start_time: Option<u64>,
+    pub executable: Option<String>,
+}
+
+impl ProcessFingerprint {
+    /// Whether `other` is the same process instance. A start time known on
+    /// one side only no longer proves it.
+    pub fn matches(&self, other: &ProcessFingerprint) -> bool {
+        self.pid == other.pid
+            && self.start_time == other.start_time
+            && (self.executable.is_none()
+                || other.executable.is_none()
+                || self.executable == other.executable)
+    }
+}
+
+/// A process as its operating system describes it.
+#[derive(Debug, Clone)]
+pub struct BrowserProcess {
+    pub classification: BrowserClassification,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserEngineFamily {
+    Chromium,
+    Gecko,
+    Webkit,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserProduct {
+    GoogleChrome,
+    Chromium,
+    Helium,
+    MicrosoftEdge,
+    Brave,
+    Vivaldi,
+    Opera,
+    Arc,
+    Dia,
+    Electron,
+    Firefox,
+    Safari,
+    Other,
+}
+
+impl BrowserProduct {
+    const GRANTABLE_CLI_LIST: &'static str =
+        "chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia";
+
+    /// Parse a CLI browser name for scoped existing-profile grants.
+    /// Accepts the 9 standalone Chromium products and rejects unknown or
+    /// non-Chromium products (such as Firefox, Safari, and Electron).
+    pub fn from_cli_name(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("browser name cannot be empty".to_owned());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "chrome" | "google_chrome" | "google-chrome" => Ok(Self::GoogleChrome),
+            "chromium" => Ok(Self::Chromium),
+            "edge" | "microsoft_edge" | "microsoft-edge" => Ok(Self::MicrosoftEdge),
+            "brave" => Ok(Self::Brave),
+            "arc" => Ok(Self::Arc),
+            "helium" => Ok(Self::Helium),
+            "vivaldi" => Ok(Self::Vivaldi),
+            "opera" => Ok(Self::Opera),
+            "dia" => Ok(Self::Dia),
+            "firefox" | "safari" | "electron" => Err(format!(
+                "browser '{trimmed}' does not support existing-profile grants; supported browsers: {}",
+                Self::GRANTABLE_CLI_LIST
+            )),
+            _ => Err(format!(
+                "unknown browser '{trimmed}'; expected one of: {}",
+                Self::GRANTABLE_CLI_LIST
+            )),
+        }
     }
 
-    /// Re-prove an endpoint that was already claimed under an existing-profile
-    /// grant. Unlike discovery, this receives the exact WebSocket URL captured
-    /// during the approved setup and may therefore prove that specific route
-    /// without treating an arbitrary PID-owned listener as DevTools.
-    async fn reprove_existing_profile_endpoint(
-        &self,
-        pid: i64,
-        _expected_ws_url: &str,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        self.discover_existing_profile_endpoint(pid).await
+    /// Canonical CLI name for the 9 standalone Chromium products that support
+    /// scoped existing-profile grants, or `None` for non-grantable products.
+    pub const fn cli_name(&self) -> Option<&'static str> {
+        match self {
+            Self::GoogleChrome => Some("chrome"),
+            Self::Chromium => Some("chromium"),
+            Self::MicrosoftEdge => Some("edge"),
+            Self::Brave => Some("brave"),
+            Self::Arc => Some("arc"),
+            Self::Helium => Some("helium"),
+            Self::Vivaldi => Some("vivaldi"),
+            Self::Opera => Some("opera"),
+            Self::Dia => Some("dia"),
+            Self::Electron | Self::Firefox | Self::Safari | Self::Other => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserProcessRole {
+    /// A browser that may hold a person's profile.
+    StandaloneConsumer,
+    /// An Electron app.
+    EmbeddedApplication,
+    /// A renderer, GPU or utility process.
+    Helper,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserClassification {
+    pub engine: BrowserEngineFamily,
+    pub product_kind: BrowserProduct,
+    pub process_role: BrowserProcessRole,
+}
+
+/// The words that name a product, by precedence. A shell such as Electron
+/// comes before the browser its path may also mention.
+const PRODUCTS: &[(&[&str], BrowserProduct)] = &[
+    (&["electron"], BrowserProduct::Electron),
+    (&["helium"], BrowserProduct::Helium),
+    (&["firefox"], BrowserProduct::Firefox),
+    (&["safari"], BrowserProduct::Safari),
+    (&["msedge"], BrowserProduct::MicrosoftEdge),
+    (&["edgemac"], BrowserProduct::MicrosoftEdge),
+    (&["edge"], BrowserProduct::MicrosoftEdge),
+    (&["brave"], BrowserProduct::Brave),
+    (&["vivaldi"], BrowserProduct::Vivaldi),
+    (&["opera"], BrowserProduct::Opera),
+    (&["operasoftware"], BrowserProduct::Opera),
+    (&["thebrowser", "dia"], BrowserProduct::Dia),
+    (&["arc"], BrowserProduct::Arc),
+    (&["chromium"], BrowserProduct::Chromium),
+    (&["chrome"], BrowserProduct::GoogleChrome),
+];
+
+/// Chromium browsers without a product of their own here.
+const OTHER_CHROMIUM: [&str; 4] = ["thorium", "iridium", "yandex", "browserclaw"];
+
+impl BrowserClassification {
+    /// Classify from process facts alone. `identity` is an executable path,
+    /// or on macOS the app name and bundle id.
+    pub fn of(identity: &str, electron_app: bool, args: &[String]) -> Self {
+        use BrowserProduct::*;
+        let identity = identity.to_ascii_lowercase();
+        let words: Vec<_> = identity
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .collect();
+        let has = |word: &&str| words.contains(word);
+        let mut products = PRODUCTS.iter();
+        let product_kind = match products.find(|(names, _)| names.iter().all(has)) {
+            _ if electron_app => Electron,
+            Some((_, product)) => *product,
+            None => Other,
+        };
+        let engine = match product_kind {
+            Firefox => BrowserEngineFamily::Gecko,
+            Safari => BrowserEngineFamily::Webkit,
+            Other if !OTHER_CHROMIUM.iter().any(has) => BrowserEngineFamily::Unknown,
+            _ => BrowserEngineFamily::Chromium,
+        };
+        let process_role = match product_kind {
+            _ if args.iter().any(|arg| arg.starts_with("--type=")) => BrowserProcessRole::Helper,
+            Electron => BrowserProcessRole::EmbeddedApplication,
+            Firefox | Safari | Other => BrowserProcessRole::Unknown,
+            _ => BrowserProcessRole::StandaloneConsumer,
+        };
+        Self {
+            engine,
+            product_kind,
+            process_role,
+        }
     }
 
-    /// Enable an existing Chromium profile's browser-owned DevTools endpoint
-    /// after core has consumed exact interactive approval. Implementations may
-    /// act only within `pid` and `window_id`, must fail on ambiguous UI, and
-    /// must not restart the browser or modify profile files.
-    async fn setup_existing_profile_endpoint(
-        &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<ExistingProfileSetupOutcome, BrowserRefusal> {
-        Err(BrowserRefusal::new(
-            super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
-            "automatic existing-profile endpoint setup is not proven on this platform",
-        ))
+    /// Classify an executable on Linux or Windows by its file name. Several
+    /// products call theirs `chrome`, so then the whole path decides.
+    pub fn of_executable(executable: &Path, args: &[String]) -> Self {
+        let path = executable.to_string_lossy().to_ascii_lowercase();
+        let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+        let generic = matches!(file, "chrome" | "chrome.exe");
+        let identity = if generic { &path } else { file };
+        Self::of(identity, is_electron_app_layout(executable), args)
     }
 
-    /// Commit a setup transition after core has protocol-proven and claimed
-    /// the correlated browser endpoint. Implementations use this boundary to
-    /// close only the exact temporary setup tab they opened.
-    async fn commit_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<bool, BrowserRefusal> {
-        Ok(false)
+    pub fn is_browser(&self) -> bool {
+        self.engine != BrowserEngineFamily::Unknown
     }
 
-    /// Roll back a setup transition that core could not safely claim. The
-    /// adapter must preserve `error`, adding exact cleanup evidence where
-    /// useful, and must never act on an unproven current tab or control.
-    async fn abort_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-        error: BrowserRefusal,
-    ) -> BrowserRefusal {
-        error
+    pub fn supports_cdp(&self) -> bool {
+        self.engine == BrowserEngineFamily::Chromium
     }
 
-    /// Handle one pending browser-owned connection prompt. Implementations
-    /// must use exact native semantics and may perform at most one declared
-    /// consent action for this request. Generic dialog automation is forbidden.
-    async fn handle_existing_profile_consent(
-        &self,
-        _request: BrowserConsentRequest,
-    ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
-        Err(BrowserRefusal::new(
-            super::refusal::BrowserRefusalCode::BrowserRouteUnavailable,
-            "prompt-assisted existing-profile attachment is not proven on this platform",
-        ))
+    pub fn embedded(&self) -> bool {
+        self.process_role == BrowserProcessRole::EmbeddedApplication
+    }
+}
+
+/// Whether `executable` sits in a packaged Electron app on Linux or Windows.
+/// Such apps have their own names, but keep a JavaScript bundle next to the
+/// executable and Chromium browsers have none.
+pub fn is_electron_app_layout(executable: &Path) -> bool {
+    executable.parent().is_some_and(|dir| {
+        ["app.asar", "app/package.json", "default_app.asar"]
+            .iter()
+            .any(|bundle| dir.join("resources").join(bundle).is_file())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn processes_classify_by_product_words() {
+        use BrowserProcessRole::*;
+        use BrowserProduct::*;
+        for (identity, product, role) in [
+            (
+                "/opt/google/chrome/chrome",
+                GoogleChrome,
+                StandaloneConsumer,
+            ),
+            ("/usr/lib/chromium/chromium", Chromium, StandaloneConsumer),
+            (
+                r"C:\Program Files\Microsoft\Edge\msedge.exe",
+                MicrosoftEdge,
+                StandaloneConsumer,
+            ),
+            (
+                "Microsoft Edge com.microsoft.edgemac",
+                MicrosoftEdge,
+                StandaloneConsumer,
+            ),
+            ("Brave Browser com.brave.Browser", Brave, StandaloneConsumer),
+            ("Vivaldi com.vivaldi.Vivaldi", Vivaldi, StandaloneConsumer),
+            ("Opera com.operasoftware.Opera", Opera, StandaloneConsumer),
+            ("Helium net.imput.helium", Helium, StandaloneConsumer),
+            ("Arc company.thebrowser.Browser", Arc, StandaloneConsumer),
+            ("Dia company.thebrowser.dia", Dia, StandaloneConsumer),
+            (
+                "Electron com.github.Electron",
+                Electron,
+                EmbeddedApplication,
+            ),
+            ("Firefox org.mozilla.firefox", Firefox, Unknown),
+            ("Safari com.apple.Safari", Safari, Unknown),
+            ("/usr/bin/searchd", Other, Unknown),
+            ("Dia Diagrams org.gnome.dia", Other, Unknown),
+        ] {
+            let class = BrowserClassification::of(identity, false, &[]);
+            assert_eq!(
+                (class.product_kind, class.process_role),
+                (product, role),
+                "{identity}"
+            );
+        }
+        let renderer = ["--type=renderer".to_owned()];
+        let class = BrowserClassification::of("/opt/google/chrome/chrome", false, &renderer);
+        assert_eq!(class.process_role, Helper);
+        assert!(!BrowserClassification::of("/usr/bin/gedit", false, &[]).is_browser());
     }
 
-    /// Current identity fingerprint for `pid`. Used to detect pid reuse
-    /// between binding and mutation.
-    async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal>;
+    #[test]
+    fn a_shared_executable_name_is_told_apart_by_its_path() {
+        let product = |path: &str| {
+            BrowserClassification::of_executable(std::path::Path::new(path), &[]).product_kind
+        };
+        assert_eq!(product("/opt/helium/chrome"), BrowserProduct::Helium);
+        assert_eq!(
+            product("/opt/google/chrome/chrome"),
+            BrowserProduct::GoogleChrome
+        );
+        // A folder name does not turn another program into a browser.
+        assert_eq!(product("/home/me/chrome/notes"), BrowserProduct::Other);
+    }
 
-    /// Explicitly prepare an owned endpoint for `pid`. Only ever called
-    /// from the `browser_prepare` tool. Adapters gate disruptive or
-    /// consent-requiring paths on the request's explicit fields and
-    /// refuse with `browser_consent_required` otherwise.
-    async fn prepare_endpoint(
-        &self,
-        request: PrepareRequest,
-    ) -> Result<PrepareOutcome, BrowserRefusal>;
+    #[test]
+    fn an_electron_app_is_known_by_its_bundle() {
+        let app = tempfile::tempdir().unwrap();
+        let executable = app.path().join("editor");
+        assert!(!is_electron_app_layout(&executable));
+        std::fs::create_dir(app.path().join("resources")).unwrap();
+        std::fs::write(app.path().join("resources/app.asar"), "").unwrap();
+        let class = BrowserClassification::of_executable(&executable, &[]);
+        assert_eq!(class.product_kind, BrowserProduct::Electron);
+        assert!(class.supports_cdp());
+    }
+
+    #[test]
+    fn a_reused_pid_is_another_process() {
+        let process = |start_time, executable: &str| ProcessFingerprint {
+            pid: 4,
+            start_time,
+            executable: Some(executable.into()),
+        };
+        let known = process(Some(1), "/opt/chrome");
+        assert!(known.matches(&known));
+        assert!(!known.matches(&process(Some(2), "/opt/chrome")));
+        assert!(!known.matches(&process(None, "/opt/chrome")));
+        assert!(!known.matches(&process(Some(1), "/opt/other")));
+    }
+
+    #[test]
+    fn browser_product_cli_names_cover_standalone_chromium_only() {
+        use BrowserProduct::*;
+        for (raw, expected, canonical) in [
+            ("chrome", GoogleChrome, "chrome"),
+            ("google_chrome", GoogleChrome, "chrome"),
+            ("Google-Chrome", GoogleChrome, "chrome"),
+            ("chromium", Chromium, "chromium"),
+            ("edge", MicrosoftEdge, "edge"),
+            ("microsoft_edge", MicrosoftEdge, "edge"),
+            ("microsoft-edge", MicrosoftEdge, "edge"),
+            ("brave", Brave, "brave"),
+            ("arc", Arc, "arc"),
+            ("helium", Helium, "helium"),
+            ("vivaldi", Vivaldi, "vivaldi"),
+            ("opera", Opera, "opera"),
+            ("dia", Dia, "dia"),
+        ] {
+            let parsed = BrowserProduct::from_cli_name(raw).expect(raw);
+            assert_eq!(parsed, expected, "{raw}");
+            assert_eq!(parsed.cli_name(), Some(canonical), "{raw}");
+            assert_eq!(BrowserProduct::from_cli_name(canonical), Ok(expected));
+        }
+        for rejected in ["", "   ", "firefox", "safari", "electron", "unknown", "all"] {
+            assert!(
+                BrowserProduct::from_cli_name(rejected).is_err(),
+                "{rejected}"
+            );
+        }
+        for non_grantable in [Electron, Firefox, Safari, Other] {
+            assert_eq!(non_grantable.cli_name(), None);
+        }
+    }
 }

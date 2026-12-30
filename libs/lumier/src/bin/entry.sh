@@ -67,6 +67,20 @@ echo "Lumier VM is starting..."
 # Counter for signal handling
 SIGNAL_COUNT=0
 
+# Ephemeral storage is a temporary folder on the host, and each container names
+# a VM of its own there: nobody would use or remove the VM of one that ended.
+delete_ephemeral_vm() {
+  if [[ "$HOST_STORAGE_PATH" != "ephemeral" ]]; then
+    return 0
+  fi
+  # First check if VM actually exists
+  VM_INFO=$(lume_get "$VM_NAME" "$HOST_STORAGE_PATH")
+  if [[ $VM_INFO != *"Virtual machine not found"* ]]; then
+    echo "[cleanup] Cleaning up VM..."
+    lume_delete "$VM_NAME" "$HOST_STORAGE_PATH" > /dev/null
+  fi
+}
+
 cleanup() {
   local signal_name=$1
   set +e  # Don't exit on error in cleanup
@@ -86,16 +100,9 @@ cleanup() {
       stop_vm true
     fi
     
-    # Attempt to clean up ephemeral storage if it's in the /private/tmp directory
-    if [[ "$HOST_STORAGE_PATH" == "ephemeral" ]]; then
-      # First check if VM actually exists
-      VM_INFO=$(lume_get "$VM_NAME" "$HOST_STORAGE_PATH" "json" "false")
-      
-      # Only try VM deletion if VM exists and not in the middle of a pull
-      if [[ "$PULL_IN_PROGRESS" != "1" && $VM_INFO != *"Virtual machine not found"* ]]; then
-        echo "[cleanup] Cleaning up VM..."
-        lume_delete "$VM_NAME" "$HOST_STORAGE_PATH" > /dev/null 2>&1
-      fi
+    # Not in the middle of a pull: there is no VM yet
+    if [[ "$PULL_IN_PROGRESS" != "1" ]]; then
+      delete_ephemeral_vm
     fi
   else
     # For multiple signals, force an immediate exit
@@ -123,6 +130,7 @@ set -euo pipefail
 # Start the VM with error handling
 if ! start_vm; then
     echo "ERROR: Failed to start VM!" >&2
+    delete_ephemeral_vm || true
     exit 1
 fi
 
@@ -133,7 +141,7 @@ if [ -n "${VNC_PORT:-}" ] && [ -n "${VNC_PASSWORD:-}" ]; then
   if [ "${LUMIER_DEBUG:-0}" == "1" ]; then
     echo "Starting noVNC proxy with optimized color settings..."
   fi
-  ${NOVNC_PATH}/utils/novnc_proxy --vnc host.docker.internal:${VNC_PORT} --listen 8006 --web ${NOVNC_PATH} > /dev/null 2>&1 &
+  "${NOVNC_PATH}/utils/novnc_proxy" --vnc "host.docker.internal:${VNC_PORT}" --listen 8006 --web "${NOVNC_PATH}" > /dev/null 2>&1 &
   NOVNC_PID=$!
   disown $NOVNC_PID
   echo "noVNC interface available at: http://localhost:8006/vnc.html?password=${VNC_PASSWORD}&autoconnect=true (replace PORT with the port you forwarded to 8006)"

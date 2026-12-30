@@ -1,354 +1,358 @@
-//! cursor-overlay — shared types and math for the cua-driver cursor overlay.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! The agent cursor overlay, in four layers:
 //!
-//! Platform renderers (macOS, Windows, Linux) depend on this crate for:
-//! - `CursorConfig` — theme, accessibility, visibility, and motion settings
-//! - `MotionConfig` — glide duration, spring, dwell, idle-hide timings
-//! - `CubicBezier` + `PathPlanner` — Bezier path math (ported 1:1 from C#)
-//! - `OverlayCommand` — messages sent from MCP tools to the overlay thread
+//! 1. [`state`]: every session's cursor and how it moves.
+//! 2. [`raster`]: one cursor drawn into one small tile.
+//! 3. [`host`]: the process-wide [`OVERLAY`], its thread and its clock.
+//! 4. An [`OverlaySurface`] per OS, in the platform crates, that puts tiles
+//!    on screen in click-through windows.
 
-pub mod bezier;
-pub mod capture_utils;
-pub mod motion;
-pub mod path_planner;
-pub mod render_state;
-pub mod theme;
-pub mod theme_artifact;
-pub mod util;
-pub mod z_order;
+pub mod capture_exclusion;
+pub mod host;
+pub mod raster;
+pub mod settings;
+pub mod state;
+pub mod tools;
 
-pub use bezier::CubicBezier;
-pub use motion::{MotionConfig, Spring};
-pub use path_planner::{PathPlanner, PathState, PlannedPath};
-pub use render_state::{paint_cursor, render_frame, FocusRect, RenderStateCore};
-pub use theme::{
-    CursorAction, CursorVisualState, DeliveryModifier, PlaybackKind, ReducedMotion, TargetModifier,
-    DEFAULT_THEME_ID, DEFAULT_THEME_VERSION, THEME_PROFILE,
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub use host::{
+    draws_cursor, Blank, Concealed, Display, Opened, OverlayHost, OverlaySurface, SurfaceLost,
+    OVERLAY, RESTACK_EVERY,
 };
-pub use theme_artifact::{
-    decode_theme, inspect_artifact, list_installed_themes, load_installed_theme,
-    paint_compiled_theme, resolve_theme_selection, theme_store_root, validate_compiled_theme,
-    CompiledAnimation, CompiledFrame, CompiledTheme,
+pub use raster::{
+    sanitize_session_label, session_fill, Pose, Tile, BADGE_CENTER_X, BADGE_HEIGHT,
+    BADGE_MAX_WIDTH, BADGE_TOP,
 };
-#[cfg(feature = "theme-authoring")]
-pub use theme_artifact::{encode_theme, install_artifact, uninstall_theme};
-pub use z_order::ZOrderEnforcer;
+pub use state::{ease_out, GLIDE_SECS};
 
-/// Configuration assembled from CLI arguments and passed to every
-/// platform backend when it initialises the overlay window.
-#[derive(Debug, Clone)]
+/// The session that owns a cursor. `"default"` is the anonymous cursor, which
+/// no session end removes.
+pub type SessionKey = String;
+
+pub const DEFAULT_CURSOR_KEY: &str = "default";
+
+/// A change to one session's cursor. Points are pointer hotspots.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlayCommand {
+    /// Glide to a point.
+    MoveTo {
+        x: f64,
+        y: f64,
+    },
+    /// Follow the pointer to a point without a glide.
+    SnapTo {
+        x: f64,
+        y: f64,
+    },
+    /// Click at a point.
+    ClickPulse {
+        x: f64,
+        y: f64,
+    },
+    /// Hold or release the button.
+    SetPressed(bool),
+    /// The session acted without pointing: show its cursor and restart the
+    /// idle clock.
+    Touch,
+    SetEnabled(bool),
+    /// Stack the cursor directly above a window.
+    PinAbove(u64),
+    /// Back to the top of the normal windows.
+    Unpin,
+    SetSessionLabel(String),
+    SetSessionLabelVisible(bool),
+}
+
+/// Overlay settings from the command line.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CursorConfig {
-    /// Multi-cursor instance identifier. Defaults to `"default"`.
-    pub cursor_id: String,
-
-    /// Installed theme selected at launch.
-    pub theme_id: String,
-
-    /// Accessibility motion preference.
-    pub reduced_motion: ReducedMotion,
-
-    /// Initial motion config (can be updated at runtime via MCP tool).
-    pub motion: MotionConfig,
-
-    /// Whether the overlay is visible at startup.
-    /// Pass `--no-overlay` to disable.
+    /// `--no-overlay` turns it off for the whole process.
     pub enabled: bool,
+    /// `--cursor-reduced-motion on`: snap instead of gliding.
+    pub reduced_motion: bool,
+    /// `--idle-hide-ms`: rest this long before fading out; 0 never fades.
+    pub idle_hide_ms: f64,
 }
 
 impl Default for CursorConfig {
     fn default() -> Self {
         Self {
-            cursor_id: "default".into(),
-            theme_id: DEFAULT_THEME_ID.into(),
-            reduced_motion: ReducedMotion::Auto,
-            motion: MotionConfig::default(),
             enabled: true,
+            reduced_motion: false,
+            idle_hide_ms: cua_driver_core::agent_cursor::default_idle_hide_ms(),
         }
     }
 }
 
-impl CursorConfig {
-    /// Parse from `std::env::args()`.
-    ///
-    /// Recognised flags:
-    /// ```text
-    /// --cursor-theme <installed-theme-id>
-    /// --cursor-reduced-motion <auto|on|off>
-    /// --no-overlay                (start with overlay disabled)
-    /// --glide-ms     <f64>        (glideDurationMs override)
-    /// --dwell-ms     <f64>        (dwellAfterClickMs override)
-    /// --idle-hide-ms <f64>        (idleHideMs override)
-    /// ```
-    pub fn from_args() -> Self {
-        let args: Vec<String> = std::env::args().collect();
-        Self::parse(&args[1..])
-    }
-
-    pub fn parse(args: &[String]) -> Self {
-        let mut cfg = CursorConfig::default();
-        let mut i = 0usize;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--cursor-theme" => {
-                    if let Some(theme_id) = args.get(i + 1) {
-                        cfg.theme_id = theme_id.clone();
-                        i += 1;
-                    }
-                }
-                "--cursor-reduced-motion" => {
-                    if let Some(value) = args.get(i + 1) {
-                        cfg.reduced_motion = match value.as_str() {
-                            "auto" => ReducedMotion::Auto,
-                            "on" => ReducedMotion::On,
-                            "off" => ReducedMotion::Off,
-                            _ => {
-                                tracing::warn!(
-                                    "--cursor-reduced-motion {value}: expected auto|on|off; using auto"
-                                );
-                                ReducedMotion::Auto
-                            }
-                        };
-                        i += 1;
-                    }
-                }
-                "--no-overlay" => cfg.enabled = false,
-                "--glide-ms" => {
-                    if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                        cfg.motion.glide_duration_ms = v;
-                        i += 1;
-                    }
-                }
-                "--dwell-ms" => {
-                    if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                        cfg.motion.dwell_after_click_ms = v;
-                        i += 1;
-                    }
-                }
-                "--idle-hide-ms" => {
-                    if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                        cfg.motion.idle_hide_ms = v;
-                        i += 1;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        cfg
-    }
-}
-
-// ── Shared cursor instance registry ──────────────────────────────────────────
-
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-/// Per-instance cursor configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CursorInstanceConfig {
-    pub cursor_id: String,
-    pub theme_id: String,
-    pub reduced_motion: ReducedMotion,
+/// What the tools know about one session's cursor without asking the overlay,
+/// which may be off.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorRecord {
     pub enabled: bool,
+    pub position: Option<(f64, f64)>,
 }
 
-impl Default for CursorInstanceConfig {
-    fn default() -> Self {
-        Self {
-            cursor_id: "default".into(),
-            theme_id: DEFAULT_THEME_ID.into(),
-            reduced_motion: ReducedMotion::Auto,
-            enabled: true,
-        }
-    }
-}
-
-/// Runtime state for a cursor instance (config + last known position).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CursorInstanceState {
-    pub config: CursorInstanceConfig,
-    pub x: Option<f64>,
-    pub y: Option<f64>,
-}
-
-/// Global registry of cursor instances, keyed by `cursor_id`.
+/// Every session's [`CursorRecord`].
+#[derive(Default)]
 pub struct CursorRegistry {
-    inner: Mutex<HashMap<String, CursorInstanceState>>,
+    records: Mutex<HashMap<SessionKey, CursorRecord>>,
 }
 
 impl CursorRegistry {
     pub fn new() -> Self {
-        let mut map = HashMap::new();
-        map.insert(
-            "default".into(),
-            CursorInstanceState {
-                config: CursorInstanceConfig::default(),
-                x: None,
-                y: None,
-            },
-        );
-        Self {
-            inner: Mutex::new(map),
-        }
+        Self::default()
     }
 
-    pub fn get_or_create(&self, cursor_id: &str) -> CursorInstanceState {
-        let mut inner = self.inner.lock().unwrap();
-        inner
-            .entry(cursor_id.to_owned())
-            .or_insert_with(|| CursorInstanceState {
-                config: CursorInstanceConfig {
-                    cursor_id: cursor_id.to_owned(),
-                    ..Default::default()
-                },
-                x: None,
-                y: None,
-            })
-            .clone()
-    }
-
-    /// Read one cursor without materializing a new registry entry.
-    pub fn get(&self, cursor_id: &str) -> Option<CursorInstanceState> {
-        self.inner.lock().unwrap().get(cursor_id).cloned()
-    }
-
-    pub fn update_position(&self, cursor_id: &str, x: f64, y: f64) {
-        let mut inner = self.inner.lock().unwrap();
-        let state = inner
-            .entry(cursor_id.to_owned())
-            .or_insert_with(|| CursorInstanceState {
-                config: CursorInstanceConfig {
-                    cursor_id: cursor_id.to_owned(),
-                    ..Default::default()
-                },
-                x: None,
-                y: None,
-            });
-        state.x = Some(x);
-        state.y = Some(y);
-    }
-
-    pub fn set_enabled(&self, cursor_id: &str, enabled: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        let state = inner
-            .entry(cursor_id.to_owned())
-            .or_insert_with(|| CursorInstanceState {
-                config: CursorInstanceConfig {
-                    cursor_id: cursor_id.to_owned(),
-                    ..Default::default()
-                },
-                x: None,
-                y: None,
-            });
-        state.config.enabled = enabled;
-    }
-
-    pub fn update_config(&self, cursor_id: &str, f: impl FnOnce(&mut CursorInstanceConfig)) {
-        let mut inner = self.inner.lock().unwrap();
-        let state = inner
-            .entry(cursor_id.to_owned())
-            .or_insert_with(|| CursorInstanceState {
-                config: CursorInstanceConfig {
-                    cursor_id: cursor_id.to_owned(),
-                    ..Default::default()
-                },
-                x: None,
-                y: None,
-            });
-        f(&mut state.config);
-    }
-
-    pub fn all_states(&self) -> Vec<CursorInstanceState> {
-        self.inner.lock().unwrap().values().cloned().collect()
-    }
-
-    /// Drop a session's cursor metadata entry (fired from the `session_end`
-    /// hook). The `"default"` key backs the anonymous / one-shot path and is
-    /// guarded against removal; an empty or absent key is a harmless no-op.
-    pub fn remove(&self, cursor_id: &str) {
-        if cursor_id.is_empty() || cursor_id == "default" {
+    // Check the tombstone under the lock. Input still in flight when a session
+    // ends cannot bring its cursor back after cleanup removed it.
+    fn update(&self, id: &str, change: impl FnOnce(&mut CursorRecord)) {
+        if id.is_empty() || !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
             return;
         }
-        self.inner.lock().unwrap().remove(cursor_id);
+        let mut records = self.records.lock().unwrap();
+        if !cua_driver_core::session::is_session_ended(id) {
+            change(records.entry(id.to_owned()).or_insert(CursorRecord {
+                enabled: true,
+                position: None,
+            }));
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<CursorRecord> {
+        self.records.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn position(&self, id: &str) -> Option<(f64, f64)> {
+        self.get(id)?.position
+    }
+
+    pub fn sessions(&self) -> Vec<SessionKey> {
+        self.records.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Record a move and tell an embedding host about it.
+    pub fn update_position(&self, id: &str, x: f64, y: f64) {
+        self.update(id, |record| record.position = Some((x, y)));
+        Self::emit_cursor_event(id, x, y, false);
+    }
+
+    /// Tell an embedding host about a press.
+    fn note_press(&self, id: &str, x: f64, y: f64) {
+        Self::emit_cursor_event(id, x, y, true);
+    }
+
+    /// Tell an embedding host about a cursor that shows nowhere here.
+    pub fn emit_cursor_event(id: &str, x: f64, y: f64, pressed: bool) {
+        use cua_driver_core::cursor_hook::{
+            cursor_hook_enabled, push_cursor_event, CursorHookEvent,
+        };
+        if cursor_hook_enabled()
+            && !id.is_empty()
+            && !cua_driver_core::session::is_session_ended(id)
+        {
+            push_cursor_event(CursorHookEvent {
+                cursor_id: id.to_owned(),
+                x,
+                y,
+                pressed,
+            });
+        }
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) {
+        self.update(id, |record| record.enabled = enabled);
+    }
+
+    /// Turn `id`'s cursor on, in case it was turned off.
+    pub fn show(&self, id: &str) {
+        self.set_enabled(id, true);
+        OVERLAY.send(id, OverlayCommand::SetEnabled(true));
+    }
+
+    /// Glide `id`'s cursor to the point an action is aimed at. The action never
+    /// waits for it, and a cursor that is off stays off.
+    pub fn aim(&self, id: &str, x: f64, y: f64) {
+        if id.is_empty() || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.update_position(id, x, y);
+        OVERLAY.send(id, OverlayCommand::MoveTo { x, y });
+    }
+
+    /// Keep `id`'s cursor under a pointer that is already there, as in a drag.
+    pub fn follow(&self, id: &str, x: f64, y: f64) {
+        self.update_position(id, x, y);
+        OVERLAY.send(id, OverlayCommand::SnapTo { x, y });
+    }
+
+    /// Follow a drag that takes `duration_ms` in `steps`, with the button held
+    /// until it ends or its action is dropped.
+    pub async fn drag(
+        &self,
+        id: &str,
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+        steps: usize,
+    ) {
+        let path = cua_driver_core::drag_path::DragPath::new(from, to, steps);
+        self.drag_path(id, &path, duration_ms).await;
+    }
+
+    /// Follow a straight or multi-point drag path over `duration_ms`, with the
+    /// button held until it ends or its action is dropped.
+    pub async fn drag_path(
+        &self,
+        id: &str,
+        path: &cua_driver_core::drag_path::DragPath,
+        duration_ms: u64,
+    ) {
+        if id.is_empty() {
+            return;
+        }
+        let _held = PressedVisualGuard::new(|command| {
+            OVERLAY.send(id, command);
+        });
+        let pause = path.pause(Duration::from_millis(duration_ms));
+        let start = path.start();
+        self.follow(id, start.0, start.1);
+        let points: Vec<_> = path.points().collect();
+        let last = points.len().saturating_sub(1);
+        for (idx, (x, y)) in points.into_iter().enumerate() {
+            if !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
+            self.follow(id, x, y);
+            if idx == last {
+                break;
+            }
+        }
+    }
+
+    /// Show a click of `id`'s cursor.
+    pub fn click(&self, id: &str, x: f64, y: f64) {
+        self.note_press(id, x, y);
+        OVERLAY.send(id, OverlayCommand::ClickPulse { x, y });
+    }
+
+    /// Forget an ended session. The anonymous cursor stays.
+    pub fn remove(&self, id: &str) {
+        if id != DEFAULT_CURSOR_KEY {
+            self.records.lock().unwrap().remove(id);
+        }
     }
 }
 
-impl Default for CursorRegistry {
-    fn default() -> Self {
-        Self::new()
+/// Where a keyboard or text action places its session cursor: the explicit
+/// element or pixel target, else the cursor's remembered position, else the
+/// target window's centre, else the current pointer. A bad geometry read is
+/// skipped.
+pub fn keyboard_cursor_target(
+    explicit: Option<(f64, f64)>,
+    remembered: Option<(f64, f64)>,
+    window_center: Option<(f64, f64)>,
+    current_pointer: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    [explicit, remembered, window_center, current_pointer]
+        .into_iter()
+        .flatten()
+        .find(|(x, y)| x.is_finite() && y.is_finite())
+}
+
+/// Show one cursor's button as held, and release it even if the action's
+/// future is dropped. This changes artwork only, never native input.
+struct PressedVisualGuard<F: Fn(OverlayCommand)> {
+    send: F,
+}
+
+impl<F: Fn(OverlayCommand)> PressedVisualGuard<F> {
+    fn new(send: F) -> Self {
+        send(OverlayCommand::SetPressed(true));
+        Self { send }
     }
 }
 
-/// Identifier for one owned cursor in the keyed render collection.
-///
-/// Resolved by the macOS tool layer (see `resolve_cursor_key`) with the
-/// precedence: explicit `cursor_id` arg > injected `_session_id` > `"default"`.
-/// The render side treats it as an opaque insertion-ordered map key; the
-/// `"default"` key is special-cased (never removed) so the anonymous /
-/// one-shot `cua-driver call` path is backward compatible.
-pub type CursorKey = String;
-
-/// A render command tagged with the cursor it targets. Wrapping the key
-/// here (rather than inside [`OverlayCommand`]) keeps `OverlayCommand` and
-/// the shared `apply_command_base` / `render_frame` API untouched, so the
-/// Windows and Linux overlays — which never see a key — keep compiling
-/// and behaving exactly as before.
-#[derive(Debug, Clone)]
-pub struct KeyedOverlayCommand {
-    pub key: CursorKey,
-    pub cmd: OverlayCommand,
+impl<F: Fn(OverlayCommand)> Drop for PressedVisualGuard<F> {
+    fn drop(&mut self) {
+        (self.send)(OverlayCommand::SetPressed(false));
+    }
 }
 
-/// Message carried over the macOS overlay channel. Either a keyed render
-/// command or a lifecycle removal. A separate lifecycle enum (rather than an
-/// `OverlayCommand::Remove` variant) keeps `OverlayCommand` render-only and
-/// avoids forcing a no-op arm onto the Windows/Linux match.
-#[derive(Debug, Clone)]
-pub enum OverlayMsg {
-    Cmd(KeyedOverlayCommand),
-    Remove(CursorKey),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Commands sent from MCP tool handlers to the overlay's render thread.
-#[derive(Debug, Clone)]
-pub enum OverlayCommand {
-    /// Animate the cursor to a new screen position.
-    MoveTo {
-        x: f64,
-        y: f64,
-        end_heading_radians: f64,
-    },
-    /// Snap the cursor immediately to a screen position, optionally updating heading.
-    SnapTo {
-        x: f64,
-        y: f64,
-        heading_radians: Option<f64>,
-    },
-    /// Start the click-press visual.
-    ClickPulse { x: f64, y: f64 },
-    /// Toggle the held-button visual state.
-    SetPressed(bool),
-    /// Show or hide the overlay.
-    SetEnabled(bool),
-    /// Update the motion/timing config live.
-    SetMotion(MotionConfig),
-    /// Pin the overlay above a specific window (by platform window id).
-    PinAbove(u64),
-    /// Begin a best-effort semantic cursor cue.
-    BeginAction {
-        action: CursorAction,
-        delivery: Option<DeliveryModifier>,
-        target: Option<TargetModifier>,
-    },
-    /// End a held or looping cue if it still owns the visual state.
-    EndAction(CursorAction),
-    /// Select an already-installed cursor theme for this cursor instance.
-    SetTheme {
-        theme_id: String,
-        reduced_motion: ReducedMotion,
-    },
-    /// Show a focus-highlight rectangle around an AX-targeted element.
-    /// `[x, y, width, height]` in screen coordinates (top-left origin).
-    /// `None` clears the highlight.
-    ShowFocusRect(Option<[f64; 4]>),
+    #[test]
+    fn a_visual_press_releases_only_its_own_cursor() {
+        let commands = std::cell::RefCell::new(Vec::new());
+        let send = |key, command| commands.borrow_mut().push((key, command));
+        let first = PressedVisualGuard::new(|command| send("a", command));
+        let second = PressedVisualGuard::new(|command| send("b", command));
+        drop(first);
+        assert_eq!(commands.borrow().len(), 3);
+        assert_eq!(
+            commands.borrow()[2],
+            ("a", OverlayCommand::SetPressed(false))
+        );
+        drop(second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drag_records_its_path_and_stops_where_it_is_dropped() {
+        let registry = CursorRegistry::new();
+        let drag = registry.drag("drag", (0.0, 0.0), (100.0, 40.0), 1000, 10);
+        let limit = Duration::from_millis(550);
+        assert!(tokio::time::timeout(limit, drag).await.is_err());
+        assert_eq!(registry.position("drag"), Some((50.0, 20.0)));
+        registry.drag("drag", (0.0, 0.0), (100.0, 40.0), 0, 0).await;
+        assert_eq!(registry.position("drag"), Some((100.0, 40.0)));
+        let corner = cua_driver_core::drag_path::DragPath::through(
+            vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)],
+            4,
+        );
+        let multi = registry.drag_path("multi", &corner, 400);
+        assert!(tokio::time::timeout(Duration::from_millis(250), multi)
+            .await
+            .is_err());
+        assert_eq!(registry.position("multi"), Some((100.0, 0.0)));
+    }
+
+    #[test]
+    fn a_keyboard_cursor_uses_the_first_usable_point() {
+        let points = [1.0, 2.0, 3.0, 4.0].map(|at| Some((at, at)));
+        for skipped in 0..=points.len() {
+            let mut left = points;
+            left[..skipped].fill(Some((f64::NAN, 1.0)));
+            let [explicit, remembered, window, pointer] = left;
+            assert_eq!(
+                keyboard_cursor_target(explicit, remembered, window, pointer),
+                points.get(skipped).copied().flatten()
+            );
+        }
+    }
+
+    #[test]
+    fn ending_a_session_forgets_its_record_and_late_input_cannot_restore_it() {
+        let registry = CursorRegistry::new();
+        let id = "registry-ended";
+        registry.update_position(id, 12.0, 34.0);
+        registry.update_position(DEFAULT_CURSOR_KEY, 56.0, 78.0);
+        registry.set_enabled(DEFAULT_CURSOR_KEY, false);
+        assert_eq!(registry.position(id), Some((12.0, 34.0)));
+        cua_driver_core::session::fire_session_end(id);
+        registry.remove(id);
+        registry.remove(DEFAULT_CURSOR_KEY);
+        registry.update_position(id, 1.0, 2.0);
+        registry.set_enabled(id, true);
+        assert_eq!(registry.get(id), None);
+        assert_eq!(registry.sessions(), [DEFAULT_CURSOR_KEY]);
+        let anonymous = registry.get(DEFAULT_CURSOR_KEY).unwrap();
+        assert_eq!(anonymous.position, Some((56.0, 78.0)));
+        assert!(!anonymous.enabled);
+    }
 }

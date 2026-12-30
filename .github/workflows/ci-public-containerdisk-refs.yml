@@ -1,0 +1,23 @@
+name: "CI: Public ContainerDisk References"
+
+# No paths filter: tests/test_public_containerdisk_refs.py scans every tracked
+# file, and this workflow stays unmapped in .github/ci-areas.json so ci-gate
+# waits for it on every pull request.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Reject private containerDisk references
+        run: python3 -m unittest tests.test_public_containerdisk_refs

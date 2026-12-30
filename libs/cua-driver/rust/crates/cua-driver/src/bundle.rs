@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Installed-product identity.
 //!
 //! Release and source builds deliberately use different executable/app names.
@@ -7,12 +10,18 @@
 
 use std::path::Path;
 
+use cua_driver_core::paths::{AppPaths, LOCAL_NAMESPACE, RELEASE_NAMESPACE};
+
 pub const RELEASE_CLI_NAME: &str = "cua-driver";
 pub const LOCAL_CLI_NAME: &str = "cua-driver-local";
 
+#[cfg(target_os = "macos")]
 pub const RELEASE_APP_NAME: &str = "CuaDriver";
+#[cfg(target_os = "macos")]
 pub const LOCAL_APP_NAME: &str = "CuaDriverLocal";
+#[cfg(target_os = "macos")]
 pub const RELEASE_BUNDLE_ID: &str = "com.trycua.driver";
+#[cfg(target_os = "macos")]
 pub const LOCAL_BUNDLE_ID: &str = "com.trycua.driver.local";
 
 pub(crate) fn path_is_local(path: &Path) -> bool {
@@ -45,27 +54,15 @@ pub fn cli_name() -> &'static str {
 
 pub fn state_namespace() -> &'static str {
     if is_local_installation() {
-        "cua-driver-local"
+        LOCAL_NAMESPACE
     } else {
-        "cua-driver"
+        RELEASE_NAMESPACE
     }
 }
 
-pub fn user_home_subdirectory() -> &'static str {
-    if is_local_installation() {
-        ".cua-driver-local"
-    } else {
-        ".cua-driver"
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn uia_executable_name() -> &'static str {
-    if is_local_installation() {
-        "cua-driver-uia-local.exe"
-    } else {
-        "cua-driver-uia.exe"
-    }
+/// This installation's per-user locations.
+pub fn app_paths() -> AppPaths {
+    AppPaths::from_env(state_namespace(), &crate::env_vars::var_os)
 }
 
 #[cfg(target_os = "windows")]
@@ -77,6 +74,7 @@ pub fn autostart_task_name() -> &'static str {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn app_name() -> &'static str {
     if is_local_installation() {
         LOCAL_APP_NAME
@@ -85,10 +83,12 @@ pub fn app_name() -> &'static str {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn app_bundle_path() -> String {
     format!("/Applications/{}.app", app_name())
 }
 
+#[cfg(target_os = "macos")]
 pub fn bundle_id() -> &'static str {
     if is_local_installation() {
         LOCAL_BUNDLE_ID
@@ -112,19 +112,6 @@ pub fn is_executable_inside_cuadriver_app() -> bool {
         })
 }
 
-/// Returns `true` when the env var is one of `1|true|yes|on`
-/// (case-insensitive). Anything else, including unset, is falsy.
-#[cfg(target_os = "windows")]
-pub fn is_env_truthy(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        Err(_) => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,20 +128,5 @@ mod tests {
             "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
         )));
         assert!(!path_is_local(Path::new("/tmp/cua-driver-local-test")));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn env_truthiness_is_strict() {
-        let name = "CUA_DRIVER_RS_TEST_TRUTHY";
-        for value in ["1", "true", "TRUE", "Yes", "on", " 1 "] {
-            std::env::set_var(name, value);
-            assert!(is_env_truthy(name), "expected truthy for {value:?}");
-        }
-        for value in ["0", "false", "no", "off", ""] {
-            std::env::set_var(name, value);
-            assert!(!is_env_truthy(name), "expected falsy for {value:?}");
-        }
-        std::env::remove_var(name);
     }
 }

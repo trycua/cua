@@ -69,15 +69,26 @@ echo "4/4 following $LOG — expect attribution 'host', a screenshot,"
 echo "    Finder window state, a visible agent-cursor glide, and"
 echo "    'DEMO COMPLETE: PASS'. Then verify System Settings → Privacy &"
 echo "    Security lists ONLY ExampleAgentHarness (no CuaDriver)."
-# Portable wait (stock macOS has no timeout(1)).
+# The permission message can appear before the host runs its probes.
+# Only a terminal result ends polling early.
 for _ in $(seq 1 120); do
-    grep -q "DEMO COMPLETE\|grant the missing item(s)" "$LOG" 2>/dev/null && break
+    if grep -Eq 'DEMO COMPLETE: (PASS|FAIL)$' "$LOG" 2>/dev/null; then
+        break
+    fi
     sleep 1
 done
-cat "$LOG" 2>/dev/null
+if [ -f "$LOG" ]; then
+    cat "$LOG"
+fi
 
-grep -q "DEMO COMPLETE: PASS" "$LOG" && echo "✅ one-grant demo passed" || {
+if grep -q 'DEMO COMPLETE: PASS$' "$LOG" 2>/dev/null; then
+    echo "✅ one-grant demo passed"
+    exit 0
+fi
+if grep -q 'DEMO COMPLETE: FAIL$' "$LOG" 2>/dev/null; then
     echo "❌ demo failed — debug attribution with:"
-    echo "  log stream --debug --predicate 'subsystem == \"com.apple.TCC\" AND eventMessage BEGINSWITH \"AttributionChain\"'"
-    exit 1
-}
+else
+    echo "❌ timed out waiting for the demo result in $LOG — debug attribution with:"
+fi
+echo "  log stream --debug --predicate 'subsystem == \"com.apple.TCC\" AND eventMessage BEGINSWITH \"AttributionChain\"'"
+exit 1

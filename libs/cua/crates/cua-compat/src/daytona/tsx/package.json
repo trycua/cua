@@ -1,0 +1,7 @@
+{
+  "name": "cua-tsx",
+  "private": true,
+  "dependencies": {
+    "tsx": "4.23.16"
+  }
+}

@@ -1,34 +1,16 @@
-"""OCI registry tests — manifest inspection, kind detection, image formats.
+"""The legacy QEMU artifact helpers' reference parser (qemu_builder push/pull).
 
-    pytest tests/test_oci.py -v -s
-
-Unit tests use synthetic manifests. Integration tests (marked `oci_live`)
-fetch real manifests from ghcr.io and require network access.
+What an image is (kind, variant, OS) is resolved natively: see
+libs/cua/crates/cua-image (resolve, detect) and tests/test_image_resolve.py.
 """
 
 from __future__ import annotations
 
 import pytest
-from cua_sandbox.registry.manifest import (
-    ImageFormat,
-    detect_format,
-    detect_kind,
-    detect_os,
-    get_layer_info,
-)
-from cua_sandbox.registry.media_types import (
-    DOCKER_IMAGE_CONFIG,
-    DOCKER_IMAGE_LAYER,
-    LEGACY_DISK_CHUNK,
-    OCI_IMAGE_CONFIG,
-    OCI_IMAGE_LAYER,
-    OCI_VM_AUX,
-    OCI_VM_CONFIG,
-    OCI_VM_DISK,
-    QEMU_CONFIG,
-    QEMU_DISK_GZIP,
-)
-from cua_sandbox.registry.ref import parse_ref
+from cua_sandbox.registry.ref import format_ref, parse_ref
+
+SHA256 = "sha256:" + "a" * 64
+SHA512 = "sha512:" + "b" * 128
 
 # ═════════════════════════════════════════════════════════════════════════════
 # parse_ref
@@ -45,198 +27,89 @@ class TestParseRef:
         )
 
     def test_org_name(self):
-        assert parse_ref("trycua/cua-xfce:v2") == ("ghcr.io", "trycua", "cua-xfce", "v2")
+        assert parse_ref("acme/desktop:v2") == ("ghcr.io", "acme", "desktop", "v2")
 
     def test_short_name(self):
-        assert parse_ref("cua-xfce") == ("ghcr.io", "trycua", "cua-xfce", "latest")
+        assert parse_ref("linux") == ("ghcr.io", "trycua", "linux", "latest")
 
     def test_short_name_with_tag(self):
-        assert parse_ref("cua-xfce:nightly") == ("ghcr.io", "trycua", "cua-xfce", "nightly")
+        assert parse_ref("linux:24.04") == ("ghcr.io", "trycua", "linux", "24.04")
 
+    def test_registry_port(self):
+        parts = ("localhost:5000", "acme", "desktop")
+        assert parse_ref("localhost:5000/acme/desktop") == (*parts, "latest")
+        assert parse_ref("localhost:5000/acme/desktop:v2") == (*parts, "v2")
 
-# ═════════════════════════════════════════════════════════════════════════════
-# detect_format / detect_kind — synthetic manifests
-# ═════════════════════════════════════════════════════════════════════════════
+    def test_nested_name(self):
+        assert parse_ref("ghcr.io/acme/team/desktop:v2") == (
+            "ghcr.io",
+            "acme",
+            "team/desktop",
+            "v2",
+        )
 
+    def test_docker_hub(self):
+        assert parse_ref("docker.io/acme/desktop")[0] == "registry-1.docker.io"
 
-def _make_manifest(config_mt: str, layer_mts: list[str], **kwargs) -> dict:
-    m = {
-        "config": {"mediaType": config_mt, "digest": "sha256:aaa", "size": 100},
-        "layers": [
-            {"mediaType": mt, "digest": f"sha256:{i:03x}", "size": 1000}
-            for i, mt in enumerate(layer_mts)
+    @pytest.mark.parametrize("digest", [SHA256, SHA512])
+    @pytest.mark.parametrize("tag", ["", ":v2"])
+    def test_digest(self, digest, tag):
+        parts = parse_ref(f"ghcr.io/acme/desktop{tag}@{digest}")
+        assert parts == ("ghcr.io", "acme", "desktop", digest)
+        assert format_ref(*parts) == f"ghcr.io/acme/desktop@{digest}"
+        assert parse_ref(format_ref(*parts)) == parts
+
+    def test_short_digest_ref(self):
+        assert parse_ref(f"linux@{SHA256}") == ("ghcr.io", "trycua", "linux", SHA256)
+
+    def test_format_tag(self):
+        assert format_ref("ghcr.io", "acme", "desktop", "v2") == "ghcr.io/acme/desktop:v2"
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "",
+            ":v2",
+            "..",
+            "../..:v2",
+            "ghcr.io/../desktop:v2",
+            "ghcr.io/acme/..:v2",
+            "ghcr.io/acme/../../../desktop:v2",
+            "ghcr.io/acme/./desktop",
+            "../acme/desktop",
+            "/acme/desktop",
+            "/etc",
+            "//acme/desktop",
+            "ghcr.io//desktop",
+            "ghcr.io/acme/desktop/",
+            "ghcr.io/acme/desktop:",
+            "ghcr.io/acme/desktop:..",
+            "ghcr.io/acme/desktop:.hidden",
+            "ghcr.io/acme/desktop:../../x",
+            "ghcr.io/acme/desktop:a:b",
+            "ghcr.io/acme/desktop:" + "a" * 129,
+            "ghcr.io/acme/desk\0top",
+            "ghcr.io/acme/desktop\n",
+            "ghcr.io/acme/desktop:v2\n",
+            "ghcr.io/acme/desk top",
+            "ghcr.io/acme/desk\\top",
+            "ghcr.io/acme/desktop?x=1",
+            "ghcr.io/acme/desk%2e%2etop",
+            "ghcr.io/Acme/desktop",
+            "ghcr.io/acme/-desktop",
+            "user@ghcr.io/acme/desktop",
+            "ghcr.io:port/acme/desktop",
+            "ghcr.io/acme/" + "a" * 255,
+            "ghcr.io/acme/desktop@",
+            "ghcr.io/acme/desktop@v2",
+            "ghcr.io/acme/desktop@sha256:abc",
+            "ghcr.io/acme/desktop@sha256:" + "A" * 64,
+            "ghcr.io/acme/desktop@sha256:" + "a" * 65,
+            "ghcr.io/acme/desktop@md5:" + "a" * 32,
+            f"ghcr.io/acme/desktop@{SHA256}/../x",
+            f"ghcr.io/acme/desktop@{SHA256}@{SHA256}",
         ],
-    }
-    m.update(kwargs)
-    return m
-
-
-class TestDetectFormat:
-    def test_oci_layered_by_config(self):
-        m = _make_manifest(OCI_VM_CONFIG, [OCI_VM_DISK, OCI_VM_AUX])
-        assert detect_format(m) == ImageFormat.OCI_LAYERED
-
-    def test_oci_layered_by_layer(self):
-        m = _make_manifest("application/json", [OCI_VM_DISK])
-        assert detect_format(m) == ImageFormat.OCI_LAYERED
-
-    def test_legacy_lz4_by_layer(self):
-        m = _make_manifest("application/json", [LEGACY_DISK_CHUNK, LEGACY_DISK_CHUNK])
-        assert detect_format(m) == ImageFormat.LEGACY_LZ4
-
-    def test_chunked_parts(self):
-        m = _make_manifest(
-            "application/json",
-            [
-                f"{OCI_IMAGE_LAYER};part.number=1;part.total=3",
-                f"{OCI_IMAGE_LAYER};part.number=2;part.total=3",
-                f"{OCI_IMAGE_LAYER};part.number=3;part.total=3",
-            ],
-        )
-        assert detect_format(m) == ImageFormat.CHUNKED_PARTS
-
-    def test_container_oci(self):
-        m = _make_manifest(OCI_IMAGE_CONFIG, [OCI_IMAGE_LAYER])
-        assert detect_format(m) == ImageFormat.CONTAINER
-
-    def test_container_docker(self):
-        m = _make_manifest(DOCKER_IMAGE_CONFIG, [DOCKER_IMAGE_LAYER])
-        assert detect_format(m) == ImageFormat.CONTAINER
-
-    def test_qemu_by_config(self):
-        m = _make_manifest(QEMU_CONFIG, [QEMU_DISK_GZIP])
-        assert detect_format(m) == ImageFormat.QEMU
-
-    def test_qemu_by_layer(self):
-        m = _make_manifest("application/json", [QEMU_DISK_GZIP])
-        assert detect_format(m) == ImageFormat.QEMU
-
-    def test_unknown(self):
-        m = _make_manifest("application/json", ["application/octet-stream"])
-        assert detect_format(m) == ImageFormat.UNKNOWN
-
-
-class TestDetectKind:
-    def test_vm_oci_layered(self):
-        m = _make_manifest(OCI_VM_CONFIG, [OCI_VM_DISK])
-        assert detect_kind(m) == "vm"
-
-    def test_vm_legacy(self):
-        m = _make_manifest("application/json", [LEGACY_DISK_CHUNK])
-        assert detect_kind(m) == "vm"
-
-    def test_vm_chunked(self):
-        m = _make_manifest(
-            "application/json",
-            [
-                f"{OCI_IMAGE_LAYER};part.number=1;part.total=2",
-            ],
-        )
-        assert detect_kind(m) == "vm"
-
-    def test_vm_qemu(self):
-        m = _make_manifest(QEMU_CONFIG, [QEMU_DISK_GZIP])
-        assert detect_kind(m) == "vm"
-
-    def test_container(self):
-        m = _make_manifest(OCI_IMAGE_CONFIG, [OCI_IMAGE_LAYER])
-        assert detect_kind(m) == "container"
-
-
-class TestDetectOs:
-    def test_agoda_is_macos(self):
-        m = _make_manifest(OCI_VM_CONFIG, [OCI_VM_DISK])
-        assert detect_os(m) == "macos"
-
-    def test_annotation_linux(self):
-        m = _make_manifest(
-            "application/json",
-            [],
-            annotations={
-                "org.trycua.lume.os": "Linux",
-            },
-        )
-        assert detect_os(m) == "linux"
-
-    def test_no_os(self):
-        m = _make_manifest(OCI_IMAGE_CONFIG, [OCI_IMAGE_LAYER])
-        assert detect_os(m) is None
-
-
-# ═════════════════════════════════════════════════════════════════════════════
-# get_layer_info
-# ═════════════════════════════════════════════════════════════════════════════
-
-
-class TestGetLayerInfo:
-    def test_part_from_annotations(self):
-        m = {
-            "layers": [
-                {
-                    "mediaType": OCI_VM_DISK,
-                    "digest": "sha256:abc",
-                    "size": 500_000_000,
-                    "annotations": {
-                        "org.trycua.lume.part.number": "3",
-                        "org.trycua.lume.part.total": "10",
-                        "org.opencontainers.image.title": "disk.img.003",
-                    },
-                }
-            ],
-        }
-        info = get_layer_info(m)
-        assert len(info) == 1
-        assert info[0]["part_number"] == 3
-        assert info[0]["part_total"] == 10
-        assert info[0]["title"] == "disk.img.003"
-
-    def test_part_from_mediatype(self):
-        mt = f"{OCI_IMAGE_LAYER};part.number=7;part.total=164"
-        m = {"layers": [{"mediaType": mt, "digest": "sha256:def", "size": 100}]}
-        info = get_layer_info(m)
-        assert info[0]["part_number"] == 7
-        assert info[0]["part_total"] == 164
-
-
-# ═════════════════════════════════════════════════════════════════════════════
-# Live registry tests (require network)
-# ═════════════════════════════════════════════════════════════════════════════
-
-oci_live = pytest.mark.skipif(
-    not pytest.importorskip("oras", reason="oras-py not installed"),
-    reason="oras-py not installed",
-)
-
-
-@oci_live
-class TestLiveRegistry:
-    """Fetch real manifests from ghcr.io. Requires network + oras."""
-
-    def test_macos_sparse_oci_layered(self):
-        from cua_sandbox.registry.manifest import get_manifest
-
-        manifest = get_manifest("ghcr.io/trycua/macos-sequoia-cua-sparse:latest-oci-layered")
-        assert detect_format(manifest) == ImageFormat.OCI_LAYERED
-        assert detect_kind(manifest) == "vm"
-        assert detect_os(manifest) == "macos"
-
-        info = get_layer_info(manifest)
-        assert len(info) > 0
-        # Should have disk layers with part numbers
-        disk_parts = [layer for layer in info if layer["part_number"] is not None]
-        assert len(disk_parts) > 0
-
-    def test_macos_chunked_parts(self):
-        from cua_sandbox.registry.manifest import get_manifest
-
-        manifest = get_manifest("ghcr.io/trycua/macos-sequoia-cua:latest")
-        fmt = detect_format(manifest)
-        assert fmt in (ImageFormat.CHUNKED_PARTS, ImageFormat.OCI_LAYERED, ImageFormat.LEGACY_LZ4)
-        assert detect_kind(manifest) == "vm"
-
-    def test_ubuntu_container(self):
-        from cua_sandbox.registry.manifest import get_manifest
-
-        manifest = get_manifest("docker.io/trycua/cua-xfce:latest")
-        assert detect_format(manifest) == ImageFormat.CONTAINER
-        assert detect_kind(manifest) == "container"
+    )
+    def test_invalid_refs_are_refused(self, ref):
+        with pytest.raises(ValueError, match="Invalid image reference"):
+            parse_ref(ref)

@@ -1,61 +1,33 @@
-//! Recording callbacks exposed to `cua_driver_core::recording`.
-//!
-//! Two hooks:
-//!  - `app_state_json_for` — produces `app_state.json` bytes for a turn folder.
-//!  - `element_window_local_xy` — resolves `element_index` to a click point in
-//!    window-local screenshot-pixel coordinates so `click.png` is also written
-//!    on UIA/MSAA-indexed clicks (not just pixel-addressed ones).
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
 
-#[cfg(target_os = "windows")]
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
+//! What trajectory recording photographs and walks on Windows.
+
+use crate::os::Native;
+use crate::uia::snapshot::{SnapshotKind, UiaSnapshot};
+use cua_driver_core::image_utils::RgbaFrame;
+use cua_driver_core::recording::{
+    app_state_json, recorded_element, ElementAddress, EvidenceSource, StateCaptureBudget,
+    CAPTURE_FAILED, TARGET_UNAVAILABLE,
 };
-
-#[cfg(target_os = "windows")]
-use crate::uia::ElementCache;
-
-use cua_driver_core::recording::ScreenshotCapture;
-
-#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HWND;
-
-#[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-
-#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetLastActivePopup, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
 };
-
-#[cfg(target_os = "windows")]
-static ELEMENT_CACHES: OnceLock<Mutex<HashMap<String, Weak<ElementCache>>>> = OnceLock::new();
-
-#[cfg(target_os = "windows")]
-pub fn set_element_cache(cache: Arc<ElementCache>) {
-    let runtime_scope =
-        cua_driver_core::tool::current_dispatch_runtime_scope().unwrap_or_else(|| "legacy".into());
-    let mut caches = ELEMENT_CACHES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap();
-    caches.retain(|_, cache| cache.strong_count() > 0);
-    caches.insert(runtime_scope, Arc::downgrade(&cache));
-}
 
 /// Resolve the window whose application evidence should be captured. Keep a
 /// live explicit HWND so occluded/background turns capture the exact target.
 /// When an action closes a modal HWND, fall back to another top-level window
 /// owned by the same pid for the post-action application state.
-#[cfg(target_os = "windows")]
-pub fn resolve_window_for_recording(window_id: Option<u64>, pid: Option<i64>) -> Option<u64> {
+fn evidence_window(window_id: Option<u64>, pid: Option<i64>) -> Option<u64> {
     if let Some(window_id) = window_id {
         let hwnd = HWND(window_id as *mut _);
-        if unsafe { IsWindow(hwnd) }.as_bool() {
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
             let popup = unsafe { GetLastActivePopup(hwnd) };
             if !unsafe { IsWindowEnabled(hwnd) }.as_bool()
                 && popup != hwnd
-                && unsafe { IsWindow(popup) }.as_bool()
+                && unsafe { IsWindow(Some(popup)) }.as_bool()
                 && unsafe { IsWindowVisible(popup) }.as_bool()
             {
                 let mut popup_pid = 0;
@@ -73,82 +45,90 @@ pub fn resolve_window_for_recording(window_id: Option<u64>, pid: Option<i64>) ->
         .map(|window| window.hwnd)
 }
 
-#[cfg(target_os = "windows")]
-pub fn screenshot_for_recording(window_id: Option<u64>, pid: Option<i64>) -> ScreenshotCapture {
-    if window_id.is_none() && pid.is_none() {
-        return crate::capture::screenshot_display_bytes()
-            .map(ScreenshotCapture::captured)
-            .unwrap_or_else(|_| ScreenshotCapture::unavailable("capture_failed"));
-    }
-    let Some(hwnd) = resolve_window_for_recording(window_id, pid) else {
-        return ScreenshotCapture::unavailable("target_unavailable");
-    };
-    match crate::capture::screenshot_window_bytes_with_occlusion(hwnd) {
-        Ok((_, true)) => ScreenshotCapture::unavailable("background_occluded"),
-        Ok((png, false)) => ScreenshotCapture::captured(png),
-        Err(error) if error.to_string().contains("minimized window") => {
-            ScreenshotCapture::unavailable("target_minimized")
+impl EvidenceSource for Native {
+    fn screenshot(
+        &self,
+        window_id: Option<u64>,
+        pid: Option<i64>,
+    ) -> Result<RgbaFrame, &'static str> {
+        if window_id.is_none() && pid.is_none() {
+            return crate::capture::screenshot_display_image().map_err(|_| CAPTURE_FAILED);
         }
-        Err(_) => ScreenshotCapture::unavailable("capture_failed"),
+        let hwnd = evidence_window(window_id, pid).ok_or(TARGET_UNAVAILABLE)?;
+        match crate::capture::screenshot_window_image_with_occlusion(hwnd) {
+            Ok((_, true)) => Err("target_occluded"),
+            Ok((image, false)) => Ok(image),
+            Err(error) if error.to_string().contains("minimized window") => Err("target_minimized"),
+            Err(_) => Err(CAPTURE_FAILED),
+        }
     }
-}
 
-#[cfg(target_os = "windows")]
-pub fn app_state_json_for(window_id: Option<u64>, pid: Option<i64>) -> Option<Vec<u8>> {
-    let pid = u32::try_from(pid?).ok()?;
-    let hwnd = resolve_window_for_recording(window_id, Some(pid.into()))?;
-    let result = crate::uia::walk_tree(hwnd, None);
-    let element_count = result
-        .nodes
-        .iter()
-        .filter(|n| n.element_index.is_some())
-        .count();
-    let payload = serde_json::json!({
-        "pid": pid,
-        "window_id": hwnd,
-        "element_count": element_count,
-        "tree_markdown": result.tree_markdown,
-    });
-    serde_json::to_vec_pretty(&payload).ok()
-}
+    /// The walk runs under the shared `get_window_state` budget and reports
+    /// the shared walk fields, so the turn evidence says when the tree is
+    /// partial. A single UIA call is not interruptible; the recorder's
+    /// backstop bounds it.
+    fn app_state(
+        &self,
+        window_id: Option<u64>,
+        pid: Option<i64>,
+        budget: StateCaptureBudget,
+    ) -> Option<Vec<u8>> {
+        // The recorder runs this hook on its own state-capture thread.
+        if let Err(error) = crate::dpi::use_per_monitor_v2_for_current_thread() {
+            tracing::warn!(target: "recording", "application-state capture refused: {error}");
+            return None;
+        }
+        let pid = u32::try_from(pid?).ok()?;
+        let hwnd = evidence_window(window_id, Some(pid.into()))?;
+        let mut walk = cua_driver_core::walk_budget::WalkBudget::new(
+            budget.timeout_ms,
+            crate::uia::DEFAULT_MAX_TOTAL_ELEMENTS,
+        );
+        let mut result =
+            crate::uia::walk_tree_budgeted(hwnd, None, crate::uia::DEFAULT_MAX_DEPTH, &mut walk);
+        let kind = if result.nodes.iter().any(|node| node.msaa_role.is_some()) {
+            SnapshotKind::Msaa
+        } else {
+            SnapshotKind::Uia
+        };
+        let _native_payload = UiaSnapshot::from_nodes(&mut result.nodes, kind);
+        let element_count = result
+            .nodes
+            .iter()
+            .filter(|n| n.element_index.is_some())
+            .count();
+        app_state_json(
+            i64::from(pid),
+            hwnd,
+            element_count,
+            &result.text,
+            &walk.outcome(),
+        )
+    }
 
-#[cfg(target_os = "windows")]
-pub fn element_window_local_xy(window_id: u64, pid: i64, element_index: u32) -> Option<(f64, f64)> {
-    let runtime_scope =
-        cua_driver_core::tool::current_dispatch_runtime_scope().unwrap_or_else(|| "legacy".into());
-    let cache = ELEMENT_CACHES
-        .get()?
-        .lock()
-        .unwrap()
-        .get(&runtime_scope)?
-        .upgrade()?;
-    let pid_u32 = u32::try_from(pid).ok()?;
-    let (sx, sy) = cache.get_element_center(pid_u32, window_id, element_index as usize)?;
-    // The cached center is in SCREEN coords. Convert to window-local pixel
-    // coords by subtracting the window's screen origin (GetWindowRect-equivalent
-    // in WindowInfo). Windows captures at logical pixels so no scale factor.
-    let wins = crate::win32::list_windows(Some(pid_u32));
-    let win = wins.iter().find(|w| w.hwnd == window_id)?;
-    Some(((sx - win.x) as f64, (sy - win.y) as f64))
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn app_state_json_for(_window_id: Option<u64>, _pid: Option<i64>) -> Option<Vec<u8>> {
-    None
-}
-#[cfg(not(target_os = "windows"))]
-pub fn resolve_window_for_recording(_window_id: Option<u64>, _pid: Option<i64>) -> Option<u64> {
-    None
-}
-#[cfg(not(target_os = "windows"))]
-pub fn screenshot_for_recording(_window_id: Option<u64>, _pid: Option<i64>) -> ScreenshotCapture {
-    ScreenshotCapture::unavailable("unsupported_platform")
-}
-#[cfg(not(target_os = "windows"))]
-pub fn element_window_local_xy(
-    _window_id: u64,
-    _pid: i64,
-    _element_index: u32,
-) -> Option<(f64, f64)> {
-    None
+    fn element(
+        &self,
+        address: ElementAddress<'_>,
+        capture_point: bool,
+    ) -> Option<(u64, Option<(f64, f64)>)> {
+        let pid = u32::try_from(address.pid).ok()?;
+        recorded_element(
+            &self.state.snapshots,
+            address,
+            capture_point,
+            |window_id, _, element| {
+                element.rect?;
+                let crate::win32::PidWindowLookup::Found(window) =
+                    crate::win32::lookup_window_for_pid(pid, window_id)
+                else {
+                    return None;
+                };
+                let (sx, sy) = element.center;
+                Some((
+                    f64::from(sx) - f64::from(window.x),
+                    f64::from(sy) - f64::from(window.y),
+                ))
+            },
+        )
+    }
 }

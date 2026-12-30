@@ -1,0 +1,46 @@
+name: "CD: Cua Spaces macOS Electron natives (manual)"
+
+# Optional cache warm-up for an Electron dry run, an explicitly allowed
+# prerelease or the Sparkle cutover. The release workflow builds both targets
+# itself on a miss. Stable and nightly macOS builds use SwiftUI.
+# Dispatch on main to make the entries visible to tags. No signing or release artifacts.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Match the release action's repository namespace and build settings.
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CUA_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+  CUA_RELEASE_REPOSITORY: ${{ github.repository }}
+
+jobs:
+  electron-native:
+    name: Electron native (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: darwin-arm64, runner: macos-26, target: aarch64-apple-darwin }
+          - { label: darwin-x64, runner: macos-26, target: x86_64-apple-darwin }
+    defaults:
+      run:
+        working-directory: apps/cua-spaces-desktop
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/spaces-native
+        with:
+          label: ${{ matrix.label }}
+          target: ${{ matrix.target }}
+          # As electron-native-mac: the cache entry's paths are part of its
+          # identity, so darwin-arm64 must list the same extra path.
+          extra-paths: ${{ matrix.label == 'darwin-arm64' && 'libs/cua/target/aarch64-apple-darwin/release/libcua_spaces_ffi.dylib' || '' }}

@@ -57,9 +57,8 @@ class GuiR1Processor(BaseProcessor):
             # Create annotated image
             annotated_path = self._annotate_image(shot, snapshot_html, clickable_items)
 
-            # Load images as PIL objects for HuggingFace datasets
-            screenshot_img = Image.open(shot)
-            annotated_img = Image.open(annotated_path)
+            screenshot_img = self._image_reference(shot)
+            annotated_img = self._image_reference(annotated_path)
 
             # Generate one row per clickable element
             for aria_label, bbox in clickable_items:
@@ -112,17 +111,12 @@ class GuiR1Processor(BaseProcessor):
                 continue
 
             # Extract bbox
-            try:
-                x = float(tag.get("data-bbox-x"))
-                y = float(tag.get("data-bbox-y"))
-                w = float(tag.get("data-bbox-width"))
-                h = float(tag.get("data-bbox-height"))
-                bbox = {"x": x, "y": y, "width": w, "height": h}
-            except (TypeError, ValueError):
+            bbox = self._bbox_of(tag)
+            if bbox is None:
                 continue
 
             # Deduplicate by aria_label + bbox
-            key = (aria_label, x, y, w, h)
+            key = (aria_label, *bbox.values())
             if key in seen:
                 continue
             seen.add(key)
@@ -141,16 +135,11 @@ class GuiR1Processor(BaseProcessor):
                 if tag.get("data-bbox-center-hit") != "true":
                     continue
 
-                try:
-                    x = float(tag.get("data-bbox-x"))
-                    y = float(tag.get("data-bbox-y"))
-                    w = float(tag.get("data-bbox-width"))
-                    h = float(tag.get("data-bbox-height"))
-                    bbox = {"x": x, "y": y, "width": w, "height": h}
-                except (TypeError, ValueError):
+                bbox = self._bbox_of(tag)
+                if bbox is None:
                     continue
 
-                key = (instruction, x, y, w, h)
+                key = (instruction, *bbox.values())
                 if key in seen:
                     continue
                 seen.add(key)

@@ -1,6 +1,21 @@
+import math
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, SerializeAsAny, validator
+
+
+def clip_box(
+    x1: float, y1: float, x2: float, y2: float, width: float, height: float
+) -> Optional[Tuple[float, float, float, float]]:
+    """The part of a pixel box that is inside the image; None if there is none.
+
+    Models give boxes that reach past the image, and NaN on some devices.
+    """
+    if not all(math.isfinite(value) for value in (x1, y1, x2, y2)):
+        return None
+    x1, x2 = max(x1, 0), min(x2, width)
+    y1, y2 = max(y1, 0), min(y2, height)
+    return (x1, y1, x2, y2) if x1 < x2 and y1 < y2 else None
 
 
 class BoundingBox(BaseModel):
@@ -83,7 +98,8 @@ class ParserMetadata(BaseModel):
 class ParseResult(BaseModel):
     """Result of parsing a UI screenshot."""
 
-    elements: List[UIElement] = Field(..., description="Detected UI elements")
+    # SerializeAsAny keeps the fields of the subclasses, such as the text of a TextElement.
+    elements: List[SerializeAsAny[UIElement]] = Field(..., description="Detected UI elements")
     annotated_image_base64: str = Field(..., description="Base64 encoded annotated image")
     metadata: ParserMetadata = Field(..., description="Processing metadata")
     screen_info: Optional[List[str]] = Field(
@@ -112,9 +128,14 @@ class ParseResult(BaseModel):
         """Get image height from metadata."""
         return self.metadata.height
 
-    def model_dump(self) -> Dict[str, Any]:
-        """Convert model to dict for compatibility with older code."""
-        result = super().model_dump()
+    def model_dump(self, **options: Any) -> Dict[str, Any]:
+        """Convert model to dict for compatibility with older code.
+
+        Takes the options of pydantic. ``include`` and ``exclude`` also apply to "image".
+        """
+        result = super().model_dump(**options)
         # Add image data dict for backward compatibility
-        result["image"] = self.image.model_dump()
+        include, exclude = options.get("include"), options.get("exclude")
+        if (include is None or "image" in include) and "image" not in (exclude or ()):
+            result["image"] = self.image.model_dump()
         return result

@@ -1,0 +1,39 @@
+# Standalone project: install with a plain `pnpm install --frozen-lockfile`
+# here, NOT `--ignore-workspace`. This file makes this directory its own
+# workspace root and carries its pnpm settings; `--ignore-workspace` skips
+# them, so the lockfile looks out of date (patchedDependencies) and the
+# install fails on the ignored electron-winstaller build script.
+allowBuilds:
+  electron: true
+  electron-winstaller: false
+  # @sentry/electron's optional ANR add-on; crash reporting does not use it.
+  "@sentry/node-native-stacktrace": false
+# Security fix (CUA-1948): Electron 44.9.1 distrusts the compromised eMudhra
+# intermediates and is newer than the release-age cooldown.
+minimumReleaseAgeExclude:
+  - electron@44.9.1
+# The UniFFI runtime lowers a TypeScript object (a callback such as
+# Teleport's run listener) inside an optional, a sequence or a record as it
+# lowers a bare argument (test/teleport-native.test.ts).
+patchedDependencies:
+  "@ubjs/core@0.31.0-3": patches/@ubjs__core@0.31.0-3.patch
+# Short .pnpm/ directory names. makensis aborts (SIGABRT) on an !include path
+# near 280 characters, which app-builder-lib's NSIS templates reach under a
+# deep checkout with the default limit.
+virtualStoreDirMaxLength: 40
+# Security: node-gyp 12 (via @electron/rebuild, via electron-builder) pins
+# undici 6.29.0, which has high-severity advisories fixed in 6.29.1. Keep this
+# until electron-builder ships an @electron/rebuild that uses node-gyp 13+.
+overrides:
+  "undici@<7": ">=6.29.1 <7"
+  "tar@<8.2.3": "8.2.3"
+  # GHSA-f27v-pv5m-c5g6: http-cache-semantics <4.3.0 improperly matches Vary wildcard values.
+  "http-cache-semantics@<4.3.0": ">=4.3.0 <5"
+  # Security: these ranges have open advisories; each override points at the
+  # first fixed release or newer.
+  "minimatch@>=7.4.0 <11.0.25": "11.0.25"
+  "glob@>=9.0.0 <14.0.6": "14.0.6"
+  "fast-uri@<3.1.9": "3.1.9"
+  "semver@>=6.0.0 <6.3.2": "6.3.2"
+  "semver@<5.7.3": "5.7.3"
+  "semver@>=7.0.0 <7.8.6": "7.8.6"

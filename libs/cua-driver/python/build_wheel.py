@@ -65,8 +65,7 @@ def get_platform_info(arch_override: str = None):
 
     # Map to cua-driver-rs release naming
     if system == "darwin":
-        # macOS uses universal binary
-        return "darwin", "universal"
+        return "darwin", arch
     elif system == "linux":
         return "linux", arch
     elif system == "windows":
@@ -79,7 +78,12 @@ def get_wheel_tag(platform_name: str, arch: str) -> str:
     """Return the Python wheel tag for the bundled binary target."""
     if platform_name == "darwin":
         # Keep this aligned with the SDK dylib's LC_BUILD_VERSION minimum.
-        return "py3-none-macosx_13_0_universal2"
+        if arch == "arm64":
+            return "py3-none-macosx_13_0_arm64"
+        if arch == "x86_64":
+            return "py3-none-macosx_13_0_x86_64"
+        if arch == "universal":
+            return "py3-none-macosx_13_0_universal2"
     if platform_name == "linux":
         # Rust Linux release binaries are built in debian:11, whose glibc floor is 2.31.
         if arch == "x86_64":
@@ -104,8 +108,9 @@ def get_release_url(version: str, platform_name: str, arch: str) -> tuple[str, l
     base_url = f"https://github.com/trycua/cua/releases/download/cua-driver-rs-v{version}"
 
     if platform_name == "darwin":
-        # Universal binary tarball
-        filename = f"cua-driver-rs-{version}-darwin-universal-binary.tar.gz"
+        if arch not in ("arm64", "x86_64", "universal"):
+            raise ValueError(f"Unsupported darwin architecture: {arch}")
+        filename = f"cua-driver-rs-{version}-darwin-{arch}-binary.tar.gz"
         binary_names = ["cua-driver", "libcua_driver_sdk.dylib"]
     elif platform_name == "linux":
         filename = f"cua-driver-rs-{version}-linux-{arch}-binary.tar.gz"

@@ -16,7 +16,7 @@ sudo apt-get install -y -qq \
     postgresql-client libpq-dev postgresql postgresql-contrib
 
 # Stage 2: Install Ruby 3.1 (if not already installed)
-if ! command -v ruby &> /dev/null || [ "$(ruby -v | grep -o '3\.[0-9]\.' | head -1)" != "3.1" ]; then
+if ! ruby -v 2>/dev/null | grep -q '^ruby 3\.1\.'; then
     echo "Stage 2: Installing Ruby 3.1..."
     
     cd /tmp
@@ -67,7 +67,7 @@ cd /opt/metasploit-framework
 # Install Ruby gems
 echo "  Installing Ruby dependencies..."
 sudo gem install bundler -q
-sudo bundle install --without development test 2>&1 | grep -E "(Bundle complete|error occurred)" | head -2
+sudo bundle install --without development test
 
 # Create convenient symlinks  
 echo "  Setting up command symlinks..."

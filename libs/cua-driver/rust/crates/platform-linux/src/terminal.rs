@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Terminal-emulator detection for the Linux `type_text` path.
 //!
 //! Linux already routes terminal typing through pty injection
-//! (`inject_terminal_input` in tools/impl_.rs), but that detection is
+//! (`crate::tty::inject_terminal_input`), but that detection is
 //! gated on a process-name match. Terminals like Ghostty don't always
 //! resolve to a clean `process_name` (the binary is reported as
 //! `ghostty` but the WM_CLASS may be the user-facing name), and the
@@ -32,9 +35,7 @@ pub const TERMINAL_WM_CLASS_SUBSTRINGS: &[&str] = &[
 ];
 
 /// Process names (as returned by `process_name(pid)`) for known
-/// terminal emulators. Kept in sync with the inline list in
-/// `tools/impl_.rs::is_terminal_process` — this constant is the
-/// canonical source.
+/// terminal emulators.
 pub const TERMINAL_PROCESS_NAMES: &[&str] = &[
     "alacritty",
     "ghostty",
@@ -50,7 +51,7 @@ pub const TERMINAL_PROCESS_NAMES: &[&str] = &[
 /// Returns `true` if `process_name` is a known terminal emulator
 /// binary name.
 pub fn is_terminal_process_name(process_name: &str) -> bool {
-    TERMINAL_PROCESS_NAMES.iter().any(|n| *n == process_name)
+    TERMINAL_PROCESS_NAMES.contains(&process_name)
 }
 
 /// Returns `true` if either the instance or class field of `WM_CLASS`
@@ -91,11 +92,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn process_names_match_documented_terminals() {
-        for n in TERMINAL_PROCESS_NAMES {
+    fn known_terminal_process_names_match() {
+        // Literal names, not the helper's own table: Ghostty was the report's
+        // primary regression.
+        for n in ["ghostty", "alacritty", "kitty", "konsole", "xterm"] {
             assert!(
                 is_terminal_process_name(n),
-                "documented terminal process {n:?} must match"
+                "terminal process {n:?} must match"
             );
         }
     }
@@ -117,6 +120,8 @@ mod tests {
             ("alacritty", "Alacritty"),
             ("kitty", "kitty"),
             ("ghostty", "Ghostty"),
+            ("Ghostty", ""),
+            ("", "ghostty"),
             ("Konsole", "konsole"),
             ("gnome-terminal-server", "Gnome-terminal"),
             ("xterm", "XTerm"),
@@ -145,15 +150,5 @@ mod tests {
                 "WM_CLASS=({instance:?}, {class:?}) must not match a terminal"
             );
         }
-    }
-
-    #[test]
-    fn ghostty_matches() {
-        // Spot-check Ghostty across casing / field positions — that was
-        // the report's primary regression.
-        assert!(wm_class_matches_terminal("ghostty", "Ghostty"));
-        assert!(wm_class_matches_terminal("Ghostty", ""));
-        assert!(wm_class_matches_terminal("", "ghostty"));
-        assert!(is_terminal_process_name("ghostty"));
     }
 }

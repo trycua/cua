@@ -53,7 +53,7 @@ const server = net.createServer(socket => {
     const request = JSON.parse(buffer.split("\\n", 1)[0]);
     const result = request.method === "metadata" ? {
       driver_version: "0.10.0",
-      contract_version: "0.2.0",
+      contract_version: "0.12.0",
       tools_list_schema_version: "1",
       capability_version: "1",
       mcp_protocol_version: "2025-06-18",
@@ -107,12 +107,14 @@ test(
         if (message.ready) resolve(null)
       })
     })
-    const requestPromise = readyPromise.then(
+    const requests = []
+    const requestsPromise = readyPromise.then(
       () =>
         new Promise((resolve, reject) => {
           fixture.on("error", reject)
           fixture.on("message", (message) => {
-            if (message.request) resolve(message.request)
+            if (message.request) requests.push(message.request)
+            if (requests.length === 10) resolve(requests)
           })
         }),
     )
@@ -121,7 +123,19 @@ test(
       await readyPromise
       assert.equal(existsSync(socketPath), true)
       const sdk = await import("@trycua/cua-driver")
-      const { CuaDriver, GetDesktopStateInput } = sdk
+      const {
+        ActionEffect,
+        ActionRoute,
+        ActionTarget,
+        ClickPosition,
+        InputDeliveryMode,
+        ClickButton,
+        ClickInput,
+        CuaDriver,
+        GetDesktopStateInput,
+        ParseVisualRegionsInput,
+        ParseVisualRegionsOptions,
+      } = sdk
       assert.equal("StdioMcpTransport" in sdk, false)
       await assert.rejects(
         import("@trycua/cua-driver/sdk"),
@@ -134,36 +148,139 @@ test(
       const driver = CuaDriver.connect(socketPath)
       const expectedMethods = [
         "startSession",
-        "escalateSession",
-        "getSessionState",
+        "getSession",
+        "listSessions",
         "endSession",
         "getDesktopState",
-        "getScreenSize",
-        "getCursorPosition",
-        "moveCursor",
+        "listApps",
+        "listWindows",
+        "getWindowState",
+        "setAgentCursor",
+        "getAgentCursorState",
         "click",
+        "hover",
         "drag",
         "scroll",
         "typeText",
         "pressKey",
-        "hotkey",
+        "parseVisualRegions",
       ]
       assert.equal(
         expectedMethods.every((name) => typeof driver[name] === "function"),
         true,
       )
-      const result = await driver.getDesktopState(
-        GetDesktopStateInput.new({ session: "node-run" }),
+      const desktopResult = await driver.getDesktopState(
+        GetDesktopStateInput.new({ session: "node-run", maxImageDimension: 1600 }),
       )
-      const request = await requestPromise
+      const actionResult = await driver.click(
+        ClickInput.new({
+          position: new ClickPosition.Coordinates({ x: 12, y: 34 }),
+          target: new ActionTarget.Desktop({ displayId: "primary" }),
+          deliveryMode: InputDeliveryMode.Foreground,
+          session: "node-run",
+          button: ClickButton.Left,
+          count: 1,
+        }),
+      )
+      const apps = await driver.listApps(sdk.ListAppsInput.new({}))
+      assert.equal(apps.apps[0].name, "Editor")
+      const windows = await driver.listWindows(sdk.ListWindowsInput.new({ pid: 42, onScreenOnly: true }))
+      assert.equal(windows.windows[0].windowId, 123n)
+      assert.equal(windows.windows[0].zIndex, undefined)
+      const state = await driver.getWindowState(sdk.GetWindowStateInput.new({
+        pid: 42, windowId: 123n, session: "node-run", query: "Save",
+        includeScreenshot: true, includeAccessibilityTree: true,
+        maxElements: 10, maxDepth: 3, maxImageDimension: 1600,
+      }))
+      assert.equal(state.snapshotId, "snapshot-1")
+      assert.equal(state.elements[0].label, "Save")
+      assert.equal(state.images[0].mimeType, "image/png")
+      assert.equal(state.images[0].dataBase64, "cG5n")
+      const tokenClick = (token, windowId) => ClickInput.new({
+        target: new ActionTarget.Window({ pid: 42, windowId }),
+        position: new ClickPosition.Element({ elementToken: token }),
+        deliveryMode: InputDeliveryMode.Background, session: "node-run",
+      })
+      const freshAction = await driver.click(tokenClick(state.elements[0].elementToken, 123n))
+      assert.equal(freshAction.effect, ActionEffect.Unverifiable)
+      // Service fixtures qualify SDK error propagation, not native token validation.
+      for (const [token, windowId, code] of [
+        ["stale-token", 123n, "stale_element_token"],
+        ["fresh-token", 124n, "element_target_mismatch"],
+      ]) {
+        await assert.rejects(driver.click(tokenClick(token, windowId)), error => {
+          assert.equal(sdk.DriverError.Tool.instanceOf(error), true)
+          assert.equal(error.inner.tool, "click")
+          assert.equal(error.inner.errorCode, code)
+          return true
+        })
+      }
+      const visualResult = await driver.parseVisualRegions(
+        ParseVisualRegionsInput.new({
+          captureId: "capture-123",
+          options: ParseVisualRegionsOptions.new({}),
+        }),
+      )
+      // A pixel click bound to a capture must reach the daemon with its capture_id.
+      const capturedAction = await driver.click(
+        ClickInput.new({
+          position: new ClickPosition.CapturedCoordinates({ x: 56, y: 78, captureId: "capture-123" }),
+          target: new ActionTarget.Desktop({ displayId: "primary" }),
+          deliveryMode: InputDeliveryMode.Foreground,
+        }),
+      )
+      await requestsPromise
       driver.uniffiDestroy()
 
-      assert.equal(result.text, "node ffi")
-      assert.equal(result.images[0].mimeType, "image/png")
-      assert.equal(result.verified, true)
-      assert.equal(request.name, "get_desktop_state")
-      assert.deepEqual(request.args, { session: "node-run" })
-      assert.equal(request.client_kind, "typescript_sdk")
+      assert.equal(desktopResult.text, "node ffi")
+      assert.equal(desktopResult.images[0].mimeType, "image/png")
+      assert.equal(desktopResult.action, undefined)
+      assert.equal(JSON.parse(desktopResult.structuredJson).screenshot_width, 2)
+      assert.equal(actionResult.effect, ActionEffect.Unverifiable)
+      assert.equal(actionResult.route, ActionRoute.GlobalInput)
+      assert.equal(JSON.parse(visualResult.structuredJson).schema, "cua.visual_regions_v1")
+      assert.equal("verified" in actionResult, false)
+      assert.deepEqual(requests[2].args, {})
+      assert.deepEqual(requests[3].args, { pid: 42, on_screen_only: true })
+      assert.deepEqual(requests[4].args, {
+        pid: 42, window_id: 123, session: "node-run", query: "Save",
+        include_screenshot: true, include_accessibility_tree: true,
+        max_elements: 10, max_depth: 3, max_image_dimension: 1600,
+        full_output: true,
+      })
+      assert.deepEqual(requests[5].args, {
+        target: { kind: "window", pid: 42, window_id: 123 },
+        element_token: "fresh-token", delivery_mode: "background", session: "node-run",
+      })
+      assert.equal(requests[6].args.element_token, "stale-token")
+      assert.equal(requests[7].args.target.window_id, 124)
+      assert.equal(requests[8].name, "parse_visual_regions")
+      assert.deepEqual(requests[8].args, {
+        capture_id: "capture-123",
+        options: {},
+      })
+      assert.equal(capturedAction.effect, ActionEffect.Unverifiable)
+      assert.equal(requests[9].name, "click")
+      assert.deepEqual(requests[9].args, {
+        x: 56,
+        y: 78,
+        capture_id: "capture-123",
+        target: { kind: "desktop", display_id: "primary" },
+        delivery_mode: "foreground",
+      })
+      assert.equal(requests[0].name, "get_desktop_state")
+      assert.deepEqual(requests[0].args, { session: "node-run", max_image_dimension: 1600 })
+      assert.equal(requests[0].client_kind, "typescript_sdk")
+      assert.equal(requests[1].name, "click")
+      assert.deepEqual(requests[1].args, {
+        x: 12,
+        y: 34,
+        target: { kind: "desktop", display_id: "primary" },
+        delivery_mode: "foreground",
+        session: "node-run",
+        button: "left",
+        count: 1,
+      })
     } finally {
       fixture.kill()
       rmSync(directory, { recursive: true, force: true })
@@ -176,7 +293,7 @@ test(
   { skip: !existsSync(library), timeout: 10_000 },
   async () => {
     const { CuaDriver, DriverExecutionMode } = await import("@trycua/cua-driver")
-    const driver = CuaDriver.create(undefined)
+    const driver = CuaDriver.create({ embedded: true })
     try {
       assert.equal(driver.executionMode(), DriverExecutionMode.Embedded)
       assert.equal(driver.socketPath(), "")
@@ -188,6 +305,35 @@ test(
       assert.equal(driver.isAvailable(), false)
     } finally {
       driver.uniffiDestroy()
+    }
+  },
+)
+
+test(
+  "embedded exclusion and lock surface",
+  { skip: !existsSync(library), timeout: 10_000 },
+  async () => {
+    const sdk = await import("@trycua/cua-driver")
+    assert.deepEqual(sdk.CaptureFilter.new({}).includeWindowIds, [])
+    const policy = sdk.ExcludedAppsPolicy.new({ passwordManagers: true })
+    const driver = sdk.CuaDriver.createWithExcludedApps(policy)
+    try {
+      const defaults = await driver.defaultApps()
+      assert.ok(Object.hasOwn(defaults, "browser"))
+      if (defaults.browser) {
+        assert.ok(defaults.browser.identifier)
+        assert.ok(Object.values(sdk.PreferredAppSource).includes(defaults.browser.source))
+      }
+      const status = await driver.screenLock()
+      assert.equal(status.screenLocked, status.state === sdk.ScreenLockState.Locked)
+      const context = await driver.activeContext()
+      assert.equal(typeof context.excluded, "boolean")
+      if (context.excluded || context.screenLocked) {
+        assert.equal(context.windowTitle, undefined)
+        assert.equal(context.urlOrDocument, undefined)
+      }
+    } finally {
+      await driver.shutdown()
     }
   },
 )

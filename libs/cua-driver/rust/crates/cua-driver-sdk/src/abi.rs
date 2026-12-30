@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Stable C ABI below the public typed SDK.
 //!
 //! The exported functions in this module are deliberately smaller and more
@@ -8,12 +11,11 @@
 use crate::runtime::{DriverRuntime, RuntimeCreateError, RuntimeOptions, RuntimeSession};
 use crate::{DriverError, DriverMetadata};
 use cua_driver_core::{
-    authorization::{
-        PermissionMode, DANGEROUS_BYPASS_ENV, DISABLE_UNRESTRICTED_ENV,
-        LEGACY_EXISTING_PROFILE_APPROVAL_ENV, PERMISSION_MODE_ENV,
+    restrictions::{load_manifest, CAPABILITY_MANIFEST_APPROVED_ENV, CAPABILITY_MANIFEST_FILE_ENV},
+    restrictions::{
+        PermissionMode, DANGEROUS_BYPASS_ENV, DISABLE_UNRESTRICTED_ENV, PERMISSION_MODE_ENV,
     },
-    session_authorization::{DelegatedSessionRequest, SessionModeCeiling},
-    session_manifest::{load_manifest, SESSION_POLICY_APPROVED_ENV, SESSION_POLICY_FILE_ENV},
+    wire::{DelegatedSessionRequest, SessionModeCeiling},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,7 +31,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
 
 pub const CUA_DRIVER_ABI_MAJOR: u16 = 1;
-pub const CUA_DRIVER_ABI_MINOR: u16 = 1;
+pub const CUA_DRIVER_ABI_MINOR: u16 = 2;
 pub const CUA_DRIVER_ABI_PATCH: u16 = 0;
 
 #[repr(C)]
@@ -167,8 +169,21 @@ impl AbiFailure {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AbiDriverOptions {
-    claude_code_compatibility: bool,
     authorization: Option<AbiRuntimeAuthorizationOptions>,
+    #[serde(deserialize_with = "configured_value")]
+    excluded_apps: Option<cua_driver_core::ExcludedAppsPolicy>,
+    #[serde(deserialize_with = "configured_value")]
+    policy_file: Option<std::path::PathBuf>,
+}
+
+// Absence preserves compatibility. A present but damaged value (even JSON
+// null) is a configuration error, never permission to run without a policy.
+fn configured_value<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,7 +191,8 @@ struct AbiDriverOptions {
 struct AbiRuntimeAuthorizationOptions {
     allowed_modes: Vec<PermissionMode>,
     compatibility_mode: PermissionMode,
-    compatibility_bounded_manifest_path: Option<String>,
+    #[serde(default)]
+    compatibility_capability_manifest_path: Option<String>,
     unrestricted_acknowledged: bool,
     max_session_ttl_seconds: u64,
     max_idle_ttl_seconds: u64,
@@ -195,7 +211,7 @@ fn validate_explicit_authorization_sources(
         || std::env::var_os(DANGEROUS_BYPASS_ENV).is_some()
     {
         let compatibility_mode =
-            cua_driver_core::authorization::configured_permission_mode().map_err(|error| {
+            cua_driver_core::restrictions::configured_permission_mode().map_err(|error| {
                 AbiFailure::new(
                     CuaDriverStatus::InvalidArgument,
                     format!(
@@ -226,24 +242,17 @@ fn validate_explicit_authorization_sources(
         ));
     }
 
-    if environment_flag(LEGACY_EXISTING_PROFILE_APPROVAL_ENV) {
-        return Err(AbiFailure::new(
-            CuaDriverStatus::InvalidArgument,
-            "explicit runtime authorization conflicts with the legacy existing-profile approval escape hatch",
-        ));
-    }
-
     let environment_manifest =
-        std::env::var_os(SESSION_POLICY_FILE_ENV).map(std::path::PathBuf::from);
+        std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV).map(std::path::PathBuf::from);
     if let Some(environment_manifest) = environment_manifest {
         let Some(explicit_manifest) = authorization
-            .compatibility_bounded_manifest_path
+            .compatibility_capability_manifest_path
             .as_deref()
             .map(std::path::Path::new)
         else {
             return Err(AbiFailure::new(
                 CuaDriverStatus::InvalidArgument,
-                "explicit runtime authorization conflicts with a compatibility session policy environment value",
+                "explicit runtime authorization conflicts with a compatibility capability-manifest environment value",
             ));
         };
         let environment_manifest =
@@ -251,7 +260,7 @@ fn validate_explicit_authorization_sources(
                 AbiFailure::new(
                     CuaDriverStatus::InvalidArgument,
                     format!(
-                        "canonicalize compatibility session policy {}: {error}",
+                        "canonicalize compatibility capability manifest {}: {error}",
                         environment_manifest.display()
                     ),
                 )
@@ -260,7 +269,7 @@ fn validate_explicit_authorization_sources(
             AbiFailure::new(
                 CuaDriverStatus::InvalidArgument,
                 format!(
-                    "canonicalize explicit compatibility session policy {}: {error}",
+                    "canonicalize explicit compatibility capability manifest {}: {error}",
                     explicit_manifest.display()
                 ),
             )
@@ -268,22 +277,42 @@ fn validate_explicit_authorization_sources(
         if environment_manifest != explicit_manifest {
             return Err(AbiFailure::new(
                 CuaDriverStatus::InvalidArgument,
-                "explicit compatibility session policy conflicts with the trusted environment path",
+                "explicit compatibility capability manifest conflicts with the trusted environment path",
             ));
         }
-    } else if environment_flag(SESSION_POLICY_APPROVED_ENV)
-        && authorization.compatibility_bounded_manifest_path.is_none()
+    } else if environment_flag(CAPABILITY_MANIFEST_APPROVED_ENV)
+        && authorization
+            .compatibility_capability_manifest_path
+            .is_none()
     {
         return Err(AbiFailure::new(
             CuaDriverStatus::InvalidArgument,
-            "explicit runtime authorization conflicts with a compatibility session-policy approval",
+            "explicit runtime authorization conflicts with a compatibility capability-manifest approval",
         ));
     }
     Ok(())
 }
 
 fn runtime_options_from_abi(options: AbiDriverOptions) -> Result<RuntimeOptions, AbiFailure> {
-    match options.authorization {
+    use cua_driver_core::restrictions::Restrictions;
+    let invalid = |message: String| AbiFailure::new(CuaDriverStatus::InvalidArgument, message);
+    cua_driver_core::restrictions::validate_configured_policy()
+        .map_err(|e| invalid(e.to_string()))?;
+    let mut restrictions = options
+        .policy_file
+        .as_deref()
+        .map(Restrictions::from_policy_file)
+        .transpose()
+        .map_err(invalid)?;
+    if let Some(exclusions) = options.excluded_apps {
+        restrictions = Some(
+            restrictions
+                .unwrap_or_default()
+                .with_excluded_apps(exclusions)
+                .map_err(invalid)?,
+        );
+    }
+    let mut runtime = match options.authorization {
         Some(authorization) => {
             validate_explicit_authorization_sources(&authorization)?;
             let ceiling = SessionModeCeiling::for_trusted_sessions(
@@ -294,22 +323,23 @@ fn runtime_options_from_abi(options: AbiDriverOptions) -> Result<RuntimeOptions,
             )
             .map_err(|error| AbiFailure::new(CuaDriverStatus::InvalidArgument, error))?;
             let manifest = authorization
-                .compatibility_bounded_manifest_path
+                .compatibility_capability_manifest_path
                 .as_deref()
                 .map(std::path::Path::new)
                 .map(load_manifest)
                 .transpose()
                 .map_err(|error| AbiFailure::new(CuaDriverStatus::InvalidArgument, error))?
                 .map(Arc::new);
-            Ok(RuntimeOptions::embedded_with_ceiling(
-                options.claude_code_compatibility,
+            RuntimeOptions::embedded_with_ceiling(
                 ceiling,
                 authorization.compatibility_mode,
                 manifest,
-            ))
+            )
         }
-        None => Ok(RuntimeOptions::embedded(options.claude_code_compatibility)),
-    }
+        None => RuntimeOptions::embedded(),
+    };
+    runtime.restrictions = restrictions.map(Arc::new);
+    Ok(runtime)
 }
 
 fn environment_flag(name: &str) -> bool {
@@ -328,7 +358,13 @@ struct AbiTrustedSessionOptions {
     mode: PermissionMode,
     ttl_seconds: u64,
     idle_ttl_seconds: u64,
-    bounded_manifest_path: Option<String>,
+    #[serde(default)]
+    capability_manifest_path: Option<String>,
+    /// Host-generated lifecycle lease identity. This field is accepted only
+    /// by the in-process Rust bridge; it is not part of the generated public
+    /// TrustedSessionOptions record or any agent-visible tool schema.
+    #[serde(default)]
+    transport_session: Option<String>,
 }
 
 fn with_ffi_guard(
@@ -413,22 +449,180 @@ fn metadata_json() -> Result<String, AbiFailure> {
     .map_err(|error| AbiFailure::new(CuaDriverStatus::Internal, error.to_string()))
 }
 
-fn abi_executor() -> Result<&'static tokio::runtime::Runtime, AbiFailure> {
-    static EXECUTOR: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-    match EXECUTOR.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("cua-driver-abi")
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())
-    }) {
+#[derive(Debug)]
+struct AbiExecutor {
+    runtime: tokio::runtime::Runtime,
+    /// The first Per-Monitor V2 rejection reported by an executor thread.
+    #[cfg(target_os = "windows")]
+    dpi_failure: Arc<OnceLock<String>>,
+}
+
+impl AbiExecutor {
+    fn handle(&self) -> &tokio::runtime::Handle {
+        self.runtime.handle()
+    }
+
+    fn check_ready(&self) -> Result<(), AbiFailure> {
+        #[cfg(target_os = "windows")]
+        if let Some(error) = self.dpi_failure.get() {
+            return Err(AbiFailure::new(
+                CuaDriverStatus::RuntimeUnavailable,
+                error.clone(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The executor that admits new GUI work: on Windows, only while every thread
+/// it has started runs in the physical-pixel DPI context.
+fn abi_executor() -> Result<&'static AbiExecutor, AbiFailure> {
+    let executor = abi_executor_for_cleanup()?;
+    executor.check_ready()?;
+    Ok(executor)
+}
+
+/// On Windows, refuse to admit new GUI work unless the executor holds the
+/// physical-pixel DPI contract. Elsewhere there is no such contract, and the
+/// executor stays lazy: it starts on the first ABI invocation, so a host that
+/// only uses in-process calls never leaves its threads running at exit.
+fn require_physical_pixel_executor() -> Result<(), AbiFailure> {
+    #[cfg(target_os = "windows")]
+    abi_executor()?;
+    Ok(())
+}
+
+// Shutdown must still revoke sessions and finalize recordings after a DPI
+// failure. It neither admits GUI work nor reports physical-pixel results.
+fn abi_executor_for_cleanup() -> Result<&'static AbiExecutor, AbiFailure> {
+    static EXECUTOR: OnceLock<Result<AbiExecutor, String>> = OnceLock::new();
+    match EXECUTOR.get_or_init(build_abi_executor) {
         Ok(executor) => Ok(executor),
         Err(error) => Err(AbiFailure::new(
             CuaDriverStatus::RuntimeUnavailable,
             format!("create Cua Driver ABI executor: {error}"),
         )),
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn build_abi_executor() -> Result<AbiExecutor, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("cua-driver-abi")
+        .enable_all()
+        .build()
+        .map(|runtime| AbiExecutor { runtime })
+        .map_err(|error| error.to_string())
+}
+
+/// The embedded SDK runs inside a host process whose DPI awareness it does
+/// not control. Every executor thread, including blocking-pool threads added
+/// later, switches itself to Per-Monitor V2 so capture and input see physical
+/// pixels; the host's own threads keep their context.
+#[cfg(target_os = "windows")]
+fn build_abi_executor() -> Result<AbiExecutor, String> {
+    let dpi_failure = Arc::new(OnceLock::new());
+    let thread_failure = dpi_failure.clone();
+    let (thread_started, thread_ready) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("cua-driver-abi")
+        .enable_all()
+        .on_thread_start(move || {
+            if let Err(error) = platform_windows::dpi::use_per_monitor_v2_for_current_thread() {
+                let _ = thread_failure.set(format!(
+                    "initialize Windows physical-pixel context for Cua Driver ABI threads: {error}"
+                ));
+            }
+            let _ = thread_started.send(());
+        })
+        .build()
+        .map_err(|error| error.to_string())?;
+
+    // Probe both async workers and one blocking worker so an OS without
+    // Per-Monitor V2 fails creation instead of returning virtualized pixels.
+    let probe = (|| {
+        for _ in 0..2 {
+            thread_ready
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| format!("start Cua Driver ABI async worker: {error}"))?;
+        }
+        let (blocking_started, blocking_ready) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            let _ = blocking_started.send(());
+        });
+        blocking_ready
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("start Cua Driver ABI blocking worker: {error}"))?;
+        match dpi_failure.get() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    })();
+    if let Err(error) = probe {
+        // Creation can run inside a host's Tokio task, where dropping a
+        // runtime panics; release this one without blocking instead.
+        runtime.shutdown_background();
+        return Err(error);
+    }
+    Ok(AbiExecutor {
+        runtime,
+        dpi_failure,
+    })
+}
+
+#[derive(Debug)]
+enum InvokeMode {
+    Regular,
+    #[cfg(target_os = "windows")]
+    Trusted {
+        owner: Option<String>,
+        view: bool,
+    },
+}
+
+async fn invoke_runtime_to_json(
+    runtime: Arc<DriverRuntime>,
+    name: String,
+    arguments: Value,
+    mode: InvokeMode,
+) -> Result<String, AbiFailure> {
+    let shutdown_message = match mode {
+        InvokeMode::Regular => "the Cua Driver SDK has been shut down",
+        #[cfg(target_os = "windows")]
+        InvokeMode::Trusted { .. } => "the owning Cua Driver runtime has been shut down",
+    };
+    let result = match mode {
+        InvokeMode::Regular => runtime.invoke(&name, arguments).await,
+        #[cfg(target_os = "windows")]
+        InvokeMode::Trusted { owner, view } => {
+            runtime.call(&name, arguments, owner.as_deref(), view).await
+        }
+    }
+    .ok_or_else(|| AbiFailure::new(CuaDriverStatus::Shutdown, shutdown_message))?;
+    serde_json::to_string(&result)
+        .map_err(|error| AbiFailure::new(CuaDriverStatus::Internal, error.to_string()))
+}
+
+// Embedded tool invocations run on the ABI-owned executor rather than the
+// caller's runtime; on Windows that includes trusted adapter calls.
+// OperationGuard preserves cancellation when a Rust caller drops its await.
+fn start_invoke_completion(
+    runtime: Arc<DriverRuntime>,
+    name: String,
+    arguments: Value,
+    mode: InvokeMode,
+    callback: CuaDriverCompletionV1,
+    context: *mut c_void,
+) -> Result<*mut CuaDriverOperation, AbiFailure> {
+    let executor = abi_executor()?.handle().clone();
+    spawn_completion(
+        executor,
+        invoke_runtime_to_json(runtime, name, arguments, mode),
+        callback,
+        context,
+    )
 }
 
 fn spawn_completion<F>(
@@ -445,6 +639,17 @@ where
         state: state.clone(),
     });
     let context = context as usize;
+    // Capture the live click veto on the caller's task, then scope it to
+    // the actual work on the native executor. Neither the ABI payload nor
+    // the completion callback carries the caller's native window identity.
+    #[cfg(target_os = "windows")]
+    let future = {
+        use platform_windows::input::mouse::ClickAnchor;
+        ClickAnchor::scope(ClickAnchor::current(), future)
+    };
+    // Task locals do not cross either spawn. Carry the caller's observation
+    // policy to the operation itself, never to its completion callback.
+    let future = cua_driver_core::desktop_state::Dispatch::current().scope(Box::pin(future));
     executor.spawn(async move {
         // A nested task converts a native panic into a JoinError so it cannot
         // unwind through either the callback or the exported C function.
@@ -536,8 +741,9 @@ pub unsafe extern "C" fn cua_driver_buffer_free_v1(buffer: *mut CuaDriverBuffer)
 
 #[no_mangle]
 /// Create an in-process driver. `options_json` is empty or a UTF-8 JSON object.
-/// It accepts `claude_code_compatibility` and an optional immutable
-/// `authorization` ceiling. Unknown fields fail closed.
+/// Optional `policy_file` and `excluded_apps` narrow every session. Invalid
+/// configuration returns INVALID_ARGUMENT and leaves the handle null.
+/// It accepts an optional immutable `authorization` ceiling. Unknown fields fail closed.
 pub unsafe extern "C" fn cua_driver_create_v1(
     options_json: *const u8,
     options_len: usize,
@@ -561,6 +767,10 @@ pub unsafe extern "C" fn cua_driver_create_v1(
             })?
         };
         let runtime_options = runtime_options_from_abi(options)?;
+        // The embedded runtime promises physical-pixel capture and input on
+        // Windows. Refuse creation if its owned executor cannot establish
+        // that contract instead of returning virtualized results later.
+        require_physical_pixel_executor()?;
         let runtime = DriverRuntime::create(runtime_options).map_err(runtime_create_failure)?;
         *out_handle = Box::into_raw(Box::new(CuaDriverHandle { runtime }));
         Ok(())
@@ -596,7 +806,10 @@ pub unsafe extern "C" fn cua_driver_is_available_v1(
                 "out_available must not be null",
             )
         })?;
-        *out_available = driver.runtime.is_running();
+        // `runtime.is_running()` only describes shutdown state. An embedded
+        // Windows runtime is also unavailable once its owned executor has
+        // lost the physical-pixel DPI contract.
+        *out_available = driver.runtime.is_running() && require_physical_pixel_executor().is_ok();
         Ok(())
     })
 }
@@ -633,12 +846,16 @@ pub unsafe extern "C" fn cua_driver_list_tools_json_v1(
 ) -> CuaDriverStatus {
     with_ffi_guard(out_error, || {
         let driver = required_handle(handle)?;
-        let tools = driver.runtime.tools_list().ok_or_else(|| {
-            AbiFailure::new(
-                CuaDriverStatus::Shutdown,
-                "the Cua Driver SDK has been shut down",
-            )
-        })?;
+        let tools = driver
+            .runtime
+            .tools_list()
+            .map_err(|error| AbiFailure::new(CuaDriverStatus::RuntimeUnavailable, error))?
+            .ok_or_else(|| {
+                AbiFailure::new(
+                    CuaDriverStatus::Shutdown,
+                    "the Cua Driver SDK has been shut down",
+                )
+            })?;
         let out_json = out_json.as_mut().ok_or_else(|| {
             AbiFailure::new(CuaDriverStatus::NullPointer, "out_json must not be null")
         })?;
@@ -664,6 +881,124 @@ pub unsafe extern "C" fn cua_driver_invoke_v1(
     out_operation: *mut *mut CuaDriverOperation,
     out_error: *mut CuaDriverBuffer,
 ) -> CuaDriverStatus {
+    invoke_abi(
+        handle,
+        AbiTool::Named(name, name_len),
+        (arguments_json, arguments_len),
+        callback,
+        context,
+        out_operation,
+        out_error,
+    )
+}
+
+#[no_mangle]
+/// Read the permitted default_apps summary in the list_apps result envelope.
+/// Uses the completion and buffer ownership rules of cua_driver_invoke_v1.
+pub unsafe extern "C" fn cua_driver_default_apps_v1(
+    handle: *mut CuaDriverHandle,
+    callback: Option<CuaDriverCompletionV1>,
+    context: *mut c_void,
+    out_operation: *mut *mut CuaDriverOperation,
+    out_error: *mut CuaDriverBuffer,
+) -> CuaDriverStatus {
+    let arguments = br#"{"defaults_only":true}"#;
+    invoke_abi(
+        handle,
+        AbiTool::Defaults,
+        (arguments.as_ptr(), arguments.len()),
+        callback,
+        context,
+        out_operation,
+        out_error,
+    )
+}
+
+#[no_mangle]
+/// Read the foreground context. Uses the same completion and ownership
+/// rules as cua_driver_invoke_v1. Protected titles and documents are null.
+pub unsafe extern "C" fn cua_driver_active_context_v1(
+    handle: *mut CuaDriverHandle,
+    callback: Option<CuaDriverCompletionV1>,
+    context: *mut c_void,
+    out_operation: *mut *mut CuaDriverOperation,
+    out_error: *mut CuaDriverBuffer,
+) -> CuaDriverStatus {
+    invoke_abi(
+        handle,
+        AbiTool::Context,
+        (b"{}".as_ptr(), 2),
+        callback,
+        context,
+        out_operation,
+        out_error,
+    )
+}
+
+#[no_mangle]
+/// Read lock status with {} or wait for a change with {"after":"unlocked",
+/// "timeout_ms":30000}. The returned operation is cancellable.
+pub unsafe extern "C" fn cua_driver_screen_lock_v1(
+    handle: *mut CuaDriverHandle,
+    arguments_json: *const u8,
+    arguments_len: usize,
+    callback: Option<CuaDriverCompletionV1>,
+    context: *mut c_void,
+    out_operation: *mut *mut CuaDriverOperation,
+    out_error: *mut CuaDriverBuffer,
+) -> CuaDriverStatus {
+    invoke_abi(
+        handle,
+        AbiTool::Lock,
+        (arguments_json, arguments_len),
+        callback,
+        context,
+        out_operation,
+        out_error,
+    )
+}
+
+#[no_mangle]
+/// Invoke get_desktop_state with a required, nonempty capture_filter object.
+/// The request can only narrow the runtime policy.
+pub unsafe extern "C" fn cua_driver_capture_filtered_v1(
+    handle: *mut CuaDriverHandle,
+    arguments_json: *const u8,
+    arguments_len: usize,
+    callback: Option<CuaDriverCompletionV1>,
+    context: *mut c_void,
+    out_operation: *mut *mut CuaDriverOperation,
+    out_error: *mut CuaDriverBuffer,
+) -> CuaDriverStatus {
+    invoke_abi(
+        handle,
+        AbiTool::Filtered,
+        (arguments_json, arguments_len),
+        callback,
+        context,
+        out_operation,
+        out_error,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum AbiTool {
+    Named(*const u8, usize),
+    Defaults,
+    Context,
+    Lock,
+    Filtered,
+}
+
+unsafe fn invoke_abi(
+    handle: *mut CuaDriverHandle,
+    tool: AbiTool,
+    (arguments_json, arguments_len): (*const u8, usize),
+    callback: Option<CuaDriverCompletionV1>,
+    context: *mut c_void,
+    out_operation: *mut *mut CuaDriverOperation,
+    out_error: *mut CuaDriverBuffer,
+) -> CuaDriverStatus {
     with_ffi_guard(out_error, || {
         let driver = required_handle(handle)?;
         let callback = callback.ok_or_else(|| {
@@ -679,14 +1014,21 @@ pub unsafe extern "C" fn cua_driver_invoke_v1(
             )
         })?;
         *out_operation = ptr::null_mut();
-        let name = std::str::from_utf8(input_bytes(name, name_len)?)
-            .map_err(|error| {
-                AbiFailure::new(
-                    CuaDriverStatus::InvalidArgument,
-                    format!("tool name must be UTF-8: {error}"),
-                )
-            })?
-            .to_owned();
+        let name = match tool {
+            AbiTool::Defaults => "list_apps",
+            AbiTool::Context => "active_context",
+            AbiTool::Lock => "screen_lock",
+            AbiTool::Filtered => "get_desktop_state",
+            AbiTool::Named(name, len) => {
+                std::str::from_utf8(input_bytes(name, len)?).map_err(|error| {
+                    AbiFailure::new(
+                        CuaDriverStatus::InvalidArgument,
+                        format!("tool name must be UTF-8: {error}"),
+                    )
+                })?
+            }
+        }
+        .to_owned();
         if name.is_empty() {
             return Err(AbiFailure::new(
                 CuaDriverStatus::InvalidArgument,
@@ -706,20 +1048,26 @@ pub unsafe extern "C" fn cua_driver_invoke_v1(
                 "tool arguments must be a JSON object",
             ));
         }
-        let runtime = driver.runtime.clone();
-        let executor = abi_executor()?.handle().clone();
-        *out_operation = spawn_completion(
-            executor,
-            async move {
-                let result = runtime.invoke(&name, arguments).await.ok_or_else(|| {
-                    AbiFailure::new(
-                        CuaDriverStatus::Shutdown,
-                        "the Cua Driver SDK has been shut down",
-                    )
-                })?;
-                serde_json::to_string(&result)
-                    .map_err(|error| AbiFailure::new(CuaDriverStatus::Internal, error.to_string()))
-            },
+        if matches!(tool, AbiTool::Filtered)
+            && !arguments
+                .get("capture_filter")
+                .and_then(Value::as_object)
+                .is_some_and(|filter| {
+                    filter
+                        .values()
+                        .any(|v| v.as_array().is_some_and(|ids| !ids.is_empty()))
+                })
+        {
+            return Err(AbiFailure::new(
+                CuaDriverStatus::InvalidArgument,
+                "a nonempty capture_filter is required",
+            ));
+        }
+        *out_operation = start_invoke_completion(
+            driver.runtime.clone(),
+            name,
+            arguments,
+            InvokeMode::Regular,
             callback,
             context,
         )?;
@@ -758,27 +1106,35 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
                 "public_session must not be empty",
             ));
         }
-        let bounded_manifest = options
-            .bounded_manifest_path
+        // Creating a trusted session is a new GUI-work admission boundary. Do
+        // not issue fresh authority after the embedded executor has lost the
+        // physical-pixel DPI contract; cleanup of existing sessions remains
+        // allowed.
+        require_physical_pixel_executor()?;
+        let capability_manifest = options
+            .capability_manifest_path
             .as_deref()
             .map(|path| {
-                cua_driver_core::session_manifest::load_manifest(std::path::Path::new(path))
+                cua_driver_core::restrictions::load_manifest(std::path::Path::new(path))
                     .map(Arc::new)
                     .map_err(|error| {
                         AbiFailure::new(
                             CuaDriverStatus::InvalidArgument,
-                            format!("invalid bounded session manifest: {error}"),
+                            format!("invalid capability manifest: {error}"),
                         )
                     })
             })
             .transpose()?;
         let request = DelegatedSessionRequest {
             public_session: options.public_session,
-            transport_session: format!("direct-{}", uuid::Uuid::new_v4()),
+            transport_session: options
+                .transport_session
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| format!("direct-{}", uuid::Uuid::new_v4())),
             mode: options.mode,
             ttl: Duration::from_secs(options.ttl_seconds),
             idle_ttl: Duration::from_secs(options.idle_ttl_seconds),
-            bounded_manifest,
+            capability_manifest,
         };
         let session = driver
             .runtime
@@ -786,7 +1142,7 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
             .map_err(|error| {
                 let status = if matches!(
                     error,
-                    cua_driver_core::session_authorization::SessionAuthorizationError::RuntimeUnavailable
+                    cua_driver_core::wire::SessionAuthorizationError::RuntimeUnavailable
                 ) {
                     CuaDriverStatus::Shutdown
                 } else {
@@ -914,7 +1270,7 @@ pub unsafe extern "C" fn cua_driver_shutdown_v1(
         })?;
         *out_operation = ptr::null_mut();
         let runtime = driver.runtime.clone();
-        let executor = abi_executor()?.handle().clone();
+        let executor = abi_executor_for_cleanup()?.handle().clone();
         *out_operation = spawn_completion(
             executor,
             async move {
@@ -1065,6 +1421,9 @@ mod ffi {
             out_operation: *mut *mut Operation,
             out_error: *mut CuaDriverBuffer,
         ) -> CuaDriverStatus;
+        // Declared for parity with the exported surface; in-process
+        // shutdown runs on the caller's runtime (NativeAbiDriver::shutdown).
+        #[allow(dead_code)]
         #[link_name = "cua_driver_shutdown_v1"]
         pub(super) fn shutdown(
             handle: *mut Handle,
@@ -1134,12 +1493,6 @@ unsafe impl Send for NativeAbiDriver {}
 unsafe impl Sync for NativeAbiDriver {}
 
 impl NativeAbiDriver {
-    pub(crate) fn create(claude_code_compatibility: bool) -> Result<Self, DriverError> {
-        Self::create_configured(serde_json::json!({
-            "claude_code_compatibility": claude_code_compatibility,
-        }))
-    }
-
     pub(crate) fn create_configured(options: Value) -> Result<Self, DriverError> {
         let options = options.to_string();
         let mut handle = ptr::null_mut();
@@ -1161,9 +1514,10 @@ impl NativeAbiDriver {
         })
     }
 
-    pub(crate) fn create_configured_with_protected_provider(
+    pub(crate) fn create_configured_with_authorization_provider(
         options: Value,
-        provider: Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>,
+        provider: Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>,
+        activity_observer: Option<Arc<dyn crate::DriverActivityObserver>>,
     ) -> Result<Self, DriverError> {
         let options: AbiDriverOptions =
             serde_json::from_value(options).map_err(|error| DriverError::Configuration {
@@ -1173,11 +1527,31 @@ impl NativeAbiDriver {
             runtime_options_from_abi(options).map_err(|error| DriverError::Configuration {
                 reason: error.message,
             })?;
-        runtime_options.protected_consent_provider = Some(provider);
+        runtime_options.authorization_host = Some(provider);
+        runtime_options.activity_observer = activity_observer;
+        Self::create_for_host(runtime_options)
+    }
+
+    pub(crate) fn create_configured_with_activity_observer(
+        options: Value,
+        observer: Arc<dyn crate::DriverActivityObserver>,
+    ) -> Result<Self, DriverError> {
+        let options: AbiDriverOptions =
+            serde_json::from_value(options).map_err(|error| DriverError::Configuration {
+                reason: format!("invalid configured host options: {error}"),
+            })?;
+        let mut runtime_options =
+            runtime_options_from_abi(options).map_err(|error| DriverError::Configuration {
+                reason: error.message,
+            })?;
+        runtime_options.activity_observer = Some(observer);
         Self::create_for_host(runtime_options)
     }
 
     pub(crate) fn create_for_host(options: RuntimeOptions) -> Result<Self, DriverError> {
+        require_physical_pixel_executor().map_err(|error| DriverError::Protocol {
+            reason: error.message,
+        })?;
         let runtime = DriverRuntime::create(options).map_err(map_runtime_create_error)?;
         let runtime_scope_key = runtime.runtime_scope_key();
         let handle = Box::into_raw(Box::new(CuaDriverHandle { runtime })).cast::<ffi::Handle>();
@@ -1187,13 +1561,19 @@ impl NativeAbiDriver {
         })
     }
 
+    // This is the narrow ABI bridge between the public host options and the
+    // runtime options. Keeping the fields explicit avoids exposing the
+    // internal RuntimeOptions type across the bridge.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_configured_for_host(
         options: Value,
         cursor: cursor_overlay::CursorConfig,
         host_owns_permission_ux: bool,
         host_bundle_id: Option<String>,
         prepare_desktop_environment: bool,
-        register_host_tools: Option<fn(&mut cua_driver_core::tool::ToolRegistry)>,
+        register_host_tools: Option<fn(&mut cua_driver_core::wire::Wire)>,
+        authorization_host: Option<Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
+        activity_observer: Option<Arc<dyn crate::DriverActivityObserver>>,
     ) -> Result<Self, DriverError> {
         let options: AbiDriverOptions =
             serde_json::from_value(options).map_err(|error| DriverError::Configuration {
@@ -1208,6 +1588,8 @@ impl NativeAbiDriver {
         runtime_options.host_bundle_id = host_bundle_id;
         runtime_options.prepare_desktop_environment = prepare_desktop_environment;
         runtime_options.register_host_tools = register_host_tools;
+        runtime_options.authorization_host = authorization_host;
+        runtime_options.activity_observer = activity_observer;
         Self::create_for_host(runtime_options)
     }
 
@@ -1217,6 +1599,28 @@ impl NativeAbiDriver {
 
     pub(crate) fn runtime_scope_key(&self) -> &str {
         &self.runtime_scope_key
+    }
+
+    pub(crate) fn local_runtime(&self) -> Option<&DriverRuntime> {
+        // The handle belongs to self. Only Drop destroys it, and that
+        // requires exclusive access after this borrow ends.
+        unsafe {
+            self.raw_handle()
+                .cast::<CuaDriverHandle>()
+                .as_ref()
+                .map(|handle| handle.runtime.as_ref())
+        }
+    }
+
+    pub(crate) fn set_awaiting_permissions(&self, awaiting: bool) {
+        if let Some(runtime) = self.local_runtime() {
+            runtime.set_awaiting_permissions(awaiting);
+        }
+    }
+
+    pub(crate) fn permissions_pending_result(&self) -> Option<Value> {
+        let refusal = self.local_runtime()?.permissions_pending_refusal()?;
+        serde_json::to_value(refusal).ok()
     }
 
     pub(crate) fn is_available(&self) -> bool {
@@ -1328,10 +1732,12 @@ impl NativeAbiDriver {
         })
     }
 
-    pub(crate) async fn invoke_from_trusted_adapter(
+    pub(crate) async fn invoke_trusted(
         &self,
         name: &str,
         arguments: Value,
+        owner: Option<&str>,
+        internal_browser_view: bool,
     ) -> Result<Value, DriverError> {
         let runtime = {
             let handle = *self.handle.lock().unwrap();
@@ -1347,58 +1753,98 @@ impl NativeAbiDriver {
                     .clone()
             }
         };
-        let result = runtime
-            .invoke_from_trusted_adapter(name, arguments)
-            .await
-            .ok_or(DriverError::Shutdown)?;
-        serde_json::to_value(result).map_err(|error| DriverError::Protocol {
-            reason: format!("serialize {name} trusted-adapter result: {error}"),
-        })
+        // Elsewhere the caller's runtime is fine, and running there keeps the
+        // ABI executor's blocking-pool threads from outliving the host.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let result = runtime
+                .call(name, arguments, owner, internal_browser_view)
+                .await
+                .ok_or(DriverError::Shutdown)?;
+            serde_json::to_value(result).map_err(|error| DriverError::Protocol {
+                reason: format!("serialize {name} trusted-adapter result: {error}"),
+            })
+        }
+        // A trusted adapter's caller runs in the host's DPI context, so on
+        // Windows the call moves to the ABI executor's Per-Monitor V2 threads.
+        #[cfg(target_os = "windows")]
+        {
+            let mode = InvokeMode::Trusted {
+                owner: owner.map(str::to_owned),
+                view: internal_browser_view,
+            };
+            self.invoke_on_executor_from_trusted_adapter(runtime, name, arguments, mode)
+                .await
+        }
     }
 
-    pub(crate) async fn shutdown(&self) -> Result<(), DriverError> {
+    #[cfg(target_os = "windows")]
+    async fn invoke_on_executor_from_trusted_adapter(
+        &self,
+        runtime: Arc<DriverRuntime>,
+        name: &str,
+        arguments: Value,
+        mode: InvokeMode,
+    ) -> Result<Value, DriverError> {
         let (receiver, guard) = {
             let (sender, receiver) = oneshot::channel();
             let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
-            let mut operation = ptr::null_mut();
-            let mut error = CuaDriverBuffer::empty();
-            let status = unsafe {
-                ffi::shutdown(
-                    self.raw_handle(),
-                    Some(rust_completion),
-                    context,
-                    &mut operation,
-                    &mut error,
-                )
+            let operation = match start_invoke_completion(
+                runtime,
+                name.to_owned(),
+                arguments,
+                mode,
+                rust_completion,
+                context,
+            ) {
+                Ok(operation) => operation,
+                Err(error) => {
+                    unsafe { drop(Box::from_raw(context.cast::<CallbackContext>())) };
+                    return Err(map_status(error.status, error.message, name));
+                }
             };
-            if status != CuaDriverStatus::Ok {
-                unsafe { drop(Box::from_raw(context.cast::<CallbackContext>())) };
-                status_result(status, &mut error, "shutdown embedded runtime")?;
-                return Err(DriverError::Protocol {
-                    reason: "shutdown ABI invocation failed without an error".into(),
-                });
-            }
             (
                 receiver,
                 OperationGuard {
-                    operation,
+                    operation: operation.cast::<ffi::Operation>(),
                     completed: false,
                 },
             )
         };
         let completed = receiver.await.map_err(|_| DriverError::Protocol {
-            reason: "shutdown ABI completion callback was dropped".into(),
+            reason: format!("{name} trusted-adapter completion callback was dropped"),
         })?;
         guard.complete();
-        if completed.status == CuaDriverStatus::Ok {
-            Ok(())
-        } else {
-            Err(map_status(
-                completed.status,
-                completed.error,
-                "shutdown embedded runtime",
-            ))
+        if completed.status != CuaDriverStatus::Ok {
+            return Err(map_status(completed.status, completed.error, name));
         }
+        serde_json::from_str(&completed.result).map_err(|error| DriverError::Protocol {
+            reason: format!("{name} returned invalid trusted-adapter JSON: {error}"),
+        })
+    }
+
+    /// Shut down on the caller's runtime. The exported `cua_driver_shutdown_v1`
+    /// runs the same `DriverRuntime::shutdown` on the ABI's private executor,
+    /// whose blocking-pool threads then outlive the call; a host process that
+    /// exits right after shutdown would leave them running (Memcheck reports
+    /// them as possibly lost). In-process callers skip that hop.
+    pub(crate) async fn shutdown(&self) -> Result<(), DriverError> {
+        let runtime = {
+            let handle = *self.handle.lock().unwrap();
+            if handle.is_null() {
+                return Err(DriverError::Shutdown);
+            }
+            unsafe {
+                handle
+                    .cast::<CuaDriverHandle>()
+                    .as_ref()
+                    .expect("live ABI handle is non-null")
+                    .runtime
+                    .clone()
+            }
+        };
+        runtime.shutdown().await;
+        Ok(())
     }
 }
 
@@ -1546,8 +1992,49 @@ mod tests {
         assert_eq!(CuaDriverStatus::RuntimeConflict as i32, 8);
         assert!(cua_driver_abi_is_compatible_v1(1, 0));
         assert!(cua_driver_abi_is_compatible_v1(1, 1));
-        assert!(!cua_driver_abi_is_compatible_v1(1, 2));
+        assert!(cua_driver_abi_is_compatible_v1(1, 2));
+        assert!(!cua_driver_abi_is_compatible_v1(1, 3));
         assert!(!cua_driver_abi_is_compatible_v1(2, 0));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn abi_executor_threads_use_per_monitor_v2_including_late_workers() {
+        use platform_windows::dpi::{current_thread_uses_per_monitor_v2, owned_thread};
+
+        let executor = abi_executor().unwrap();
+        // Hold a blocking worker so the next blocking task needs a thread the
+        // pool creates after startup.
+        let (occupied, ready) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = executor.runtime.spawn_blocking(move || {
+            occupied.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (worker, blocking, child) = executor.runtime.block_on(async {
+            let worker = executor
+                .runtime
+                .spawn(async { current_thread_uses_per_monitor_v2() })
+                .await
+                .unwrap();
+            let (blocking, child) = tokio::task::spawn_blocking(|| {
+                let child = std::thread::spawn(owned_thread(current_thread_uses_per_monitor_v2))
+                    .join()
+                    .unwrap();
+                (current_thread_uses_per_monitor_v2(), child)
+            })
+            .await
+            .unwrap();
+            (worker, blocking, child)
+        });
+        let _ = release.send(());
+        executor.runtime.block_on(held).unwrap();
+
+        assert!(worker);
+        assert!(blocking);
+        assert_eq!(child, Ok(true));
+        executor.check_ready().unwrap();
     }
 
     #[test]
@@ -1556,7 +2043,7 @@ mod tests {
         assert!(header.contains("Do not edit"));
         for declaration in [
             "#define CUA_DRIVER_ABI_MAJOR 1",
-            "#define CUA_DRIVER_ABI_MINOR 1",
+            "#define CUA_DRIVER_ABI_MINOR 2",
             "#define CUA_DRIVER_ABI_PATCH 0",
             "CUA_DRIVER_STATUS_OK = 0",
             "CUA_DRIVER_STATUS_INVALID_ARGUMENT = 1",
@@ -1576,6 +2063,10 @@ mod tests {
             "cua_driver_metadata_json_v1",
             "cua_driver_list_tools_json_v1",
             "cua_driver_invoke_v1",
+            "cua_driver_capture_filtered_v1",
+            "cua_driver_active_context_v1",
+            "cua_driver_default_apps_v1",
+            "cua_driver_screen_lock_v1",
             "cua_driver_session_create_v1",
             "cua_driver_session_destroy_v1",
             "cua_driver_session_invoke_v1",
@@ -1600,7 +2091,7 @@ mod tests {
 
     #[test]
     fn owned_buffers_and_handles_are_idempotently_released() {
-        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.blocking_lock();
         let mut buffer = CuaDriverBuffer::from_string("owned".into());
         unsafe {
             cua_driver_buffer_free_v1(&mut buffer);
@@ -1621,7 +2112,7 @@ mod tests {
 
     #[test]
     fn abi_can_own_two_runtime_handles_concurrently() {
-        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.blocking_lock();
         let mut first = ptr::null_mut();
         let mut second = ptr::null_mut();
         let mut first_error = CuaDriverBuffer::empty();
@@ -1672,5 +2163,91 @@ mod tests {
             cua_driver_operation_release_v1(&mut operation);
         }
         assert!(operation.is_null());
+    }
+
+    #[tokio::test]
+    async fn observation_is_carried_to_only_the_watched_native_operation() {
+        use cua_driver_core::pacing::{self, StepPacing};
+        use cua_driver_core::window_observation::with_observer;
+        let dispatch = |expected| async move {
+            let (sender, receiver) = oneshot::channel();
+            let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
+            let mut operation = spawn_completion(
+                abi_executor().unwrap().handle().clone(),
+                pacing::scope(StepPacing::Single, async move {
+                    Ok((pacing::current() == expected).to_string())
+                }),
+                rust_completion,
+                context,
+            )
+            .unwrap();
+            let completed = receiver.await.unwrap();
+            unsafe { cua_driver_operation_release_v1(&mut operation) };
+            assert_eq!(completed.status, CuaDriverStatus::Ok);
+            assert_eq!(completed.result, "true");
+        };
+        tokio::join!(
+            with_observer(dispatch(StepPacing::Batched)),
+            dispatch(StepPacing::Single)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn native_executor_keeps_a_planned_click_local_to_one_operation() {
+        use platform_windows::input::mouse::ClickAnchor;
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        // A hidden, test-owned window supplies the opaque identity. Neither
+        // operation performs an input action or queries the user's desktop.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                50,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let bounds = cua_driver_contract::WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 50.0,
+            height: 50.0,
+        };
+        let anchor =
+            ClickAnchor::bind(std::process::id(), window.0 as u64, &bounds, 50, [5, 5]).unwrap();
+        unsafe { DestroyWindow(window) }.unwrap();
+
+        let dispatch = |expected| async move {
+            let (sender, receiver) = oneshot::channel();
+            let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
+            let mut operation = spawn_completion(
+                abi_executor().unwrap().handle().clone(),
+                async move { Ok((ClickAnchor::current() == expected).to_string()) },
+                rust_completion,
+                context,
+            )
+            .unwrap();
+            let completed = receiver.await.unwrap();
+            unsafe { cua_driver_operation_release_v1(&mut operation) };
+            assert_eq!(completed.status, CuaDriverStatus::Ok);
+            assert_eq!(completed.result, "true");
+        };
+        tokio::join!(
+            ClickAnchor::scope(Some(anchor), dispatch(Some(anchor))),
+            dispatch(None)
+        );
     }
 }

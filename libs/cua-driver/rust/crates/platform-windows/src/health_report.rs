@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Windows `health_report` provider.
 //!
 //! Implements [`cua_driver_core::health_report::HealthCheckProvider`]
@@ -44,9 +47,9 @@ impl HealthCheckProvider for WindowsHealthProvider {
 
     async fn run_check(&self, name: &str) -> CheckEntry {
         match name {
-            NAME_BINARY_VERSION => check_binary_version(),
+            NAME_BINARY_VERSION => CheckEntry::binary_version(),
             NAME_PLATFORM_SUPPORTED => check_platform_supported(),
-            NAME_SESSION_ACTIVE => check_session_active(),
+            NAME_SESSION_ACTIVE => CheckEntry::session_active(),
             NAME_BUNDLE_IDENTITY => skip_not_applicable(NAME_BUNDLE_IDENTITY),
             NAME_TCC_ACCESSIBILITY => skip_not_applicable(NAME_TCC_ACCESSIBILITY),
             NAME_TCC_SCREEN_RECORDING => skip_not_applicable(NAME_TCC_SCREEN_RECORDING),
@@ -61,13 +64,6 @@ impl HealthCheckProvider for WindowsHealthProvider {
 }
 
 // ── Individual checks ────────────────────────────────────────────────────────
-
-pub(crate) fn check_binary_version() -> CheckEntry {
-    CheckEntry::pass(
-        NAME_BINARY_VERSION,
-        format!("cua-driver {}", env!("CARGO_PKG_VERSION")),
-    )
-}
 
 pub(crate) fn check_platform_supported() -> CheckEntry {
     // The Windows build is gated behind `cfg(target_os = "windows")`,
@@ -85,10 +81,6 @@ pub(crate) fn check_platform_supported() -> CheckEntry {
     })
 }
 
-pub(crate) fn check_session_active() -> CheckEntry {
-    CheckEntry::pass(NAME_SESSION_ACTIVE, "MCP session is active.")
-}
-
 /// Standard "this category does not exist on Windows" entry. Used for
 /// `tcc_*` and `bundle_identity` so cross-platform consumers can rely
 /// on a known answer rather than the entry being missing.
@@ -102,11 +94,28 @@ async fn check_ax_capability() -> CheckEntry {
     let result = tokio::task::spawn_blocking(crate::diagnostics::ui_automation_available)
         .await
         .unwrap_or(Err("UIA probe task panicked".to_owned()));
+    ax_capability_entry(result)
+}
+
+fn ax_capability_entry(result: Result<(), String>) -> CheckEntry {
     match result {
         Ok(()) => CheckEntry::pass(
             NAME_AX_CAPABILITY,
             "UIAutomation is reachable; UI tree walking will succeed.",
         ),
+        Err(detail) if crate::diagnostics::is_degraded_ui_automation_error(&detail) => {
+            CheckEntry::fail(
+                NAME_AX_CAPABILITY,
+                "UIAutomation health probe timed out or is waiting on an earlier probe.",
+                "Retry `health_report` shortly; the UI Automation runtime did not answer \
+                 within the probe budget. Window listing and already-responsive target \
+                 windows may still work.",
+            )
+            .with_data(CheckData {
+                error_detail: Some(detail),
+                ..Default::default()
+            })
+        }
         Err(detail) => CheckEntry::fail(
             NAME_AX_CAPABILITY,
             "UIAutomation is not reachable; AX-driven tools will fail.",
@@ -189,7 +198,10 @@ fn probe_d3d11_device() -> Result<(), String> {
 fn ver_string() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt as _;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
         let output = std::process::Command::new("cmd")
+            .creation_flags(CREATE_NO_WINDOW.0)
             .args(["/c", "ver"])
             .output()
             .ok()?;
@@ -221,35 +233,9 @@ fn arch_label() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::health_report::{CheckStatus, HealthReportTool};
-    use cua_driver_core::tool::Tool;
+    use cua_driver_core::health_report::HealthReportTool;
+
     use std::sync::Arc;
-
-    #[test]
-    fn binary_version_always_passes() {
-        let entry = check_binary_version();
-        assert_eq!(entry.status, CheckStatus::Pass);
-        assert!(entry.message.contains("cua-driver "));
-    }
-
-    #[test]
-    fn session_active_passes() {
-        let entry = check_session_active();
-        assert_eq!(entry.status, CheckStatus::Pass);
-    }
-
-    #[test]
-    fn tcc_and_bundle_are_skipped_with_canonical_message() {
-        for name in [
-            NAME_TCC_ACCESSIBILITY,
-            NAME_TCC_SCREEN_RECORDING,
-            NAME_BUNDLE_IDENTITY,
-        ] {
-            let entry = skip_not_applicable(name);
-            assert_eq!(entry.status, CheckStatus::Skip, "{name} must be skipped");
-            assert_eq!(entry.message, "not applicable on Windows");
-        }
-    }
 
     // End-to-end through the dispatcher: every Windows canonical name
     // appears in the response, in declared order. Run on every host so
@@ -286,6 +272,7 @@ mod tests {
             .iter()
             .map(|c| (c["name"].as_str().unwrap(), c))
             .collect();
+        assert_eq!(by_name[NAME_SESSION_ACTIVE]["status"], "pass");
         for name in [
             NAME_TCC_ACCESSIBILITY,
             NAME_TCC_SCREEN_RECORDING,
@@ -299,5 +286,50 @@ mod tests {
             );
             assert_eq!(entry["message"], "not applicable on Windows");
         }
+    }
+
+    #[test]
+    fn ax_capability_distinguishes_ok_degraded_and_activation_failure() {
+        use cua_driver_core::health_report::CheckStatus;
+        use std::time::Duration;
+
+        let ok = ax_capability_entry(Ok(()));
+        assert_eq!(ok.status, CheckStatus::Pass);
+        assert!(ok.hint.is_none());
+        assert!(ok.data.is_none());
+
+        for degraded in [
+            crate::diagnostics::ui_automation_probe_timeout_error(Duration::from_secs(4)),
+            crate::diagnostics::UIA_HEALTH_PROBE_BUSY_ERROR.to_owned(),
+        ] {
+            let entry = ax_capability_entry(Err(degraded.clone()));
+            assert_eq!(entry.status, CheckStatus::Fail);
+            assert!(
+                entry.message.contains("health probe"),
+                "unexpected message: {}",
+                entry.message
+            );
+            let hint = entry.hint.as_deref().expect("fail entry carries hint");
+            assert!(
+                !hint.contains("Session 0"),
+                "timeout/busy hint should not blame Session 0: {hint}"
+            );
+            assert_eq!(
+                entry.data.and_then(|d| d.error_detail).as_deref(),
+                Some(degraded.as_str())
+            );
+        }
+
+        let hard = "CoCreateInstance(CUIAutomation) failed: Class not registered (0x80040154)";
+        let entry = ax_capability_entry(Err(hard.to_owned()));
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert!(entry
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("Session 0")));
+        assert_eq!(
+            entry.data.and_then(|d| d.error_detail).as_deref(),
+            Some(hard)
+        );
     }
 }

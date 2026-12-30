@@ -480,11 +480,17 @@ def _uniffi_check_contract_api_version(lib):
         raise InternalError("UniFFI contract version mismatch: try cleaning and rebuilding your project")
 
 def _uniffi_check_api_checksums(lib):
+    if lib.uniffi_cua_driver_sdk_checksum_func_connect_remote_channel() != 54784:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_func_create_remote_trusted_session() != 53066:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_func_create_trusted_session() != 50573:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_func_current_mac_os_permission_status() != 22890:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_func_open_mac_os_screen_recording_settings() != 6663:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_func_open_mcp_driver_channel() != 952:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_func_request_mac_os_permissions() != 61823:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -496,11 +502,19 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured() != 58596:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer() != 37471:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind() != 50814:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host() != 28087:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind() != 17837:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_client_kind() != 23819:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_protected_host() != 2194:
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations() != 2578:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_protected_host_and_client_kind() != 59012:
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind() != 25294:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_private_worker() != 8571:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -508,49 +522,71 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_client_kind() != 3630:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_excluded_apps() != 48973:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_policy_file() != 28370:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context() != 56372:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_call_tool() != 24493:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_click() != 56077:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_click() != 22807:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_read() != 58238:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_write() != 8399:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_default_apps() != 25490:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_drag() != 25742:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_end_session() != 18486:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_escalate_session() != 6924:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_execution_mode() != 2639:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_agent_cursor_state() != 45642:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_cursor_position() != 34285:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_desktop_state() != 65084:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_screen_size() != 55616:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_desktop_state_filtered() != 684:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_session_state() != 49966:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_session() != 17834:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_hotkey() != 53333:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_window_state() != 62142:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_window_state_filtered() != 38124:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_hover() != 61166:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_invoke_menu() != 13118:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_is_available() != 42961:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_apps() != 35505:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_host_sessions_json() != 13193:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_sessions() != 40131:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_tools_json() != 33039:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_windows() != 52601:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_metadata() != 55026:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_move_cursor() != 18320:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_parse_visual_regions() != 15013:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_press_key() != 63712:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_runtime_scope_prefix() != 2453:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_screen_lock() != 24736:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_scroll() != 52290:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_enabled() != 26268:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor() != 21868:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_motion() != 12578:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_theme() != 53908:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame() != 6509:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown() != 36331:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -560,51 +596,79 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_type_text() != 25156:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_wait_for_screen_lock_change() != 42971:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_active_context() != 11855:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool() != 52859:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_click() != 22303:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_click() != 50816:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_clipboard_read() != 23560:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_clipboard_write() != 45732:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_close() != 58108:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_default_apps() != 41311:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_drag() != 5854:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_end_session() != 42785:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_escalate_session() != 34392:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_agent_cursor_state() != 60344:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_cursor_position() != 54838:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_desktop_state() != 26695:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_screen_size() != 9763:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_desktop_state_filtered() != 21472:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_session_state() != 55370:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_session() != 54666:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_hotkey() != 12820:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_window_state() != 21266:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_move_cursor() != 35768:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_window_state_filtered() != 1922:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_hover() != 57312:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_invoke_menu() != 2742:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_apps() != 51520:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_sessions() != 32840:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_windows() != 20571:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_parse_visual_regions() != 31748:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_press_key() != 36768:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_screen_lock() != 20641:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_scroll() != 8013:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_enabled() != 37153:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor() != 45114:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_motion() != 26144:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_theme() != 29734:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_window_frame() != 65413:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_start_session() != 13118:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_type_text() != 63241:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_wait_for_screen_lock_change() != 2048:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_driveractivityobserver_on_activity() != 9786:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_driverauthorizationhost_authorize() != 10089:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_driverservicetransport_send() != 53285:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_embeddedcuadriverhost_new() != 10108:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_embeddedcuadriverhost_with_options() != 41121:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_connection() != 44467:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_last_diagnostics() != 57979:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_restart() != 27248:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -616,13 +680,25 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_wait_for_exit() != 21124:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_request_consent() != 10400:
+    if lib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_identity() != 13418:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_activate_indicator() != 36476:
+    if lib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_negotiate() != 29939:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_wait_for_indicator_stop() != 15179:
+    if lib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_exchange() != 707:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_deactivate_indicator() != 23864:
+    if lib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_bind_session() != 6555:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_cancel() != 60148:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_close() != 42601:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_close() != 59055:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_driver() != 6660:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_open() != 13274:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_public_session() != 15027:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
 
 # A ctypes library to expose the extern-C FFI definitions.
@@ -907,6 +983,36 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_free_cuadriversession.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_free_cuadriversession.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driveractivityobserver.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driveractivityobserver.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_driveractivityobserver.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_driveractivityobserver.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driverauthorizationhost.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driverauthorizationhost.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_driverauthorizationhost.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_driverauthorizationhost.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driverservicetransport.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driverservicetransport.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_driverservicetransport.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_driverservicetransport.restype = None
 _UniffiLib.uniffi_cua_driver_sdk_fn_clone_embeddedcuadriverhost.argtypes = (
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -917,16 +1023,43 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_free_embeddedcuadriverhost.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_free_embeddedcuadriverhost.restype = None
-_UniffiLib.uniffi_cua_driver_sdk_fn_clone_protectedconsenthost.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_foreigndriverenvelopechannel.argtypes = (
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_clone_protectedconsenthost.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_free_protectedconsenthost.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_foreigndriverenvelopechannel.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_foreigndriverenvelopechannel.argtypes = (
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_free_protectedconsenthost.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_foreigndriverenvelopechannel.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_mcpdriverchannel.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_mcpdriverchannel.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_mcpdriverchannel.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_mcpdriverchannel.restype = None
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER_METHOD0 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER = ctypes.CFUNCTYPE(ctypes.c_uint64,ctypes.c_uint64,
+)
+_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER = ctypes.CFUNCTYPE(None,ctypes.c_uint64,
+)
+class _UniffiVTableCallbackInterfaceCuaDriverSdkDriverActivityObserver(ctypes.Structure):
+    _fields_ = [
+        ("uniffi_free", _UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER),
+        ("uniffi_clone", _UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER),
+        ("on_activity", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER_METHOD0),
+    ]
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driveractivityobserver.argtypes = (
+    ctypes.POINTER(_UniffiVTableCallbackInterfaceCuaDriverSdkDriverActivityObserver),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driveractivityobserver.restype = None
 class _UniffiForeignFutureResultRustBuffer(ctypes.Structure):
     _fields_ = [
         ("return_value", _UniffiRustBuffer),
@@ -934,9 +1067,46 @@ class _UniffiForeignFutureResultRustBuffer(ctypes.Structure):
     ]
 _UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiForeignFutureResultRustBuffer,
 )
-_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD0 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST_METHOD0 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
 )
-_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD1 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST = ctypes.CFUNCTYPE(ctypes.c_uint64,ctypes.c_uint64,
+)
+_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST = ctypes.CFUNCTYPE(None,ctypes.c_uint64,
+)
+class _UniffiVTableCallbackInterfaceCuaDriverSdkDriverAuthorizationHost(ctypes.Structure):
+    _fields_ = [
+        ("uniffi_free", _UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST),
+        ("uniffi_clone", _UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST),
+        ("authorize", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST_METHOD0),
+    ]
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driverauthorizationhost.argtypes = (
+    ctypes.POINTER(_UniffiVTableCallbackInterfaceCuaDriverSdkDriverAuthorizationHost),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driverauthorizationhost.restype = None
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT_METHOD0 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+)
+_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT = ctypes.CFUNCTYPE(ctypes.c_uint64,ctypes.c_uint64,
+)
+_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT = ctypes.CFUNCTYPE(None,ctypes.c_uint64,
+)
+class _UniffiVTableCallbackInterfaceCuaDriverSdkDriverServiceTransport(ctypes.Structure):
+    _fields_ = [
+        ("uniffi_free", _UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT),
+        ("uniffi_clone", _UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT),
+        ("send", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT_METHOD0),
+    ]
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driverservicetransport.argtypes = (
+    ctypes.POINTER(_UniffiVTableCallbackInterfaceCuaDriverSdkDriverServiceTransport),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driverservicetransport.restype = None
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD0 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,ctypes.POINTER(_UniffiRustBuffer),
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD1 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+)
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD2 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+)
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD3 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
 )
 class _UniffiForeignFutureResultVoid(ctypes.Structure):
     _fields_ = [
@@ -944,27 +1114,39 @@ class _UniffiForeignFutureResultVoid(ctypes.Structure):
     ]
 _UNIFFI_FOREIGN_FUTURE_COMPLETEVOID = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiForeignFutureResultVoid,
 )
-_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD2 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETEVOID,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD4 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETEVOID,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
 )
-_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD3 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETEVOID,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD5 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UNIFFI_FOREIGN_FUTURE_COMPLETEVOID,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
 )
-_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST = ctypes.CFUNCTYPE(ctypes.c_uint64,ctypes.c_uint64,
+_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL = ctypes.CFUNCTYPE(ctypes.c_uint64,ctypes.c_uint64,
 )
-_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST = ctypes.CFUNCTYPE(None,ctypes.c_uint64,
+_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL = ctypes.CFUNCTYPE(None,ctypes.c_uint64,
 )
-class _UniffiVTableCallbackInterfaceCuaDriverSdkProtectedConsentHost(ctypes.Structure):
+class _UniffiVTableCallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannel(ctypes.Structure):
     _fields_ = [
-        ("uniffi_free", _UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST),
-        ("uniffi_clone", _UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST),
-        ("request_consent", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD0),
-        ("activate_indicator", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD1),
-        ("wait_for_indicator_stop", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD2),
-        ("deactivate_indicator", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD3),
+        ("uniffi_free", _UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL),
+        ("uniffi_clone", _UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL),
+        ("identity", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD0),
+        ("negotiate", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD1),
+        ("exchange", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD2),
+        ("bind_session", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD3),
+        ("cancel", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD4),
+        ("close", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD5),
     ]
-_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_protectedconsenthost.argtypes = (
-    ctypes.POINTER(_UniffiVTableCallbackInterfaceCuaDriverSdkProtectedConsentHost),
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_foreigndriverenvelopechannel.argtypes = (
+    ctypes.POINTER(_UniffiVTableCallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannel),
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_protectedconsenthost.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_foreigndriverenvelopechannel.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_func_connect_remote_channel.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_func_connect_remote_channel.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_func_create_remote_trusted_session.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_func_create_remote_trusted_session.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_func_create_trusted_session.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
@@ -979,6 +1161,12 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_func_open_mac_os_screen_recording_settings.a
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_func_open_mac_os_screen_recording_settings.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_func_open_mcp_driver_channel.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_func_open_mcp_driver_channel.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_func_request_mac_os_permissions.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -1004,25 +1192,53 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured.argt
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_activity_observer.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_activity_observer.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_client_kind.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_client_kind.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_protected_host.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations.argtypes = (
     _UniffiRustBuffer,
+    ctypes.c_uint64,
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_protected_host.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_protected_host_and_client_kind.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind.argtypes = (
     _UniffiRustBuffer,
+    ctypes.c_uint64,
     ctypes.c_uint64,
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_protected_host_and_client_kind.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_private_worker.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1040,6 +1256,20 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_client_kin
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_client_kind.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_excluded_apps.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_excluded_apps.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_policy_file.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_policy_file.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_active_context.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_active_context.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_call_tool.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
@@ -1051,6 +1281,20 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_click.argtypes = (
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_click.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_read.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_read.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_write.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_write.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_default_apps.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_default_apps.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_drag.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
@@ -1061,11 +1305,6 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_end_session.argtypes = (
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_end_session.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_escalate_session.argtypes = (
-    ctypes.c_uint64,
-    cua_driver._native_contract._UniffiRustBuffer,
-)
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_escalate_session.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_execution_mode.argtypes = (
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1076,49 +1315,80 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_agent_cursor_state.argt
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_agent_cursor_state.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_cursor_position.argtypes = (
-    ctypes.c_uint64,
-    cua_driver._native_contract._UniffiRustBuffer,
-)
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_cursor_position.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_desktop_state.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_desktop_state.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_screen_size.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_desktop_state_filtered.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_desktop_state_filtered.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_session.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_screen_size.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_session_state.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_session.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_window_state.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_session_state.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_hotkey.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_window_state.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_window_state_filtered.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_window_state_filtered.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_hover.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_hotkey.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_hover.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_invoke_menu.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_invoke_menu.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_is_available.argtypes = (
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_is_available.restype = ctypes.c_int8
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_apps.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_apps.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_host_sessions_json.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_host_sessions_json.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_sessions.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_sessions.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_tools_json.argtypes = (
     ctypes.c_uint64,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_tools_json.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_windows.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_windows.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_metadata.argtypes = (
     ctypes.c_uint64,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_metadata.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_move_cursor.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_parse_visual_regions.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_move_cursor.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_parse_visual_regions.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_press_key.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
@@ -1129,26 +1399,25 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_runtime_scope_prefix.argtyp
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_runtime_scope_prefix.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_screen_lock.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_screen_lock.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_scroll.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_scroll.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_enabled.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_enabled.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_motion.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_window_frame.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_motion.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_theme.argtypes = (
-    ctypes.c_uint64,
-    cua_driver._native_contract._UniffiRustBuffer,
-)
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_theme.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_window_frame.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_shutdown.argtypes = (
     ctypes.c_uint64,
 )
@@ -1168,6 +1437,16 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_type_text.argtypes = (
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_type_text.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_wait_for_screen_lock_change.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+    ctypes.c_uint32,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_wait_for_screen_lock_change.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_active_context.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_active_context.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_call_tool.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
@@ -1179,11 +1458,25 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_click.argtypes = (
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_click.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_clipboard_read.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_clipboard_read.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_clipboard_write.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_clipboard_write.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_close.argtypes = (
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_close.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_default_apps.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_default_apps.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_drag.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
@@ -1194,71 +1487,92 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_end_session.argtypes
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_end_session.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_escalate_session.argtypes = (
-    ctypes.c_uint64,
-    cua_driver._native_contract._UniffiRustBuffer,
-)
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_escalate_session.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_agent_cursor_state.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_agent_cursor_state.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_cursor_position.argtypes = (
-    ctypes.c_uint64,
-    cua_driver._native_contract._UniffiRustBuffer,
-)
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_cursor_position.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_desktop_state.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_desktop_state.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_screen_size.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_desktop_state_filtered.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_desktop_state_filtered.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_session.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_screen_size.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_session_state.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_session.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_window_state.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_session_state.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_hotkey.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_window_state.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_window_state_filtered.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_window_state_filtered.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_hover.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_hotkey.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_move_cursor.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_hover.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_invoke_menu.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_move_cursor.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_invoke_menu.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_apps.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_apps.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_sessions.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_sessions.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_windows.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_windows.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_parse_visual_regions.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_parse_visual_regions.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_press_key.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_press_key.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_screen_lock.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_screen_lock.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_scroll.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_scroll.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_enabled.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_enabled.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_motion.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_window_frame.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_motion.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_theme.argtypes = (
-    ctypes.c_uint64,
-    cua_driver._native_contract._UniffiRustBuffer,
-)
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_theme.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_window_frame.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_start_session.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
@@ -1269,6 +1583,28 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_type_text.argtypes =
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_type_text.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_wait_for_screen_lock_change.argtypes = (
+    ctypes.c_uint64,
+    cua_driver._native_contract._UniffiRustBuffer,
+    ctypes.c_uint32,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_wait_for_screen_lock_change.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_driveractivityobserver_on_activity.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_driveractivityobserver_on_activity.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_driverauthorizationhost_authorize.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_driverauthorizationhost_authorize.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_driverservicetransport_send.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_driverservicetransport_send.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_embeddedcuadriverhost_new.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1285,6 +1621,11 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_connection.argt
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_connection.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_last_diagnostics.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_last_diagnostics.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_restart.argtypes = (
     ctypes.c_uint64,
 )
@@ -1307,29 +1648,61 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_wait_for_exit.a
     _UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_wait_for_exit.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_request_consent.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_identity.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_identity.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_negotiate.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_negotiate.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_exchange.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_request_consent.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_activate_indicator.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_exchange.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_bind_session.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_activate_indicator.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_wait_for_indicator_stop.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_bind_session.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_cancel.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_wait_for_indicator_stop.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_deactivate_indicator.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_cancel.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_close.argtypes = (
     ctypes.c_uint64,
-    _UniffiRustBuffer,
 )
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_deactivate_indicator.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_close.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_close.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_close.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_driver.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_driver.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_open.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_open.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_public_session.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_public_session.restype = _UniffiRustBuffer
 _UniffiLib.ffi_cua_driver_sdk_uniffi_contract_version.argtypes = (
 )
 _UniffiLib.ffi_cua_driver_sdk_uniffi_contract_version.restype = ctypes.c_uint32
+_UniffiLib.uniffi_cua_driver_sdk_checksum_func_connect_remote_channel.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_func_connect_remote_channel.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_func_create_remote_trusted_session.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_func_create_remote_trusted_session.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_func_create_trusted_session.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_func_create_trusted_session.restype = ctypes.c_uint16
@@ -1339,6 +1712,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_func_current_mac_os_permission_status.
 _UniffiLib.uniffi_cua_driver_sdk_checksum_func_open_mac_os_screen_recording_settings.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_func_open_mac_os_screen_recording_settings.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_func_open_mcp_driver_channel.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_func_open_mcp_driver_channel.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_func_request_mac_os_permissions.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_func_request_mac_os_permissions.restype = ctypes.c_uint16
@@ -1354,15 +1730,27 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create.restype =
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_client_kind.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_client_kind.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_protected_host.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_protected_host.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_protected_host_and_client_kind.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_protected_host_and_client_kind.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_private_worker.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_private_worker.restype = ctypes.c_uint16
@@ -1372,72 +1760,105 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_private_w
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_client_kind.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_client_kind.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_excluded_apps.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_excluded_apps.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_policy_file.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_policy_file.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_call_tool.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_call_tool.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_click.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_click.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_read.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_read.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_write.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_write.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_default_apps.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_default_apps.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_drag.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_drag.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_end_session.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_end_session.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_escalate_session.argtypes = (
-)
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_escalate_session.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_execution_mode.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_execution_mode.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_agent_cursor_state.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_agent_cursor_state.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_cursor_position.argtypes = (
-)
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_cursor_position.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_desktop_state.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_desktop_state.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_screen_size.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_desktop_state_filtered.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_screen_size.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_session_state.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_desktop_state_filtered.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_session.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_session_state.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_hotkey.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_session.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_window_state.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_hotkey.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_window_state.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_window_state_filtered.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_get_window_state_filtered.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_hover.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_hover.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_invoke_menu.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_invoke_menu.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_is_available.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_is_available.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_apps.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_apps.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_host_sessions_json.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_host_sessions_json.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_sessions.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_sessions.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_tools_json.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_tools_json.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_windows.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_list_windows.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_metadata.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_metadata.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_move_cursor.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_parse_visual_regions.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_move_cursor.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_parse_visual_regions.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_press_key.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_press_key.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_runtime_scope_prefix.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_runtime_scope_prefix.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_screen_lock.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_screen_lock.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_scroll.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_scroll.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_enabled.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_enabled.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_motion.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_motion.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_theme.argtypes = (
-)
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor_theme.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown.restype = ctypes.c_uint16
@@ -1450,66 +1871,105 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_start_session.restype
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_type_text.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_type_text.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_wait_for_screen_lock_change.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_wait_for_screen_lock_change.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_active_context.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_active_context.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_click.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_click.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_clipboard_read.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_clipboard_read.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_clipboard_write.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_clipboard_write.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_close.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_close.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_default_apps.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_default_apps.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_drag.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_drag.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_end_session.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_end_session.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_escalate_session.argtypes = (
-)
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_escalate_session.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_agent_cursor_state.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_agent_cursor_state.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_cursor_position.argtypes = (
-)
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_cursor_position.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_desktop_state.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_desktop_state.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_screen_size.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_desktop_state_filtered.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_screen_size.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_session_state.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_desktop_state_filtered.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_session.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_session_state.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_hotkey.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_session.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_window_state.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_hotkey.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_move_cursor.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_window_state.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_window_state_filtered.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_move_cursor.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_get_window_state_filtered.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_hover.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_hover.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_invoke_menu.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_invoke_menu.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_apps.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_apps.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_sessions.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_sessions.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_windows.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_list_windows.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_parse_visual_regions.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_parse_visual_regions.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_press_key.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_press_key.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_screen_lock.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_screen_lock.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_scroll.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_scroll.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_enabled.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_enabled.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_motion.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_window_frame.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_motion.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_theme.argtypes = (
-)
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor_theme.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_window_frame.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_start_session.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_start_session.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_type_text.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_type_text.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_wait_for_screen_lock_change.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_wait_for_screen_lock_change.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_driveractivityobserver_on_activity.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_driveractivityobserver_on_activity.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_driverauthorizationhost_authorize.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_driverauthorizationhost_authorize.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_driverservicetransport_send.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_driverservicetransport_send.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_embeddedcuadriverhost_new.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_embeddedcuadriverhost_new.restype = ctypes.c_uint16
@@ -1519,6 +1979,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_embeddedcuadriverhost_with
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_connection.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_connection.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_last_diagnostics.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_last_diagnostics.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_restart.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_restart.restype = ctypes.c_uint16
@@ -1534,18 +1997,36 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_stop.rest
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_wait_for_exit.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_embeddedcuadriverhost_wait_for_exit.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_request_consent.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_identity.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_request_consent.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_activate_indicator.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_identity.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_negotiate.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_activate_indicator.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_wait_for_indicator_stop.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_negotiate.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_exchange.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_wait_for_indicator_stop.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_deactivate_indicator.argtypes = (
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_exchange.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_bind_session.argtypes = (
 )
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_protectedconsenthost_deactivate_indicator.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_bind_session.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_cancel.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_cancel.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_close.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_foreigndriverenvelopechannel_close.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_close.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_close.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_driver.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_driver.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_open.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_open.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_public_session.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_public_session.restype = ctypes.c_uint16
 
 _uniffi_check_contract_api_version(_UniffiLib)
 # _uniffi_check_api_checksums(_UniffiLib)
@@ -1665,12 +2146,56 @@ def _uniffi_trait_interface_call_async_with_error(make_call, uniffi_out_dropped_
     handle = _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert((eventloop, task))
     uniffi_out_dropped_callback[0] = _UniffiForeignFutureDroppedCallbackStruct(handle, _uniffi_future_dropped_callback)
 
+_UNIFFI_REMOTE_CHANNEL_LOOP_LOCK = threading.Lock()
+
+def _uniffi_remote_channel_call_async(eventloop, make_call, uniffi_out_dropped_callback, handle_success, handle_error, error_type, lower_error):
+    async def make_call_and_call_callback():
+        # See the note in _uniffi_trait_interface_call_async for details on `handle_success` and
+        # `handle_error`.
+        try:
+            try:
+                call_result = await make_call()
+            except error_type as e:
+                handle_error(
+                    _UniffiRustCallStatus.CALL_ERROR,
+                    lower_error(e),
+                )
+            else:
+                handle_success(call_result)
+        except Exception as e:
+            print("UniFFI: Unhandled exception in trait interface call", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            handle_error(
+                _UniffiRustCallStatus.CALL_UNEXPECTED_ERROR,
+                _UniffiFfiConverterString.lower(repr(e)),
+            )
+    coroutine = make_call_and_call_callback()
+    try:
+        task = asyncio.run_coroutine_threadsafe(coroutine, eventloop)
+    except RuntimeError:
+        coroutine.close()
+        handle = _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert((None, None))
+        uniffi_out_dropped_callback[0] = _UniffiForeignFutureDroppedCallbackStruct(handle, _uniffi_future_dropped_callback)
+        handle_error(
+            _UniffiRustCallStatus.CALL_ERROR,
+            lower_error(error_type.Failed("remote Driver channel asyncio event loop is closed")),
+        )
+        return
+    handle = _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert((eventloop, task))
+    uniffi_out_dropped_callback[0] = _UniffiForeignFutureDroppedCallbackStruct(handle, _uniffi_future_dropped_callback)
+
 _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP = _UniffiHandleMap()
 
 @_UNIFFI_FOREIGN_FUTURE_DROPPED_CALLBACK
 def _uniffi_future_dropped_callback(handle):
     (eventloop, task) = _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.remove(handle)
-    eventloop.call_soon(_uniffi_cancel_task, task)
+    if eventloop is None:
+        return
+    try:
+        eventloop.call_soon_threadsafe(_uniffi_cancel_task, task)
+    except RuntimeError:
+        # The loop owner may have closed it after the callback completed.
+        pass
 
 def _uniffi_cancel_task(task):
     if not task.done():
@@ -1679,26 +2204,183 @@ def _uniffi_cancel_task(task):
 # Public interface members begin here.
 
 
-class _UniffiFfiConverterBoolean:
-    @classmethod
-    def check_lower(cls, value):
-        return not not value
-
-    @classmethod
-    def lower(cls, value):
-        return 1 if value else 0
+class _UniffiFfiConverterString:
+    @staticmethod
+    def check_lower(value):
+        if not isinstance(value, str):
+            raise TypeError("argument must be str, not {}".format(type(value).__name__))
+        return value
 
     @staticmethod
-    def lift(value):
-        return value != 0
+    def read(buf):
+        size = buf.read_i32()
+        if size < 0:
+            raise InternalError("Unexpected negative string length")
+        utf8_bytes = buf.read(size)
+        return utf8_bytes.decode("utf-8")
 
+    @staticmethod
+    def write(value, buf):
+        utf8_bytes = value.encode("utf-8")
+        buf.write_i32(len(utf8_bytes))
+        buf.write(utf8_bytes)
+
+    @staticmethod
+    def lift(buf):
+        with buf.consume_with_stream() as stream:
+            return stream.read(stream.remaining()).decode("utf-8")
+
+    @staticmethod
+    def lower(value):
+        with _UniffiRustBuffer.alloc_with_builder() as builder:
+            builder.write(value.encode("utf-8"))
+            return builder.finalize()
+
+class _UniffiFfiConverterSequenceString(_UniffiConverterRustBuffer):
     @classmethod
-    def read(cls, buf):
-        return cls.lift(buf.read_u8())
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterString.check_lower(item)
 
     @classmethod
     def write(cls, value, buf):
-        buf.write_u8(value)
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterString.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterString.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterUInt32(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u32"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**32
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u32()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_u32(value)
+
+class _UniffiFfiConverterSequenceUInt32(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterUInt32.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterUInt32.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterUInt32.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u64"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**64
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u64()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_u64(value)
+
+class _UniffiFfiConverterSequenceUInt64(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterUInt64.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterUInt64.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterUInt64.read(buf) for i in range(count)
+        ]
+
+@dataclass
+class CaptureFilter:
+    def __init__(self, *, exclude_bundle_ids:typing.List[str] = _DEFAULT, exclude_pids:typing.List[int] = _DEFAULT, include_window_ids:typing.List[int] = _DEFAULT):
+        if exclude_bundle_ids is _DEFAULT:
+            self.exclude_bundle_ids = []
+        else:
+            self.exclude_bundle_ids = exclude_bundle_ids
+        if exclude_pids is _DEFAULT:
+            self.exclude_pids = []
+        else:
+            self.exclude_pids = exclude_pids
+        if include_window_ids is _DEFAULT:
+            self.include_window_ids = []
+        else:
+            self.include_window_ids = include_window_ids
+
+
+
+
+    def __str__(self):
+        return "CaptureFilter(exclude_bundle_ids={}, exclude_pids={}, include_window_ids={})".format(self.exclude_bundle_ids, self.exclude_pids, self.include_window_ids)
+    def __eq__(self, other):
+        if self.exclude_bundle_ids != other.exclude_bundle_ids:
+            return False
+        if self.exclude_pids != other.exclude_pids:
+            return False
+        if self.include_window_ids != other.include_window_ids:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeCaptureFilter(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return CaptureFilter(
+            exclude_bundle_ids=_UniffiFfiConverterSequenceString.read(buf),
+            exclude_pids=_UniffiFfiConverterSequenceUInt32.read(buf),
+            include_window_ids=_UniffiFfiConverterSequenceUInt64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterSequenceString.check_lower(value.exclude_bundle_ids)
+        _UniffiFfiConverterSequenceUInt32.check_lower(value.exclude_pids)
+        _UniffiFfiConverterSequenceUInt64.check_lower(value.include_window_ids)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterSequenceString.write(value.exclude_bundle_ids, buf)
+        _UniffiFfiConverterSequenceUInt32.write(value.exclude_pids, buf)
+        _UniffiFfiConverterSequenceUInt64.write(value.include_window_ids, buf)
 
 
 
@@ -1774,38 +2456,6 @@ class _UniffiFfiConverterSequenceTypeSessionPermissionMode(_UniffiConverterRustB
             _UniffiFfiConverterTypeSessionPermissionMode.read(buf) for i in range(count)
         ]
 
-class _UniffiFfiConverterString:
-    @staticmethod
-    def check_lower(value):
-        if not isinstance(value, str):
-            raise TypeError("argument must be str, not {}".format(type(value).__name__))
-        return value
-
-    @staticmethod
-    def read(buf):
-        size = buf.read_i32()
-        if size < 0:
-            raise InternalError("Unexpected negative string length")
-        utf8_bytes = buf.read(size)
-        return utf8_bytes.decode("utf-8")
-
-    @staticmethod
-    def write(value, buf):
-        utf8_bytes = value.encode("utf-8")
-        buf.write_i32(len(utf8_bytes))
-        buf.write(utf8_bytes)
-
-    @staticmethod
-    def lift(buf):
-        with buf.consume_with_stream() as stream:
-            return stream.read(stream.remaining()).decode("utf-8")
-
-    @staticmethod
-    def lower(value):
-        with _UniffiRustBuffer.alloc_with_builder() as builder:
-            builder.write(value.encode("utf-8"))
-            return builder.finalize()
-
 class _UniffiFfiConverterOptionalString(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -1831,28 +2481,39 @@ class _UniffiFfiConverterOptionalString(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
-class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
-    CLASS_NAME = "u64"
-    VALUE_MIN = 0
-    VALUE_MAX = 2**64
+class _UniffiFfiConverterBoolean:
+    @classmethod
+    def check_lower(cls, value):
+        return not not value
+
+    @classmethod
+    def lower(cls, value):
+        return 1 if value else 0
 
     @staticmethod
-    def read(buf):
-        return buf.read_u64()
+    def lift(value):
+        return value != 0
 
-    @staticmethod
-    def write(value, buf):
-        buf.write_u64(value)
+    @classmethod
+    def read(cls, buf):
+        return cls.lift(buf.read_u8())
+
+    @classmethod
+    def write(cls, value, buf):
+        buf.write_u8(value)
 
 @dataclass
 class RuntimeAuthorizationOptions:
     """
     Immutable authorization ceiling supplied before a runtime accepts actions.
 """
-    def __init__(self, *, allowed_modes:typing.List[SessionPermissionMode], compatibility_mode:SessionPermissionMode, compatibility_bounded_manifest_path:typing.Optional[str], unrestricted_acknowledged:bool, max_session_ttl_seconds:int, max_idle_ttl_seconds:int):
+    def __init__(self, *, allowed_modes:typing.List[SessionPermissionMode], compatibility_mode:SessionPermissionMode, compatibility_capability_manifest_path:typing.Optional[str] = _DEFAULT, unrestricted_acknowledged:bool, max_session_ttl_seconds:int, max_idle_ttl_seconds:int):
         self.allowed_modes = allowed_modes
         self.compatibility_mode = compatibility_mode
-        self.compatibility_bounded_manifest_path = compatibility_bounded_manifest_path
+        if compatibility_capability_manifest_path is _DEFAULT:
+            self.compatibility_capability_manifest_path = None
+        else:
+            self.compatibility_capability_manifest_path = compatibility_capability_manifest_path
         self.unrestricted_acknowledged = unrestricted_acknowledged
         self.max_session_ttl_seconds = max_session_ttl_seconds
         self.max_idle_ttl_seconds = max_idle_ttl_seconds
@@ -1861,13 +2522,13 @@ class RuntimeAuthorizationOptions:
 
 
     def __str__(self):
-        return "RuntimeAuthorizationOptions(allowed_modes={}, compatibility_mode={}, compatibility_bounded_manifest_path={}, unrestricted_acknowledged={}, max_session_ttl_seconds={}, max_idle_ttl_seconds={})".format(self.allowed_modes, self.compatibility_mode, self.compatibility_bounded_manifest_path, self.unrestricted_acknowledged, self.max_session_ttl_seconds, self.max_idle_ttl_seconds)
+        return "RuntimeAuthorizationOptions(allowed_modes={}, compatibility_mode={}, compatibility_capability_manifest_path={}, unrestricted_acknowledged={}, max_session_ttl_seconds={}, max_idle_ttl_seconds={})".format(self.allowed_modes, self.compatibility_mode, self.compatibility_capability_manifest_path, self.unrestricted_acknowledged, self.max_session_ttl_seconds, self.max_idle_ttl_seconds)
     def __eq__(self, other):
         if self.allowed_modes != other.allowed_modes:
             return False
         if self.compatibility_mode != other.compatibility_mode:
             return False
-        if self.compatibility_bounded_manifest_path != other.compatibility_bounded_manifest_path:
+        if self.compatibility_capability_manifest_path != other.compatibility_capability_manifest_path:
             return False
         if self.unrestricted_acknowledged != other.unrestricted_acknowledged:
             return False
@@ -1883,7 +2544,7 @@ class _UniffiFfiConverterTypeRuntimeAuthorizationOptions(_UniffiConverterRustBuf
         return RuntimeAuthorizationOptions(
             allowed_modes=_UniffiFfiConverterSequenceTypeSessionPermissionMode.read(buf),
             compatibility_mode=_UniffiFfiConverterTypeSessionPermissionMode.read(buf),
-            compatibility_bounded_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
+            compatibility_capability_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
             unrestricted_acknowledged=_UniffiFfiConverterBoolean.read(buf),
             max_session_ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
             max_idle_ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
@@ -1893,7 +2554,7 @@ class _UniffiFfiConverterTypeRuntimeAuthorizationOptions(_UniffiConverterRustBuf
     def check_lower(value):
         _UniffiFfiConverterSequenceTypeSessionPermissionMode.check_lower(value.allowed_modes)
         _UniffiFfiConverterTypeSessionPermissionMode.check_lower(value.compatibility_mode)
-        _UniffiFfiConverterOptionalString.check_lower(value.compatibility_bounded_manifest_path)
+        _UniffiFfiConverterOptionalString.check_lower(value.compatibility_capability_manifest_path)
         _UniffiFfiConverterBoolean.check_lower(value.unrestricted_acknowledged)
         _UniffiFfiConverterUInt64.check_lower(value.max_session_ttl_seconds)
         _UniffiFfiConverterUInt64.check_lower(value.max_idle_ttl_seconds)
@@ -1902,7 +2563,7 @@ class _UniffiFfiConverterTypeRuntimeAuthorizationOptions(_UniffiConverterRustBuf
     def write(value, buf):
         _UniffiFfiConverterSequenceTypeSessionPermissionMode.write(value.allowed_modes, buf)
         _UniffiFfiConverterTypeSessionPermissionMode.write(value.compatibility_mode, buf)
-        _UniffiFfiConverterOptionalString.write(value.compatibility_bounded_manifest_path, buf)
+        _UniffiFfiConverterOptionalString.write(value.compatibility_capability_manifest_path, buf)
         _UniffiFfiConverterBoolean.write(value.unrestricted_acknowledged, buf)
         _UniffiFfiConverterUInt64.write(value.max_session_ttl_seconds, buf)
         _UniffiFfiConverterUInt64.write(value.max_idle_ttl_seconds, buf)
@@ -1913,18 +2574,15 @@ class ConfiguredDriverOptions:
     Additive configured-runtime constructor options. Existing callers continue
     to use [`DriverOptions`] and inherit the compatibility session.
 """
-    def __init__(self, *, claude_code_compatibility:bool, authorization:RuntimeAuthorizationOptions):
-        self.claude_code_compatibility = claude_code_compatibility
+    def __init__(self, *, authorization:RuntimeAuthorizationOptions):
         self.authorization = authorization
 
 
 
 
     def __str__(self):
-        return "ConfiguredDriverOptions(claude_code_compatibility={}, authorization={})".format(self.claude_code_compatibility, self.authorization)
+        return "ConfiguredDriverOptions(authorization={})".format(self.authorization)
     def __eq__(self, other):
-        if self.claude_code_compatibility != other.claude_code_compatibility:
-            return False
         if self.authorization != other.authorization:
             return False
         return True
@@ -1933,32 +2591,371 @@ class _UniffiFfiConverterTypeConfiguredDriverOptions(_UniffiConverterRustBuffer)
     @staticmethod
     def read(buf):
         return ConfiguredDriverOptions(
-            claude_code_compatibility=_UniffiFfiConverterBoolean.read(buf),
             authorization=_UniffiFfiConverterTypeRuntimeAuthorizationOptions.read(buf),
         )
 
     @staticmethod
     def check_lower(value):
-        _UniffiFfiConverterBoolean.check_lower(value.claude_code_compatibility)
         _UniffiFfiConverterTypeRuntimeAuthorizationOptions.check_lower(value.authorization)
 
     @staticmethod
     def write(value, buf):
-        _UniffiFfiConverterBoolean.write(value.claude_code_compatibility, buf)
         _UniffiFfiConverterTypeRuntimeAuthorizationOptions.write(value.authorization, buf)
 
-class _UniffiFfiConverterUInt32(_UniffiConverterPrimitiveInt):
-    CLASS_NAME = "u32"
-    VALUE_MIN = 0
-    VALUE_MAX = 2**32
 
+
+
+
+
+class DriverActivityKind(enum.Enum):
+
+    AUTHORIZED_ACTION = 0
+
+    AUTHORIZATION_REFUSED = 1
+
+    ACTION_FAILED = 2
+
+    GRANT_ISSUED = 3
+
+    GRANT_REVOKED = 4
+
+    SESSION_STARTED = 5
+
+    SESSION_ENDED = 6
+
+
+
+class _UniffiFfiConverterTypeDriverActivityKind(_UniffiConverterRustBuffer):
     @staticmethod
     def read(buf):
-        return buf.read_u32()
+        variant = buf.read_i32()
+        if variant == 1:
+            return DriverActivityKind.AUTHORIZED_ACTION
+        if variant == 2:
+            return DriverActivityKind.AUTHORIZATION_REFUSED
+        if variant == 3:
+            return DriverActivityKind.ACTION_FAILED
+        if variant == 4:
+            return DriverActivityKind.GRANT_ISSUED
+        if variant == 5:
+            return DriverActivityKind.GRANT_REVOKED
+        if variant == 6:
+            return DriverActivityKind.SESSION_STARTED
+        if variant == 7:
+            return DriverActivityKind.SESSION_ENDED
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == DriverActivityKind.AUTHORIZED_ACTION:
+            return
+        if value == DriverActivityKind.AUTHORIZATION_REFUSED:
+            return
+        if value == DriverActivityKind.ACTION_FAILED:
+            return
+        if value == DriverActivityKind.GRANT_ISSUED:
+            return
+        if value == DriverActivityKind.GRANT_REVOKED:
+            return
+        if value == DriverActivityKind.SESSION_STARTED:
+            return
+        if value == DriverActivityKind.SESSION_ENDED:
+            return
+        raise ValueError(value)
 
     @staticmethod
     def write(value, buf):
-        buf.write_u32(value)
+        if value == DriverActivityKind.AUTHORIZED_ACTION:
+            buf.write_i32(1)
+        if value == DriverActivityKind.AUTHORIZATION_REFUSED:
+            buf.write_i32(2)
+        if value == DriverActivityKind.ACTION_FAILED:
+            buf.write_i32(3)
+        if value == DriverActivityKind.GRANT_ISSUED:
+            buf.write_i32(4)
+        if value == DriverActivityKind.GRANT_REVOKED:
+            buf.write_i32(5)
+        if value == DriverActivityKind.SESSION_STARTED:
+            buf.write_i32(6)
+        if value == DriverActivityKind.SESSION_ENDED:
+            buf.write_i32(7)
+
+
+
+@dataclass
+class DriverActivityEvent:
+    """
+    A content-free lifecycle event emitted after native authorization decides
+    a call. It never carries arguments, page text, paths, typed input, images,
+    or raw resource identities.
+"""
+    def __init__(self, *, kind:DriverActivityKind, unix_ms:int, tool_name:str, adapter_ids:typing.List[str], risk_class:str, public_session:typing.Optional[str], refusal_code:typing.Optional[str]):
+        self.kind = kind
+        self.unix_ms = unix_ms
+        self.tool_name = tool_name
+        self.adapter_ids = adapter_ids
+        self.risk_class = risk_class
+        self.public_session = public_session
+        self.refusal_code = refusal_code
+
+
+
+
+    def __str__(self):
+        return "DriverActivityEvent(kind={}, unix_ms={}, tool_name={}, adapter_ids={}, risk_class={}, public_session={}, refusal_code={})".format(self.kind, self.unix_ms, self.tool_name, self.adapter_ids, self.risk_class, self.public_session, self.refusal_code)
+    def __eq__(self, other):
+        if self.kind != other.kind:
+            return False
+        if self.unix_ms != other.unix_ms:
+            return False
+        if self.tool_name != other.tool_name:
+            return False
+        if self.adapter_ids != other.adapter_ids:
+            return False
+        if self.risk_class != other.risk_class:
+            return False
+        if self.public_session != other.public_session:
+            return False
+        if self.refusal_code != other.refusal_code:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDriverActivityEvent(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DriverActivityEvent(
+            kind=_UniffiFfiConverterTypeDriverActivityKind.read(buf),
+            unix_ms=_UniffiFfiConverterUInt64.read(buf),
+            tool_name=_UniffiFfiConverterString.read(buf),
+            adapter_ids=_UniffiFfiConverterSequenceString.read(buf),
+            risk_class=_UniffiFfiConverterString.read(buf),
+            public_session=_UniffiFfiConverterOptionalString.read(buf),
+            refusal_code=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeDriverActivityKind.check_lower(value.kind)
+        _UniffiFfiConverterUInt64.check_lower(value.unix_ms)
+        _UniffiFfiConverterString.check_lower(value.tool_name)
+        _UniffiFfiConverterSequenceString.check_lower(value.adapter_ids)
+        _UniffiFfiConverterString.check_lower(value.risk_class)
+        _UniffiFfiConverterOptionalString.check_lower(value.public_session)
+        _UniffiFfiConverterOptionalString.check_lower(value.refusal_code)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeDriverActivityKind.write(value.kind, buf)
+        _UniffiFfiConverterUInt64.write(value.unix_ms, buf)
+        _UniffiFfiConverterString.write(value.tool_name, buf)
+        _UniffiFfiConverterSequenceString.write(value.adapter_ids, buf)
+        _UniffiFfiConverterString.write(value.risk_class, buf)
+        _UniffiFfiConverterOptionalString.write(value.public_session, buf)
+        _UniffiFfiConverterOptionalString.write(value.refusal_code, buf)
+
+
+
+
+
+
+class DriverAuthorizationAction(enum.Enum):
+
+    ALLOW = 0
+
+    DENY = 1
+
+    CANCEL = 2
+
+
+
+class _UniffiFfiConverterTypeDriverAuthorizationAction(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return DriverAuthorizationAction.ALLOW
+        if variant == 2:
+            return DriverAuthorizationAction.DENY
+        if variant == 3:
+            return DriverAuthorizationAction.CANCEL
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == DriverAuthorizationAction.ALLOW:
+            return
+        if value == DriverAuthorizationAction.DENY:
+            return
+        if value == DriverAuthorizationAction.CANCEL:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == DriverAuthorizationAction.ALLOW:
+            buf.write_i32(1)
+        if value == DriverAuthorizationAction.DENY:
+            buf.write_i32(2)
+        if value == DriverAuthorizationAction.CANCEL:
+            buf.write_i32(3)
+
+
+
+@dataclass
+class DriverAuthorizationDecision:
+    def __init__(self, *, action:DriverAuthorizationAction, request_digest:str):
+        self.action = action
+        self.request_digest = request_digest
+
+
+
+
+    def __str__(self):
+        return "DriverAuthorizationDecision(action={}, request_digest={})".format(self.action, self.request_digest)
+    def __eq__(self, other):
+        if self.action != other.action:
+            return False
+        if self.request_digest != other.request_digest:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDriverAuthorizationDecision(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DriverAuthorizationDecision(
+            action=_UniffiFfiConverterTypeDriverAuthorizationAction.read(buf),
+            request_digest=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeDriverAuthorizationAction.check_lower(value.action)
+        _UniffiFfiConverterString.check_lower(value.request_digest)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeDriverAuthorizationAction.write(value.action, buf)
+        _UniffiFfiConverterString.write(value.request_digest, buf)
+
+@dataclass
+class DriverAuthorizationRequest:
+    """
+    Content-bounded request delivered only to trusted host code.
+
+    `resource_json` contains an attested resource identity. Hosts must avoid
+    logging it or forwarding it to a model.
+"""
+    def __init__(self, *, schema:str, nonce:str, generation:int, daemon_instance:str, permission_mode:str, managed_policy_sha256:typing.Optional[str], user_policy_sha256:typing.Optional[str], adapter_id:str, risk_class:str, public_session:str, transport_session:str, resource_json:str, human_summary:str, expires_unix_ms:int, request_digest:str):
+        self.schema = schema
+        self.nonce = nonce
+        self.generation = generation
+        self.daemon_instance = daemon_instance
+        self.permission_mode = permission_mode
+        self.managed_policy_sha256 = managed_policy_sha256
+        self.user_policy_sha256 = user_policy_sha256
+        self.adapter_id = adapter_id
+        self.risk_class = risk_class
+        self.public_session = public_session
+        self.transport_session = transport_session
+        self.resource_json = resource_json
+        self.human_summary = human_summary
+        self.expires_unix_ms = expires_unix_ms
+        self.request_digest = request_digest
+
+
+
+
+    def __str__(self):
+        return "DriverAuthorizationRequest(schema={}, nonce={}, generation={}, daemon_instance={}, permission_mode={}, managed_policy_sha256={}, user_policy_sha256={}, adapter_id={}, risk_class={}, public_session={}, transport_session={}, resource_json={}, human_summary={}, expires_unix_ms={}, request_digest={})".format(self.schema, self.nonce, self.generation, self.daemon_instance, self.permission_mode, self.managed_policy_sha256, self.user_policy_sha256, self.adapter_id, self.risk_class, self.public_session, self.transport_session, self.resource_json, self.human_summary, self.expires_unix_ms, self.request_digest)
+    def __eq__(self, other):
+        if self.schema != other.schema:
+            return False
+        if self.nonce != other.nonce:
+            return False
+        if self.generation != other.generation:
+            return False
+        if self.daemon_instance != other.daemon_instance:
+            return False
+        if self.permission_mode != other.permission_mode:
+            return False
+        if self.managed_policy_sha256 != other.managed_policy_sha256:
+            return False
+        if self.user_policy_sha256 != other.user_policy_sha256:
+            return False
+        if self.adapter_id != other.adapter_id:
+            return False
+        if self.risk_class != other.risk_class:
+            return False
+        if self.public_session != other.public_session:
+            return False
+        if self.transport_session != other.transport_session:
+            return False
+        if self.resource_json != other.resource_json:
+            return False
+        if self.human_summary != other.human_summary:
+            return False
+        if self.expires_unix_ms != other.expires_unix_ms:
+            return False
+        if self.request_digest != other.request_digest:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDriverAuthorizationRequest(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DriverAuthorizationRequest(
+            schema=_UniffiFfiConverterString.read(buf),
+            nonce=_UniffiFfiConverterString.read(buf),
+            generation=_UniffiFfiConverterUInt64.read(buf),
+            daemon_instance=_UniffiFfiConverterString.read(buf),
+            permission_mode=_UniffiFfiConverterString.read(buf),
+            managed_policy_sha256=_UniffiFfiConverterOptionalString.read(buf),
+            user_policy_sha256=_UniffiFfiConverterOptionalString.read(buf),
+            adapter_id=_UniffiFfiConverterString.read(buf),
+            risk_class=_UniffiFfiConverterString.read(buf),
+            public_session=_UniffiFfiConverterString.read(buf),
+            transport_session=_UniffiFfiConverterString.read(buf),
+            resource_json=_UniffiFfiConverterString.read(buf),
+            human_summary=_UniffiFfiConverterString.read(buf),
+            expires_unix_ms=_UniffiFfiConverterUInt64.read(buf),
+            request_digest=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.schema)
+        _UniffiFfiConverterString.check_lower(value.nonce)
+        _UniffiFfiConverterUInt64.check_lower(value.generation)
+        _UniffiFfiConverterString.check_lower(value.daemon_instance)
+        _UniffiFfiConverterString.check_lower(value.permission_mode)
+        _UniffiFfiConverterOptionalString.check_lower(value.managed_policy_sha256)
+        _UniffiFfiConverterOptionalString.check_lower(value.user_policy_sha256)
+        _UniffiFfiConverterString.check_lower(value.adapter_id)
+        _UniffiFfiConverterString.check_lower(value.risk_class)
+        _UniffiFfiConverterString.check_lower(value.public_session)
+        _UniffiFfiConverterString.check_lower(value.transport_session)
+        _UniffiFfiConverterString.check_lower(value.resource_json)
+        _UniffiFfiConverterString.check_lower(value.human_summary)
+        _UniffiFfiConverterUInt64.check_lower(value.expires_unix_ms)
+        _UniffiFfiConverterString.check_lower(value.request_digest)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.schema, buf)
+        _UniffiFfiConverterString.write(value.nonce, buf)
+        _UniffiFfiConverterUInt64.write(value.generation, buf)
+        _UniffiFfiConverterString.write(value.daemon_instance, buf)
+        _UniffiFfiConverterString.write(value.permission_mode, buf)
+        _UniffiFfiConverterOptionalString.write(value.managed_policy_sha256, buf)
+        _UniffiFfiConverterOptionalString.write(value.user_policy_sha256, buf)
+        _UniffiFfiConverterString.write(value.adapter_id, buf)
+        _UniffiFfiConverterString.write(value.risk_class, buf)
+        _UniffiFfiConverterString.write(value.public_session, buf)
+        _UniffiFfiConverterString.write(value.transport_session, buf)
+        _UniffiFfiConverterString.write(value.resource_json, buf)
+        _UniffiFfiConverterString.write(value.human_summary, buf)
+        _UniffiFfiConverterUInt64.write(value.expires_unix_ms, buf)
+        _UniffiFfiConverterString.write(value.request_digest, buf)
 
 @dataclass
 class DriverMetadata:
@@ -2069,18 +3066,54 @@ class _UniffiFfiConverterTypeDriverOptions(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiFfiConverterBoolean.write(value.claude_code_compatibility, buf)
 
-class _UniffiFfiConverterSequenceString(_UniffiConverterRustBuffer):
+@dataclass
+class DriverServiceHeader:
+    def __init__(self, *, name:str, value:str):
+        self.name = name
+        self.value = value
+
+
+
+
+    def __str__(self):
+        return "DriverServiceHeader(name={}, value={})".format(self.name, self.value)
+    def __eq__(self, other):
+        if self.name != other.name:
+            return False
+        if self.value != other.value:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDriverServiceHeader(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DriverServiceHeader(
+            name=_UniffiFfiConverterString.read(buf),
+            value=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.name)
+        _UniffiFfiConverterString.check_lower(value.value)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.name, buf)
+        _UniffiFfiConverterString.write(value.value, buf)
+
+class _UniffiFfiConverterSequenceTypeDriverServiceHeader(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
         for item in value:
-            _UniffiFfiConverterString.check_lower(item)
+            _UniffiFfiConverterTypeDriverServiceHeader.check_lower(item)
 
     @classmethod
     def write(cls, value, buf):
         items = len(value)
         buf.write_i32(items)
         for item in value:
-            _UniffiFfiConverterString.write(item, buf)
+            _UniffiFfiConverterTypeDriverServiceHeader.write(item, buf)
 
     @classmethod
     def read(cls, buf):
@@ -2089,8 +3122,137 @@ class _UniffiFfiConverterSequenceString(_UniffiConverterRustBuffer):
             raise InternalError("Unexpected negative sequence length")
 
         return [
-            _UniffiFfiConverterString.read(buf) for i in range(count)
+            _UniffiFfiConverterTypeDriverServiceHeader.read(buf) for i in range(count)
         ]
+
+class _UniffiFfiConverterBytes(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        size = buf.read_i32()
+        if size < 0:
+            raise InternalError("Unexpected negative byte string length")
+        return buf.read(size)
+
+    @staticmethod
+    def check_lower(value):
+        try:
+            memoryview(value)
+        except TypeError:
+            raise TypeError("a bytes-like object is required, not {!r}".format(type(value).__name__))
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_i32(len(value))
+        buf.write(value)
+
+@dataclass
+class DriverServiceRequest:
+    def __init__(self, *, method:str, path:str, headers:typing.List[DriverServiceHeader], body:bytes, timeout_ms:int):
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.body = body
+        self.timeout_ms = timeout_ms
+
+
+
+
+    def __str__(self):
+        return "DriverServiceRequest(method={}, path={}, headers={}, body={}, timeout_ms={})".format(self.method, self.path, self.headers, self.body, self.timeout_ms)
+    def __eq__(self, other):
+        if self.method != other.method:
+            return False
+        if self.path != other.path:
+            return False
+        if self.headers != other.headers:
+            return False
+        if self.body != other.body:
+            return False
+        if self.timeout_ms != other.timeout_ms:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDriverServiceRequest(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DriverServiceRequest(
+            method=_UniffiFfiConverterString.read(buf),
+            path=_UniffiFfiConverterString.read(buf),
+            headers=_UniffiFfiConverterSequenceTypeDriverServiceHeader.read(buf),
+            body=_UniffiFfiConverterBytes.read(buf),
+            timeout_ms=_UniffiFfiConverterUInt64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.method)
+        _UniffiFfiConverterString.check_lower(value.path)
+        _UniffiFfiConverterSequenceTypeDriverServiceHeader.check_lower(value.headers)
+        _UniffiFfiConverterBytes.check_lower(value.body)
+        _UniffiFfiConverterUInt64.check_lower(value.timeout_ms)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.method, buf)
+        _UniffiFfiConverterString.write(value.path, buf)
+        _UniffiFfiConverterSequenceTypeDriverServiceHeader.write(value.headers, buf)
+        _UniffiFfiConverterBytes.write(value.body, buf)
+        _UniffiFfiConverterUInt64.write(value.timeout_ms, buf)
+
+class _UniffiFfiConverterUInt16(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u16"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**16
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u16()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_u16(value)
+
+@dataclass
+class DriverServiceResponse:
+    def __init__(self, *, status:int, headers:typing.List[DriverServiceHeader], body:bytes):
+        self.status = status
+        self.headers = headers
+        self.body = body
+
+
+
+
+    def __str__(self):
+        return "DriverServiceResponse(status={}, headers={}, body={})".format(self.status, self.headers, self.body)
+    def __eq__(self, other):
+        if self.status != other.status:
+            return False
+        if self.headers != other.headers:
+            return False
+        if self.body != other.body:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDriverServiceResponse(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DriverServiceResponse(
+            status=_UniffiFfiConverterUInt16.read(buf),
+            headers=_UniffiFfiConverterSequenceTypeDriverServiceHeader.read(buf),
+            body=_UniffiFfiConverterBytes.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt16.check_lower(value.status)
+        _UniffiFfiConverterSequenceTypeDriverServiceHeader.check_lower(value.headers)
+        _UniffiFfiConverterBytes.check_lower(value.body)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt16.write(value.status, buf)
+        _UniffiFfiConverterSequenceTypeDriverServiceHeader.write(value.headers, buf)
+        _UniffiFfiConverterBytes.write(value.body, buf)
 
 @dataclass
 class EmbeddedEnvironmentVariable:
@@ -2298,6 +3460,54 @@ class _UniffiFfiConverterOptionalInt32(_UniffiConverterRustBuffer):
             raise InternalError("Unexpected flag byte for optional type")
 
 @dataclass
+class EmbeddedDriverDiagnostics:
+    def __init__(self, *, lifecycle_phase:str, exit_code:typing.Optional[int], stderr_tail:str, stderr_truncated:bool):
+        self.lifecycle_phase = lifecycle_phase
+        self.exit_code = exit_code
+        self.stderr_tail = stderr_tail
+        self.stderr_truncated = stderr_truncated
+
+
+
+
+    def __str__(self):
+        return "EmbeddedDriverDiagnostics(lifecycle_phase={}, exit_code={}, stderr_tail={}, stderr_truncated={})".format(self.lifecycle_phase, self.exit_code, self.stderr_tail, self.stderr_truncated)
+    def __eq__(self, other):
+        if self.lifecycle_phase != other.lifecycle_phase:
+            return False
+        if self.exit_code != other.exit_code:
+            return False
+        if self.stderr_tail != other.stderr_tail:
+            return False
+        if self.stderr_truncated != other.stderr_truncated:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeEmbeddedDriverDiagnostics(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return EmbeddedDriverDiagnostics(
+            lifecycle_phase=_UniffiFfiConverterString.read(buf),
+            exit_code=_UniffiFfiConverterOptionalInt32.read(buf),
+            stderr_tail=_UniffiFfiConverterString.read(buf),
+            stderr_truncated=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.lifecycle_phase)
+        _UniffiFfiConverterOptionalInt32.check_lower(value.exit_code)
+        _UniffiFfiConverterString.check_lower(value.stderr_tail)
+        _UniffiFfiConverterBoolean.check_lower(value.stderr_truncated)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.lifecycle_phase, buf)
+        _UniffiFfiConverterOptionalInt32.write(value.exit_code, buf)
+        _UniffiFfiConverterString.write(value.stderr_tail, buf)
+        _UniffiFfiConverterBoolean.write(value.stderr_truncated, buf)
+
+@dataclass
 class EmbeddedDriverExit:
     def __init__(self, *, generation:str, code:typing.Optional[int], success:bool):
         self.generation = generation
@@ -2439,24 +3649,29 @@ class _UniffiFfiConverterOptionalTypeEmbeddedPermissionMode(_UniffiConverterRust
 
 @dataclass
 class EmbeddedDriverHostOptions:
-    def __init__(self, *, binary_path:str, host_bundle_id:str, socket_path:typing.Optional[str], startup_timeout_ms:typing.Optional[int], shutdown_timeout_ms:typing.Optional[int], permission_mode:typing.Optional[EmbeddedPermissionMode], session_policy_path:typing.Optional[str], approve_session_policy:bool, dangerously_bypass_approvals:bool, environment:typing.List[EmbeddedEnvironmentVariable], inherit_stderr:bool):
+    def __init__(self, *, binary_path:str, host_bundle_id:str, socket_path:typing.Optional[str], startup_timeout_ms:typing.Optional[int], shutdown_timeout_ms:typing.Optional[int], permission_mode:typing.Optional[EmbeddedPermissionMode], capability_manifest_path:typing.Optional[str] = _DEFAULT, approve_capability_manifest:bool = False, dangerously_bypass_approvals:bool, environment:typing.List[EmbeddedEnvironmentVariable], inherit_stderr:bool, no_overlay:bool = False, capture_stderr:bool = False):
         self.binary_path = binary_path
         self.host_bundle_id = host_bundle_id
         self.socket_path = socket_path
         self.startup_timeout_ms = startup_timeout_ms
         self.shutdown_timeout_ms = shutdown_timeout_ms
         self.permission_mode = permission_mode
-        self.session_policy_path = session_policy_path
-        self.approve_session_policy = approve_session_policy
+        if capability_manifest_path is _DEFAULT:
+            self.capability_manifest_path = None
+        else:
+            self.capability_manifest_path = capability_manifest_path
+        self.approve_capability_manifest = approve_capability_manifest
         self.dangerously_bypass_approvals = dangerously_bypass_approvals
         self.environment = environment
         self.inherit_stderr = inherit_stderr
+        self.no_overlay = no_overlay
+        self.capture_stderr = capture_stderr
 
 
 
 
     def __str__(self):
-        return "EmbeddedDriverHostOptions(binary_path={}, host_bundle_id={}, socket_path={}, startup_timeout_ms={}, shutdown_timeout_ms={}, permission_mode={}, session_policy_path={}, approve_session_policy={}, dangerously_bypass_approvals={}, environment={}, inherit_stderr={})".format(self.binary_path, self.host_bundle_id, self.socket_path, self.startup_timeout_ms, self.shutdown_timeout_ms, self.permission_mode, self.session_policy_path, self.approve_session_policy, self.dangerously_bypass_approvals, self.environment, self.inherit_stderr)
+        return "EmbeddedDriverHostOptions(binary_path={}, host_bundle_id={}, socket_path={}, startup_timeout_ms={}, shutdown_timeout_ms={}, permission_mode={}, capability_manifest_path={}, approve_capability_manifest={}, dangerously_bypass_approvals={}, environment={}, inherit_stderr={}, no_overlay={}, capture_stderr={})".format(self.binary_path, self.host_bundle_id, self.socket_path, self.startup_timeout_ms, self.shutdown_timeout_ms, self.permission_mode, self.capability_manifest_path, self.approve_capability_manifest, self.dangerously_bypass_approvals, self.environment, self.inherit_stderr, self.no_overlay, self.capture_stderr)
     def __eq__(self, other):
         if self.binary_path != other.binary_path:
             return False
@@ -2470,15 +3685,19 @@ class EmbeddedDriverHostOptions:
             return False
         if self.permission_mode != other.permission_mode:
             return False
-        if self.session_policy_path != other.session_policy_path:
+        if self.capability_manifest_path != other.capability_manifest_path:
             return False
-        if self.approve_session_policy != other.approve_session_policy:
+        if self.approve_capability_manifest != other.approve_capability_manifest:
             return False
         if self.dangerously_bypass_approvals != other.dangerously_bypass_approvals:
             return False
         if self.environment != other.environment:
             return False
         if self.inherit_stderr != other.inherit_stderr:
+            return False
+        if self.no_overlay != other.no_overlay:
+            return False
+        if self.capture_stderr != other.capture_stderr:
             return False
         return True
 
@@ -2492,11 +3711,13 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
             startup_timeout_ms=_UniffiFfiConverterOptionalUInt64.read(buf),
             shutdown_timeout_ms=_UniffiFfiConverterOptionalUInt64.read(buf),
             permission_mode=_UniffiFfiConverterOptionalTypeEmbeddedPermissionMode.read(buf),
-            session_policy_path=_UniffiFfiConverterOptionalString.read(buf),
-            approve_session_policy=_UniffiFfiConverterBoolean.read(buf),
+            capability_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
+            approve_capability_manifest=_UniffiFfiConverterBoolean.read(buf),
             dangerously_bypass_approvals=_UniffiFfiConverterBoolean.read(buf),
             environment=_UniffiFfiConverterSequenceTypeEmbeddedEnvironmentVariable.read(buf),
             inherit_stderr=_UniffiFfiConverterBoolean.read(buf),
+            no_overlay=_UniffiFfiConverterBoolean.read(buf),
+            capture_stderr=_UniffiFfiConverterBoolean.read(buf),
         )
 
     @staticmethod
@@ -2507,11 +3728,13 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
         _UniffiFfiConverterOptionalUInt64.check_lower(value.startup_timeout_ms)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.shutdown_timeout_ms)
         _UniffiFfiConverterOptionalTypeEmbeddedPermissionMode.check_lower(value.permission_mode)
-        _UniffiFfiConverterOptionalString.check_lower(value.session_policy_path)
-        _UniffiFfiConverterBoolean.check_lower(value.approve_session_policy)
+        _UniffiFfiConverterOptionalString.check_lower(value.capability_manifest_path)
+        _UniffiFfiConverterBoolean.check_lower(value.approve_capability_manifest)
         _UniffiFfiConverterBoolean.check_lower(value.dangerously_bypass_approvals)
         _UniffiFfiConverterSequenceTypeEmbeddedEnvironmentVariable.check_lower(value.environment)
         _UniffiFfiConverterBoolean.check_lower(value.inherit_stderr)
+        _UniffiFfiConverterBoolean.check_lower(value.no_overlay)
+        _UniffiFfiConverterBoolean.check_lower(value.capture_stderr)
 
     @staticmethod
     def write(value, buf):
@@ -2521,11 +3744,842 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
         _UniffiFfiConverterOptionalUInt64.write(value.startup_timeout_ms, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.shutdown_timeout_ms, buf)
         _UniffiFfiConverterOptionalTypeEmbeddedPermissionMode.write(value.permission_mode, buf)
-        _UniffiFfiConverterOptionalString.write(value.session_policy_path, buf)
-        _UniffiFfiConverterBoolean.write(value.approve_session_policy, buf)
+        _UniffiFfiConverterOptionalString.write(value.capability_manifest_path, buf)
+        _UniffiFfiConverterBoolean.write(value.approve_capability_manifest, buf)
         _UniffiFfiConverterBoolean.write(value.dangerously_bypass_approvals, buf)
         _UniffiFfiConverterSequenceTypeEmbeddedEnvironmentVariable.write(value.environment, buf)
         _UniffiFfiConverterBoolean.write(value.inherit_stderr, buf)
+        _UniffiFfiConverterBoolean.write(value.no_overlay, buf)
+        _UniffiFfiConverterBoolean.write(value.capture_stderr, buf)
+
+@dataclass
+class ExcludedAppsPolicy:
+    def __init__(self, *, password_managers:bool = False, exclude_bundle_ids:typing.List[str] = _DEFAULT, exclude_pids:typing.List[int] = _DEFAULT):
+        self.password_managers = password_managers
+        if exclude_bundle_ids is _DEFAULT:
+            self.exclude_bundle_ids = []
+        else:
+            self.exclude_bundle_ids = exclude_bundle_ids
+        if exclude_pids is _DEFAULT:
+            self.exclude_pids = []
+        else:
+            self.exclude_pids = exclude_pids
+
+
+
+
+    def __str__(self):
+        return "ExcludedAppsPolicy(password_managers={}, exclude_bundle_ids={}, exclude_pids={})".format(self.password_managers, self.exclude_bundle_ids, self.exclude_pids)
+    def __eq__(self, other):
+        if self.password_managers != other.password_managers:
+            return False
+        if self.exclude_bundle_ids != other.exclude_bundle_ids:
+            return False
+        if self.exclude_pids != other.exclude_pids:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeExcludedAppsPolicy(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ExcludedAppsPolicy(
+            password_managers=_UniffiFfiConverterBoolean.read(buf),
+            exclude_bundle_ids=_UniffiFfiConverterSequenceString.read(buf),
+            exclude_pids=_UniffiFfiConverterSequenceUInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterBoolean.check_lower(value.password_managers)
+        _UniffiFfiConverterSequenceString.check_lower(value.exclude_bundle_ids)
+        _UniffiFfiConverterSequenceUInt32.check_lower(value.exclude_pids)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterBoolean.write(value.password_managers, buf)
+        _UniffiFfiConverterSequenceString.write(value.exclude_bundle_ids, buf)
+        _UniffiFfiConverterSequenceUInt32.write(value.exclude_pids, buf)
+
+@dataclass
+class ForeignDriverChannelIdentity:
+    """
+    Opaque context established by the authenticated carrier, not guest claims.
+"""
+    def __init__(self, *, authenticated_principal:str, connection_generation:str):
+        self.authenticated_principal = authenticated_principal
+        self.connection_generation = connection_generation
+
+
+
+
+    def __str__(self):
+        return "ForeignDriverChannelIdentity(authenticated_principal={}, connection_generation={})".format(self.authenticated_principal, self.connection_generation)
+    def __eq__(self, other):
+        if self.authenticated_principal != other.authenticated_principal:
+            return False
+        if self.connection_generation != other.connection_generation:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeForeignDriverChannelIdentity(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ForeignDriverChannelIdentity(
+            authenticated_principal=_UniffiFfiConverterString.read(buf),
+            connection_generation=_UniffiFfiConverterString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.authenticated_principal)
+        _UniffiFfiConverterString.check_lower(value.connection_generation)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.authenticated_principal, buf)
+        _UniffiFfiConverterString.write(value.connection_generation, buf)
+
+
+
+# ForeignDriverChannelError
+# We want to define each variant as a nested class that's also a subclass,
+# which is tricky in Python.  To accomplish this we're going to create each
+# class separately, then manually add the child classes to the base class's
+# __dict__.  All of this happens in dummy class to avoid polluting the module
+# namespace.
+class ForeignDriverChannelError(Exception):
+    pass
+
+_UniffiTempForeignDriverChannelError = ForeignDriverChannelError
+
+class ForeignDriverChannelError:  # type: ignore
+
+    class Failed(_UniffiTempForeignDriverChannelError):
+
+        def __init__(self, reason):
+            super().__init__(", ".join([
+                "reason={!r}".format(reason),
+            ]))
+            self.reason = reason
+
+        def __repr__(self):
+            return "ForeignDriverChannelError.Failed({})".format(str(self))
+    _UniffiTempForeignDriverChannelError.Failed = Failed # type: ignore
+
+ForeignDriverChannelError = _UniffiTempForeignDriverChannelError # type: ignore
+del _UniffiTempForeignDriverChannelError
+
+
+class _UniffiFfiConverterTypeForeignDriverChannelError(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return ForeignDriverChannelError.Failed(
+                _UniffiFfiConverterString.read(buf),
+            )
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if isinstance(value, ForeignDriverChannelError.Failed):
+            _UniffiFfiConverterString.check_lower(value.reason)
+            return
+
+    @staticmethod
+    def write(value, buf):
+        if isinstance(value, ForeignDriverChannelError.Failed):
+            buf.write_i32(1)
+            _UniffiFfiConverterString.write(value.reason, buf)
+
+@dataclass
+class ForeignDriverChannelCapabilities:
+    def __init__(self, *, minimum_envelope_version:int, maximum_envelope_version:int, supports_cancellation:bool):
+        self.minimum_envelope_version = minimum_envelope_version
+        self.maximum_envelope_version = maximum_envelope_version
+        self.supports_cancellation = supports_cancellation
+
+
+
+
+    def __str__(self):
+        return "ForeignDriverChannelCapabilities(minimum_envelope_version={}, maximum_envelope_version={}, supports_cancellation={})".format(self.minimum_envelope_version, self.maximum_envelope_version, self.supports_cancellation)
+    def __eq__(self, other):
+        if self.minimum_envelope_version != other.minimum_envelope_version:
+            return False
+        if self.maximum_envelope_version != other.maximum_envelope_version:
+            return False
+        if self.supports_cancellation != other.supports_cancellation:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeForeignDriverChannelCapabilities(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ForeignDriverChannelCapabilities(
+            minimum_envelope_version=_UniffiFfiConverterUInt32.read(buf),
+            maximum_envelope_version=_UniffiFfiConverterUInt32.read(buf),
+            supports_cancellation=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt32.check_lower(value.minimum_envelope_version)
+        _UniffiFfiConverterUInt32.check_lower(value.maximum_envelope_version)
+        _UniffiFfiConverterBoolean.check_lower(value.supports_cancellation)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt32.write(value.minimum_envelope_version, buf)
+        _UniffiFfiConverterUInt32.write(value.maximum_envelope_version, buf)
+        _UniffiFfiConverterBoolean.write(value.supports_cancellation, buf)
+
+@dataclass
+class ForeignDriverRequestEnvelope:
+    def __init__(self, *, envelope_version:int, request_id:str, operation:str, name:typing.Optional[str], arguments_json:typing.Optional[str], deadline_unix_ms:int):
+        self.envelope_version = envelope_version
+        self.request_id = request_id
+        self.operation = operation
+        self.name = name
+        self.arguments_json = arguments_json
+        self.deadline_unix_ms = deadline_unix_ms
+
+
+
+
+    def __str__(self):
+        return "ForeignDriverRequestEnvelope(envelope_version={}, request_id={}, operation={}, name={}, arguments_json={}, deadline_unix_ms={})".format(self.envelope_version, self.request_id, self.operation, self.name, self.arguments_json, self.deadline_unix_ms)
+    def __eq__(self, other):
+        if self.envelope_version != other.envelope_version:
+            return False
+        if self.request_id != other.request_id:
+            return False
+        if self.operation != other.operation:
+            return False
+        if self.name != other.name:
+            return False
+        if self.arguments_json != other.arguments_json:
+            return False
+        if self.deadline_unix_ms != other.deadline_unix_ms:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeForeignDriverRequestEnvelope(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ForeignDriverRequestEnvelope(
+            envelope_version=_UniffiFfiConverterUInt32.read(buf),
+            request_id=_UniffiFfiConverterString.read(buf),
+            operation=_UniffiFfiConverterString.read(buf),
+            name=_UniffiFfiConverterOptionalString.read(buf),
+            arguments_json=_UniffiFfiConverterOptionalString.read(buf),
+            deadline_unix_ms=_UniffiFfiConverterUInt64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt32.check_lower(value.envelope_version)
+        _UniffiFfiConverterString.check_lower(value.request_id)
+        _UniffiFfiConverterString.check_lower(value.operation)
+        _UniffiFfiConverterOptionalString.check_lower(value.name)
+        _UniffiFfiConverterOptionalString.check_lower(value.arguments_json)
+        _UniffiFfiConverterUInt64.check_lower(value.deadline_unix_ms)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt32.write(value.envelope_version, buf)
+        _UniffiFfiConverterString.write(value.request_id, buf)
+        _UniffiFfiConverterString.write(value.operation, buf)
+        _UniffiFfiConverterOptionalString.write(value.name, buf)
+        _UniffiFfiConverterOptionalString.write(value.arguments_json, buf)
+        _UniffiFfiConverterUInt64.write(value.deadline_unix_ms, buf)
+
+@dataclass
+class ForeignDriverResponseEnvelope:
+    def __init__(self, *, envelope_version:int, request_id:str, ok:bool, result_json:typing.Optional[str], error:typing.Optional[str], error_code:typing.Optional[str], completion_known:bool):
+        self.envelope_version = envelope_version
+        self.request_id = request_id
+        self.ok = ok
+        self.result_json = result_json
+        self.error = error
+        self.error_code = error_code
+        self.completion_known = completion_known
+
+
+
+
+    def __str__(self):
+        return "ForeignDriverResponseEnvelope(envelope_version={}, request_id={}, ok={}, result_json={}, error={}, error_code={}, completion_known={})".format(self.envelope_version, self.request_id, self.ok, self.result_json, self.error, self.error_code, self.completion_known)
+    def __eq__(self, other):
+        if self.envelope_version != other.envelope_version:
+            return False
+        if self.request_id != other.request_id:
+            return False
+        if self.ok != other.ok:
+            return False
+        if self.result_json != other.result_json:
+            return False
+        if self.error != other.error:
+            return False
+        if self.error_code != other.error_code:
+            return False
+        if self.completion_known != other.completion_known:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeForeignDriverResponseEnvelope(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ForeignDriverResponseEnvelope(
+            envelope_version=_UniffiFfiConverterUInt32.read(buf),
+            request_id=_UniffiFfiConverterString.read(buf),
+            ok=_UniffiFfiConverterBoolean.read(buf),
+            result_json=_UniffiFfiConverterOptionalString.read(buf),
+            error=_UniffiFfiConverterOptionalString.read(buf),
+            error_code=_UniffiFfiConverterOptionalString.read(buf),
+            completion_known=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt32.check_lower(value.envelope_version)
+        _UniffiFfiConverterString.check_lower(value.request_id)
+        _UniffiFfiConverterBoolean.check_lower(value.ok)
+        _UniffiFfiConverterOptionalString.check_lower(value.result_json)
+        _UniffiFfiConverterOptionalString.check_lower(value.error)
+        _UniffiFfiConverterOptionalString.check_lower(value.error_code)
+        _UniffiFfiConverterBoolean.check_lower(value.completion_known)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt32.write(value.envelope_version, buf)
+        _UniffiFfiConverterString.write(value.request_id, buf)
+        _UniffiFfiConverterBoolean.write(value.ok, buf)
+        _UniffiFfiConverterOptionalString.write(value.result_json, buf)
+        _UniffiFfiConverterOptionalString.write(value.error, buf)
+        _UniffiFfiConverterOptionalString.write(value.error_code, buf)
+        _UniffiFfiConverterBoolean.write(value.completion_known, buf)
+
+@dataclass
+class TrustedSessionOptions:
+    """
+    Trusted host request for one immutable, connection-bound action surface.
+"""
+    def __init__(self, *, public_session:str, mode:SessionPermissionMode, ttl_seconds:int, idle_ttl_seconds:int, capability_manifest_path:typing.Optional[str] = _DEFAULT):
+        self.public_session = public_session
+        self.mode = mode
+        self.ttl_seconds = ttl_seconds
+        self.idle_ttl_seconds = idle_ttl_seconds
+        if capability_manifest_path is _DEFAULT:
+            self.capability_manifest_path = None
+        else:
+            self.capability_manifest_path = capability_manifest_path
+
+
+
+
+    def __str__(self):
+        return "TrustedSessionOptions(public_session={}, mode={}, ttl_seconds={}, idle_ttl_seconds={}, capability_manifest_path={})".format(self.public_session, self.mode, self.ttl_seconds, self.idle_ttl_seconds, self.capability_manifest_path)
+    def __eq__(self, other):
+        if self.public_session != other.public_session:
+            return False
+        if self.mode != other.mode:
+            return False
+        if self.ttl_seconds != other.ttl_seconds:
+            return False
+        if self.idle_ttl_seconds != other.idle_ttl_seconds:
+            return False
+        if self.capability_manifest_path != other.capability_manifest_path:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeTrustedSessionOptions(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return TrustedSessionOptions(
+            public_session=_UniffiFfiConverterString.read(buf),
+            mode=_UniffiFfiConverterTypeSessionPermissionMode.read(buf),
+            ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
+            idle_ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
+            capability_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.public_session)
+        _UniffiFfiConverterTypeSessionPermissionMode.check_lower(value.mode)
+        _UniffiFfiConverterUInt64.check_lower(value.ttl_seconds)
+        _UniffiFfiConverterUInt64.check_lower(value.idle_ttl_seconds)
+        _UniffiFfiConverterOptionalString.check_lower(value.capability_manifest_path)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.public_session, buf)
+        _UniffiFfiConverterTypeSessionPermissionMode.write(value.mode, buf)
+        _UniffiFfiConverterUInt64.write(value.ttl_seconds, buf)
+        _UniffiFfiConverterUInt64.write(value.idle_ttl_seconds, buf)
+        _UniffiFfiConverterOptionalString.write(value.capability_manifest_path, buf)
+
+
+class ForeignDriverEnvelopeChannel():
+    """
+    Trusted host implementation of the existing remote transport contract.
+    Identity is captured once when each channel is adapted. A bound channel
+    must retain its parent's authenticated principal and connection generation.
+"""
+
+    def identity(self, ) -> ForeignDriverChannelIdentity:
+        raise NotImplementedError
+    async def negotiate(self, ) -> ForeignDriverChannelCapabilities:
+        raise NotImplementedError
+    async def exchange(self, request: ForeignDriverRequestEnvelope) -> ForeignDriverResponseEnvelope:
+        raise NotImplementedError
+    async def bind_session(self, options: TrustedSessionOptions) -> ForeignDriverBoundChannel:
+        raise NotImplementedError
+    async def cancel(self, request_id: str) -> None:
+        raise NotImplementedError
+    async def close(self, ) -> None:
+        raise NotImplementedError
+
+class ForeignDriverEnvelopeChannelImpl(ForeignDriverEnvelopeChannel):
+    """
+    Trusted host implementation of the existing remote transport contract.
+    Identity is captured once when each channel is adapted. A bound channel
+    must retain its parent's authenticated principal and connection generation.
+"""
+
+    _handle: ctypes.c_uint64
+
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        handle = getattr(self, "_handle", None)
+        if handle is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_foreigndriverenvelopechannel, handle)
+
+    def _uniffi_clone_handle(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_foreigndriverenvelopechannel, self._handle)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _uniffi_make_instance(cls, handle):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required handle.
+        inst = cls.__new__(cls)
+        inst._handle = handle
+        return inst
+    def identity(self, ) -> ForeignDriverChannelIdentity:
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeForeignDriverChannelIdentity.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeForeignDriverChannelError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_identity,
+            *_uniffi_lowered_args,
+        )
+        return _uniffi_lift_return(_uniffi_ffi_result)
+    async def negotiate(self, ) -> ForeignDriverChannelCapabilities:
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeForeignDriverChannelCapabilities.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeForeignDriverChannelError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_negotiate(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def exchange(self, request: ForeignDriverRequestEnvelope) -> ForeignDriverResponseEnvelope:
+
+        _UniffiFfiConverterTypeForeignDriverRequestEnvelope.check_lower(request)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeForeignDriverRequestEnvelope.lower(request),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeForeignDriverResponseEnvelope.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeForeignDriverChannelError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_exchange(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def bind_session(self, options: TrustedSessionOptions) -> ForeignDriverBoundChannel:
+
+        _UniffiFfiConverterTypeTrustedSessionOptions.check_lower(options)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeTrustedSessionOptions.lower(options),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeForeignDriverBoundChannel.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeForeignDriverChannelError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_bind_session(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def cancel(self, request_id: str) -> None:
+
+        _UniffiFfiConverterString.check_lower(request_id)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterString.lower(request_id),
+        )
+        _uniffi_lift_return = lambda val: None
+        _uniffi_error_converter = _UniffiFfiConverterTypeForeignDriverChannelError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_cancel(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def close(self, ) -> None:
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = lambda val: None
+        _uniffi_error_converter = _UniffiFfiConverterTypeForeignDriverChannelError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_foreigndriverenvelopechannel_close(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+
+
+
+
+# Put all the bits inside a class to keep the top-level namespace clean
+class _UniffiTraitImplForeignDriverEnvelopeChannelImpl:
+    # For each method, generate a callback function to pass to Rust
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD0
+    def identity(
+            uniffi_handle,
+            uniffi_out_return,
+            uniffi_call_status_ptr,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = ()
+            uniffi_method = uniffi_obj.identity
+            return uniffi_method(*uniffi_args)
+        def write_return_value(v):
+            uniffi_out_return[0] = _UniffiFfiConverterTypeForeignDriverChannelIdentity.lower(v)
+        _uniffi_trait_interface_call_with_error(
+                uniffi_call_status_ptr.contents,
+                make_call,
+                write_return_value,
+                ForeignDriverChannelError,
+                _UniffiFfiConverterTypeForeignDriverChannelError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD1
+    def negotiate(
+            uniffi_handle,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = ()
+            uniffi_method = uniffi_obj.negotiate
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiFfiConverterTypeForeignDriverChannelCapabilities.lower(return_value),
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiRustBuffer.default(),
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_remote_channel_call_async(
+            uniffi_obj._uniffi_foreign_driver_event_loop,
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            ForeignDriverChannelError,
+            _UniffiFfiConverterTypeForeignDriverChannelError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD2
+    def exchange(
+            uniffi_handle,
+            request,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeForeignDriverRequestEnvelope.lift(request), )
+            uniffi_method = uniffi_obj.exchange
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiFfiConverterTypeForeignDriverResponseEnvelope.lower(return_value),
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiRustBuffer.default(),
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_remote_channel_call_async(
+            uniffi_obj._uniffi_foreign_driver_event_loop,
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            ForeignDriverChannelError,
+            _UniffiFfiConverterTypeForeignDriverChannelError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD3
+    def bind_session(
+            uniffi_handle,
+            options,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeTrustedSessionOptions.lift(options), )
+            uniffi_method = uniffi_obj.bind_session
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiFfiConverterTypeForeignDriverBoundChannel.lower(return_value),
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiRustBuffer.default(),
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_remote_channel_call_async(
+            uniffi_obj._uniffi_foreign_driver_event_loop,
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            ForeignDriverChannelError,
+            _UniffiFfiConverterTypeForeignDriverChannelError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD4
+    def cancel(
+            uniffi_handle,
+            request_id,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterString.lift(request_id), )
+            uniffi_method = uniffi_obj.cancel
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultVoid(
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultVoid(
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_remote_channel_call_async(
+            uniffi_obj._uniffi_foreign_driver_event_loop,
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            ForeignDriverChannelError,
+            _UniffiFfiConverterTypeForeignDriverChannelError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL_METHOD5
+    def close(
+            uniffi_handle,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = ()
+            uniffi_method = uniffi_obj.close
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultVoid(
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultVoid(
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_remote_channel_call_async(
+            uniffi_obj._uniffi_foreign_driver_event_loop,
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            ForeignDriverChannelError,
+            _UniffiFfiConverterTypeForeignDriverChannelError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL
+    def _uniffi_free(uniffi_handle):
+        _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.remove(uniffi_handle)
+
+    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_FOREIGN_DRIVER_ENVELOPE_CHANNEL
+    def _uniffi_clone(uniffi_handle):
+        return _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.clone(uniffi_handle)
+
+    # Generate the FFI VTable.  This has a field for each callback interface method.
+    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannel(
+        _uniffi_free,
+        _uniffi_clone,
+        identity,
+        negotiate,
+        exchange,
+        bind_session,
+        cancel,
+        close,
+    )
+    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
+    # or else bad things will happen when Rust tries to access it.
+    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_foreigndriverenvelopechannel(ctypes.byref(_uniffi_vtable))
+
+class _UniffiFfiConverterTypeForeignDriverEnvelopeChannel:
+    _handle_map = _UniffiHandleMap()
+
+    @staticmethod
+    def lift(value: int):
+        if (value & 1) == 0:
+            # Rust-generated handle, construct a new class that uses the handle to implement the
+            # interface
+            return ForeignDriverEnvelopeChannelImpl._uniffi_make_instance(value)
+        else:
+            # Python-generated handle, get the object from the handle map
+            return _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.remove(value)
+
+    @staticmethod
+    def check_lower(value: ForeignDriverEnvelopeChannel):
+        if not isinstance(value, ForeignDriverEnvelopeChannel):
+            raise TypeError("Expected ForeignDriverEnvelopeChannel subclass, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: ForeignDriverEnvelopeChannel):
+         if isinstance(value, ForeignDriverEnvelopeChannelImpl):
+            # Rust-implementated object.  Clone the handle and return it
+            return value._uniffi_clone_handle()
+         else:
+            # Python-implementated object, generate a new vtable handle and return that.
+            eventloop = asyncio.get_running_loop()
+            with _UNIFFI_REMOTE_CHANNEL_LOOP_LOCK:
+                owner = getattr(value, "_uniffi_foreign_driver_event_loop", eventloop)
+                if owner is not eventloop:
+                    raise RuntimeError("remote Driver channel belongs to a different asyncio event loop")
+                value._uniffi_foreign_driver_event_loop = eventloop
+            return _UniffiFfiConverterTypeForeignDriverEnvelopeChannel._handle_map.insert(value)
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw handle value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: ForeignDriverEnvelopeChannel, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
+
+@dataclass
+class ForeignDriverBoundChannel:
+    def __init__(self, *, channel:ForeignDriverEnvelopeChannel):
+        self.channel = channel
+
+
+
+
+    def __str__(self):
+        return "ForeignDriverBoundChannel(channel={})".format(self.channel)
+    def __eq__(self, other):
+        if self.channel != other.channel:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeForeignDriverBoundChannel(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ForeignDriverBoundChannel(
+            channel=_UniffiFfiConverterTypeForeignDriverEnvelopeChannel.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeForeignDriverEnvelopeChannel.check_lower(value.channel)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeForeignDriverEnvelopeChannel.write(value.channel, buf)
 
 @dataclass
 class ImageContent:
@@ -2676,210 +4730,6 @@ class _UniffiFfiConverterTypePrivateWorkerOptions(_UniffiConverterRustBuffer):
         _UniffiFfiConverterSequenceTypeEmbeddedEnvironmentVariable.write(value.environment, buf)
         _UniffiFfiConverterBoolean.write(value.inherit_stderr, buf)
 
-
-
-
-
-
-class ProtectedConsentAction(enum.Enum):
-
-    ACCEPT = 0
-
-    DECLINE = 1
-
-    CANCEL = 2
-
-
-
-class _UniffiFfiConverterTypeProtectedConsentAction(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return ProtectedConsentAction.ACCEPT
-        if variant == 2:
-            return ProtectedConsentAction.DECLINE
-        if variant == 3:
-            return ProtectedConsentAction.CANCEL
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if value == ProtectedConsentAction.ACCEPT:
-            return
-        if value == ProtectedConsentAction.DECLINE:
-            return
-        if value == ProtectedConsentAction.CANCEL:
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if value == ProtectedConsentAction.ACCEPT:
-            buf.write_i32(1)
-        if value == ProtectedConsentAction.DECLINE:
-            buf.write_i32(2)
-        if value == ProtectedConsentAction.CANCEL:
-            buf.write_i32(3)
-
-
-
-@dataclass
-class ProtectedConsentDecision:
-    def __init__(self, *, action:ProtectedConsentAction, request_digest:str):
-        self.action = action
-        self.request_digest = request_digest
-
-
-
-
-    def __str__(self):
-        return "ProtectedConsentDecision(action={}, request_digest={})".format(self.action, self.request_digest)
-    def __eq__(self, other):
-        if self.action != other.action:
-            return False
-        if self.request_digest != other.request_digest:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeProtectedConsentDecision(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return ProtectedConsentDecision(
-            action=_UniffiFfiConverterTypeProtectedConsentAction.read(buf),
-            request_digest=_UniffiFfiConverterString.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterTypeProtectedConsentAction.check_lower(value.action)
-        _UniffiFfiConverterString.check_lower(value.request_digest)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterTypeProtectedConsentAction.write(value.action, buf)
-        _UniffiFfiConverterString.write(value.request_digest, buf)
-
-@dataclass
-class ProtectedConsentRequest:
-    """
-    Content-bounded request delivered only to trusted host code.
-
-    `resource_json` contains the canonical typed resource identity needed to
-    render the decision. Hosts must not log it or forward it to a model.
-"""
-    def __init__(self, *, schema:str, nonce:str, generation:int, daemon_instance:str, permission_mode:str, managed_policy_sha256:typing.Optional[str], user_policy_sha256:typing.Optional[str], operation:str, risk_class:str, public_session:str, transport_session:str, resource_json:str, human_summary:str, expires_unix_ms:int, request_digest:str):
-        self.schema = schema
-        self.nonce = nonce
-        self.generation = generation
-        self.daemon_instance = daemon_instance
-        self.permission_mode = permission_mode
-        self.managed_policy_sha256 = managed_policy_sha256
-        self.user_policy_sha256 = user_policy_sha256
-        self.operation = operation
-        self.risk_class = risk_class
-        self.public_session = public_session
-        self.transport_session = transport_session
-        self.resource_json = resource_json
-        self.human_summary = human_summary
-        self.expires_unix_ms = expires_unix_ms
-        self.request_digest = request_digest
-
-
-
-
-    def __str__(self):
-        return "ProtectedConsentRequest(schema={}, nonce={}, generation={}, daemon_instance={}, permission_mode={}, managed_policy_sha256={}, user_policy_sha256={}, operation={}, risk_class={}, public_session={}, transport_session={}, resource_json={}, human_summary={}, expires_unix_ms={}, request_digest={})".format(self.schema, self.nonce, self.generation, self.daemon_instance, self.permission_mode, self.managed_policy_sha256, self.user_policy_sha256, self.operation, self.risk_class, self.public_session, self.transport_session, self.resource_json, self.human_summary, self.expires_unix_ms, self.request_digest)
-    def __eq__(self, other):
-        if self.schema != other.schema:
-            return False
-        if self.nonce != other.nonce:
-            return False
-        if self.generation != other.generation:
-            return False
-        if self.daemon_instance != other.daemon_instance:
-            return False
-        if self.permission_mode != other.permission_mode:
-            return False
-        if self.managed_policy_sha256 != other.managed_policy_sha256:
-            return False
-        if self.user_policy_sha256 != other.user_policy_sha256:
-            return False
-        if self.operation != other.operation:
-            return False
-        if self.risk_class != other.risk_class:
-            return False
-        if self.public_session != other.public_session:
-            return False
-        if self.transport_session != other.transport_session:
-            return False
-        if self.resource_json != other.resource_json:
-            return False
-        if self.human_summary != other.human_summary:
-            return False
-        if self.expires_unix_ms != other.expires_unix_ms:
-            return False
-        if self.request_digest != other.request_digest:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeProtectedConsentRequest(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return ProtectedConsentRequest(
-            schema=_UniffiFfiConverterString.read(buf),
-            nonce=_UniffiFfiConverterString.read(buf),
-            generation=_UniffiFfiConverterUInt64.read(buf),
-            daemon_instance=_UniffiFfiConverterString.read(buf),
-            permission_mode=_UniffiFfiConverterString.read(buf),
-            managed_policy_sha256=_UniffiFfiConverterOptionalString.read(buf),
-            user_policy_sha256=_UniffiFfiConverterOptionalString.read(buf),
-            operation=_UniffiFfiConverterString.read(buf),
-            risk_class=_UniffiFfiConverterString.read(buf),
-            public_session=_UniffiFfiConverterString.read(buf),
-            transport_session=_UniffiFfiConverterString.read(buf),
-            resource_json=_UniffiFfiConverterString.read(buf),
-            human_summary=_UniffiFfiConverterString.read(buf),
-            expires_unix_ms=_UniffiFfiConverterUInt64.read(buf),
-            request_digest=_UniffiFfiConverterString.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterString.check_lower(value.schema)
-        _UniffiFfiConverterString.check_lower(value.nonce)
-        _UniffiFfiConverterUInt64.check_lower(value.generation)
-        _UniffiFfiConverterString.check_lower(value.daemon_instance)
-        _UniffiFfiConverterString.check_lower(value.permission_mode)
-        _UniffiFfiConverterOptionalString.check_lower(value.managed_policy_sha256)
-        _UniffiFfiConverterOptionalString.check_lower(value.user_policy_sha256)
-        _UniffiFfiConverterString.check_lower(value.operation)
-        _UniffiFfiConverterString.check_lower(value.risk_class)
-        _UniffiFfiConverterString.check_lower(value.public_session)
-        _UniffiFfiConverterString.check_lower(value.transport_session)
-        _UniffiFfiConverterString.check_lower(value.resource_json)
-        _UniffiFfiConverterString.check_lower(value.human_summary)
-        _UniffiFfiConverterUInt64.check_lower(value.expires_unix_ms)
-        _UniffiFfiConverterString.check_lower(value.request_digest)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterString.write(value.schema, buf)
-        _UniffiFfiConverterString.write(value.nonce, buf)
-        _UniffiFfiConverterUInt64.write(value.generation, buf)
-        _UniffiFfiConverterString.write(value.daemon_instance, buf)
-        _UniffiFfiConverterString.write(value.permission_mode, buf)
-        _UniffiFfiConverterOptionalString.write(value.managed_policy_sha256, buf)
-        _UniffiFfiConverterOptionalString.write(value.user_policy_sha256, buf)
-        _UniffiFfiConverterString.write(value.operation, buf)
-        _UniffiFfiConverterString.write(value.risk_class, buf)
-        _UniffiFfiConverterString.write(value.public_session, buf)
-        _UniffiFfiConverterString.write(value.transport_session, buf)
-        _UniffiFfiConverterString.write(value.resource_json, buf)
-        _UniffiFfiConverterString.write(value.human_summary, buf)
-        _UniffiFfiConverterUInt64.write(value.expires_unix_ms, buf)
-        _UniffiFfiConverterString.write(value.request_digest, buf)
-
 class _UniffiFfiConverterSequenceTypeImageContent(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -2903,11 +4753,13 @@ class _UniffiFfiConverterSequenceTypeImageContent(_UniffiConverterRustBuffer):
             _UniffiFfiConverterTypeImageContent.read(buf) for i in range(count)
         ]
 
-class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
+
+
+class _UniffiFfiConverterOptionalTypeActionResult(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
         if value is not None:
-            _UniffiFfiConverterBoolean.check_lower(value)
+            cua_driver._native_contract._UniffiFfiConverterTypeActionResult.check_lower(value)
 
     @classmethod
     def write(cls, value, buf):
@@ -2916,7 +4768,7 @@ class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
             return
 
         buf.write_u8(1)
-        _UniffiFfiConverterBoolean.write(value, buf)
+        cua_driver._native_contract._UniffiFfiConverterTypeActionResult.write(value, buf)
 
     @classmethod
     def read(cls, buf):
@@ -2924,7 +4776,7 @@ class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
         if flag == 0:
             return None
         elif flag == 1:
-            return _UniffiFfiConverterBoolean.read(buf)
+            return cua_driver._native_contract._UniffiFfiConverterTypeActionResult.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
@@ -2934,13 +4786,13 @@ class ToolResult:
     Transport-neutral result envelope used for open-ended tool calls and
     desktop tools whose platform extensions are intentionally preserved as JSON.
 """
-    def __init__(self, *, text:str, images:typing.List[ImageContent], structured_json:typing.Optional[str], is_error:bool, error_code:typing.Optional[str], verified:typing.Optional[bool], degraded:bool, raw_json:str):
+    def __init__(self, *, text:str, images:typing.List[ImageContent], structured_json:typing.Optional[str], is_error:bool, error_code:typing.Optional[str], action:typing.Optional[cua_driver._native_contract.ActionResult], degraded:bool, raw_json:str):
         self.text = text
         self.images = images
         self.structured_json = structured_json
         self.is_error = is_error
         self.error_code = error_code
-        self.verified = verified
+        self.action = action
         self.degraded = degraded
         self.raw_json = raw_json
 
@@ -2948,7 +4800,7 @@ class ToolResult:
 
 
     def __str__(self):
-        return "ToolResult(text={}, images={}, structured_json={}, is_error={}, error_code={}, verified={}, degraded={}, raw_json={})".format(self.text, self.images, self.structured_json, self.is_error, self.error_code, self.verified, self.degraded, self.raw_json)
+        return "ToolResult(text={}, images={}, structured_json={}, is_error={}, error_code={}, action={}, degraded={}, raw_json={})".format(self.text, self.images, self.structured_json, self.is_error, self.error_code, self.action, self.degraded, self.raw_json)
     def __eq__(self, other):
         if self.text != other.text:
             return False
@@ -2960,7 +4812,7 @@ class ToolResult:
             return False
         if self.error_code != other.error_code:
             return False
-        if self.verified != other.verified:
+        if self.action != other.action:
             return False
         if self.degraded != other.degraded:
             return False
@@ -2977,7 +4829,7 @@ class _UniffiFfiConverterTypeToolResult(_UniffiConverterRustBuffer):
             structured_json=_UniffiFfiConverterOptionalString.read(buf),
             is_error=_UniffiFfiConverterBoolean.read(buf),
             error_code=_UniffiFfiConverterOptionalString.read(buf),
-            verified=_UniffiFfiConverterOptionalBoolean.read(buf),
+            action=_UniffiFfiConverterOptionalTypeActionResult.read(buf),
             degraded=_UniffiFfiConverterBoolean.read(buf),
             raw_json=_UniffiFfiConverterString.read(buf),
         )
@@ -2989,7 +4841,7 @@ class _UniffiFfiConverterTypeToolResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.structured_json)
         _UniffiFfiConverterBoolean.check_lower(value.is_error)
         _UniffiFfiConverterOptionalString.check_lower(value.error_code)
-        _UniffiFfiConverterOptionalBoolean.check_lower(value.verified)
+        _UniffiFfiConverterOptionalTypeActionResult.check_lower(value.action)
         _UniffiFfiConverterBoolean.check_lower(value.degraded)
         _UniffiFfiConverterString.check_lower(value.raw_json)
 
@@ -3000,66 +4852,9 @@ class _UniffiFfiConverterTypeToolResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.structured_json, buf)
         _UniffiFfiConverterBoolean.write(value.is_error, buf)
         _UniffiFfiConverterOptionalString.write(value.error_code, buf)
-        _UniffiFfiConverterOptionalBoolean.write(value.verified, buf)
+        _UniffiFfiConverterOptionalTypeActionResult.write(value.action, buf)
         _UniffiFfiConverterBoolean.write(value.degraded, buf)
         _UniffiFfiConverterString.write(value.raw_json, buf)
-
-@dataclass
-class TrustedSessionOptions:
-    """
-    Trusted host request for one immutable, connection-bound action surface.
-"""
-    def __init__(self, *, public_session:str, mode:SessionPermissionMode, ttl_seconds:int, idle_ttl_seconds:int, bounded_manifest_path:typing.Optional[str]):
-        self.public_session = public_session
-        self.mode = mode
-        self.ttl_seconds = ttl_seconds
-        self.idle_ttl_seconds = idle_ttl_seconds
-        self.bounded_manifest_path = bounded_manifest_path
-
-
-
-
-    def __str__(self):
-        return "TrustedSessionOptions(public_session={}, mode={}, ttl_seconds={}, idle_ttl_seconds={}, bounded_manifest_path={})".format(self.public_session, self.mode, self.ttl_seconds, self.idle_ttl_seconds, self.bounded_manifest_path)
-    def __eq__(self, other):
-        if self.public_session != other.public_session:
-            return False
-        if self.mode != other.mode:
-            return False
-        if self.ttl_seconds != other.ttl_seconds:
-            return False
-        if self.idle_ttl_seconds != other.idle_ttl_seconds:
-            return False
-        if self.bounded_manifest_path != other.bounded_manifest_path:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeTrustedSessionOptions(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return TrustedSessionOptions(
-            public_session=_UniffiFfiConverterString.read(buf),
-            mode=_UniffiFfiConverterTypeSessionPermissionMode.read(buf),
-            ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
-            idle_ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
-            bounded_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterString.check_lower(value.public_session)
-        _UniffiFfiConverterTypeSessionPermissionMode.check_lower(value.mode)
-        _UniffiFfiConverterUInt64.check_lower(value.ttl_seconds)
-        _UniffiFfiConverterUInt64.check_lower(value.idle_ttl_seconds)
-        _UniffiFfiConverterOptionalString.check_lower(value.bounded_manifest_path)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterString.write(value.public_session, buf)
-        _UniffiFfiConverterTypeSessionPermissionMode.write(value.mode, buf)
-        _UniffiFfiConverterUInt64.write(value.ttl_seconds, buf)
-        _UniffiFfiConverterUInt64.write(value.idle_ttl_seconds, buf)
-        _UniffiFfiConverterOptionalString.write(value.bounded_manifest_path, buf)
 
 
 
@@ -3108,6 +4903,59 @@ class _UniffiFfiConverterTypeActionCompletion(_UniffiConverterRustBuffer):
             buf.write_i32(3)
 
 
+
+
+
+# DriverAuthorizationHostError
+# We want to define each variant as a nested class that's also a subclass,
+# which is tricky in Python.  To accomplish this we're going to create each
+# class separately, then manually add the child classes to the base class's
+# __dict__.  All of this happens in dummy class to avoid polluting the module
+# namespace.
+class DriverAuthorizationHostError(Exception):
+    pass
+
+_UniffiTempDriverAuthorizationHostError = DriverAuthorizationHostError
+
+class DriverAuthorizationHostError:  # type: ignore
+
+    class Failed(_UniffiTempDriverAuthorizationHostError):
+
+        def __init__(self, reason):
+            super().__init__(", ".join([
+                "reason={!r}".format(reason),
+            ]))
+            self.reason = reason
+
+        def __repr__(self):
+            return "DriverAuthorizationHostError.Failed({})".format(str(self))
+    _UniffiTempDriverAuthorizationHostError.Failed = Failed # type: ignore
+
+DriverAuthorizationHostError = _UniffiTempDriverAuthorizationHostError # type: ignore
+del _UniffiTempDriverAuthorizationHostError
+
+
+class _UniffiFfiConverterTypeDriverAuthorizationHostError(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return DriverAuthorizationHostError.Failed(
+                _UniffiFfiConverterString.read(buf),
+            )
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if isinstance(value, DriverAuthorizationHostError.Failed):
+            _UniffiFfiConverterString.check_lower(value.reason)
+            return
+
+    @staticmethod
+    def write(value, buf):
+        if isinstance(value, DriverAuthorizationHostError.Failed):
+            buf.write_i32(1)
+            _UniffiFfiConverterString.write(value.reason, buf)
 
 
 
@@ -3425,6 +5273,59 @@ class _UniffiFfiConverterTypeDriverExecutionMode(_UniffiConverterRustBuffer):
 
 
 
+# DriverServiceTransportError
+# We want to define each variant as a nested class that's also a subclass,
+# which is tricky in Python.  To accomplish this we're going to create each
+# class separately, then manually add the child classes to the base class's
+# __dict__.  All of this happens in dummy class to avoid polluting the module
+# namespace.
+class DriverServiceTransportError(Exception):
+    pass
+
+_UniffiTempDriverServiceTransportError = DriverServiceTransportError
+
+class DriverServiceTransportError:  # type: ignore
+
+    class Failed(_UniffiTempDriverServiceTransportError):
+
+        def __init__(self, reason):
+            super().__init__(", ".join([
+                "reason={!r}".format(reason),
+            ]))
+            self.reason = reason
+
+        def __repr__(self):
+            return "DriverServiceTransportError.Failed({})".format(str(self))
+    _UniffiTempDriverServiceTransportError.Failed = Failed # type: ignore
+
+DriverServiceTransportError = _UniffiTempDriverServiceTransportError # type: ignore
+del _UniffiTempDriverServiceTransportError
+
+
+class _UniffiFfiConverterTypeDriverServiceTransportError(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return DriverServiceTransportError.Failed(
+                _UniffiFfiConverterString.read(buf),
+            )
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if isinstance(value, DriverServiceTransportError.Failed):
+            _UniffiFfiConverterString.check_lower(value.reason)
+            return
+
+    @staticmethod
+    def write(value, buf):
+        if isinstance(value, DriverServiceTransportError.Failed):
+            buf.write_i32(1)
+            _UniffiFfiConverterString.write(value.reason, buf)
+
+
+
 # EmbeddedDriverError
 # We want to define each variant as a nested class that's also a subclass,
 # which is tricky in Python.  To accomplish this we're going to create each
@@ -3685,59 +5586,6 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostState(_UniffiConverterRustBuffer)
 
 
 
-# ProtectedConsentHostError
-# We want to define each variant as a nested class that's also a subclass,
-# which is tricky in Python.  To accomplish this we're going to create each
-# class separately, then manually add the child classes to the base class's
-# __dict__.  All of this happens in dummy class to avoid polluting the module
-# namespace.
-class ProtectedConsentHostError(Exception):
-    pass
-
-_UniffiTempProtectedConsentHostError = ProtectedConsentHostError
-
-class ProtectedConsentHostError:  # type: ignore
-
-    class Failed(_UniffiTempProtectedConsentHostError):
-
-        def __init__(self, reason):
-            super().__init__(", ".join([
-                "reason={!r}".format(reason),
-            ]))
-            self.reason = reason
-
-        def __repr__(self):
-            return "ProtectedConsentHostError.Failed({})".format(str(self))
-    _UniffiTempProtectedConsentHostError.Failed = Failed # type: ignore
-
-ProtectedConsentHostError = _UniffiTempProtectedConsentHostError # type: ignore
-del _UniffiTempProtectedConsentHostError
-
-
-class _UniffiFfiConverterTypeProtectedConsentHostError(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return ProtectedConsentHostError.Failed(
-                _UniffiFfiConverterString.read(buf),
-            )
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if isinstance(value, ProtectedConsentHostError.Failed):
-            _UniffiFfiConverterString.check_lower(value.reason)
-            return
-
-    @staticmethod
-    def write(value, buf):
-        if isinstance(value, ProtectedConsentHostError.Failed):
-            buf.write_i32(1)
-            _UniffiFfiConverterString.write(value.reason, buf)
-
-
-
 
 
 
@@ -3824,8 +5672,35 @@ class _UniffiFfiConverterTypeSdkClientKind(_UniffiConverterRustBuffer):
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 class CuaDriverProtocol(typing.Protocol):
 
+    async def active_context(self, ) -> cua_driver._native_contract.ActiveContext:
+        """
+        Read a single foreground window without walking an accessibility tree.
+"""
+        raise NotImplementedError
     async def call_tool(self, name: str,arguments_json: str) -> ToolResult:
         """
         Generic protocol-adapter surface. Ordinary applications should prefer
@@ -3833,50 +5708,78 @@ class CuaDriverProtocol(typing.Protocol):
         remain downstream of the same public SDK runtime.
 """
         raise NotImplementedError
-    async def click(self, input: cua_driver._native_contract.ClickInput) -> ToolResult:
+    async def click(self, input: cua_driver._native_contract.ClickInput) -> cua_driver._native_contract.ActionResult:
+        raise NotImplementedError
+    async def clipboard_read(self, input: cua_driver._native_contract.ClipboardReadInput) -> ToolResult:
+        raise NotImplementedError
+    async def clipboard_write(self, input: cua_driver._native_contract.ClipboardWriteInput) -> ToolResult:
+        raise NotImplementedError
+    async def default_apps(self, ) -> cua_driver._native_contract.DefaultApps:
+        """
+        Read permitted default and preferred apps without listing every
+        installed app, process or window. Requires list_apps access.
+"""
         raise NotImplementedError
     async def drag(self, input: cua_driver._native_contract.DragInput) -> ToolResult:
         raise NotImplementedError
     async def end_session(self, input: cua_driver._native_contract.EndSessionInput) -> cua_driver._native_contract.EndSessionOutput:
         raise NotImplementedError
-    async def escalate_session(self, input: cua_driver._native_contract.EscalateSessionInput) -> cua_driver._native_contract.SessionStateOutput:
-        raise NotImplementedError
     def execution_mode(self, ) -> DriverExecutionMode:
         raise NotImplementedError
     async def get_agent_cursor_state(self, input: cua_driver._native_contract.GetAgentCursorStateInput) -> ToolResult:
         raise NotImplementedError
-    async def get_cursor_position(self, input: cua_driver._native_contract.GetCursorPositionInput) -> ToolResult:
-        raise NotImplementedError
     async def get_desktop_state(self, input: cua_driver._native_contract.GetDesktopStateInput) -> ToolResult:
         raise NotImplementedError
-    async def get_screen_size(self, input: cua_driver._native_contract.GetScreenSizeInput) -> ToolResult:
+    async def get_desktop_state_filtered(self, input: cua_driver._native_contract.GetDesktopStateInput,filter: CaptureFilter) -> ToolResult:
+        """
+        Apply an additional filter under this session's immutable policy.
+"""
         raise NotImplementedError
-    async def get_session_state(self, input: cua_driver._native_contract.GetSessionStateInput) -> cua_driver._native_contract.SessionStateOutput:
+    async def get_session(self, input: cua_driver._native_contract.GetSessionInput) -> cua_driver._native_contract.SessionOutput:
         raise NotImplementedError
-    async def hotkey(self, input: cua_driver._native_contract.HotkeyInput) -> ToolResult:
+    async def get_window_state(self, input: cua_driver._native_contract.GetWindowStateInput) -> cua_driver._native_contract.WindowStateOutput:
+        raise NotImplementedError
+    async def get_window_state_filtered(self, input: cua_driver._native_contract.GetWindowStateInput,filter: CaptureFilter) -> cua_driver._native_contract.WindowStateOutput:
+        raise NotImplementedError
+    async def hover(self, input: cua_driver._native_contract.HoverInput) -> ToolResult:
+        raise NotImplementedError
+    async def invoke_menu(self, input: cua_driver._native_contract.InvokeMenuInput) -> ToolResult:
         raise NotImplementedError
     def is_available(self, ) -> bool:
+        raise NotImplementedError
+    async def list_apps(self, input: cua_driver._native_contract.ListAppsInput) -> cua_driver._native_contract.ListAppsOutput:
+        raise NotImplementedError
+    async def list_host_sessions_json(self, ) -> str:
+        """
+        Content-free lifecycle summaries for the trusted host's runtime or
+        host-lease namespace. This is deliberately separate from the
+        agent-facing `list_sessions` tool, whose view is transport scoped.
+"""
+        raise NotImplementedError
+    async def list_sessions(self, input: cua_driver._native_contract.ListSessionsInput) -> cua_driver._native_contract.ListSessionsOutput:
         raise NotImplementedError
     async def list_tools_json(self, ) -> str:
         """
         Canonical tool inventory for MCP and other protocol adapters.
 """
         raise NotImplementedError
+    async def list_windows(self, input: cua_driver._native_contract.ListWindowsInput) -> cua_driver._native_contract.ListWindowsOutput:
+        raise NotImplementedError
     async def metadata(self, ) -> DriverMetadata:
         raise NotImplementedError
-    async def move_cursor(self, input: cua_driver._native_contract.MoveCursorInput) -> ToolResult:
+    async def parse_visual_regions(self, input: cua_driver._native_contract.ParseVisualRegionsInput) -> ToolResult:
         raise NotImplementedError
     async def press_key(self, input: cua_driver._native_contract.PressKeyInput) -> ToolResult:
         raise NotImplementedError
     def runtime_scope_prefix(self, ) -> typing.Optional[str]:
         raise NotImplementedError
+    async def screen_lock(self, ) -> cua_driver._native_contract.ScreenLockStatus:
+        raise NotImplementedError
     async def scroll(self, input: cua_driver._native_contract.ScrollInput) -> ToolResult:
         raise NotImplementedError
-    async def set_agent_cursor_enabled(self, input: cua_driver._native_contract.SetAgentCursorEnabledInput) -> ToolResult:
+    async def set_agent_cursor(self, input: cua_driver._native_contract.SetAgentCursorInput) -> ToolResult:
         raise NotImplementedError
-    async def set_agent_cursor_motion(self, input: cua_driver._native_contract.SetAgentCursorMotionInput) -> ToolResult:
-        raise NotImplementedError
-    async def set_agent_cursor_theme(self, input: cua_driver._native_contract.SetAgentCursorThemeInput) -> ToolResult:
+    async def set_window_frame(self, input: cua_driver._native_contract.SetWindowFrameInput) -> ToolResult:
         raise NotImplementedError
     async def shutdown(self, ) -> None:
         """
@@ -3893,6 +5796,12 @@ class CuaDriverProtocol(typing.Protocol):
     async def start_session(self, input: cua_driver._native_contract.StartSessionInput) -> cua_driver._native_contract.StartSessionOutput:
         raise NotImplementedError
     async def type_text(self, input: cua_driver._native_contract.TypeTextInput) -> ToolResult:
+        raise NotImplementedError
+    async def wait_for_screen_lock_change(self, after: cua_driver._native_contract.ScreenLockState,timeout_ms: int) -> cua_driver._native_contract.ScreenLockStatus:
+        """
+        Wait for the state to differ from `after`. On timeout the current
+        status is returned. Cancelling the operation stops the wait.
+"""
         raise NotImplementedError
 
 class CuaDriver(CuaDriverProtocol):
@@ -3979,6 +5888,102 @@ class CuaDriver(CuaDriverProtocol):
         )
         return cls._uniffi_make_instance(_uniffi_ffi_result)
     @classmethod
+    def create_configured_with_activity_observer(cls, options: ConfiguredDriverOptions,observer: DriverActivityObserver) -> CuaDriver:
+        """
+        Create a configured same-process runtime with a content-free activity
+        observer supplied by trusted embedding-host code.
+"""
+
+        _UniffiFfiConverterTypeConfiguredDriverOptions.check_lower(options)
+
+        _UniffiFfiConverterTypeDriverActivityObserver.check_lower(observer)
+        _uniffi_lowered_args = (
+            _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
+            _UniffiFfiConverterTypeDriverActivityObserver.lower(observer),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_activity_observer,
+            *_uniffi_lowered_args,
+        )
+        return cls._uniffi_make_instance(_uniffi_ffi_result)
+    @classmethod
+    def create_configured_with_activity_observer_and_client_kind(cls, options: ConfiguredDriverOptions,observer: DriverActivityObserver,client_kind: SdkClientKind) -> CuaDriver:
+        """
+        Language-package entry point for a configured activity-observer runtime.
+"""
+
+        _UniffiFfiConverterTypeConfiguredDriverOptions.check_lower(options)
+
+        _UniffiFfiConverterTypeDriverActivityObserver.check_lower(observer)
+
+        _UniffiFfiConverterTypeSdkClientKind.check_lower(client_kind)
+        _uniffi_lowered_args = (
+            _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
+            _UniffiFfiConverterTypeDriverActivityObserver.lower(observer),
+            _UniffiFfiConverterTypeSdkClientKind.lower(client_kind),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind,
+            *_uniffi_lowered_args,
+        )
+        return cls._uniffi_make_instance(_uniffi_ffi_result)
+    @classmethod
+    def create_configured_with_authorization_host(cls, options: ConfiguredDriverOptions,host: DriverAuthorizationHost) -> CuaDriver:
+        """
+        Create a configured same-process runtime with an optional residual
+        authorization callback supplied by trusted embedding-host code.
+
+        The callback object is immutable runtime configuration. Applications
+        must not expose it to an agent or implement it using ordinary MCP
+        elicitation, model-visible stdio, or an auto-accepting callback.
+"""
+
+        _UniffiFfiConverterTypeConfiguredDriverOptions.check_lower(options)
+
+        _UniffiFfiConverterTypeDriverAuthorizationHost.check_lower(host)
+        _uniffi_lowered_args = (
+            _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
+            _UniffiFfiConverterTypeDriverAuthorizationHost.lower(host),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host,
+            *_uniffi_lowered_args,
+        )
+        return cls._uniffi_make_instance(_uniffi_ffi_result)
+    @classmethod
+    def create_configured_with_authorization_host_and_client_kind(cls, options: ConfiguredDriverOptions,host: DriverAuthorizationHost,client_kind: SdkClientKind) -> CuaDriver:
+        """
+        Language-package entry point for a configured protected-host runtime.
+"""
+
+        _UniffiFfiConverterTypeConfiguredDriverOptions.check_lower(options)
+
+        _UniffiFfiConverterTypeDriverAuthorizationHost.check_lower(host)
+
+        _UniffiFfiConverterTypeSdkClientKind.check_lower(client_kind)
+        _uniffi_lowered_args = (
+            _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
+            _UniffiFfiConverterTypeDriverAuthorizationHost.lower(host),
+            _UniffiFfiConverterTypeSdkClientKind.lower(client_kind),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind,
+            *_uniffi_lowered_args,
+        )
+        return cls._uniffi_make_instance(_uniffi_ffi_result)
+    @classmethod
     def create_configured_with_client_kind(cls, options: ConfiguredDriverOptions,client_kind: SdkClientKind) -> CuaDriver:
         """
         Language-package entry point for an explicitly configured runtime.
@@ -4000,52 +6005,54 @@ class CuaDriver(CuaDriverProtocol):
         )
         return cls._uniffi_make_instance(_uniffi_ffi_result)
     @classmethod
-    def create_configured_with_protected_host(cls, options: ConfiguredDriverOptions,host: ProtectedConsentHost) -> CuaDriver:
+    def create_configured_with_host_integrations(cls, options: ConfiguredDriverOptions,host: DriverAuthorizationHost,observer: DriverActivityObserver) -> CuaDriver:
         """
-        Create a configured same-process runtime with protected approval and
-        persistent Stop UI supplied by trusted embedding-host code.
-
-        The callback object is immutable runtime configuration. Applications
-        must not expose it to an agent or implement it using ordinary MCP
-        elicitation, model-visible stdio, or an auto-accepting callback.
+        Create a configured same-process runtime with both residual
+        authorization and content-free activity callbacks.
 """
 
         _UniffiFfiConverterTypeConfiguredDriverOptions.check_lower(options)
 
-        _UniffiFfiConverterTypeProtectedConsentHost.check_lower(host)
+        _UniffiFfiConverterTypeDriverAuthorizationHost.check_lower(host)
+
+        _UniffiFfiConverterTypeDriverActivityObserver.check_lower(observer)
         _uniffi_lowered_args = (
             _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
-            _UniffiFfiConverterTypeProtectedConsentHost.lower(host),
+            _UniffiFfiConverterTypeDriverAuthorizationHost.lower(host),
+            _UniffiFfiConverterTypeDriverActivityObserver.lower(observer),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         _uniffi_ffi_result = _uniffi_rust_call_with_error(
             _uniffi_error_converter,
-            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_protected_host,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations,
             *_uniffi_lowered_args,
         )
         return cls._uniffi_make_instance(_uniffi_ffi_result)
     @classmethod
-    def create_configured_with_protected_host_and_client_kind(cls, options: ConfiguredDriverOptions,host: ProtectedConsentHost,client_kind: SdkClientKind) -> CuaDriver:
+    def create_configured_with_host_integrations_and_client_kind(cls, options: ConfiguredDriverOptions,host: DriverAuthorizationHost,observer: DriverActivityObserver,client_kind: SdkClientKind) -> CuaDriver:
         """
-        Language-package entry point for a configured protected-host runtime.
+        Language-package entry point for both trusted host callbacks.
 """
 
         _UniffiFfiConverterTypeConfiguredDriverOptions.check_lower(options)
 
-        _UniffiFfiConverterTypeProtectedConsentHost.check_lower(host)
+        _UniffiFfiConverterTypeDriverAuthorizationHost.check_lower(host)
+
+        _UniffiFfiConverterTypeDriverActivityObserver.check_lower(observer)
 
         _UniffiFfiConverterTypeSdkClientKind.check_lower(client_kind)
         _uniffi_lowered_args = (
             _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
-            _UniffiFfiConverterTypeProtectedConsentHost.lower(host),
+            _UniffiFfiConverterTypeDriverAuthorizationHost.lower(host),
+            _UniffiFfiConverterTypeDriverActivityObserver.lower(observer),
             _UniffiFfiConverterTypeSdkClientKind.lower(client_kind),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         _uniffi_ffi_result = _uniffi_rust_call_with_error(
             _uniffi_error_converter,
-            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_protected_host_and_client_kind,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind,
             *_uniffi_lowered_args,
         )
         return cls._uniffi_make_instance(_uniffi_ffi_result)
@@ -4115,6 +6122,42 @@ class CuaDriver(CuaDriverProtocol):
             *_uniffi_lowered_args,
         )
         return cls._uniffi_make_instance(_uniffi_ffi_result)
+    @classmethod
+    def create_with_excluded_apps(cls, policy: ExcludedAppsPolicy) -> CuaDriver:
+        """
+        Add an application exclusion ceiling to every session of an embedded runtime.
+"""
+
+        _UniffiFfiConverterTypeExcludedAppsPolicy.check_lower(policy)
+        _uniffi_lowered_args = (
+            _UniffiFfiConverterTypeExcludedAppsPolicy.lower(policy),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_excluded_apps,
+            *_uniffi_lowered_args,
+        )
+        return cls._uniffi_make_instance(_uniffi_ffi_result)
+    @classmethod
+    def create_with_policy_file(cls, path: str) -> CuaDriver:
+        """
+        Load the same restrictions document accepted by CUA_DRIVER_POLICY_FILE.
+"""
+
+        _UniffiFfiConverterString.check_lower(path)
+        _uniffi_lowered_args = (
+            _UniffiFfiConverterString.lower(path),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_policy_file,
+            *_uniffi_lowered_args,
+        )
+        return cls._uniffi_make_instance(_uniffi_ffi_result)
 
     def __init__(self, *args, **kwargs):
         raise ValueError("This class has no default constructor")
@@ -4136,6 +6179,23 @@ class CuaDriver(CuaDriverProtocol):
         inst = cls.__new__(cls)
         inst._handle = handle
         return inst
+    async def active_context(self, ) -> cua_driver._native_contract.ActiveContext:
+        """
+        Read a single foreground window without walking an accessibility tree.
+"""
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeActiveContext.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_active_context(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def call_tool(self, name: str,arguments_json: str) -> ToolResult:
         """
         Generic protocol-adapter surface. Ordinary applications should prefer
@@ -4161,17 +6221,69 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def click(self, input: cua_driver._native_contract.ClickInput) -> ToolResult:
+    async def click(self, input: cua_driver._native_contract.ClickInput) -> cua_driver._native_contract.ActionResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeClickInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
             cua_driver._native_contract._UniffiFfiConverterTypeClickInput.lower(input),
         )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeActionResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_click(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def clipboard_read(self, input: cua_driver._native_contract.ClipboardReadInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeClipboardReadInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeClipboardReadInput.lower(input),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_read(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def clipboard_write(self, input: cua_driver._native_contract.ClipboardWriteInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeClipboardWriteInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeClipboardWriteInput.lower(input),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_write(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def default_apps(self, ) -> cua_driver._native_contract.DefaultApps:
+        """
+        Read permitted default and preferred apps without listing every
+        installed app, process or window. Requires list_apps access.
+"""
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeDefaultApps.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_default_apps(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -4212,23 +6324,6 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def escalate_session(self, input: cua_driver._native_contract.EscalateSessionInput) -> cua_driver._native_contract.SessionStateOutput:
-
-        cua_driver._native_contract._UniffiFfiConverterTypeEscalateSessionInput.check_lower(input)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeEscalateSessionInput.lower(input),
-        )
-        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeSessionStateOutput.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_escalate_session(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
     def execution_mode(self, ) -> DriverExecutionMode:
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
@@ -4258,23 +6353,6 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def get_cursor_position(self, input: cua_driver._native_contract.GetCursorPositionInput) -> ToolResult:
-
-        cua_driver._native_contract._UniffiFfiConverterTypeGetCursorPositionInput.check_lower(input)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeGetCursorPositionInput.lower(input),
-        )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_cursor_position(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
     async def get_desktop_state(self, input: cua_driver._native_contract.GetDesktopStateInput) -> ToolResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeGetDesktopStateInput.check_lower(input)
@@ -4292,51 +6370,111 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def get_screen_size(self, input: cua_driver._native_contract.GetScreenSizeInput) -> ToolResult:
+    async def get_desktop_state_filtered(self, input: cua_driver._native_contract.GetDesktopStateInput,filter: CaptureFilter) -> ToolResult:
+        """
+        Apply an additional filter under this session's immutable policy.
+"""
 
-        cua_driver._native_contract._UniffiFfiConverterTypeGetScreenSizeInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeGetDesktopStateInput.check_lower(input)
+
+        _UniffiFfiConverterTypeCaptureFilter.check_lower(filter)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeGetScreenSizeInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeGetDesktopStateInput.lower(input),
+            _UniffiFfiConverterTypeCaptureFilter.lower(filter),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_screen_size(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_desktop_state_filtered(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def get_session_state(self, input: cua_driver._native_contract.GetSessionStateInput) -> cua_driver._native_contract.SessionStateOutput:
+    async def get_session(self, input: cua_driver._native_contract.GetSessionInput) -> cua_driver._native_contract.SessionOutput:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeGetSessionStateInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeGetSessionInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeGetSessionStateInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeGetSessionInput.lower(input),
         )
-        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeSessionStateOutput.lift
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeSessionOutput.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_session_state(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_session(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def hotkey(self, input: cua_driver._native_contract.HotkeyInput) -> ToolResult:
+    async def get_window_state(self, input: cua_driver._native_contract.GetWindowStateInput) -> cua_driver._native_contract.WindowStateOutput:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeHotkeyInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeGetWindowStateInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeHotkeyInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeGetWindowStateInput.lower(input),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeWindowStateOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_window_state(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def get_window_state_filtered(self, input: cua_driver._native_contract.GetWindowStateInput,filter: CaptureFilter) -> cua_driver._native_contract.WindowStateOutput:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeGetWindowStateInput.check_lower(input)
+
+        _UniffiFfiConverterTypeCaptureFilter.check_lower(filter)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeGetWindowStateInput.lower(input),
+            _UniffiFfiConverterTypeCaptureFilter.lower(filter),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeWindowStateOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_get_window_state_filtered(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def hover(self, input: cua_driver._native_contract.HoverInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeHoverInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeHoverInput.lower(input),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_hotkey(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_hover(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def invoke_menu(self, input: cua_driver._native_contract.InvokeMenuInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeInvokeMenuInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeInvokeMenuInput.lower(input),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_invoke_menu(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -4355,6 +6493,59 @@ class CuaDriver(CuaDriverProtocol):
             *_uniffi_lowered_args,
         )
         return _uniffi_lift_return(_uniffi_ffi_result)
+    async def list_apps(self, input: cua_driver._native_contract.ListAppsInput) -> cua_driver._native_contract.ListAppsOutput:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeListAppsInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeListAppsInput.lower(input),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeListAppsOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_apps(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def list_host_sessions_json(self, ) -> str:
+        """
+        Content-free lifecycle summaries for the trusted host's runtime or
+        host-lease namespace. This is deliberately separate from the
+        agent-facing `list_sessions` tool, whose view is transport scoped.
+"""
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterString.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_host_sessions_json(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def list_sessions(self, input: cua_driver._native_contract.ListSessionsInput) -> cua_driver._native_contract.ListSessionsOutput:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeListSessionsInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeListSessionsInput.lower(input),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeListSessionsOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_sessions(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def list_tools_json(self, ) -> str:
         """
         Canonical tool inventory for MCP and other protocol adapters.
@@ -4366,6 +6557,23 @@ class CuaDriver(CuaDriverProtocol):
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_tools_json(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def list_windows(self, input: cua_driver._native_contract.ListWindowsInput) -> cua_driver._native_contract.ListWindowsOutput:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeListWindowsInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeListWindowsInput.lower(input),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeListWindowsOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_list_windows(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -4386,17 +6594,17 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def move_cursor(self, input: cua_driver._native_contract.MoveCursorInput) -> ToolResult:
+    async def parse_visual_regions(self, input: cua_driver._native_contract.ParseVisualRegionsInput) -> ToolResult:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeMoveCursorInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeParseVisualRegionsInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeMoveCursorInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeParseVisualRegionsInput.lower(input),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_move_cursor(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_parse_visual_regions(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -4432,6 +6640,20 @@ class CuaDriver(CuaDriverProtocol):
             *_uniffi_lowered_args,
         )
         return _uniffi_lift_return(_uniffi_ffi_result)
+    async def screen_lock(self, ) -> cua_driver._native_contract.ScreenLockStatus:
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeScreenLockStatus.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_screen_lock(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def scroll(self, input: cua_driver._native_contract.ScrollInput) -> ToolResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeScrollInput.check_lower(input)
@@ -4449,51 +6671,34 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def set_agent_cursor_enabled(self, input: cua_driver._native_contract.SetAgentCursorEnabledInput) -> ToolResult:
+    async def set_agent_cursor(self, input: cua_driver._native_contract.SetAgentCursorInput) -> ToolResult:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorEnabledInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorEnabledInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorInput.lower(input),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_enabled(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def set_agent_cursor_motion(self, input: cua_driver._native_contract.SetAgentCursorMotionInput) -> ToolResult:
+    async def set_window_frame(self, input: cua_driver._native_contract.SetWindowFrameInput) -> ToolResult:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorMotionInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeSetWindowFrameInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorMotionInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeSetWindowFrameInput.lower(input),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_motion(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
-    async def set_agent_cursor_theme(self, input: cua_driver._native_contract.SetAgentCursorThemeInput) -> ToolResult:
-
-        cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorThemeInput.check_lower(input)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorThemeInput.lower(input),
-        )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor_theme(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_window_frame(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -4568,6 +6773,30 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
+    async def wait_for_screen_lock_change(self, after: cua_driver._native_contract.ScreenLockState,timeout_ms: int) -> cua_driver._native_contract.ScreenLockStatus:
+        """
+        Wait for the state to differ from `after`. On timeout the current
+        status is returned. Cancelling the operation stops the wait.
+"""
+
+        cua_driver._native_contract._UniffiFfiConverterTypeScreenLockState.check_lower(after)
+
+        _UniffiFfiConverterUInt32.check_lower(timeout_ms)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeScreenLockState.lower(after),
+            _UniffiFfiConverterUInt32.lower(timeout_ms),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeScreenLockStatus.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_wait_for_screen_lock_change(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
 
 
 
@@ -4601,9 +6830,18 @@ class _UniffiFfiConverterTypeCuaDriver:
 
 class CuaDriverSessionProtocol(typing.Protocol):
 
+    async def active_context(self, ) -> cua_driver._native_contract.ActiveContext:
+        """
+        Read a single foreground window without walking an accessibility tree.
+"""
+        raise NotImplementedError
     async def call_tool(self, name: str,arguments_json: str) -> ToolResult:
         raise NotImplementedError
-    async def click(self, input: cua_driver._native_contract.ClickInput) -> ToolResult:
+    async def click(self, input: cua_driver._native_contract.ClickInput) -> cua_driver._native_contract.ActionResult:
+        raise NotImplementedError
+    async def clipboard_read(self, input: cua_driver._native_contract.ClipboardReadInput) -> ToolResult:
+        raise NotImplementedError
+    async def clipboard_write(self, input: cua_driver._native_contract.ClipboardWriteInput) -> ToolResult:
         raise NotImplementedError
     def close(self, ) -> None:
         """
@@ -4613,39 +6851,62 @@ class CuaDriverSessionProtocol(typing.Protocol):
         cleanup, but trusted hosts should call it at their lifecycle boundary.
 """
         raise NotImplementedError
+    async def default_apps(self, ) -> cua_driver._native_contract.DefaultApps:
+        """
+        Read permitted default and preferred apps without listing every
+        installed app, process or window. Requires list_apps access.
+"""
+        raise NotImplementedError
     async def drag(self, input: cua_driver._native_contract.DragInput) -> ToolResult:
         raise NotImplementedError
     async def end_session(self, input: cua_driver._native_contract.EndSessionInput) -> cua_driver._native_contract.EndSessionOutput:
         raise NotImplementedError
-    async def escalate_session(self, input: cua_driver._native_contract.EscalateSessionInput) -> cua_driver._native_contract.SessionStateOutput:
-        raise NotImplementedError
     async def get_agent_cursor_state(self, input: cua_driver._native_contract.GetAgentCursorStateInput) -> ToolResult:
-        raise NotImplementedError
-    async def get_cursor_position(self, input: cua_driver._native_contract.GetCursorPositionInput) -> ToolResult:
         raise NotImplementedError
     async def get_desktop_state(self, input: cua_driver._native_contract.GetDesktopStateInput) -> ToolResult:
         raise NotImplementedError
-    async def get_screen_size(self, input: cua_driver._native_contract.GetScreenSizeInput) -> ToolResult:
+    async def get_desktop_state_filtered(self, input: cua_driver._native_contract.GetDesktopStateInput,filter: CaptureFilter) -> ToolResult:
+        """
+        Apply an additional filter under this session's immutable policy.
+"""
         raise NotImplementedError
-    async def get_session_state(self, input: cua_driver._native_contract.GetSessionStateInput) -> cua_driver._native_contract.SessionStateOutput:
+    async def get_session(self, input: cua_driver._native_contract.GetSessionInput) -> cua_driver._native_contract.SessionOutput:
         raise NotImplementedError
-    async def hotkey(self, input: cua_driver._native_contract.HotkeyInput) -> ToolResult:
+    async def get_window_state(self, input: cua_driver._native_contract.GetWindowStateInput) -> cua_driver._native_contract.WindowStateOutput:
         raise NotImplementedError
-    async def move_cursor(self, input: cua_driver._native_contract.MoveCursorInput) -> ToolResult:
+    async def get_window_state_filtered(self, input: cua_driver._native_contract.GetWindowStateInput,filter: CaptureFilter) -> cua_driver._native_contract.WindowStateOutput:
+        raise NotImplementedError
+    async def hover(self, input: cua_driver._native_contract.HoverInput) -> ToolResult:
+        raise NotImplementedError
+    async def invoke_menu(self, input: cua_driver._native_contract.InvokeMenuInput) -> ToolResult:
+        raise NotImplementedError
+    async def list_apps(self, input: cua_driver._native_contract.ListAppsInput) -> cua_driver._native_contract.ListAppsOutput:
+        raise NotImplementedError
+    async def list_sessions(self, input: cua_driver._native_contract.ListSessionsInput) -> cua_driver._native_contract.ListSessionsOutput:
+        raise NotImplementedError
+    async def list_windows(self, input: cua_driver._native_contract.ListWindowsInput) -> cua_driver._native_contract.ListWindowsOutput:
+        raise NotImplementedError
+    async def parse_visual_regions(self, input: cua_driver._native_contract.ParseVisualRegionsInput) -> ToolResult:
         raise NotImplementedError
     async def press_key(self, input: cua_driver._native_contract.PressKeyInput) -> ToolResult:
         raise NotImplementedError
+    async def screen_lock(self, ) -> cua_driver._native_contract.ScreenLockStatus:
+        raise NotImplementedError
     async def scroll(self, input: cua_driver._native_contract.ScrollInput) -> ToolResult:
         raise NotImplementedError
-    async def set_agent_cursor_enabled(self, input: cua_driver._native_contract.SetAgentCursorEnabledInput) -> ToolResult:
+    async def set_agent_cursor(self, input: cua_driver._native_contract.SetAgentCursorInput) -> ToolResult:
         raise NotImplementedError
-    async def set_agent_cursor_motion(self, input: cua_driver._native_contract.SetAgentCursorMotionInput) -> ToolResult:
-        raise NotImplementedError
-    async def set_agent_cursor_theme(self, input: cua_driver._native_contract.SetAgentCursorThemeInput) -> ToolResult:
+    async def set_window_frame(self, input: cua_driver._native_contract.SetWindowFrameInput) -> ToolResult:
         raise NotImplementedError
     async def start_session(self, input: cua_driver._native_contract.StartSessionInput) -> cua_driver._native_contract.StartSessionOutput:
         raise NotImplementedError
     async def type_text(self, input: cua_driver._native_contract.TypeTextInput) -> ToolResult:
+        raise NotImplementedError
+    async def wait_for_screen_lock_change(self, after: cua_driver._native_contract.ScreenLockState,timeout_ms: int) -> cua_driver._native_contract.ScreenLockStatus:
+        """
+        Wait for the state to differ from `after`. On timeout the current
+        status is returned. Cancelling the operation stops the wait.
+"""
         raise NotImplementedError
 
 class CuaDriverSession(CuaDriverSessionProtocol):
@@ -4672,6 +6933,23 @@ class CuaDriverSession(CuaDriverSessionProtocol):
         inst = cls.__new__(cls)
         inst._handle = handle
         return inst
+    async def active_context(self, ) -> cua_driver._native_contract.ActiveContext:
+        """
+        Read a single foreground window without walking an accessibility tree.
+"""
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeActiveContext.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_active_context(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def call_tool(self, name: str,arguments_json: str) -> ToolResult:
 
         _UniffiFfiConverterString.check_lower(name)
@@ -4692,17 +6970,51 @@ class CuaDriverSession(CuaDriverSessionProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def click(self, input: cua_driver._native_contract.ClickInput) -> ToolResult:
+    async def click(self, input: cua_driver._native_contract.ClickInput) -> cua_driver._native_contract.ActionResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeClickInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
             cua_driver._native_contract._UniffiFfiConverterTypeClickInput.lower(input),
         )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeActionResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_click(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def clipboard_read(self, input: cua_driver._native_contract.ClipboardReadInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeClipboardReadInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeClipboardReadInput.lower(input),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_clipboard_read(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def clipboard_write(self, input: cua_driver._native_contract.ClipboardWriteInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeClipboardWriteInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeClipboardWriteInput.lower(input),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_clipboard_write(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -4727,6 +7039,24 @@ class CuaDriverSession(CuaDriverSessionProtocol):
             *_uniffi_lowered_args,
         )
         return _uniffi_lift_return(_uniffi_ffi_result)
+    async def default_apps(self, ) -> cua_driver._native_contract.DefaultApps:
+        """
+        Read permitted default and preferred apps without listing every
+        installed app, process or window. Requires list_apps access.
+"""
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeDefaultApps.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_default_apps(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def drag(self, input: cua_driver._native_contract.DragInput) -> ToolResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeDragInput.check_lower(input)
@@ -4761,23 +7091,6 @@ class CuaDriverSession(CuaDriverSessionProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def escalate_session(self, input: cua_driver._native_contract.EscalateSessionInput) -> cua_driver._native_contract.SessionStateOutput:
-
-        cua_driver._native_contract._UniffiFfiConverterTypeEscalateSessionInput.check_lower(input)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeEscalateSessionInput.lower(input),
-        )
-        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeSessionStateOutput.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_escalate_session(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
     async def get_agent_cursor_state(self, input: cua_driver._native_contract.GetAgentCursorStateInput) -> ToolResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeGetAgentCursorStateInput.check_lower(input)
@@ -4789,23 +7102,6 @@ class CuaDriverSession(CuaDriverSessionProtocol):
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_agent_cursor_state(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
-    async def get_cursor_position(self, input: cua_driver._native_contract.GetCursorPositionInput) -> ToolResult:
-
-        cua_driver._native_contract._UniffiFfiConverterTypeGetCursorPositionInput.check_lower(input)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeGetCursorPositionInput.lower(input),
-        )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_cursor_position(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -4829,68 +7125,179 @@ class CuaDriverSession(CuaDriverSessionProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def get_screen_size(self, input: cua_driver._native_contract.GetScreenSizeInput) -> ToolResult:
+    async def get_desktop_state_filtered(self, input: cua_driver._native_contract.GetDesktopStateInput,filter: CaptureFilter) -> ToolResult:
+        """
+        Apply an additional filter under this session's immutable policy.
+"""
 
-        cua_driver._native_contract._UniffiFfiConverterTypeGetScreenSizeInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeGetDesktopStateInput.check_lower(input)
+
+        _UniffiFfiConverterTypeCaptureFilter.check_lower(filter)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeGetScreenSizeInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeGetDesktopStateInput.lower(input),
+            _UniffiFfiConverterTypeCaptureFilter.lower(filter),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_screen_size(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_desktop_state_filtered(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def get_session_state(self, input: cua_driver._native_contract.GetSessionStateInput) -> cua_driver._native_contract.SessionStateOutput:
+    async def get_session(self, input: cua_driver._native_contract.GetSessionInput) -> cua_driver._native_contract.SessionOutput:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeGetSessionStateInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeGetSessionInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeGetSessionStateInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeGetSessionInput.lower(input),
         )
-        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeSessionStateOutput.lift
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeSessionOutput.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_session_state(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_session(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def hotkey(self, input: cua_driver._native_contract.HotkeyInput) -> ToolResult:
+    async def get_window_state(self, input: cua_driver._native_contract.GetWindowStateInput) -> cua_driver._native_contract.WindowStateOutput:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeHotkeyInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeGetWindowStateInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeHotkeyInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeGetWindowStateInput.lower(input),
         )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeWindowStateOutput.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_hotkey(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_window_state(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def move_cursor(self, input: cua_driver._native_contract.MoveCursorInput) -> ToolResult:
+    async def get_window_state_filtered(self, input: cua_driver._native_contract.GetWindowStateInput,filter: CaptureFilter) -> cua_driver._native_contract.WindowStateOutput:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeMoveCursorInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeGetWindowStateInput.check_lower(input)
+
+        _UniffiFfiConverterTypeCaptureFilter.check_lower(filter)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeMoveCursorInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeGetWindowStateInput.lower(input),
+            _UniffiFfiConverterTypeCaptureFilter.lower(filter),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeWindowStateOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_get_window_state_filtered(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def hover(self, input: cua_driver._native_contract.HoverInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeHoverInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeHoverInput.lower(input),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_move_cursor(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_hover(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def invoke_menu(self, input: cua_driver._native_contract.InvokeMenuInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeInvokeMenuInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeInvokeMenuInput.lower(input),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_invoke_menu(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def list_apps(self, input: cua_driver._native_contract.ListAppsInput) -> cua_driver._native_contract.ListAppsOutput:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeListAppsInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeListAppsInput.lower(input),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeListAppsOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_apps(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def list_sessions(self, input: cua_driver._native_contract.ListSessionsInput) -> cua_driver._native_contract.ListSessionsOutput:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeListSessionsInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeListSessionsInput.lower(input),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeListSessionsOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_sessions(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def list_windows(self, input: cua_driver._native_contract.ListWindowsInput) -> cua_driver._native_contract.ListWindowsOutput:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeListWindowsInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeListWindowsInput.lower(input),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeListWindowsOutput.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_list_windows(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def parse_visual_regions(self, input: cua_driver._native_contract.ParseVisualRegionsInput) -> ToolResult:
+
+        cua_driver._native_contract._UniffiFfiConverterTypeParseVisualRegionsInput.check_lower(input)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeParseVisualRegionsInput.lower(input),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_parse_visual_regions(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -4914,6 +7321,20 @@ class CuaDriverSession(CuaDriverSessionProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
+    async def screen_lock(self, ) -> cua_driver._native_contract.ScreenLockStatus:
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeScreenLockStatus.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_screen_lock(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def scroll(self, input: cua_driver._native_contract.ScrollInput) -> ToolResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeScrollInput.check_lower(input)
@@ -4931,51 +7352,34 @@ class CuaDriverSession(CuaDriverSessionProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def set_agent_cursor_enabled(self, input: cua_driver._native_contract.SetAgentCursorEnabledInput) -> ToolResult:
+    async def set_agent_cursor(self, input: cua_driver._native_contract.SetAgentCursorInput) -> ToolResult:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorEnabledInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorEnabledInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorInput.lower(input),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_enabled(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def set_agent_cursor_motion(self, input: cua_driver._native_contract.SetAgentCursorMotionInput) -> ToolResult:
+    async def set_window_frame(self, input: cua_driver._native_contract.SetWindowFrameInput) -> ToolResult:
 
-        cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorMotionInput.check_lower(input)
+        cua_driver._native_contract._UniffiFfiConverterTypeSetWindowFrameInput.check_lower(input)
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorMotionInput.lower(input),
+            cua_driver._native_contract._UniffiFfiConverterTypeSetWindowFrameInput.lower(input),
         )
         _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_motion(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
-    async def set_agent_cursor_theme(self, input: cua_driver._native_contract.SetAgentCursorThemeInput) -> ToolResult:
-
-        cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorThemeInput.check_lower(input)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorThemeInput.lower(input),
-        )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor_theme(*_uniffi_lowered_args),
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_window_frame(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -5016,6 +7420,30 @@ class CuaDriverSession(CuaDriverSessionProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
+    async def wait_for_screen_lock_change(self, after: cua_driver._native_contract.ScreenLockState,timeout_ms: int) -> cua_driver._native_contract.ScreenLockStatus:
+        """
+        Wait for the state to differ from `after`. On timeout the current
+        status is returned. Cancelling the operation stops the wait.
+"""
+
+        cua_driver._native_contract._UniffiFfiConverterTypeScreenLockState.check_lower(after)
+
+        _UniffiFfiConverterUInt32.check_lower(timeout_ms)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            cua_driver._native_contract._UniffiFfiConverterTypeScreenLockState.lower(after),
+            _UniffiFfiConverterUInt32.lower(timeout_ms),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeScreenLockStatus.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_wait_for_screen_lock_change(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
 
 
 
@@ -5046,6 +7474,479 @@ class _UniffiFfiConverterTypeCuaDriverSession:
     def write(cls, value: CuaDriverSession, buf: _UniffiRustBuffer):
         buf.write_u64(cls.lower(value))
 
+
+class DriverActivityObserver():
+    """
+    Optional observer implemented by trusted embedding-host code.
+
+    Observations are informational and cannot grant authority or change a tool
+    result. Implementations should return quickly and hand off expensive work.
+"""
+
+    def on_activity(self, event: DriverActivityEvent) -> None:
+        raise NotImplementedError
+
+class DriverActivityObserverImpl(DriverActivityObserver):
+    """
+    Optional observer implemented by trusted embedding-host code.
+
+    Observations are informational and cannot grant authority or change a tool
+    result. Implementations should return quickly and hand off expensive work.
+"""
+
+    _handle: ctypes.c_uint64
+
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        handle = getattr(self, "_handle", None)
+        if handle is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_driveractivityobserver, handle)
+
+    def _uniffi_clone_handle(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driveractivityobserver, self._handle)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _uniffi_make_instance(cls, handle):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required handle.
+        inst = cls.__new__(cls)
+        inst._handle = handle
+        return inst
+    def on_activity(self, event: DriverActivityEvent) -> None:
+
+        _UniffiFfiConverterTypeDriverActivityEvent.check_lower(event)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeDriverActivityEvent.lower(event),
+        )
+        _uniffi_lift_return = lambda val: None
+        _uniffi_error_converter = None
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_driveractivityobserver_on_activity,
+            *_uniffi_lowered_args,
+        )
+        return _uniffi_lift_return(_uniffi_ffi_result)
+
+
+
+
+# Put all the bits inside a class to keep the top-level namespace clean
+class _UniffiTraitImplDriverActivityObserverImpl:
+    # For each method, generate a callback function to pass to Rust
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER_METHOD0
+    def on_activity(
+            uniffi_handle,
+            event,
+            uniffi_out_return,
+            uniffi_call_status_ptr,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeDriverActivityObserver._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeDriverActivityEvent.lift(event), )
+            uniffi_method = uniffi_obj.on_activity
+            return uniffi_method(*uniffi_args)
+        write_return_value = lambda v: None
+        _uniffi_trait_interface_call(
+                uniffi_call_status_ptr.contents,
+                make_call,
+                write_return_value,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER
+    def _uniffi_free(uniffi_handle):
+        _UniffiFfiConverterTypeDriverActivityObserver._handle_map.remove(uniffi_handle)
+
+    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER
+    def _uniffi_clone(uniffi_handle):
+        return _UniffiFfiConverterTypeDriverActivityObserver._handle_map.clone(uniffi_handle)
+
+    # Generate the FFI VTable.  This has a field for each callback interface method.
+    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkDriverActivityObserver(
+        _uniffi_free,
+        _uniffi_clone,
+        on_activity,
+    )
+    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
+    # or else bad things will happen when Rust tries to access it.
+    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driveractivityobserver(ctypes.byref(_uniffi_vtable))
+
+class _UniffiFfiConverterTypeDriverActivityObserver:
+    _handle_map = _UniffiHandleMap()
+
+    @staticmethod
+    def lift(value: int):
+        if (value & 1) == 0:
+            # Rust-generated handle, construct a new class that uses the handle to implement the
+            # interface
+            return DriverActivityObserverImpl._uniffi_make_instance(value)
+        else:
+            # Python-generated handle, get the object from the handle map
+            return _UniffiFfiConverterTypeDriverActivityObserver._handle_map.remove(value)
+
+    @staticmethod
+    def check_lower(value: DriverActivityObserver):
+        if not isinstance(value, DriverActivityObserver):
+            raise TypeError("Expected DriverActivityObserver subclass, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: DriverActivityObserver):
+         if isinstance(value, DriverActivityObserverImpl):
+            # Rust-implementated object.  Clone the handle and return it
+            return value._uniffi_clone_handle()
+         else:
+            # Python-implementated object, generate a new vtable handle and return that.
+            return _UniffiFfiConverterTypeDriverActivityObserver._handle_map.insert(value)
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw handle value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: DriverActivityObserver, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
+
+
+class DriverAuthorizationHost():
+    """
+    Optional callback implemented by a trusted embedding application.
+
+    Cua invokes this only for a residual boundary whose active permission mode
+    requires a host grant. Routine standard-mode automation and every
+    in-manifest bounded operation bypass it.
+"""
+
+    async def authorize(self, request: DriverAuthorizationRequest) -> DriverAuthorizationDecision:
+        raise NotImplementedError
+
+class DriverAuthorizationHostImpl(DriverAuthorizationHost):
+    """
+    Optional callback implemented by a trusted embedding application.
+
+    Cua invokes this only for a residual boundary whose active permission mode
+    requires a host grant. Routine standard-mode automation and every
+    in-manifest bounded operation bypass it.
+"""
+
+    _handle: ctypes.c_uint64
+
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        handle = getattr(self, "_handle", None)
+        if handle is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_driverauthorizationhost, handle)
+
+    def _uniffi_clone_handle(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driverauthorizationhost, self._handle)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _uniffi_make_instance(cls, handle):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required handle.
+        inst = cls.__new__(cls)
+        inst._handle = handle
+        return inst
+    async def authorize(self, request: DriverAuthorizationRequest) -> DriverAuthorizationDecision:
+
+        _UniffiFfiConverterTypeDriverAuthorizationRequest.check_lower(request)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeDriverAuthorizationRequest.lower(request),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeDriverAuthorizationDecision.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverAuthorizationHostError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_driverauthorizationhost_authorize(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+
+
+
+
+# Put all the bits inside a class to keep the top-level namespace clean
+class _UniffiTraitImplDriverAuthorizationHostImpl:
+    # For each method, generate a callback function to pass to Rust
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST_METHOD0
+    def authorize(
+            uniffi_handle,
+            request,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeDriverAuthorizationHost._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeDriverAuthorizationRequest.lift(request), )
+            uniffi_method = uniffi_obj.authorize
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiFfiConverterTypeDriverAuthorizationDecision.lower(return_value),
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiRustBuffer.default(),
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_trait_interface_call_async_with_error(
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            DriverAuthorizationHostError,
+            _UniffiFfiConverterTypeDriverAuthorizationHostError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST
+    def _uniffi_free(uniffi_handle):
+        _UniffiFfiConverterTypeDriverAuthorizationHost._handle_map.remove(uniffi_handle)
+
+    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_AUTHORIZATION_HOST
+    def _uniffi_clone(uniffi_handle):
+        return _UniffiFfiConverterTypeDriverAuthorizationHost._handle_map.clone(uniffi_handle)
+
+    # Generate the FFI VTable.  This has a field for each callback interface method.
+    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkDriverAuthorizationHost(
+        _uniffi_free,
+        _uniffi_clone,
+        authorize,
+    )
+    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
+    # or else bad things will happen when Rust tries to access it.
+    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driverauthorizationhost(ctypes.byref(_uniffi_vtable))
+
+class _UniffiFfiConverterTypeDriverAuthorizationHost:
+    _handle_map = _UniffiHandleMap()
+
+    @staticmethod
+    def lift(value: int):
+        if (value & 1) == 0:
+            # Rust-generated handle, construct a new class that uses the handle to implement the
+            # interface
+            return DriverAuthorizationHostImpl._uniffi_make_instance(value)
+        else:
+            # Python-generated handle, get the object from the handle map
+            return _UniffiFfiConverterTypeDriverAuthorizationHost._handle_map.remove(value)
+
+    @staticmethod
+    def check_lower(value: DriverAuthorizationHost):
+        if not isinstance(value, DriverAuthorizationHost):
+            raise TypeError("Expected DriverAuthorizationHost subclass, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: DriverAuthorizationHost):
+         if isinstance(value, DriverAuthorizationHostImpl):
+            # Rust-implementated object.  Clone the handle and return it
+            return value._uniffi_clone_handle()
+         else:
+            # Python-implementated object, generate a new vtable handle and return that.
+            return _UniffiFfiConverterTypeDriverAuthorizationHost._handle_map.insert(value)
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw handle value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: DriverAuthorizationHost, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
+
+
+class DriverServiceTransport():
+    """
+    A host-bound named service, never a guest-selected URL or authority.
+    The transport must enforce `timeout_ms` and bound buffered response bytes to
+    16 MiB. Rust bounds caller waits independently but deliberately never aborts
+    an active response stream during receiver teardown.
+"""
+
+    async def send(self, request: DriverServiceRequest) -> DriverServiceResponse:
+        raise NotImplementedError
+
+class DriverServiceTransportImpl(DriverServiceTransport):
+    """
+    A host-bound named service, never a guest-selected URL or authority.
+    The transport must enforce `timeout_ms` and bound buffered response bytes to
+    16 MiB. Rust bounds caller waits independently but deliberately never aborts
+    an active response stream during receiver teardown.
+"""
+
+    _handle: ctypes.c_uint64
+
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        handle = getattr(self, "_handle", None)
+        if handle is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_driverservicetransport, handle)
+
+    def _uniffi_clone_handle(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driverservicetransport, self._handle)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _uniffi_make_instance(cls, handle):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required handle.
+        inst = cls.__new__(cls)
+        inst._handle = handle
+        return inst
+    async def send(self, request: DriverServiceRequest) -> DriverServiceResponse:
+
+        _UniffiFfiConverterTypeDriverServiceRequest.check_lower(request)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeDriverServiceRequest.lower(request),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeDriverServiceResponse.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverServiceTransportError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_driverservicetransport_send(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+
+
+
+
+# Put all the bits inside a class to keep the top-level namespace clean
+class _UniffiTraitImplDriverServiceTransportImpl:
+    # For each method, generate a callback function to pass to Rust
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT_METHOD0
+    def send(
+            uniffi_handle,
+            request,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeDriverServiceTransport._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeDriverServiceRequest.lift(request), )
+            uniffi_method = uniffi_obj.send
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiFfiConverterTypeDriverServiceResponse.lower(return_value),
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiRustBuffer.default(),
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_remote_channel_call_async(
+            uniffi_obj._uniffi_foreign_driver_event_loop,
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            DriverServiceTransportError,
+            _UniffiFfiConverterTypeDriverServiceTransportError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT
+    def _uniffi_free(uniffi_handle):
+        _UniffiFfiConverterTypeDriverServiceTransport._handle_map.remove(uniffi_handle)
+
+    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_SERVICE_TRANSPORT
+    def _uniffi_clone(uniffi_handle):
+        return _UniffiFfiConverterTypeDriverServiceTransport._handle_map.clone(uniffi_handle)
+
+    # Generate the FFI VTable.  This has a field for each callback interface method.
+    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkDriverServiceTransport(
+        _uniffi_free,
+        _uniffi_clone,
+        send,
+    )
+    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
+    # or else bad things will happen when Rust tries to access it.
+    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driverservicetransport(ctypes.byref(_uniffi_vtable))
+
+class _UniffiFfiConverterTypeDriverServiceTransport:
+    _handle_map = _UniffiHandleMap()
+
+    @staticmethod
+    def lift(value: int):
+        if (value & 1) == 0:
+            # Rust-generated handle, construct a new class that uses the handle to implement the
+            # interface
+            return DriverServiceTransportImpl._uniffi_make_instance(value)
+        else:
+            # Python-generated handle, get the object from the handle map
+            return _UniffiFfiConverterTypeDriverServiceTransport._handle_map.remove(value)
+
+    @staticmethod
+    def check_lower(value: DriverServiceTransport):
+        if not isinstance(value, DriverServiceTransport):
+            raise TypeError("Expected DriverServiceTransport subclass, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: DriverServiceTransport):
+         if isinstance(value, DriverServiceTransportImpl):
+            # Rust-implementated object.  Clone the handle and return it
+            return value._uniffi_clone_handle()
+         else:
+            # Python-implementated object, generate a new vtable handle and return that.
+            eventloop = asyncio.get_running_loop()
+            with _UNIFFI_REMOTE_CHANNEL_LOOP_LOCK:
+                owner = getattr(value, "_uniffi_foreign_driver_event_loop", eventloop)
+                if owner is not eventloop:
+                    raise RuntimeError("Driver service transport belongs to a different asyncio event loop")
+                value._uniffi_foreign_driver_event_loop = eventloop
+            return _UniffiFfiConverterTypeDriverServiceTransport._handle_map.insert(value)
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw handle value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: DriverServiceTransport, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
+
 class _UniffiFfiConverterOptionalTypeEmbeddedDriverConnection(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -5071,10 +7972,37 @@ class _UniffiFfiConverterOptionalTypeEmbeddedDriverConnection(_UniffiConverterRu
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+class _UniffiFfiConverterOptionalTypeEmbeddedDriverDiagnostics(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeEmbeddedDriverDiagnostics.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeEmbeddedDriverDiagnostics.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeEmbeddedDriverDiagnostics.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 
 class EmbeddedCuaDriverHostProtocol(typing.Protocol):
 
     def connection(self, ) -> typing.Optional[EmbeddedDriverConnection]:
+        raise NotImplementedError
+    def last_diagnostics(self, ) -> typing.Optional[EmbeddedDriverDiagnostics]:
         raise NotImplementedError
     async def restart(self, ) -> EmbeddedDriverConnection:
         raise NotImplementedError
@@ -5149,6 +8077,18 @@ class EmbeddedCuaDriverHost(EmbeddedCuaDriverHostProtocol):
         _uniffi_ffi_result = _uniffi_rust_call_with_error(
             _uniffi_error_converter,
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_connection,
+            *_uniffi_lowered_args,
+        )
+        return _uniffi_lift_return(_uniffi_ffi_result)
+    def last_diagnostics(self, ) -> typing.Optional[EmbeddedDriverDiagnostics]:
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterOptionalTypeEmbeddedDriverDiagnostics.lift
+        _uniffi_error_converter = None
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_embeddedcuadriverhost_last_diagnostics,
             *_uniffi_lowered_args,
         )
         return _uniffi_lift_return(_uniffi_ffi_result)
@@ -5254,32 +8194,18 @@ class _UniffiFfiConverterTypeEmbeddedCuaDriverHost:
         buf.write_u64(cls.lower(value))
 
 
-class ProtectedConsentHost():
-    """
-    Callback contract implemented by a trusted embedding application.
+class McpDriverChannelProtocol(typing.Protocol):
 
-    The host must render approval and persistent Stop state outside the
-    model/tool channel. Returning from `wait_for_indicator_stop` means Stop was
-    activated; returning an error also fails closed and revokes the grant.
-"""
-
-    async def request_consent(self, request: ProtectedConsentRequest) -> ProtectedConsentDecision:
+    async def close(self, ) -> None:
         raise NotImplementedError
-    async def activate_indicator(self, request: ProtectedConsentRequest) -> str:
+    def driver(self, ) -> CuaDriver:
         raise NotImplementedError
-    async def wait_for_indicator_stop(self, indicator_id: str) -> None:
+    async def open(self, ) -> None:
         raise NotImplementedError
-    async def deactivate_indicator(self, indicator_id: str) -> None:
+    def public_session(self, ) -> str:
         raise NotImplementedError
 
-class ProtectedConsentHostImpl(ProtectedConsentHost):
-    """
-    Callback contract implemented by a trusted embedding application.
-
-    The host must render approval and persistent Stop state outside the
-    model/tool channel. Returning from `wait_for_indicator_stop` means Stop was
-    activated; returning an error also fails closed and revokes the grant.
-"""
+class McpDriverChannel(McpDriverChannelProtocol):
 
     _handle: ctypes.c_uint64
 
@@ -5290,10 +8216,10 @@ class ProtectedConsentHostImpl(ProtectedConsentHost):
         # In case of partial initialization of instances.
         handle = getattr(self, "_handle", None)
         if handle is not None:
-            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_protectedconsenthost, handle)
+            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_mcpdriverchannel, handle)
 
     def _uniffi_clone_handle(self):
-        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_protectedconsenthost, self._handle)
+        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_mcpdriverchannel, self._handle)
 
     # Used by alternative constructors or any methods which return this type.
     @classmethod
@@ -5303,291 +8229,86 @@ class ProtectedConsentHostImpl(ProtectedConsentHost):
         inst = cls.__new__(cls)
         inst._handle = handle
         return inst
-    async def request_consent(self, request: ProtectedConsentRequest) -> ProtectedConsentDecision:
-
-        _UniffiFfiConverterTypeProtectedConsentRequest.check_lower(request)
+    async def close(self, ) -> None:
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            _UniffiFfiConverterTypeProtectedConsentRequest.lower(request),
         )
-        _uniffi_lift_return = _UniffiFfiConverterTypeProtectedConsentDecision.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeProtectedConsentHostError
+        _uniffi_lift_return = lambda val: None
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_request_consent(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_close(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def activate_indicator(self, request: ProtectedConsentRequest) -> str:
-
-        _UniffiFfiConverterTypeProtectedConsentRequest.check_lower(request)
+    def driver(self, ) -> CuaDriver:
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
-            _UniffiFfiConverterTypeProtectedConsentRequest.lower(request),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_driver,
+            *_uniffi_lowered_args,
+        )
+        return _uniffi_lift_return(_uniffi_ffi_result)
+    async def open(self, ) -> None:
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = lambda val: None
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_open(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    def public_session(self, ) -> str:
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
         )
         _uniffi_lift_return = _UniffiFfiConverterString.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeProtectedConsentHostError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_activate_indicator(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
             _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_public_session,
+            *_uniffi_lowered_args,
         )
-    async def wait_for_indicator_stop(self, indicator_id: str) -> None:
-
-        _UniffiFfiConverterString.check_lower(indicator_id)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            _UniffiFfiConverterString.lower(indicator_id),
-        )
-        _uniffi_lift_return = lambda val: None
-        _uniffi_error_converter = _UniffiFfiConverterTypeProtectedConsentHostError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_wait_for_indicator_stop(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
-    async def deactivate_indicator(self, indicator_id: str) -> None:
-
-        _UniffiFfiConverterString.check_lower(indicator_id)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            _UniffiFfiConverterString.lower(indicator_id),
-        )
-        _uniffi_lift_return = lambda val: None
-        _uniffi_error_converter = _UniffiFfiConverterTypeProtectedConsentHostError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_protectedconsenthost_deactivate_indicator(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
+        return _uniffi_lift_return(_uniffi_ffi_result)
 
 
 
 
-# Put all the bits inside a class to keep the top-level namespace clean
-class _UniffiTraitImplProtectedConsentHostImpl:
-    # For each method, generate a callback function to pass to Rust
 
-    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD0
-    def request_consent(
-            uniffi_handle,
-            request,
-            uniffi_future_callback,
-            uniffi_callback_data,
-            uniffi_out_dropped_callback,
-        ):
-        uniffi_obj = _UniffiFfiConverterTypeProtectedConsentHost._handle_map.get(uniffi_handle)
-        def make_call():
-            uniffi_args = (_UniffiFfiConverterTypeProtectedConsentRequest.lift(request), )
-            uniffi_method = uniffi_obj.request_consent
-            return uniffi_method(*uniffi_args)
-        def handle_success(return_value):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultRustBuffer(
-                    _UniffiFfiConverterTypeProtectedConsentDecision.lower(return_value),
-                    _UniffiRustCallStatus.default()
-                )
-            )
-
-        def handle_error(status_code, rust_buffer):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultRustBuffer(
-                    _UniffiRustBuffer.default(),
-                    _UniffiRustCallStatus(status_code, rust_buffer),
-                )
-            )
-        _uniffi_trait_interface_call_async_with_error(
-            make_call,
-            uniffi_out_dropped_callback,
-            handle_success,
-            handle_error,
-            ProtectedConsentHostError,
-            _UniffiFfiConverterTypeProtectedConsentHostError.lower,
-        )
-
-    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD1
-    def activate_indicator(
-            uniffi_handle,
-            request,
-            uniffi_future_callback,
-            uniffi_callback_data,
-            uniffi_out_dropped_callback,
-        ):
-        uniffi_obj = _UniffiFfiConverterTypeProtectedConsentHost._handle_map.get(uniffi_handle)
-        def make_call():
-            uniffi_args = (_UniffiFfiConverterTypeProtectedConsentRequest.lift(request), )
-            uniffi_method = uniffi_obj.activate_indicator
-            return uniffi_method(*uniffi_args)
-        def handle_success(return_value):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultRustBuffer(
-                    _UniffiFfiConverterString.lower(return_value),
-                    _UniffiRustCallStatus.default()
-                )
-            )
-
-        def handle_error(status_code, rust_buffer):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultRustBuffer(
-                    _UniffiRustBuffer.default(),
-                    _UniffiRustCallStatus(status_code, rust_buffer),
-                )
-            )
-        _uniffi_trait_interface_call_async_with_error(
-            make_call,
-            uniffi_out_dropped_callback,
-            handle_success,
-            handle_error,
-            ProtectedConsentHostError,
-            _UniffiFfiConverterTypeProtectedConsentHostError.lower,
-        )
-
-    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD2
-    def wait_for_indicator_stop(
-            uniffi_handle,
-            indicator_id,
-            uniffi_future_callback,
-            uniffi_callback_data,
-            uniffi_out_dropped_callback,
-        ):
-        uniffi_obj = _UniffiFfiConverterTypeProtectedConsentHost._handle_map.get(uniffi_handle)
-        def make_call():
-            uniffi_args = (_UniffiFfiConverterString.lift(indicator_id), )
-            uniffi_method = uniffi_obj.wait_for_indicator_stop
-            return uniffi_method(*uniffi_args)
-        def handle_success(return_value):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultVoid(
-                    _UniffiRustCallStatus.default()
-                )
-            )
-
-        def handle_error(status_code, rust_buffer):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultVoid(
-                    _UniffiRustCallStatus(status_code, rust_buffer),
-                )
-            )
-        _uniffi_trait_interface_call_async_with_error(
-            make_call,
-            uniffi_out_dropped_callback,
-            handle_success,
-            handle_error,
-            ProtectedConsentHostError,
-            _UniffiFfiConverterTypeProtectedConsentHostError.lower,
-        )
-
-    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST_METHOD3
-    def deactivate_indicator(
-            uniffi_handle,
-            indicator_id,
-            uniffi_future_callback,
-            uniffi_callback_data,
-            uniffi_out_dropped_callback,
-        ):
-        uniffi_obj = _UniffiFfiConverterTypeProtectedConsentHost._handle_map.get(uniffi_handle)
-        def make_call():
-            uniffi_args = (_UniffiFfiConverterString.lift(indicator_id), )
-            uniffi_method = uniffi_obj.deactivate_indicator
-            return uniffi_method(*uniffi_args)
-        def handle_success(return_value):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultVoid(
-                    _UniffiRustCallStatus.default()
-                )
-            )
-
-        def handle_error(status_code, rust_buffer):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultVoid(
-                    _UniffiRustCallStatus(status_code, rust_buffer),
-                )
-            )
-        _uniffi_trait_interface_call_async_with_error(
-            make_call,
-            uniffi_out_dropped_callback,
-            handle_success,
-            handle_error,
-            ProtectedConsentHostError,
-            _UniffiFfiConverterTypeProtectedConsentHostError.lower,
-        )
-
-    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST
-    def _uniffi_free(uniffi_handle):
-        _UniffiFfiConverterTypeProtectedConsentHost._handle_map.remove(uniffi_handle)
-
-    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PROTECTED_CONSENT_HOST
-    def _uniffi_clone(uniffi_handle):
-        return _UniffiFfiConverterTypeProtectedConsentHost._handle_map.clone(uniffi_handle)
-
-    # Generate the FFI VTable.  This has a field for each callback interface method.
-    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkProtectedConsentHost(
-        _uniffi_free,
-        _uniffi_clone,
-        request_consent,
-        activate_indicator,
-        wait_for_indicator_stop,
-        deactivate_indicator,
-    )
-    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
-    # or else bad things will happen when Rust tries to access it.
-    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_protectedconsenthost(ctypes.byref(_uniffi_vtable))
-
-class _UniffiFfiConverterTypeProtectedConsentHost:
-    _handle_map = _UniffiHandleMap()
+class _UniffiFfiConverterTypeMcpDriverChannel:
+    @staticmethod
+    def lift(value: int) -> McpDriverChannel:
+        return McpDriverChannel._uniffi_make_instance(value)
 
     @staticmethod
-    def lift(value: int):
-        if (value & 1) == 0:
-            # Rust-generated handle, construct a new class that uses the handle to implement the
-            # interface
-            return ProtectedConsentHostImpl._uniffi_make_instance(value)
-        else:
-            # Python-generated handle, get the object from the handle map
-            return _UniffiFfiConverterTypeProtectedConsentHost._handle_map.remove(value)
+    def check_lower(value: McpDriverChannel):
+        if not isinstance(value, McpDriverChannel):
+            raise TypeError("Expected McpDriverChannel instance, {} found".format(type(value).__name__))
 
     @staticmethod
-    def check_lower(value: ProtectedConsentHost):
-        if not isinstance(value, ProtectedConsentHost):
-            raise TypeError("Expected ProtectedConsentHost subclass, {} found".format(type(value).__name__))
-
-    @staticmethod
-    def lower(value: ProtectedConsentHost):
-         if isinstance(value, ProtectedConsentHostImpl):
-            # Rust-implementated object.  Clone the handle and return it
-            return value._uniffi_clone_handle()
-         else:
-            # Python-implementated object, generate a new vtable handle and return that.
-            return _UniffiFfiConverterTypeProtectedConsentHost._handle_map.insert(value)
+    def lower(value: McpDriverChannel) -> ctypes.c_uint64:
+        return value._uniffi_clone_handle()
 
     @classmethod
-    def read(cls, buf: _UniffiRustBuffer):
+    def read(cls, buf: _UniffiRustBuffer) -> McpDriverChannel:
         ptr = buf.read_u64()
         if ptr == 0:
             raise InternalError("Raw handle value was null")
         return cls.lift(ptr)
 
     @classmethod
-    def write(cls, value: ProtectedConsentHost, buf: _UniffiRustBuffer):
+    def write(cls, value: McpDriverChannel, buf: _UniffiRustBuffer):
         buf.write_u64(cls.lower(value))
 
 class _UniffiFfiConverterUInt8(_UniffiConverterPrimitiveInt):
@@ -5627,6 +8348,45 @@ class _UniffiFfiConverterOptionalTypeDriverOptions(_UniffiConverterRustBuffer):
             return _UniffiFfiConverterTypeDriverOptions.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
+def connect_remote_channel(channel: ForeignDriverEnvelopeChannel) -> CuaDriver:
+    """
+    Connect the canonical typed Driver to a host-provided remote carrier.
+"""
+
+    _UniffiFfiConverterTypeForeignDriverEnvelopeChannel.check_lower(channel)
+    _uniffi_lowered_args = (
+        _UniffiFfiConverterTypeForeignDriverEnvelopeChannel.lower(channel),
+    )
+    _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+    _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+    _uniffi_ffi_result = _uniffi_rust_call_with_error(
+        _uniffi_error_converter,
+        _UniffiLib.uniffi_cua_driver_sdk_fn_func_connect_remote_channel,
+        *_uniffi_lowered_args,
+    )
+    return _uniffi_lift_return(_uniffi_ffi_result)
+async def create_remote_trusted_session(driver: CuaDriver,options: TrustedSessionOptions) -> CuaDriverSession:
+    """
+    Bind a logical remote session without serializing its authority.
+"""
+
+    _UniffiFfiConverterTypeCuaDriver.check_lower(driver)
+
+    _UniffiFfiConverterTypeTrustedSessionOptions.check_lower(options)
+    _uniffi_lowered_args = (
+        _UniffiFfiConverterTypeCuaDriver.lower(driver),
+        _UniffiFfiConverterTypeTrustedSessionOptions.lower(options),
+    )
+    _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriverSession.lift
+    _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+    return await _uniffi_rust_call_async(
+        _UniffiLib.uniffi_cua_driver_sdk_fn_func_create_remote_trusted_session(*_uniffi_lowered_args),
+        _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_u64,
+        _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_u64,
+        _UniffiLib.ffi_cua_driver_sdk_rust_future_free_u64,
+        _uniffi_lift_return,
+        _uniffi_error_converter,
+    )
 def create_trusted_session(driver: CuaDriver,options: TrustedSessionOptions) -> CuaDriverSession:
     """
     Generated-language host factory for a session-bound action surface.
@@ -5673,6 +8433,26 @@ def open_mac_os_screen_recording_settings() -> None:
         *_uniffi_lowered_args,
     )
     return _uniffi_lift_return(_uniffi_ffi_result)
+def open_mcp_driver_channel(transport: DriverServiceTransport,authenticated_principal: str) -> McpDriverChannel:
+    """
+    Construct before opening so the owner can invalidate an in-flight initialize.
+"""
+
+    _UniffiFfiConverterTypeDriverServiceTransport.check_lower(transport)
+
+    _UniffiFfiConverterString.check_lower(authenticated_principal)
+    _uniffi_lowered_args = (
+        _UniffiFfiConverterTypeDriverServiceTransport.lower(transport),
+        _UniffiFfiConverterString.lower(authenticated_principal),
+    )
+    _uniffi_lift_return = _UniffiFfiConverterTypeMcpDriverChannel.lift
+    _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+    _uniffi_ffi_result = _uniffi_rust_call_with_error(
+        _uniffi_error_converter,
+        _UniffiLib.uniffi_cua_driver_sdk_fn_func_open_mcp_driver_channel,
+        *_uniffi_lowered_args,
+    )
+    return _uniffi_lift_return(_uniffi_ffi_result)
 def request_mac_os_permissions() -> MacOsPermissionStatus:
     _uniffi_lowered_args = (
     )
@@ -5688,41 +8468,67 @@ def request_mac_os_permissions() -> MacOsPermissionStatus:
 __all__ = [
     "InternalError",
     "SessionPermissionMode",
+    "DriverActivityKind",
+    "DriverAuthorizationAction",
     "EmbeddedPermissionMode",
-    "ProtectedConsentAction",
+    "ForeignDriverChannelError",
     "ActionCompletion",
+    "DriverAuthorizationHostError",
     "DriverError",
     "DriverExecutionMode",
+    "DriverServiceTransportError",
     "EmbeddedDriverError",
     "EmbeddedDriverHostState",
-    "ProtectedConsentHostError",
     "SdkClientKind",
+    "CaptureFilter",
     "RuntimeAuthorizationOptions",
     "ConfiguredDriverOptions",
+    "DriverActivityEvent",
+    "DriverAuthorizationDecision",
+    "DriverAuthorizationRequest",
     "DriverMetadata",
     "DriverOptions",
+    "DriverServiceHeader",
+    "DriverServiceRequest",
+    "DriverServiceResponse",
     "EmbeddedEnvironmentVariable",
     "EmbeddedMcpConfiguration",
     "EmbeddedDriverConnection",
+    "EmbeddedDriverDiagnostics",
     "EmbeddedDriverExit",
     "EmbeddedDriverHostOptions",
+    "ExcludedAppsPolicy",
+    "ForeignDriverChannelIdentity",
+    "ForeignDriverChannelCapabilities",
+    "ForeignDriverRequestEnvelope",
+    "ForeignDriverResponseEnvelope",
+    "TrustedSessionOptions",
+    "ForeignDriverBoundChannel",
     "ImageContent",
     "MacOsPermissionStatus",
     "PrivateWorkerOptions",
-    "ProtectedConsentDecision",
-    "ProtectedConsentRequest",
     "ToolResult",
-    "TrustedSessionOptions",
+    "connect_remote_channel",
+    "create_remote_trusted_session",
     "create_trusted_session",
     "current_mac_os_permission_status",
     "open_mac_os_screen_recording_settings",
+    "open_mcp_driver_channel",
     "request_mac_os_permissions",
+    "ForeignDriverEnvelopeChannelImpl",
+    "ForeignDriverEnvelopeChannel",
     "CuaDriver",
     "CuaDriverProtocol",
     "CuaDriverSession",
     "CuaDriverSessionProtocol",
+    "DriverActivityObserverImpl",
+    "DriverActivityObserver",
+    "DriverAuthorizationHostImpl",
+    "DriverAuthorizationHost",
+    "DriverServiceTransportImpl",
+    "DriverServiceTransport",
     "EmbeddedCuaDriverHost",
     "EmbeddedCuaDriverHostProtocol",
-    "ProtectedConsentHostImpl",
-    "ProtectedConsentHost",
+    "McpDriverChannel",
+    "McpDriverChannelProtocol",
 ]

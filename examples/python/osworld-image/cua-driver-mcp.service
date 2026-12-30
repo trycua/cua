@@ -1,0 +1,19 @@
+[Unit]
+Description=cua-driver MCP server over Streamable HTTP (:3000/mcp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=user
+Environment=HOME=/home/user
+# /run/cua-driver-mcp holds the bearer token; a service restart keeps it, a reboot does not.
+RuntimeDirectory=cua-driver-mcp
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStart=/opt/cua/start-cua-mcp.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

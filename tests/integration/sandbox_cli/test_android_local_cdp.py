@@ -42,8 +42,7 @@ def _cua(*args: str) -> subprocess.CompletedProcess:
 
 def _ls_names() -> list[str]:
     r = _cua("sb", "ls", "--all", "--json")
-    if r.returncode != 0:
-        return []
+    assert r.returncode == 0, f"`cua sb ls` failed:\n{r.stderr}"
     return [s["name"] for s in json.loads(r.stdout)]
 
 
@@ -91,9 +90,10 @@ async def test_android_local_cdp():
     result = _cua("sb", "launch", "android:14", "--local", "--json")
     assert result.returncode == 0, f"launch failed:\n{result.stderr}"
     name = json.loads(result.stdout)["name"]
-    assert name in _ls_names()
 
     try:
+        assert name in _ls_names()
+
         from cua_sandbox import Sandbox
 
         async with Sandbox.connect(name, local=True) as sb:
@@ -160,7 +160,7 @@ async def test_android_local_cdp():
 
             # tunnel.forward context exited — forward rule removed
     finally:
-        _cua("sb", "delete", name, "--local")
+        _cua("sb", "delete", "--force", name, "--local")
         assert name not in _ls_names()
 
 
@@ -199,7 +199,7 @@ async def main():
                 assert val == "v"
                 print("CDP localStorage round-trip: OK")
     finally:
-        _cua("sb", "delete", name, "--local")
+        _cua("sb", "delete", "--force", name, "--local")
 
 
 if __name__ == "__main__":

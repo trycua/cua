@@ -30,6 +30,22 @@ print_local_signing_bootstrap() {
     echo "  libs/cua-driver/scripts/README.md#stable-macos-local-signing" >&2
 }
 
+open_codesign_partition_list() {
+    local kc="$1"
+    if [ -n "${CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD:-}" ]; then
+        security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -t private -s -l "$CUA_LOCAL_SIGN_CN" \
+            -k "$CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD" "$kc" >/dev/null 2>&1 \
+            && return 0
+        echo "warning: could not authorize the new signing key for codesign in $kc." >&2
+    fi
+    echo "note: a local signing certificate was created in $kc." >&2
+    echo "If codesign prompts for a keychain password or fails with errSecInternalComponent, run:" >&2
+    printf '  (printf "Keychain password: " >&2 && IFS= read -rs password && security set-key-partition-list -S apple-tool:,apple:,codesign: -t private -s -l %q -k "$password" %q)\n' \
+        "$CUA_LOCAL_SIGN_CN" "$kc" >&2
+    echo "For automatic authorization on first creation, export CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD before installing." >&2
+}
+
 # Echoes the `codesign --sign` argument: a matching identity's SHA-1 when
 # available, or "-" when it cannot be created or found.
 ensure_local_signing_identity() {
@@ -39,6 +55,18 @@ ensure_local_signing_identity() {
     kc="$(local_signing_keychain)"
     [ -f "$kc" ] || { printf -- '-'; return; }
     local identity
+    if [ -n "${CUA_DRIVER_LOCAL_SIGNING_IDENTITY:-}" ]; then
+        case "$CUA_DRIVER_LOCAL_SIGNING_IDENTITY" in
+            *[!0-9A-Fa-f]*|'') printf -- '-'; return ;;
+        esac
+        [ "${#CUA_DRIVER_LOCAL_SIGNING_IDENTITY}" -eq 40 ] \
+            || { printf -- '-'; return; }
+        identity="$(security find-identity -p codesigning "$kc" 2>/dev/null \
+            | awk -v wanted="$CUA_DRIVER_LOCAL_SIGNING_IDENTITY" \
+                '{ for (field = 1; field <= NF; field++) if (toupper($field) == toupper(wanted)) { print $field; exit } }')"
+        [ -n "$identity" ] && printf '%s' "$identity" || printf -- '-'
+        return
+    fi
     identity="$(security find-identity -p codesigning "$kc" 2>/dev/null \
         | awk -v cn="$CUA_LOCAL_SIGN_CN" 'index($0, "\"" cn "\"") { print $2; exit }')"
     if [ -n "$identity" ]; then
@@ -58,6 +86,7 @@ ensure_local_signing_identity() {
             || openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
                 -out "$tmp/id.p12" -passout pass:"$pw" -name "$CUA_LOCAL_SIGN_CN" >/dev/null 2>&1; } \
        && security import "$tmp/id.p12" -k "$kc" -P "$pw" -A -T /usr/bin/codesign >/dev/null 2>&1; then
+        open_codesign_partition_list "$kc"
         identity="$(security find-identity -p codesigning "$kc" 2>/dev/null \
             | awk -v cn="$CUA_LOCAL_SIGN_CN" 'index($0, "\"" cn "\"") { print $2; exit }')"
         rm -rf "$tmp"
@@ -107,10 +136,79 @@ designated_requirement() {
 
 classify_designated_requirement() {
     case "$1" in
-        *"certificate leaf"*) printf '%s' "certificate-backed" ;;
+        *"certificate leaf"*|*"certificate root"*) printf '%s' "certificate-backed" ;;
         *cdhash*) printf '%s' "ad-hoc" ;;
         *) printf '%s' "unknown" ;;
     esac
+}
+
+# An ad-hoc signature's designated requirement is its cdhash. Replacing the
+# bundle with a different ad-hoc build leaves TCC rows carrying the old csreq;
+# toggling the visible System Settings entry does not reliably rewrite it.
+ad_hoc_requirement_changed() {
+    local previous_requirement="$1"
+    local installed_requirement="$2"
+
+    [ -n "$previous_requirement" ] \
+        && [ -n "$installed_requirement" ] \
+        && [ "$previous_requirement" != "$installed_requirement" ] \
+        && [ "$(classify_designated_requirement "$previous_requirement")" = "ad-hoc" ] \
+        && [ "$(classify_designated_requirement "$installed_requirement")" = "ad-hoc" ]
+}
+
+# Reset only the two TCC services used by Cua Driver Local, and only when an
+# actual ad-hoc cdhash transition was observed. The caller must register the
+# newly installed bundle with LaunchServices before invoking this function.
+reset_local_tcc_after_ad_hoc_change() {
+    local previous_requirement="$1"
+    local installed_requirement="$2"
+    local bundle_id="com.trycua.driver.local"
+    local service failed_services=""
+
+    ad_hoc_requirement_changed "$previous_requirement" "$installed_requirement" || return 0
+
+    if ! command -v tccutil >/dev/null 2>&1; then
+        echo "${RED}Error: tccutil is required to clear stale local-app permission rows after an ad-hoc cdhash change.${NORMAL}" >&2
+        return 1
+    fi
+
+    for service in Accessibility ScreenCapture; do
+        if ! tccutil reset "$service" "$bundle_id" >/dev/null 2>&1; then
+            failed_services="$failed_services $service"
+        fi
+    done
+    if [ -n "$failed_services" ]; then
+        echo "${RED}Error: could not reset these TCC services for $bundle_id:$failed_services.${NORMAL}" >&2
+        echo "The new app is installed, but its stale permission rows may remain. Run:" >&2
+        echo "  tccutil reset Accessibility $bundle_id" >&2
+        echo "  tccutil reset ScreenCapture $bundle_id" >&2
+        return 1
+    fi
+
+    echo "${YELLOW}The ad-hoc cdhash changed; cleared stale Accessibility and Screen Recording rows for $bundle_id.${NORMAL}" >&2
+    echo "Re-grant them to the new app with: cua-driver-local permissions grant" >&2
+}
+
+# Sign nested helpers before sealing the outer bundle (without `--deep`) so the
+# dedicated launch helper keeps its distinct identifier and hardened runtime +
+# library validation flags without inheriting the main bundle's entitlements.
+sign_local_bundle() {
+    local sign_id="$1"
+    local app_stage="$2"
+    local nested
+    if [ -f "$app_stage/Contents/Helpers/cua-launch-helper" ]; then
+        codesign_bounded 20 --force --options runtime,library \
+            --identifier com.trycua.driver.launch-helper \
+            --sign "$sign_id" "$app_stage/Contents/Helpers/cua-launch-helper" 2>/dev/null || return 1
+    fi
+    if [ -d "$app_stage/Contents/MacOS" ]; then
+        for nested in "$app_stage/Contents/MacOS"/*; do
+            [ -f "$nested" ] || continue
+            [ "$(basename "$nested")" = "cua-driver-local" ] && continue
+            codesign_bounded 20 --force --sign "$sign_id" "$nested" 2>/dev/null || return 1
+        done
+    fi
+    codesign_bounded 20 --force --sign "$sign_id" "$app_stage" 2>/dev/null
 }
 
 # Signs a staged local app without touching the live installation. Strict mode
@@ -123,7 +221,7 @@ sign_staged_local_app() {
     sign_id="$(ensure_local_signing_identity)"
 
     if [ "$sign_id" != "-" ] \
-       && codesign_bounded 20 --force --deep --sign "$sign_id" "$app_stage" 2>/dev/null; then
+       && sign_local_bundle "$sign_id" "$app_stage"; then
         requirement="$(designated_requirement "$app_stage")"
         signing_class="$(classify_designated_requirement "$requirement")"
         if [ "$signing_class" = "certificate-backed" ]; then
@@ -152,7 +250,7 @@ sign_staged_local_app() {
     fi
 
     clean_partial_bundle_signature "$app_stage"
-    if ! codesign_bounded 20 --force --deep --sign - "$app_stage" 2>/dev/null; then
+    if ! sign_local_bundle - "$app_stage"; then
         clean_partial_bundle_signature "$app_stage"
         echo "${RED}Error: codesign of staged CuaDriverLocal.app failed; live installation was not changed.${NORMAL}" >&2
         return 1

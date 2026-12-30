@@ -1,0 +1,258 @@
+body {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  margin: 16px;
+  color: #e5e7eb;
+  background: #0e0e0c;
+}
+h1 {
+  font-size: 18px;
+  margin: 0 0 12px 0;
+  color: #fff;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+th,
+td {
+  border: 1px solid #49483e;
+  vertical-align: top;
+  padding: 8px;
+  background: #272822;
+}
+th {
+  background: #383830;
+}
+pre {
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  margin: 0;
+}
+.trace-img {
+  cursor: zoom-in;
+  position: relative;
+}
+.img-container {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+}
+.bbox-overlay {
+  position: absolute;
+  border: 2px solid rgba(255, 0, 0, 0.8);
+  background: rgba(255, 255, 0, 0.1);
+  pointer-events: none;
+  z-index: 10;
+}
+.bbox-label {
+  position: absolute;
+  background: rgba(255, 0, 0, 0.7);
+  color: white;
+  padding: 2px 4px;
+  font-size: 10px;
+  border-radius: 2px;
+  white-space: nowrap;
+  opacity: 0.1;
+  transition: opacity 0.2s;
+  pointer-events: none;
+  z-index: 11;
+}
+.bbox-label.pos-top {
+  transform: translateY(0%);
+}
+.bbox-label.pos-right {
+  transform: translateX(0%);
+}
+.bbox-label.pos-bottom {
+  transform: translateY(0%);
+}
+.bbox-label.pos-left {
+  transform: translateX(0%);
+}
+.bbox-overlay:hover + .bbox-label,
+.bbox-label:hover {
+  opacity: 1;
+}
+
+/* Overlay styles for full-screen preview */
+#overlayImg {
+  position: relative;
+}
+.overlay-container {
+  position: relative;
+  display: inline-block;
+}
+.overlay-bbox {
+  position: absolute;
+  border: 2px solid rgba(255, 0, 0, 0.9);
+  background: rgba(255, 255, 0, 0.15);
+  pointer-events: auto;
+  z-index: 1001;
+  cursor: pointer;
+}
+.overlay-label {
+  position: absolute;
+  background: rgba(255, 0, 0, 0.8);
+  color: white;
+  padding: 4px 6px;
+  font-size: 12px;
+  border-radius: 3px;
+  white-space: nowrap;
+  opacity: 0.5;
+  transition: opacity 0.2s;
+  pointer-events: none;
+  z-index: 1002;
+}
+.overlay-label.pos-top {
+  transform: translateY(0%);
+}
+.overlay-label.pos-right {
+  transform: translateX(0%);
+}
+.overlay-label.pos-bottom {
+  transform: translateY(0%);
+}
+.overlay-label.pos-left {
+  transform: translateX(0%);
+}
+.overlay-bbox:hover + .overlay-label,
+.overlay-label:hover {
+  opacity: 1;
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #e5e7eb;
+  cursor: pointer;
+}
+.toggle input {
+  cursor: pointer;
+}
+.toggle-row {
+  margin-bottom: 16px;
+}
+#overlayInner .toggle-row {
+  margin-bottom: 8px;
+}
+td .trace-img {
+  max-width: 300px;
+  max-height: 300px;
+}
+
+#overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+#overlayInner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+#overlayImg {
+  display: block;
+  max-width: 95vw;
+  max-height: 95vh;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
+  border: 1px solid #49483e;
+}
+#progressWrap {
+  display: none;
+  width: 100%;
+}
+#progressTrack {
+  position: relative;
+  height: 6px;
+  background: #000;
+  border: 1px solid #49483e;
+}
+#progressBar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  width: 0%;
+  background: #2a2a2a;
+}
+#progressTicks {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  width: 100%;
+  pointer-events: none;
+}
+#progressLabel {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 8px;
+  font-size: 12px;
+  color: #cbd5e1;
+  padding-top: 4px;
+  width: 100%;
+}
+#curTime {
+  justify-self: start;
+}
+#trajId {
+  justify-self: center;
+}
+#totalTime {
+  justify-self: end;
+}
+
+/* Collapsible JSON tree */
+.json {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #f8f8f2;
+  overflow-wrap: anywhere;
+}
+.json summary {
+  cursor: pointer;
+}
+.json summary:hover {
+  background: #3e3d32;
+}
+.json-children {
+  margin-left: 6px;
+  padding-left: 14px;
+  border-left: 1px solid #49483e;
+}
+.json-key {
+  color: #f92672;
+}
+.json-type,
+.json-size {
+  color: #75715e;
+  font-size: 11px;
+}
+.json-value {
+  white-space: pre-wrap;
+}
+.json-string {
+  color: #e6db74;
+}
+.json-number,
+.json-boolean,
+.json-null {
+  color: #ae81ff;
+}
+.json-copy {
+  float: right;
+  padding: 0 6px;
+  font: inherit;
+  font-size: 11px;
+  color: #cfcfc2;
+  background: #383830;
+  border: 1px solid #49483e;
+  border-radius: 3px;
+  cursor: pointer;
+}

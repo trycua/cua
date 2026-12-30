@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Pure math for `MOUSEEVENTF_VIRTUALDESK` absolute-coordinate normalization.
 //!
 //! `SendInput` with `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` interprets
@@ -15,8 +18,7 @@
 //! function we can unit-test on any host (no Windows runtime needed).
 //!
 //! Round-trip target: feeding `to_virtualdesk_absolute` followed by the inverse
-//! `from_virtualdesk_absolute` must recover the input screen pixel within ±1
-//! (rounding only — never sign-flip, never land on a different monitor).
+//! `from_virtualdesk_absolute` must recover the exact input screen pixel.
 
 /// Convert a screen-space pixel `(sx, sy)` to the `MOUSEEVENTF_VIRTUALDESK`
 /// normalized absolute coordinate `(dx, dy)` for `MOUSEINPUT`.
@@ -32,8 +34,9 @@
 ///   on (impossible-in-practice) 0-width virtual desks.
 ///
 /// Returns a value in `0..=65535` (clamped) that, when reverse-mapped by
-/// Windows using the same virtual-desktop rect, recovers `(sx, sy)` within ±1
-/// pixel of rounding.
+/// Windows using the same virtual-desktop rect, recovers exactly `(sx, sy)`.
+/// Windows truncates `dx * virt_w / 65536`, so the division here rounds up: a
+/// truncated one falls just short of some pixels and lands one before them.
 ///
 /// All intermediate math is i64 so that products like
 /// `(sx - virt_x) * 65535` cannot overflow on any realistic display
@@ -63,17 +66,18 @@ pub fn to_virtualdesk_absolute(
     let denom_y = (virt_h as i64 - 1).max(1);
     // i64 arithmetic — `sx - virt_x` stays in i32 range for any realistic
     // monitor layout, and the * 65535 multiply needs i64 headroom.
-    let nx = (sx as i64 - virt_x as i64) * 65535 / denom_x;
-    let ny = (sy as i64 - virt_y as i64) * 65535 / denom_y;
+    let nx = ((sx as i64 - virt_x as i64) * 65535 + denom_x - 1) / denom_x;
+    let ny = ((sy as i64 - virt_y as i64) * 65535 + denom_y - 1) / denom_y;
     (nx.clamp(0, 65535) as i32, ny.clamp(0, 65535) as i32)
 }
 
 /// Inverse of [`to_virtualdesk_absolute`] — given an absolute coordinate `(dx, dy)`
 /// in `0..=65535` and the virtual-desktop rect, recover the screen pixel.
 ///
-/// This mirrors Windows' own internal reverse mapping (`dx * (virt_w - 1) / 65535
-/// + virt_x`) and is used **only** by the round-trip tests; the production
-/// click dispatcher never needs to reverse the normalization.
+/// This mirrors Windows' own reverse mapping, `dx * virt_w / 65536 + virt_x`
+/// truncated, as `GetCursorPos` reports it after a `SendInput` move. Only the
+/// round-trip tests use it; the production click dispatcher never needs to
+/// reverse the normalization.
 #[inline]
 #[cfg(test)]
 pub fn from_virtualdesk_absolute(
@@ -84,14 +88,8 @@ pub fn from_virtualdesk_absolute(
     virt_w: i32,
     virt_h: i32,
 ) -> (i32, i32) {
-    let denom = 65535_i64;
-    // Round-to-nearest for the inverse — the forward direction truncates, so a
-    // truncating inverse compounds rounding bias and trips the ±1 round-trip
-    // assertion at the right/bottom edges.
-    let span_x = (virt_w as i64 - 1).max(0);
-    let span_y = (virt_h as i64 - 1).max(0);
-    let sx = (dx as i64 * span_x + denom / 2) / denom + virt_x as i64;
-    let sy = (dy as i64 * span_y + denom / 2) / denom + virt_y as i64;
+    let sx = dx as i64 * virt_w as i64 / 65536 + virt_x as i64;
+    let sy = dy as i64 * virt_h as i64 / 65536 + virt_y as i64;
     (sx as i32, sy as i32)
 }
 
@@ -99,12 +97,15 @@ pub fn from_virtualdesk_absolute(
 mod tests {
     use super::*;
 
+    /// (label, virt_x, virt_y, virt_w, virt_h, sample points).
+    type Layout = (&'static str, i32, i32, i32, i32, Vec<(i32, i32)>);
+
     /// Layouts we care about (issue #1979 surfaces the LEFT case).
     ///
     /// Each tuple: (label, virt_x, virt_y, virt_w, virt_h, sample screen pts).
     /// The sample points cover: the four corners of the virtual desktop, plus
     /// any case-specific pixel of interest (e.g. the reporter's `(-1795, 383)`).
-    fn layouts() -> Vec<(&'static str, i32, i32, i32, i32, Vec<(i32, i32)>)> {
+    fn layouts() -> Vec<Layout> {
         vec![
             (
                 // The reporter's setup: secondary to the LEFT of primary, both 1920x1080.
@@ -184,10 +185,12 @@ mod tests {
                 vec![(0, 0), (1919, 1079), (960, 540), (1, 1)],
             ),
             (
-                // HiDPI secondary. cua-driver runs Per-Monitor-V2 DPI-aware (see
-                // win32 manifest), so GetSystemMetrics returns PIXEL extents
-                // regardless of DPI scaling — the normalization math is identical
-                // to the same-resolution case. We exercise a larger secondary
+                // HiDPI secondary. Cua Driver runs Per-Monitor-V2 DPI-aware:
+                // standalone mode uses the win32 manifest, while embedded mode
+                // initializes its owned SDK threads. GetSystemMetrics therefore
+                // returns PIXEL extents regardless of DPI scaling — the
+                // normalization math is identical to the same-resolution case.
+                // We exercise a larger secondary
                 // (e.g. 2560x1440) to the left of a 1920x1080 primary to confirm
                 // there's no implicit DPI assumption in the helper.
                 //
@@ -246,20 +249,17 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_recovers_input_within_one_pixel() {
-        for (label, vx, vy, vw, vh, points) in layouts() {
-            for (sx, sy) in points {
+    fn every_pixel_round_trips_exactly() {
+        // The click path compares the pointer with the requested pixel, so a
+        // drift of one pixel would refuse a valid click (#11230).
+        for (label, vx, vy, vw, vh, _) in layouts() {
+            for i in 0..vw.max(vh) {
+                let (sx, sy) = (vx + i.min(vw - 1), vy + i.min(vh - 1));
                 let (dx, dy) = to_virtualdesk_absolute(sx, sy, vx, vy, vw, vh);
-                let (rx, ry) = from_virtualdesk_absolute(dx, dy, vx, vy, vw, vh);
-                assert!(
-                    (rx - sx).abs() <= 1,
-                    "{label}: x round-trip drift: screen={sx} → abs={dx} → screen={rx} (diff {})",
-                    rx - sx
-                );
-                assert!(
-                    (ry - sy).abs() <= 1,
-                    "{label}: y round-trip drift: screen={sy} → abs={dy} → screen={ry} (diff {})",
-                    ry - sy
+                assert_eq!(
+                    from_virtualdesk_absolute(dx, dy, vx, vy, vw, vh),
+                    (sx, sy),
+                    "{label}: ({sx}, {sy}) → ({dx}, {dy})"
                 );
             }
         }
@@ -328,13 +328,6 @@ mod tests {
             (23000..24000).contains(&dy),
             "reporter pixel: dy={dy} outside expected ~23247 ± rounding band"
         );
-        // Round-trip recovers the input within ±1 (the strongest guarantee).
-        let (rx, ry) = from_virtualdesk_absolute(dx, dy, -1920, 0, 3840, 1080);
-        assert!(
-            (rx - (-1795)).abs() <= 1,
-            "round-trip x drift: {rx} vs -1795"
-        );
-        assert!((ry - 383).abs() <= 1, "round-trip y drift: {ry} vs 383");
     }
 
     #[test]

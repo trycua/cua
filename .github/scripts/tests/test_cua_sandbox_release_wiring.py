@@ -1,0 +1,45 @@
+"""Regression tests for cua-sandbox Release Please ownership."""
+
+import json
+from pathlib import Path
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SANDBOX_ROOT = REPO_ROOT / "libs/python/cua-sandbox"
+
+
+class TestCuaSandboxReleaseWiring(unittest.TestCase):
+    """Keep Sandbox version sources owned by one release system."""
+
+    def test_release_please_owns_sandbox_version_sources(self) -> None:
+        config = json.loads((REPO_ROOT / "release-please-config.json").read_text())
+        package = config["packages"]["libs/python/cua-sandbox"]
+        self.assertEqual(package["release-type"], "simple")
+        self.assertEqual(package["component"], "sandbox")
+        self.assertEqual(package["version-file"], "VERSION")
+        self.assertEqual(package["changelog-path"], "CHANGELOG.md")
+        self.assertIn(
+            {"type": "toml", "path": "pyproject.toml", "jsonpath": "$.project.version"},
+            package["extra-files"],
+        )
+        self.assertIn(
+            {"type": "generic", "path": "cua_sandbox/__init__.py"},
+            package["extra-files"],
+        )
+        self.assertIn(
+            {"type": "toml", "path": "uv.lock", "jsonpath": "$.package[?(@.name.value=='cua-sandbox')].version"},
+            package["extra-files"],
+        )
+        self.assertRegex(
+            (SANDBOX_ROOT / "cua_sandbox/__init__.py").read_text(),
+            r'(?m)^__version__ = "[^"]+"  # x-release-please-version$',
+        )
+
+    def test_release_branch_sync_recognizes_sandbox_and_preserves_manifest(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/release-please.yml").read_text()
+        self.assertIn('"$BRANCH" != release-please--branches--*', workflow)
+        self.assertIn('echo "Skipping non-release PR #$number; no branch code will run"\n              continue', workflow)
+
+if __name__ == "__main__":
+    unittest.main()

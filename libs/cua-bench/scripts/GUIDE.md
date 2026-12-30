@@ -9,11 +9,8 @@ echo "ANTHROPIC_API_KEY=sk-ant-..." > .env
 echo "OPENAI_API_KEY=sk-..." >> .env
 ```
 
-Build the environment image (KiCad 9 pre-installed):
-```bash
-cd libs/xfce
-docker build -t trycua/cua-xfce:latest .
-```
+There is no image to build. Tasks run in the default Linux image
+(`ghcr.io/trycua/linux:24.04`), and each task's setup installs KiCad 9 in it.
 
 ---
 
@@ -26,10 +23,10 @@ uv run python scripts/package_kicad_submission.py <submission.json> --output scr
 ```
 
 **Input JSON fields required:**
-- `submission_id` — unique ID (becomes the task directory name)
-- `circuit_prompt` — task description shown to the agent
-- `netlist.s3Uri` — S3 URI of the reference netlist zip
-- `circuit_pcb_file.s3Uri` — S3 URI of the initial KiCad project zip
+- `submission_id`: unique ID (becomes the task directory name)
+- `circuit_prompt`: task description shown to the agent
+- `netlist.s3Uri`: S3 URI of the reference netlist zip
+- `circuit_pcb_file.s3Uri`: S3 URI of the initial KiCad project zip
 
 **Output structure:**
 ```
@@ -111,12 +108,10 @@ uv run python scripts/run_calibration.py \
 
 ## 4. Cleaning Up
 
-Kill all running containers between runs:
-```bash
-docker ps -a --format "{{.Names}}" | grep "cua-" | xargs -r docker rm -f
-```
+`run_calibration.py` removes the containers its own runs left behind. It never touches
+other `cua-*` containers: they can belong to Spaces or to other people on the host.
 
-Stop all active cb runs:
+Stop a run and release its sandboxes:
 ```bash
-uv run cb run list | grep "^[a-f0-9]" | awk '{print $1}' | xargs -I{} uv run cb run stop {}
+uv run cb run stop <run_id>
 ```

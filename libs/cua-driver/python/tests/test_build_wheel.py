@@ -16,6 +16,8 @@ def load_build_wheel_module():
 def test_wheel_tags_are_platform_specific():
     build_wheel = load_build_wheel_module()
 
+    assert build_wheel.get_wheel_tag("darwin", "arm64") == "py3-none-macosx_13_0_arm64"
+    assert build_wheel.get_wheel_tag("darwin", "x86_64") == "py3-none-macosx_13_0_x86_64"
     assert build_wheel.get_wheel_tag("darwin", "universal") == "py3-none-macosx_13_0_universal2"
     assert build_wheel.get_wheel_tag("linux", "x86_64") == "py3-none-manylinux_2_31_x86_64"
     assert build_wheel.get_wheel_tag("linux", "arm64") == "py3-none-manylinux_2_31_aarch64"
@@ -26,10 +28,17 @@ def test_wheel_tags_are_platform_specific():
 def test_release_archives_include_cli_and_uniffi_library():
     build_wheel = load_build_wheel_module()
 
-    _, darwin_files = build_wheel.get_release_url("1.2.3", "darwin", "universal")
+    darwin_arm64_url, darwin_arm64_files = build_wheel.get_release_url("1.2.3", "darwin", "arm64")
+    darwin_x64_url, darwin_x64_files = build_wheel.get_release_url("1.2.3", "darwin", "x86_64")
+    darwin_univ_url, darwin_files = build_wheel.get_release_url("1.2.3", "darwin", "universal")
     _, linux_files = build_wheel.get_release_url("1.2.3", "linux", "x86_64")
     _, windows_files = build_wheel.get_release_url("1.2.3", "windows", "arm64")
 
+    assert darwin_arm64_url.endswith("/cua-driver-rs-1.2.3-darwin-arm64-binary.tar.gz")
+    assert darwin_x64_url.endswith("/cua-driver-rs-1.2.3-darwin-x86_64-binary.tar.gz")
+    assert darwin_univ_url.endswith("/cua-driver-rs-1.2.3-darwin-universal-binary.tar.gz")
+    assert darwin_arm64_files == ["cua-driver", "libcua_driver_sdk.dylib"]
+    assert darwin_x64_files == ["cua-driver", "libcua_driver_sdk.dylib"]
     assert darwin_files == ["cua-driver", "libcua_driver_sdk.dylib"]
     assert linux_files == ["cua-driver", "libcua_driver_sdk.so"]
     assert windows_files == [

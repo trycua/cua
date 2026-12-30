@@ -44,6 +44,16 @@ if ($null -eq $ffmpeg -or $null -eq $ffprobe) {
 & (Join-Path $scriptDir "verify-user-session.ps1")
 if ($RequireGui) { $env:CUA_REQUIRE_GUI = "1" }
 
+# Harness hosts named by CUA_E2E_HARNESS_FILTER (the Rust test reads the same
+# variable and keeps only those hosts); empty means every host. The fixture
+# target "webview" is the host "webview2".
+function Test-HarnessWanted([string]$Name) {
+    $selected = @(([string]$env:CUA_E2E_HARNESS_FILTER).Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($selected.Count -eq 0) { return $true }
+    if ($Name -eq "webview") { $Name = "webview2" }
+    return $selected -contains $Name
+}
+
 $env:CUA_TEST_WORKSPACE_ROOT = $rustRoot
 $env:CUA_TEST_DRIVER_BIN = Join-Path $rustRoot "target\release\cua-driver.exe"
 $env:CUA_TEST_APPS_ROOT = Join-Path $rustRoot "test-apps"
@@ -65,26 +75,71 @@ if (Test-Path $sourceMarker) {
 if (-not [string]::IsNullOrWhiteSpace($env:CUA_E2E_SOURCE_SHA)) {
     $env:CUA_DRIVER_SOURCE_SHA = $env:CUA_E2E_SOURCE_SHA
 }
+# Only the two action hosts count toward the 80-cell floor. WebView2
+# contributes an embedded route on the Electron shard.
+$shared = $suite -in @("shared", "all")
+$runSharedChecks = $shared -and $env:CUA_E2E_SHARED_SHARD -ne "tauri"
+$nativeShard = if ($env:CUA_E2E_NATIVE_SHARD) { $env:CUA_E2E_NATIVE_SHARD } else { "all" }
+if ($nativeShard -notin @("all", "wpf", "webview2-winui3") -or ($suite -ne "native" -and $nativeShard -ne "all")) {
+    throw "Unsupported native shard $nativeShard for $suite"
+}
+$runWpf = $suite -in @("native", "all") -and $nativeShard -ne "webview2-winui3"
+$runWebAndWinUI = $suite -in @("native", "all") -and $nativeShard -ne "wpf"
 Remove-Item Env:CUA_E2E_EXPECTED_MIN_CELLS -ErrorAction SilentlyContinue
-if (($suite -in @("shared", "all")) -and
-    [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER) -and
-    [string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER)) {
-    $env:CUA_E2E_EXPECTED_MIN_CELLS = "80"
+if ($shared -and [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER)) {
+    if ($env:CUA_E2E_SHARED_SHARD -in @("electron", "tauri")) {
+        $env:CUA_E2E_EXPECTED_MIN_CELLS = "40"
+    } elseif ([string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER) -or
+              ((Test-HarnessWanted "electron") -and (Test-HarnessWanted "tauri"))) {
+        $env:CUA_E2E_EXPECTED_MIN_CELLS = "80"
+    }
+}
+
+$testRunner = "cargo"
+$testPrefix = @()
+if ($env:CUA_E2E_DESKTOP) {
+    $helper = Join-Path $repoRoot "scripts\ci\lib\desktop_e2e.py"
+    if ($env:CUA_E2E_DESKTOP -eq "shared") {
+        & python $helper local tests
+    } else {
+        & python $helper restore tests
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to prepare desktop tests" }
+    $testRunner = "python"
+    $testPrefix = @($helper, "run")
 }
 
 if (-not $NoBuild) {
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & cargo build --release -p cua-driver --manifest-path (Join-Path $rustRoot "Cargo.toml")
-        $buildExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
+    if ($env:CUA_E2E_DESKTOP -and $env:CUA_E2E_DESKTOP -ne "shared") {
+        & python $helper restore driver
+        if ($LASTEXITCODE -ne 0) { throw "Failed to restore desktop driver" }
+        if (-not (Test-Path -LiteralPath $env:CUA_TEST_DRIVER_BIN -PathType Leaf)) {
+            throw "Expected the desktop driver for $suite"
+        }
+    } else {
+        $previousPreference = $ErrorActionPreference
+        Push-Location -LiteralPath $rustRoot
+        try {
+            $ErrorActionPreference = "Continue"
+            & cargo build --release --locked -p cua-driver
+            $buildExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousPreference
+            Pop-Location
+        }
+        if ($buildExit -ne 0) { throw "Rust driver build failed" }
     }
-    if ($buildExit -ne 0) { throw "Rust driver build failed" }
     $fixtureTargets = switch ($suite) {
-        "shared" { @("electron", "tauri", "webview") }
-        "native" { @("wpf", "winui3", "webview", "electron") }
+        # Preflight and the foreground sentinel always use Electron.
+        "shared" {
+            "electron"
+            @("tauri", "webview") | Where-Object { Test-HarnessWanted $_ }
+        }
+        "native" {
+            "electron"
+            if ($runWpf) { "wpf" }
+            if ($runWebAndWinUI) { @("webview", "winui3") }
+        }
         "capture" { @("wpf", "electron") }
         default { @("wpf", "winui3", "webview", "electron", "tauri") }
     }
@@ -96,23 +151,23 @@ if (-not (Test-Path $env:CUA_TEST_DRIVER_BIN)) {
 }
 $requiredFixtures = @()
 $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-electron\CuaTestHarness.Electron.exe"
-if ($suite -in @("shared", "all")) {
+if (($suite -in @("shared", "all")) -and (Test-HarnessWanted "tauri")) {
     $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-tauri\CuaTestHarness.Tauri.exe"
 }
-if ($suite -in @("native", "capture", "all")) {
+if ($runWpf -or $suite -eq "capture") {
     $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-wpf\CuaTestHarness.Wpf.exe"
 }
-if ($suite -in @("shared", "native", "all")) {
+if ($runWebAndWinUI -or ($shared -and (Test-HarnessWanted "webview"))) {
     $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-webview\CuaTestHarness.WebView.exe"
 }
-if ($suite -in @("native", "all")) {
-    $requiredFixtures += @(
-        (Join-Path $env:CUA_TEST_APPS_ROOT "harness-winui3\CuaTestHarness.WinUI3.exe")
-    )
+if ($runWebAndWinUI) {
+    $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-winui3\CuaTestHarness.WinUI3.exe"
 }
 foreach ($fixture in $requiredFixtures) {
     if (-not (Test-Path $fixture)) { throw "Required fixture was not built: $fixture" }
 }
+
+$evidenceFlag = if ($env:CUA_E2E_VIDEO -eq "retry") { "--require-trajectory" } else { "--require-video" }
 
 function Invoke-E2eReport {
     Push-Location $rustRoot
@@ -120,12 +175,12 @@ function Invoke-E2eReport {
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $reportOutput = @(& cargo run -p cua-driver-testkit --bin cua-e2e-report -- `
+            $reportOutput = @(& $testRunner @testPrefix run -p cua-driver-testkit --bin cua-e2e-report -- `
                 --declarations $casesPath `
                 --environment $environmentPath `
                 --results $resultsPath `
                 --artifact-root $artifactDir `
-                --require-video `
+                $evidenceFlag `
                 --output $summaryPath 2>&1) | ForEach-Object {
                     if ($_ -is [System.Management.Automation.ErrorRecord]) {
                         $_.Exception.Message
@@ -155,7 +210,7 @@ try {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $preflightOutput = @(& cargo test -p cua-driver --test e2e_environment_preflight_test -- `
+        $preflightOutput = @(& $testRunner @testPrefix test -p cua-driver-e2e --test e2e_environment_preflight_test -- `
             --ignored --exact canonical_e2e_environment_is_ready --nocapture --test-threads=1 2>&1) | `
             ForEach-Object {
                 if ($_ -is [System.Management.Automation.ErrorRecord]) {
@@ -177,16 +232,14 @@ if ($preflightExit -ne 0) {
     throw "Windows E2E environment preflight failed"
 }
 
-function Invoke-CargoTest {
-    param([string]$Name, [string[]]$Arguments)
-    Write-Host "[RUN] $Name" -ForegroundColor Yellow
+function Invoke-CargoTestAttempt {
+    param([string[]]$Arguments, [string]$LogPath)
     Push-Location $rustRoot
     try {
-        $logPath = Join-Path $artifactDir ("$($Name -replace '[^A-Za-z0-9_.-]', '-').log")
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $output = @(& cargo @Arguments 2>&1) | ForEach-Object {
+            $output = @(& $testRunner @testPrefix @Arguments 2>&1) | ForEach-Object {
                 if ($_ -is [System.Management.Automation.ErrorRecord]) {
                     $_.Exception.Message
                 } else {
@@ -197,12 +250,58 @@ function Invoke-CargoTest {
         } finally {
             $ErrorActionPreference = $previousPreference
         }
-        $output | Tee-Object -FilePath $logPath
-        if ($exitCode -ne 0) {
-            $script:FailureCount++
-        }
+        $output | Tee-Object -FilePath $LogPath | Out-Host
+        return $exitCode
     } finally {
         Pop-Location
+    }
+}
+
+# With CUA_E2E_RETRY_ONCE=1 a failed case is rerun exactly once. A pass on the
+# rerun is "flaky": it is recorded in flaky-cases.jsonl and does not fail the
+# gate. Two failures are a real failure. Mirrors scripts/ci/lib/e2e-retry-once.sh.
+function Invoke-CargoTest {
+    param([string]$Name, [string[]]$Arguments)
+    Write-Host "[RUN] $Name" -ForegroundColor Yellow
+    $logPath = Join-Path $artifactDir ("$($Name -replace '[^A-Za-z0-9_.-]', '-').log")
+    $retry = $env:CUA_E2E_RETRY_ONCE -eq "1"
+    if ($retry) {
+        $resultsLines = @(Get-Content $resultsPath).Count
+        $caseLines = @(Get-Content $casesPath).Count
+        $beforeDirs = @(Get-ChildItem -Path $recordingRoot -Directory | ForEach-Object { $_.FullName })
+    }
+    $exitCode = Invoke-CargoTestAttempt -Arguments $Arguments -LogPath $logPath
+    if ($exitCode -ne 0 -and $retry) {
+        Write-Host "[RETRY] $Name failed (exit $exitCode); rerunning once" -ForegroundColor Yellow
+        $quarantine = Join-Path $artifactDir ("retried-attempts\" + ($Name -replace '[^A-Za-z0-9_.-]', '-'))
+        New-Item -ItemType Directory -Force (Join-Path $quarantine "recordings") | Out-Null
+        Copy-Item $logPath (Join-Path $quarantine "attempt1.log")
+        $resultRows = @(Get-Content $resultsPath)
+        $caseRows = @(Get-Content $casesPath)
+        $resultRows | Select-Object -Skip $resultsLines | Set-Content (Join-Path $quarantine "results.jsonl")
+        $caseRows | Select-Object -Skip $caseLines | Set-Content (Join-Path $quarantine "cases.jsonl")
+        Set-Content -Path $resultsPath -Value ($resultRows | Select-Object -First $resultsLines)
+        Set-Content -Path $casesPath -Value ($caseRows | Select-Object -First $caseLines)
+        Get-ChildItem -Path $recordingRoot -Directory | Where-Object { $beforeDirs -notcontains $_.FullName } |
+            ForEach-Object { Move-Item $_.FullName (Join-Path $quarantine "recordings") }
+        $previousVideo = $env:CUA_E2E_VIDEO
+        try {
+            $env:CUA_E2E_VIDEO = "always"
+            $secondExit = Invoke-CargoTestAttempt -Arguments $Arguments -LogPath $logPath
+        } finally {
+            $env:CUA_E2E_VIDEO = $previousVideo
+        }
+        if ($secondExit -eq 0) {
+            Write-Host "[FLAKY] $Name failed once (exit $exitCode) then passed; not failing the gate"
+            $record = [ordered]@{ case = $Name; platform = "windows"; first_attempt_exit = $exitCode; second_attempt = "passed" }
+            Add-Content -Path (Join-Path $artifactDir "flaky-cases.jsonl") -Value ($record | ConvertTo-Json -Compress)
+            return
+        }
+        Write-Host "[FAIL] $Name failed twice (exit $exitCode, then $secondExit); real failure"
+        $exitCode = $secondExit
+    }
+    if ($exitCode -ne 0) {
+        $script:FailureCount++
     }
 }
 
@@ -233,8 +332,11 @@ function Test-E2eRecordings {
     $ownedVideos = @{}
     Get-Content $resultsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
         $result = $_ | ConvertFrom-Json
-        if ($null -ne $result.evidence.video) {
-            $ownedVideos[$result.evidence.video.Replace("\", "/")] = $true
+        # Serde omits the optional key on trajectory-only rows. Direct
+        # member access throws under StrictMode before the Rust report runs.
+        $videoProperty = $result.evidence.PSObject.Properties['video']
+        if ($null -ne $videoProperty -and $null -ne $videoProperty.Value) {
+            $ownedVideos[$videoProperty.Value.Replace("\", "/")] = $true
         }
     }
     foreach ($video in $videos) {
@@ -259,7 +361,7 @@ function Test-E2eRecordings {
 
 $script:FailureCount = 0
 
-if ($suite -in @("shared", "all")) {
+if ($runSharedChecks) {
     Invoke-CargoTest "protected permission prompt socket" @(
         "test", "-p", "cua-driver", "--test", "permission_prompt_authorization_test", "--",
         "--test-threads=1"
@@ -275,48 +377,75 @@ if ($suite -in @("shared", "all")) {
         "test", "-p", "cua-driver", "--test", "private_worker_test", "--",
         "--test-threads=1"
     )
+}
+
+if ($shared) {
     Invoke-CargoTest "shared behavior matrix" @(
-        "test", "-p", "cua-driver", "--test", "cross_platform_behavior_test", "--",
+        "test", "-p", "cua-driver-e2e", "--test", "cross_platform_behavior_test", "--",
         "--ignored", "--exact", "shared_web_action_matrix_is_state_verified",
         "--nocapture", "--test-threads=1"
     )
     Invoke-CargoTest "embedded browser routes" @(
-        "test", "-p", "cua-driver", "--test", "cross_platform_behavior_test", "--",
+        "test", "-p", "cua-driver-e2e", "--test", "cross_platform_behavior_test", "--",
         "--ignored", "--exact", "embedded_browser_routes_are_exact_or_refused",
         "--nocapture", "--test-threads=1"
     )
 }
 
-if ($suite -in @("native", "all")) {
+if ($runWpf) {
+    Invoke-CargoTest "Windows installed-app discovery deadline" @(
+        "test", "-p", "cua-driver", "--test", "protocol_tools_call_test", "--",
+        "--ignored", "--exact", "tools_call_list_apps", "--nocapture", "--test-threads=1"
+    )
+    Invoke-CargoTest "Agent cursor showcase" @(
+        "test", "-p", "cua-driver-e2e", "--test", "agent_cursor_showcase_test", "--",
+        "--ignored", "--nocapture", "--test-threads=1"
+    )
     Invoke-CargoTest "Windows native harnesses" @(
-        "test", "-p", "cua-driver", "--test", "harness_wpf_test", "--",
+        "test", "-p", "cua-driver-e2e", "--test", "harness_wpf_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
-    Invoke-CargoTest "WinUI3 harnesses" @(
-        "test", "-p", "cua-driver", "--test", "harness_winui3_test", "--",
-        "--ignored", "--nocapture", "--test-threads=1"
-    )
-    Invoke-CargoTest "Windows web harnesses" @(
-        "test", "-p", "cua-driver", "--test", "harness_web_test", "--",
-        "--ignored", "--nocapture", "--test-threads=1"
-    )
-    Invoke-CargoTest "Windows minimized launch" @(
-        "test", "-p", "cua-driver", "--test", "launch_windows_test", "--",
+    Invoke-CargoTest "Windows classic menu shortcuts" @(
+        "test", "-p", "cua-driver-e2e", "--test", "menu_hotkey_windows_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
     Invoke-CargoTest "Windows agent cursor" @(
-        "test", "-p", "cua-driver", "--test", "agent_cursor_windows_test", "--",
+        "test", "-p", "cua-driver-e2e", "--test", "agent_cursor_windows_test", "--",
+        "--ignored", "--nocapture", "--test-threads=1"
+    )
+}
+if ($runWebAndWinUI) {
+    Invoke-CargoTest "WinUI3 harnesses" @(
+        "test", "-p", "cua-driver-e2e", "--test", "harness_winui3_test", "--",
+        "--ignored", "--nocapture", "--test-threads=1"
+    )
+    Invoke-CargoTest "Windows web harnesses" @(
+        "test", "-p", "cua-driver-e2e", "--test", "harness_web_test", "--",
+        "--ignored", "--nocapture", "--test-threads=1"
+    )
+    Invoke-CargoTest "Windows minimized launch" @(
+        "test", "-p", "cua-driver-e2e", "--test", "launch_windows_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
 }
 
 if ($suite -in @("capture", "all")) {
+    Invoke-CargoTest "Embedded SDK DPI ABI capture" @(
+        "test", "-p", "cua-driver-sdk", "--lib", "tests::embedded_abi_uses_physical_pixels_from_an_unaware_host_thread", "--",
+        "--ignored", "--exact", "--nocapture", "--test-threads=1"
+    )
     Invoke-CargoTest "capture contract" @(
-        "test", "-p", "cua-driver", "--test", "capture_contract_test", "--",
+        "test", "-p", "cua-driver-e2e", "--test", "capture_contract_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
     Invoke-CargoTest "Windows desktop scope" @(
-        "test", "-p", "cua-driver", "--test", "desktop_scope_windows_test", "--",
+        "test", "-p", "cua-driver-e2e", "--test", "desktop_scope_windows_test", "--",
+        "--ignored", "--nocapture", "--test-threads=1"
+    )
+    # Includes the published-catalog row: it downloads the pinned
+    # cua-perception release and needs a Python with Tk (py -3 or python).
+    Invoke-CargoTest "perception capture loop" @(
+        "test", "-p", "cua-driver-e2e", "--test", "perception_capture_loop_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
 }

@@ -18,7 +18,7 @@ does not attribute Accessibility or Screen Recording to an executable path.
 It attributes them to the **responsible process**: the app at the top of the
 process's launch chain, as tracked by the kernel/LaunchServices. When your
 signed app spawns a child with `posix_spawn`, `NSTask`/`Process`, or plain
-`fork`/`exec`, that child stays inside _your_ responsibility chain — TCC
+`fork`/`exec`, that child stays inside _your_ responsibility chain: TCC
 checks made by the child are answered with **your app's** grants, and any
 prompt it triggered would name **your app**. This is exactly the behavior
 embedding relies on: grant once to the host, and every well-behaved child
@@ -30,11 +30,11 @@ _not_ do (and, in embedded mode, does not do). First, launching via
 LaunchServices (`open -a …`, `NSWorkspace.open`) makes the launched app its
 own responsible process. Second, a process can explicitly _disclaim_
 responsibility for a child (`responsibility_spawnattrs_setdisclaim`), making
-the child its own responsible process — standalone cua-driver does this on
+the child its own responsible process: standalone cua-driver does this on
 purpose so its permissions attach to a stable `com.trycua.driver` identity
 instead of whatever terminal launched it. Embedded mode turns that off.
 
-Note this is TCC **responsibility** inheritance — it is unrelated to App
+Note this is TCC **responsibility** inheritance: it is unrelated to App
 Sandbox inheritance (`com.apple.security.inherit`). This guide assumes a
 non-sandboxed host, which is typical for agent harnesses; a sandboxed host
 spawning a non-sandboxed helper raises separate App Sandbox questions that
@@ -77,7 +77,7 @@ the automation runtime isolated from the application process.
 ## Launching the daemon-backed host
 
 ```sh
-# env var form — set by the host on the child process
+# env var form: set by the host on the child process
 CUA_DRIVER_EMBEDDED=1 CUA_DRIVER_HOST_BUNDLE_ID=com.yourco.yourapp \
   cua-driver serve --socket /tmp/yourapp-cua.sock
 
@@ -89,32 +89,37 @@ Requirements on the host side:
 
 - **Spawn `cua-driver serve --embedded` directly** as a child process
   (`Process`/`NSTask`, `posix_spawn`, `exec` from your own code). Do
-  **not** launch the daemon via `open(1)` or `NSWorkspace` — that hands it
+  **not** launch the daemon via `open(1)` or `NSWorkspace`: that hands it
   to LaunchServices and breaks inheritance.
 - Give the daemon a private socket and wait until it is accepting connections.
 - Spawn `cua-driver mcp --embedded --socket <path>` and speak MCP over that
   proxy's stdin/stdout (line-delimited JSON-RPC). The proxy never executes
   tools; the host-owned daemon does.
 - Request Accessibility and Screen Recording **from your app** before (or
-  after — the driver just reports "not granted" until then) starting the
+  after: the driver just reports "not granted" until then) starting the
   driver, using `AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt: true])`
   and `CGRequestScreenCaptureAccess()`.
 
 Only the exact value `CUA_DRIVER_EMBEDDED=1` enables embedded mode; anything
 else is ignored (fail-safe). `--host-bundle-id` is an advisory label echoed
-in `check_permissions` output and logs — it is **not** a trust signal; trust
+in `check_permissions` output and logs: it is **not** a trust signal; trust
 comes from the OS responsibility chain, so there is nothing to spoof by
 setting it.
 
 ## Choosing the agent permission mode
 
 Embedded hosts own their user-facing permission experience, but they must
-select Cua Driver's immutable daemon mode at trusted launch. The choices are:
+select Cua Driver's immutable runtime mode at trusted launch. The choices are:
 
-- `standard`: protected runtime approval for migrated sensitive operations.
-- `bounded`: unattended work inside an approved, exact session manifest.
+- `standard`: promptless routine automation, with explicit host authorization
+  only for residual boundaries such as an existing logged-in Chromium profile.
+- `bounded`: unattended work inside an approved tool and resource manifest.
 - `unrestricted`: no Cua runtime approvals; use only when the host accepts the
   consequences of prompt injection and unintended actions.
+
+Direct SDK hosts may install `DriverAuthorizationHost` for residual
+standard-mode decisions and `DriverActivityObserver` for content-free action
+events. Cua Driver does not render its own authorization modal or banner.
 
 For unrestricted embedding, use the explicit two-part environment contract:
 
@@ -129,9 +134,7 @@ Both values are required and contradictory values fail before the daemon
 binds. They belong in trusted launcher configuration; never expose either as
 an agent-settable MCP or raw-socket argument. Interactive operators can use
 the equivalent single CLI shortcut, `--dangerously-bypass-approvals`, which
-selects unrestricted mode and records the acknowledgement. The older
-`autonomous` mode name remains accepted as an alias for `bounded` during
-migration.
+selects unrestricted mode and records the acknowledgement.
 
 ### Node and Electron daemon hosts
 
@@ -189,10 +192,123 @@ daemon child.
   completion is unknown.
 - The Rust owner holds a parent-liveness pipe, so host death closes the daemon;
   orderly shutdown should still await `stop()`.
-- Capture scope belongs to each session. One embedded daemon can concurrently
-  serve `auto`, strict `window`, and strict `desktop` sessions.
+- Capture modality belongs to each observation or action target, not to the
+  lifecycle session. One embedded daemon can concurrently serve exact window
+  and desktop calls without changing session state.
 - Permission changes require destroying clients, restarting the daemon, and
   reconnecting. A connection from the old generation is never reusable.
+
+## Bounding the post-action window observation
+
+The driver listens for desktop events throughout its lifetime. An input
+result can describe a new window, menu, dialog or foreground change observed
+before the report closes. A later action from the same caller for the same
+process can mention a recent window event separately. That event cannot
+confirm either action. If the next step depends on a specific effect, read
+it back with `getState()` or `waitFor()`.
+
+Set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` at trusted launch to limit the
+report and late attribution. The embedded host accepts it in its environment
+allowlist. Use whole milliseconds from 0 through 10000. Larger values are
+clamped. Missing or invalid values use 1000 on macOS and 800 on X11.
+`CUA_DRIVER_WINDOW_CHANGE_POLL_MS` remains accepted for compatibility and
+has no effect. Desktop events now wake the reader.
+
+```sh
+CUA_DRIVER_EMBEDDED=1 \
+CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=200 \
+  cua-driver serve --embedded --socket /tmp/yourapp-cua.sock
+```
+
+### Steps inside `run_steps` and live sessions
+
+The table shows what the driver waits for with default pacing. The host
+timeout caps these waits. Native input, focus confirmation and menu
+protection have separate deadlines.
+
+| Action | X11 foreground when the client does not acknowledge | macOS |
+| --- | --- | --- |
+| Direct call or final `run_steps` step | 100 ms | Compare once immediately |
+| Intermediate step | 65 ms | Compare once immediately |
+| Active live observer | 65 ms | Skip the comparison |
+
+- On X11 the driver first allows up to 60 ms for a supporting client to
+  process a `_NET_WM_PING` behind the input. On acknowledgement it compares
+  the target's windows immediately. Only a verified window change is
+  window evidence. An application can still open a delayed dialog after
+  the report closes. A timeout of `0` disables window evidence and late
+  attribution. Input ownership, grab and restoration checks still apply.
+- On macOS a quiet comparison returns without waiting for a notification.
+  An open or dialog reported later by AX can appear in the result text
+  of the next action if its caller, process and visible window still match.
+  The focus-steal lease can outlast the response up to the host deadline.
+  The next action or driver activation ends that lease. With `0`, the
+  driver skips the report and releases this lease immediately. The
+  separate target-process guard still covers the action and a 50 ms
+  grace period for background targets.
+- Windows uses desktop notifications for invalidation. It has no
+  synchronous window-change report.
+
+Set `CUA_DRIVER_BATCH_PACING=full` to wait for a macOS window change for up
+to 95 ms on any step, including a direct or live call. Notifications wake
+this wait, and a final comparison runs at the deadline. On X11 the same
+setting requests the host deadline even after acknowledgement. Borrowed
+focus still expires at its own deadline.
+
+### Skipping the report wait per call (macOS)
+
+`click`, `drag`, `scroll`, `type_text`,
+`press_key` and `set_value` accept `post_action_wait`.
+Omitting it or passing `"default"` keeps the behavior above. Passing
+`"none"` skips the comparison even with full pacing. The result identifies
+the skipped observation with `Window changes not observed: post_action_wait "none"
+returned without waiting.` The focus-steal lease can still protect the
+remaining interval without blocking admission of the next desktop action.
+Linux and Windows reject this argument with `invalid_arguments`.
+
+## Pacing synthesized keystrokes (macOS)
+
+The macOS keyboard adapter waits a fixed gap between each key down and up and
+between consecutive keys. For `type_text` and `press_key`, that gap
+is most of the call's latency. A host whose targets accept faster input can
+shorten it at trusted launch with one variable, in the same environment as the
+window-observation variables above. `EmbeddedCuaDriverHost` admits it too:
+
+| Variable                | Meaning                                         | Default | Accepted range                                        |
+| ----------------------- | ----------------------------------------------- | ------- | ----------------------------------------------------- |
+| `CUA_DRIVER_KEY_GAP_MS` | Gap between synthesized key events, per event.  | 8       | 2 to 100; smaller values are raised, larger clamped   |
+
+Unset, empty, or unparsable values keep the default. No tool argument can
+change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
+
+- **macOS only.** Linux and Windows use their own input pacing and ignore
+  this variable.
+- **What a shorter gap costs.** Some targets coalesce or drop key events that
+  arrive back to back, most often remote-input forwarders and apps under heavy
+  load. Read the field back after typing before relying on a low value for a
+  new target. The 2 ms floor exists because `0` posts events with no gap at all.
+
+## The `screencapture` fallback (macOS)
+
+When ScreenCaptureKit cannot capture a window, the driver can fall back to
+`/usr/sbin/screencapture`, always by that absolute path. The tool is a separate
+process: macOS checks its privacy access against the host app, so it can raise
+prompts such as Microphone under the host's name, and it writes the capture to
+a temporary file. `CUA_DRIVER_DISABLE_SCREENCAPTURE` decides whether the driver
+starts it. `EmbeddedCuaDriverHost` admits it:
+
+| Value       | Effect                                                                 |
+| ----------- | ---------------------------------------------------------------------- |
+| `1`         | Never start `screencapture`.                                           |
+| `0`         | Allow it.                                                              |
+| unset/other | Off for an embedded driver and the SDK's private worker; on otherwise. |
+
+With the tool off, window captures use only ScreenCaptureKit and the SkyLight
+route, and display captures only ScreenCaptureKit.
+
+Measured on macOS 27 with TextEdit in the background, typing a 185-character
+ASCII sentence through the PID-routed key path took about 3650 ms at the default
+and about 980 ms at `2`. All ten read-backs (five per value) matched exactly.
 
 ## What embedded mode changes (and what it doesn't)
 
@@ -200,15 +316,15 @@ daemon child.
 | --------------------------------------------- | ----------------------------- | -------------------------------------- |
 | Responsibility disclaim re-exec               | ON (owns its TCC identity)    | OFF (stays in the host's chain)        |
 | Tool execution process                        | `serve` daemon                | host-spawned `serve --embedded` daemon |
-| Daemon auto-relaunch via `open -a CuaDriver`  | Yes, when installed           | Never (would leave the host's chain)   |
+| Daemon auto-relaunch of the installed app     | Yes, when installed           | Never (would leave the host's chain)   |
 | TCC identity                                  | `com.trycua.driver`           | the host app                           |
 | Permission prompts / startup gate             | May prompt once               | **Never prompts**                      |
 | Settings → Privacy & Security entries         | CuaDriver                     | your app only                          |
 | `check_permissions` `source.attribution`      | `driver-daemon` (or `caller`) | `host`                                 |
-| Overlay, background input, capture, all tools | full                          | full — identical                       |
+| Overlay, background input, capture, all tools | full                          | full, identical                       |
 
-Everything else — the agent-cursor overlay, background (no-focus-steal)
-clicking and typing, AX tree reads, per-window screenshots — is unchanged.
+Everything else is unchanged: the agent-cursor overlay, background (no-focus-steal)
+clicking and typing, AX tree reads, and per-window screenshots.
 When embedded mode is off, nothing in this feature is active: standalone
 behavior is byte-for-byte what it was.
 
@@ -219,9 +335,9 @@ automatically when you spawn the `serve` daemon directly and embedded mode
 is on. If the daemon were allowed to disclaim (standalone behavior), macOS
 would treat it as its own responsible process: your user would get a _second_ prompt
 attributed to the driver binary, a second Settings entry, and capture/AX
-would fail until that second grant — the exact experience embedding exists
+would fail until that second grant. That is the exact experience embedding exists
 to eliminate. Embedded mode short-circuits the disclaim re-exec
-(`responsibility.rs`) and the `open -a CuaDriver` daemon relaunch. MCP is
+(`responsibility.rs`) and the installed-app daemon relaunch. MCP is
 always a proxy, so the embedded daemon remains the single process that checks
 TCC and executes tools.
 
@@ -244,11 +360,12 @@ gateway / node daemon                           YourApp.app
                                                      --socket <private-path>
 ```
 
-Note `check_permissions` cannot detect this: `source.attribution` reports
-`host` whenever `CUA_DRIVER_EMBEDDED=1` is set, even if a gateway spawned
-the driver. The symptoms are grant booleans that track the _gateway's_ TCC
-state and prompts/Settings entries naming the gateway process; see
-Troubleshooting below.
+`health_report(include=["bundle_identity"])` detects this wiring error by
+resolving the daemon's direct parent through macOS. It fails when the parent
+is not an identifiable app or when its observed bundle identifier differs
+from `CUA_DRIVER_HOST_BUNDLE_ID`. `check_permissions.source.attribution`
+still describes the configured mode; use the two reports together when
+diagnosing embedding.
 
 ## Reading `check_permissions` from the host
 
@@ -266,7 +383,10 @@ a dialog (the `prompt` argument is ignored) and returns:
     "host_bundle_id": "com.yourco.yourapp",
     "embedded": true,
     "pid": 12345,
-    "responsible_ppid": 12300,
+    "parent_pid": 12300,
+    "responsible_pid": 12300,
+    "responsible_executable": "/Applications/YourApp.app/Contents/MacOS/YourApp",
+    "responsible_bundle_id": "com.yourco.yourapp",
     "executable": "/path/to/cua-driver",
     "disclaim_env": false,
     "note": "Embedded mode: these booleans reflect the HOST app's TCC grant…"
@@ -274,25 +394,27 @@ a dialog (the `prompt` argument is ignored) and returns:
 }
 ```
 
-- `accessibility` / `screen_recording` — the live TCC state _of your app's
+- `accessibility` / `screen_recording`: the live TCC state _of your app's
   grant_, answered from inside the driver process (which shares your
   identity). If both are true, it is safe to drive the desktop.
-- `screen_recording_capturable` / `direct_capture_status` — embedded
+- `screen_recording_capturable` / `direct_capture_status`: embedded
   `check_permissions` is read-only and never runs Tahoe's prompt-capable
   ScreenCaptureKit probe, so these are `null` / `not_checked`. The host owns
-  the consent UX and should verify pixels with an explicit screenshot or
+  the permission UX and should verify pixels with an explicit screenshot or
   capture operation after explaining the prompt.
 - `source.attribution` values:
-  - `host` — embedded mode; booleans reflect the host's grant. What you
+  - `host`: embedded mode; booleans reflect the host's grant. What you
     should always see when embedding.
-  - `driver-daemon` — standalone daemon owning `com.trycua.driver`. If you
+  - `driver-daemon`: standalone daemon owning `com.trycua.driver`. If you
     see this while embedding, embedded mode is not actually set.
-  - `caller` — a non-embedded, non-bundle launch (e.g. someone ran the
-    binary from a terminal); booleans reflect the terminal's grants.
+  - `caller`: a non-embedded launch that macOS does not charge to the
+    driver bundle: the binary run from a terminal, or the bundle daemon
+    started inside another app's process tree. Booleans reflect that app's
+    grants; `responsible_bundle_id` / `responsible_executable` name it.
 
 If a permission is missing, the correct reaction is: **the host requests
 it** (the two API calls above), then re-calls `check_permissions`. The
-driver will never pop its own dialog in embedded mode.
+driver never owns the host's OS permission experience.
 
 Heads-up on grant timing: macOS caches TCC answers per process. If your app
 requests/receives the grants _after_ the driver child is already running,
@@ -300,7 +422,7 @@ restart the driver child so it re-queries with a fresh cache.
 
 ## Minimal host example (copy-paste)
 
-The file below is the complete reference host — mirrored verbatim from
+The file below is the complete reference host: mirrored verbatim from
 `libs/cua-driver/rust/examples/embedded-host-macos/ExampleAgentHarness.swift`
 in the cua repo (which also has a build-and-run `demo.sh` covering the
 TCC-reset flow).
@@ -314,9 +436,9 @@ background AX read, agent-cursor glide.
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-// ExampleAgentHarness — minimal reference host for embedding cua-driver.
+// ExampleAgentHarness: minimal reference host for embedding cua-driver.
 // Mirrored verbatim in Skills/cua-driver/EMBEDDING.md ("Minimal host
-// example") — keep the two in sync.
+// example"): keep the two in sync.
 //
 // Runs the one-grant demo sequence from EMBEDDING.md end to end:
 //   1. Requests Accessibility + Screen Recording AS THE HOST (the only
@@ -324,7 +446,7 @@ background AX read, agent-cursor glide.
 //   2. spawns an embedded cua-driver daemon plus its stdio MCP proxy and
 //      verifies attribution, takes a background screenshot,
 //      reads a background app's window state, and glides the agent-cursor
-//      overlay — with zero driver-side prompts.
+//      overlay, with zero driver-side prompts.
 //
 // Launched via `open` (see demo.sh) the app has no terminal, so all
 // output also goes to /tmp/cua-embedded-demo.log.
@@ -341,21 +463,21 @@ func log(_ line: String) {
     logFile.write((line + "\n").data(using: .utf8)!)
 }
 
-// 1. Request both grants AS THE HOST — the only prompts in the whole flow.
+// 1. Request both grants AS THE HOST: the only prompts in the whole flow.
 let axOpts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
 let ax = AXIsProcessTrustedWithOptions(axOpts)
 let sr = CGRequestScreenCaptureAccess()
-log("host grants — accessibility: \(ax), screen recording: \(sr)")
+log("host grants, accessibility: \(ax), screen recording: \(sr)")
 // Keep going even without grants: the run registers BOTH rows in one pass
-// (the AX request above, plus — on newer macOS, where the app only appears
-// in the Screen Recording pane after a real ScreenCaptureKit attempt — the
+// (the AX request above, plus, on newer macOS, where the app only appears
+// in the Screen Recording pane after a real ScreenCaptureKit attempt, the
 // embedded driver's live probe below, registered as THE HOST, which is the
 // point of embedding). Grant both in one Settings visit, then re-run.
 if !ax || !sr {
     log("after this run: grant the missing item(s) in System Settings, then re-run")
 }
 
-// 2. Spawn the daemon as a DIRECT child (never via `open`/NSWorkspace —
+// 2. Spawn the daemon as a DIRECT child (never via `open`/NSWorkspace:
 //    that breaks responsibility inheritance), then attach an MCP proxy.
 let driverPath = ProcessInfo.processInfo.environment["CUA_DRIVER_PATH"]
     ?? "/usr/local/bin/cua-driver"
@@ -433,17 +555,34 @@ send(["jsonrpc": "2.0", "id": nextId, "method": "initialize", "params": [
     "clientInfo": ["name": "ExampleAgentHarness", "version": "0.1"]]])
 _ = readMessage()
 send(["jsonrpc": "2.0", "method": "notifications/initialized"])
-log("embedded cua-driver daemon + proxy started (\(driverPath)) — no driver prompt should have appeared")
+log("embedded cua-driver daemon + proxy started (\(driverPath)): no driver prompt should have appeared")
 
-// 4. check_permissions must report attribution "host" and never prompt.
+// 4. health_report must observe this actual parent app, and
+//    check_permissions must report host attribution and matching TCC results.
+let health = call("health_report", ["include": ["bundle_identity"]])
+let healthStructured = health["structuredContent"] as? [String: Any] ?? [:]
+let healthChecks = healthStructured["checks"] as? [[String: Any]] ?? []
+let identity = healthChecks.first { $0["name"] as? String == "bundle_identity" } ?? [:]
+let identityData = identity["data"] as? [String: Any] ?? [:]
+let hostBundleId = Bundle.main.bundleIdentifier ?? ""
+let identityOk = identity["status"] as? String == "pass" &&
+    identityData["bundle_identifier"] as? String == hostBundleId &&
+    identityData["identity_source"] as? String == "parent_application" &&
+    (identityData["parent_process_id"] as? Int) == Int(ProcessInfo.processInfo.processIdentifier)
+log("health_report: bundle_identity: \(identity["status"] ?? "?"), " +
+    "observed host: \(identityData["bundle_identifier"] ?? "?") (want: \(hostBundleId))")
+
 let perms = call("check_permissions")
 let structured = perms["structuredContent"] as? [String: Any] ?? [:]
 let source = structured["source"] as? [String: Any] ?? [:]
 let attribution = source["attribution"] as? String ?? "?"
-log("check_permissions — attribution: \(attribution) (want: host), " +
+let permissionsMatchHost = structured["accessibility"] as? Bool == ax &&
+    structured["screen_recording"] as? Bool == sr
+log("check_permissions: attribution: \(attribution) (want: host), " +
+    "TCC matches host: \(permissionsMatchHost), " +
     "capturable: \(structured["screen_recording_capturable"] ?? "?")")
 
-// 5. Background AX read + window screenshot — proves both grants
+// 5. Background AX read + window screenshot: proves both grants
 //    inherited without focusing anything. launch_app resolves pid +
 //    windows without foregrounding; get_window_state returns the AX
 //    element tree AND a screenshot of the (background) window.
@@ -452,26 +591,27 @@ let launched = launch["structuredContent"] as? [String: Any] ?? [:]
 let pid = launched["pid"] as? Int ?? 0
 let windows = launched["windows"] as? [[String: Any]] ?? []
 let windowId = windows.first?["window_id"] as? Int ?? 0
-log("launch_app(Finder) — pid: \(pid), windows: \(windows.count)")
+log("launch_app(Finder): pid: \(pid), windows: \(windows.count)")
 
 let state = call("get_window_state", ["pid": pid, "window_id": windowId])
 let images = (state["content"] as? [[String: Any]] ?? [])
     .filter { $0["type"] as? String == "image" }
 let hasTree = (state["structuredContent"] as? [String: Any])?["elements"] != nil
-log("get_window_state(Finder) — tree: \(hasTree ? "ok" : "EMPTY"), " +
+log("get_window_state(Finder): tree: \(hasTree ? "ok" : "EMPTY"), " +
     "screenshot: \(images.count) image(s) (want: ≥1)")
 
-// 6. Agent-cursor glide — shows the overlay, no real-pointer move.
+// 6. Agent-cursor glide: shows the overlay, no real-pointer move.
 log("watch the agent cursor glide now (no real-pointer move)…")
-let cursor1 = call("move_cursor", ["x": 200, "y": 200])
+let cursor1 = call("hover", ["x": 200, "y": 200])
 Thread.sleep(forTimeInterval: 2)
-let cursor2 = call("move_cursor", ["x": 900, "y": 500])
+let cursor2 = call("hover", ["x": 900, "y": 500])
 Thread.sleep(forTimeInterval: 2)
 let cursorOk = (cursor1["isError"] as? Bool) != true &&
     (cursor2["isError"] as? Bool) != true
-log("move_cursor — \(cursorOk ? "ok" : "FAILED")")
+log("hover: \(cursorOk ? "ok" : "FAILED")")
 
-let pass = attribution == "host" && !images.isEmpty && hasTree && cursorOk
+let pass = identityOk && attribution == "host" && permissionsMatchHost &&
+    !images.isEmpty && hasTree && cursorOk
 log(pass ? "DEMO COMPLETE: PASS" : "DEMO COMPLETE: FAIL")
 driver.terminate()
 daemon.terminate()
@@ -505,7 +645,7 @@ Embedded mode is not in effect for the process doing the TCC check. Causes,
 in order of likelihood: (a) `CUA_DRIVER_EMBEDDED` is not exactly `1`, or was
 set on your app but not passed into the daemon child's environment; (b) the daemon
 was launched via `open(1)` / `NSWorkspace` instead of spawned directly, so
-it is its own responsible process; (c) the MCP proxy connected to an old standalone `CuaDriver.app` daemon — check
+it is its own responsible process; (c) the MCP proxy connected to an old standalone `CuaDriver.app` daemon. Check
 `check_permissions` → `source.attribution` (must be `host`) and verify
 that the proxy uses the host's private socket. To see exactly which identity macOS is charging,
 run: `log stream --debug --predicate 'subsystem == "com.apple.TCC" AND
@@ -514,15 +654,15 @@ eventMessage BEGINSWITH "AttributionChain"'` and trigger the action again.
 **"Screenshots come back black even though `screen_recording: true`."**
 The read-only permission check cannot verify direct ScreenCaptureKit access
 without risking a system dialog. Exercise an explicit screenshot only after
-the host has explained and requested consent. If that fails, the grant may not
+the host has explained the OS permission. If that fails, the grant may not
 belong to the driver's current responsible identity, may have been reset, or
 the driver may have escaped the host's chain (see the previous item). Restart
-the driver child after any grant change — TCC answers are cached per process.
+the driver child after any grant change: TCC answers are cached per process.
 
 **"The AX tree comes back empty / clicks do nothing."**
 `AXIsProcessTrusted()` is false for the effective identity. The host hasn't
 been granted Accessibility, or was granted it _after_ the driver child
-started (per-process cache again — restart the child), or the app was
+started (per-process cache again: restart the child), or the app was
 re-signed/moved so the existing grant row no longer matches it (remove and
 re-add it in System Settings, or `tccutil reset Accessibility <your-bundle-id>`
 and re-grant).

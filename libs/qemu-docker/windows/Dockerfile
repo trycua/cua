@@ -1,6 +1,6 @@
 # Cua Windows Container
 #
-# A Windows 11 VM with cua-computer-server for Computer-Use Agents.
+# A Windows 11 VM running cua-spacesd for Computer-Use Agents.
 #
 # Build:
 #   docker build -t trycua/cua-qemu-windows:latest .
@@ -26,15 +26,16 @@ ENV CPU_CORES="8"
 ENV VERSION="win11x64-enterprise-eval"
 ENV DISK_SIZE="30G"
 
-# Enable QEMU Machine Protocol for VM control
-ENV ARGUMENTS="-qmp tcp:0.0.0.0:7200,server,nowait"
+# QEMU Machine Protocol for VM control. It has no authentication, so it listens
+# on a UNIX socket in a directory that entry.sh makes private, never on TCP.
+ENV ARGUMENTS="-qmp unix:/run/cua-qmp/qmp.sock,server=on,wait=off"
 
 # Pass build arg as env var for setup.ps1 to read
 ENV INSTALL_WINARENA_APPS=${INSTALL_WINARENA_APPS}
 
 # Expose ports:
-#   5000 - cua-computer-server API
+#   3211 - cua-spacesd (gRPC + gRPC-Web)
 #   8006 - noVNC web interface
-EXPOSE 5000 8006
+EXPOSE 3211 8006
 
 ENTRYPOINT ["/entry.sh"]

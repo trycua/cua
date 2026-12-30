@@ -65,10 +65,16 @@ class _TunnelContext:
         return self._open().__await__()
 
     async def _open(self) -> Union[TunnelInfo, Dict[int | str, TunnelInfo]]:
-        for p in self._ports:
-            info = await self._t.forward_tunnel(p)
-            info._closer = self._close_one
-            self._infos.append(info)
+        opened: List[TunnelInfo] = []
+        try:
+            for p in self._ports:
+                info = await self._t.forward_tunnel(p)
+                info._closer = self._close_one
+                self._infos.append(info)
+                opened.append(info)
+        except BaseException:
+            await asyncio.gather(*(info.close() for info in opened), return_exceptions=True)
+            raise
         return self._result()
 
     def _result(self) -> Union[TunnelInfo, Dict[int | str, TunnelInfo]]:
@@ -82,8 +88,12 @@ class _TunnelContext:
         return await self._open()
 
     async def __aexit__(self, *_) -> None:
-        await asyncio.gather(*(self._t.close_tunnel(i) for i in self._infos))
-        self._infos.clear()
+        # Every one is closed before an error is reported. One that failed can
+        # be tried again with its close().
+        closed = await asyncio.gather(*(i.close() for i in self._infos), return_exceptions=True)
+        for error in closed:
+            if isinstance(error, BaseException):
+                raise error
 
     async def _close_one(self, info: TunnelInfo) -> None:
         await self._t.close_tunnel(info)

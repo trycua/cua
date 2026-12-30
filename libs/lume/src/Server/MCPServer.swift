@@ -38,7 +38,7 @@ final class LumeMCPServer {
                 return ListTools.Result(tools: [])
             }
             return await MainActor.run {
-                ListTools.Result(tools: self.toolDefinitions)
+                ListTools.Result(tools: Self.toolDefinitions)
             }
         }
 
@@ -315,11 +315,40 @@ final class LumeMCPServer {
 
     // MARK: - Tool Definitions
 
-    private var toolDefinitions: [Tool] {
+    /// The tool list, also emitted by `lume dump-docs --type mcp` for the
+    /// generated reference (no server needed).
+    nonisolated static var toolDefinitions: [Tool] {
+        toolSchemas.map { tool in
+            var tool = tool
+            tool.annotations = toolAnnotations(tool.name)
+            return tool
+        }
+    }
+
+    /// MCP behavior hints per tool (clients use them to decide what needs
+    /// confirmation). Unknown tools get no hints.
+    nonisolated static func toolAnnotations(_ name: String) -> Tool.Annotations {
+        switch name {
+        case "check_for_update":
+            return .init(readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true)
+        case "lume_list_vms", "lume_get_vm":
+            return .init(readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false)
+        case "lume_run_vm", "lume_stop_vm", "lume_clone_vm", "lume_create_vm":
+            return .init(readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false)
+        case "lume_delete_vm", "lume_resize_disk":
+            return .init(readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false)
+        case "lume_exec":
+            return .init(readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true)
+        default:
+            return nil
+        }
+    }
+
+    nonisolated private static var toolSchemas: [Tool] {
         [
             Tool(
                 name: "check_for_update",
-                description: "Check whether a newer Lume release is available on GitHub. Read-only; never installs. Mirrors `lume check-update --json`.",
+                description: "Check the saved stable/nightly Lume channel for a release on GitHub. Returns current and selected channels. Read-only; never installs. Mirrors `lume check-update --json`.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([:])
@@ -373,6 +402,11 @@ final class LumeMCPServer {
                         "no_display": .object([
                             "type": .string("boolean"),
                             "description": .string("Run headless without VNC window (default: true)")
+                        ]),
+                        "vnc": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("enabled"), .string("disabled")]),
+                            "description": .string("VNC server policy. 'disabled' starts no VNC listener and reports a null vncUrl (default: enabled)")
                         ]),
                         "storage": .object([
                             "type": .string("string"),
@@ -528,7 +562,7 @@ final class LumeMCPServer {
                         ]),
                         "keep_backup": .object([
                             "type": .string("boolean"),
-                            "description": .string("Keep the rollback backup after a successful resize. Default false.")
+                            "description": .string("Keep the rollback backup after a successful resize; cannot be combined with no_backup. Default false.")
                         ]),
                         "dry_run": .object([
                             "type": .string("boolean"),
@@ -543,7 +577,7 @@ final class LumeMCPServer {
 
     // MARK: - Tool Call Handler
 
-    private func handleToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
+    func handleToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
         let startedAt = Date()
         let result: CallTool.Result
         do {
@@ -650,14 +684,45 @@ final class LumeMCPServer {
         let noDisplay = args?["no_display"]?.boolValue ?? true
         let clipboard = args?["clipboard"]?.boolValue ?? false
 
-        var sharedDirectories: [SharedDirectory] = []
-        if let sharedDir = args?["shared_dir"]?.stringValue {
-            // Expand ~ to home directory
-            let expandedPath = (sharedDir as NSString).expandingTildeInPath
-            sharedDirectories.append(SharedDirectory(hostPath: expandedPath, tag: "shared", readOnly: false))
+        let vncPolicy: VNCPolicy
+        if let requested = args?["vnc"]?.stringValue {
+            guard let policy = VNCPolicy(rawValue: requested) else {
+                return CallTool.Result(
+                    content: [
+                        .text("Error: 'vnc' must be 'enabled' or 'disabled', got '\(requested)'")
+                    ],
+                    isError: true)
+            }
+            vncPolicy = policy
+        } else {
+            vncPolicy = .enabled
+        }
+        if let option = VNCPolicy.conflictingOption(
+            policy: vncPolicy,
+            displayMode: noDisplay ? .none : .vnc,
+            vncPort: 0,
+            vncPassword: nil
+        ) {
+            return CallTool.Result(
+                content: [.text("Error: \(VMError.vncDisabledConflict(option).localizedDescription)")],
+                isError: true)
         }
 
-        // Run VM in detached task to avoid blocking (same pattern as HTTP API)
+        let sharedDirectories: [SharedDirectory]
+        do {
+            sharedDirectories = try Self.sharedDirectories(args)
+        } catch {
+            return CallTool.Result(content: [.text("Error: \(error)")], isError: true)
+        }
+
+        if controller.isGuestRunning(name: name, storage: storage) {
+            return CallTool.Result(
+                content: [.text("Error: \(VMError.alreadyRunning(name).localizedDescription)")],
+                isError: true)
+        }
+
+        // `runVM` returns only when the guest stops, so it runs in its own task.
+        let run = VMRunOutcome()
         Task.detached { @MainActor @Sendable in
             do {
                 let vmController = LumeController()
@@ -667,9 +732,12 @@ final class LumeMCPServer {
                     sharedDirectories: sharedDirectories,
                     storage: storage,
                     clipboard: clipboard,
+                    vncPolicy: vncPolicy,
                     telemetryTransport: .mcpStdio
                 )
+                run.end = .success(())
             } catch {
+                run.end = .failure(error)
                 Logger.error(
                     "Failed to start VM in background task",
                     metadata: [
@@ -679,11 +747,30 @@ final class LumeMCPServer {
             }
         }
 
-        // Wait briefly for VM to initialize and get IP
-        try await Task.sleep(nanoseconds: 2_000_000_000)  // 2 seconds
+        let start = try await Self.waitForStart(
+            of: run, isStarted: { controller.isGuestRunning(name: name, storage: storage) })
+        switch start {
+        case .failed(let reason):
+            return CallTool.Result(
+                content: [.text("Error: VM '\(name)' did not start: \(reason)")], isError: true)
+        case .pending:
+            return CallTool.Result(
+                content: [
+                    .text(
+                        "VM '\(name)' is still starting. "
+                            + "Call lume_get_vm to see when its status is running.")
+                ])
+        case .started:
+            break
+        }
 
-        // Get VM details after starting to return IP
+        // The guest may have stopped again by now; report only what is true.
         let vmDetails = try controller.getDetails(name: name, storage: storage)
+        guard vmDetails.status == "running" else {
+            return CallTool.Result(
+                content: [.text("Error: VM '\(name)' started but is now \(vmDetails.status)")],
+                isError: true)
+        }
         var response = "VM '\(name)' started successfully."
         if let ip = vmDetails.ipAddress {
             response += "\nIP Address: \(ip)"
@@ -694,6 +781,40 @@ final class LumeMCPServer {
         }
 
         return CallTool.Result(content: [.text(response)])
+    }
+
+    /// The directory `lume_run_vm` shares with the guest, from its `shared_dir`.
+    static func sharedDirectories(_ args: [String: Value]?) throws -> [SharedDirectory] {
+        guard let path = args?["shared_dir"]?.stringValue else { return [] }
+        return [
+            try .automounted(
+                hostPath: (path as NSString).expandingTildeInPath, readOnly: false)
+        ]
+    }
+
+    enum VMStart: Equatable {
+        case started
+        case failed(String)
+        /// Neither running nor failed yet, such as while its image is pulled.
+        case pending
+    }
+
+    /// Waits until the guest started or its run ended, for up to `timeout` seconds.
+    static func waitForStart(
+        of run: VMRunOutcome, isStarted: () -> Bool, timeout: TimeInterval = 30,
+        interval: TimeInterval = 0.25
+    ) async throws -> VMStart {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while true {
+            switch run.end {
+            case .failure(let error): return .failed(error.localizedDescription)
+            case .success: return .failed("it stopped right after it started")
+            case nil: break
+            }
+            if isStarted() { return .started }
+            if ContinuousClock.now >= deadline { return .pending }
+            try await Task.sleep(for: .seconds(interval))
+        }
     }
 
     private func handleStopVM(_ args: [String: Value]?) async throws -> CallTool.Result {
@@ -734,6 +855,14 @@ final class LumeMCPServer {
         try controller.updateSettings(
             name: name, diskSize: diskSize, storage: storage, noBackup: noBackup,
             keepBackup: keepBackup, dryRun: dryRun)
+        if dryRun {
+            return CallTool.Result(
+                content: [
+                    .text(
+                        "Dry run: VM '\(name)' disk can be resized to \(diskSizeString). "
+                            + "Nothing was changed.")
+                ])
+        }
         return CallTool.Result(
             content: [.text("VM '\(name)' disk resized to \(diskSizeString) successfully.")])
     }
@@ -882,4 +1011,10 @@ extension Value {
         }
         return nil
     }
+}
+
+/// How the run of a VM in a background task ended; nil while it goes on.
+@MainActor
+final class VMRunOutcome {
+    var end: Result<Void, Error>?
 }

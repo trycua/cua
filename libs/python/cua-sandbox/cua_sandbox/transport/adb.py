@@ -6,16 +6,25 @@ screen size via `adb shell wm size`.
 
 from __future__ import annotations
 
+import asyncio
 import os
-import shutil
 import subprocess
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
+from cua_sandbox.transport._adb import (
+    AdbForwards,
+    find_adb,
+    run_adb,
+    screen_size,
+    with_image_env,
+)
 from cua_sandbox.transport.base import Transport
+
+#: Seconds starting the adb server may take.
+_START_SERVER_TIMEOUT = 30
 
 
 class ADBTransport(Transport):
@@ -25,24 +34,31 @@ class ADBTransport(Transport):
         self._serial = serial
         self._sdk_root = sdk_root
         self._adb: Optional[str] = None
+        self._forwards = AdbForwards(self._adb_cmd)
 
     def _find_adb(self) -> str:
-        if self._sdk_root:
-            candidate = Path(self._sdk_root) / "platform-tools" / "adb"
-            if candidate.exists():
-                return str(candidate)
-        found = shutil.which("adb")
-        if found:
-            return found
-        raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
+        return find_adb(self._sdk_root)
 
     async def connect(self) -> None:
         self._adb = self._find_adb()
         env = self._env()
-        subprocess.run([self._adb, "start-server"], capture_output=True, env=env)
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [self._adb, "start-server"],
+            capture_output=True,
+            env=env,
+            timeout=_START_SERVER_TIMEOUT,
+        )
+        if result.returncode != 0:
+            err = (
+                result.stderr.decode(errors="replace").strip()
+                if isinstance(result.stderr, bytes)
+                else str(result.stderr or "").strip()
+            )
+            raise RuntimeError(f"adb start-server failed (exit {result.returncode}): {err}")
 
     async def disconnect(self) -> None:
-        pass
+        await self._forwards.close_all()
 
     def _env(self) -> dict:
         env = os.environ.copy()
@@ -50,37 +66,27 @@ class ADBTransport(Transport):
             env["ANDROID_SDK_ROOT"] = self._sdk_root
         return env
 
-    def _adb_cmd(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    def _adb_cmd(self, *args: str, timeout: Optional[float] = 15) -> subprocess.CompletedProcess:
         assert self._adb is not None, "Transport not connected"
-        return subprocess.run(
-            [self._adb, "-s", self._serial, *args],
-            capture_output=True,
-            env=self._env(),
-            timeout=timeout,
-        )
+        return run_adb([self._adb, "-s", self._serial, *args], timeout=timeout, env=self._env())
 
-    async def _adb_cmd_async(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    async def _adb_cmd_async(
+        self, *args: str, timeout: Optional[float] = 15
+    ) -> subprocess.CompletedProcess:
         """Run _adb_cmd in a thread executor so the event loop stays responsive."""
-        import asyncio
-        import functools
-
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None, functools.partial(self._adb_cmd, *args, timeout=timeout)
-        )
+        return await asyncio.to_thread(self._adb_cmd, *args, timeout=timeout)
 
     async def send(self, action: str, **params: Any) -> Any:
         if action in ("shell", "execute", "run_command"):
-            cmd = params.get("command", "")
-            cmd = f"[ -f /data/local/tmp/.cua_env ] && . /data/local/tmp/.cua_env; {cmd}"
-            result = await self._adb_cmd_async("shell", cmd)
+            cmd = with_image_env(params.get("command", ""))
+            result = await self._adb_cmd_async("shell", cmd, timeout=params.get("timeout", 15))
             return {
                 "stdout": result.stdout.decode(errors="replace"),
                 "stderr": result.stderr.decode(errors="replace"),
                 "returncode": result.returncode,
             }
         if action == "multitouch_gesture":
-            return self._multitouch_gesture(**params)
+            return await asyncio.to_thread(self._multitouch_gesture, **params)
         raise ValueError(f"Unknown action: {action}")
 
     def _multitouch_gesture(
@@ -163,9 +169,11 @@ class ADBTransport(Transport):
             cmds += [se(EV_ABS, SLOT, idx), se(EV_ABS, TID, TID_NONE)]
         cmds += [se(EV_KEY, BTN_TOUCH, 0), se(EV_SYN, SYN_REPORT, 0)]
 
-        result = self._adb_cmd("shell", " && ".join(cmds), timeout=60)
+        # Cut short, the gesture would leave its fingers on the screen.
+        result = self._adb_cmd("shell", " && ".join(cmds), timeout=60 + duration_ms / 1000)
         return {
             "stdout": result.stdout.decode(errors="replace"),
+            "stderr": result.stderr.decode(errors="replace"),
             "returncode": result.returncode,
         }
 
@@ -191,14 +199,11 @@ class ADBTransport(Transport):
 
     async def get_screen_size(self) -> Dict[str, int]:
         result = await self._adb_cmd_async("shell", "wm", "size")
-        # Output: "Physical size: 1080x1920"
-        output = result.stdout.decode().strip()
-        for line in output.splitlines():
-            if "size" in line.lower():
-                parts = line.split(":")[-1].strip()
-                w, h = parts.split("x")
-                return {"width": int(w), "height": int(h)}
-        raise RuntimeError(f"Could not parse screen size: {output}")
+        output = result.stdout.decode(errors="replace").strip()
+        size = screen_size(output)
+        if size is None:
+            raise RuntimeError(f"Could not parse screen size: {output}")
+        return {"width": size[0], "height": size[1]}
 
     async def get_environment(self) -> str:
         return "android"
@@ -212,19 +217,8 @@ class ADBTransport(Transport):
         - ``str`` → ``adb forward tcp:0 localabstract:<sandbox_port>``
           (e.g. ``"chrome_devtools_remote"`` for Chrome DevTools)
         """
-        from cua_sandbox.interfaces.tunnel import TunnelInfo
-
-        target = (
-            f"localabstract:{sandbox_port}"
-            if isinstance(sandbox_port, str)
-            else f"tcp:{sandbox_port}"
-        )
-        result = await self._adb_cmd_async("forward", "tcp:0", target)
-        if result.returncode != 0:
-            raise RuntimeError(f"adb forward failed: {result.stderr.decode(errors='replace')}")
-        host_port = int(result.stdout.decode().strip())
-        return TunnelInfo(host="localhost", port=host_port, sandbox_port=sandbox_port)
+        return await self._forwards.open(sandbox_port)
 
     async def close_tunnel(self, info: "TunnelInfo") -> None:
         """Remove the adb forward rule for *info.sandbox_port*."""
-        await self._adb_cmd_async("forward", "--remove", f"tcp:{info.port}")
+        await self._forwards.close(info)

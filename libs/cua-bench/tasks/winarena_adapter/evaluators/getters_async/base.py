@@ -9,28 +9,45 @@ The session provides async methods that make HTTP calls to cua-computer-server:
 - session.read_text(path) -> str
 - session.file_exists(path) -> bool
 - session.get_accessibility_tree() -> dict
+- session.new_file(name) -> Path, a private local file of this run
 - etc.
+
+A missing file on the VM reads as None. Any other failure raises: a getter
+must not turn an error into a value that would be graded.
 """
 
-import logging
-import tempfile
-from pathlib import Path
+import base64
+import re
 from typing import Any, Dict, Optional
 
-logger = logging.getLogger("winarena.getters_async")
 
-# Cache directory for downloaded files
-CACHE_DIR = Path(tempfile.gettempdir()) / "waa_cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
+def require(config: Dict[str, Any], key: str) -> Any:
+    """``config[key]``; a getter without its parameters cannot answer."""
+    value = config.get(key)
+    if not value:
+        raise ValueError(f"the {config.get('type')!r} getter needs {key!r}")
+    return value
 
 
-def get_cache_path(filename: str) -> Path:
-    """Get a cache file path."""
-    return CACHE_DIR / filename
+def parse_bool(result: Dict[str, Any]) -> bool:
+    """The true/false a script printed; anything else means that it failed."""
+    answer = result["stdout"].strip().lower()
+    if answer not in ("true", "false"):
+        raise RuntimeError(
+            f"expected true or false, got {result['stdout']!r} "
+            f"(exit code {result['exit_code']}): {result['stderr']}"
+        )
+    return answer == "true"
+
+
+def ps_quote(text: str) -> str:
+    """``text`` as a PowerShell string literal."""
+    # PowerShell takes the typographic single quotes for the plain one.
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text) + "'"
 
 
 async def run_powershell(session, script: str) -> Dict[str, Any]:
-    """Run a PowerShell command and return the result.
+    """Run a PowerShell script (any quotes, any number of lines) on the VM.
 
     Args:
         session: cua-bench DesktopSession
@@ -39,34 +56,11 @@ async def run_powershell(session, script: str) -> Dict[str, Any]:
     Returns:
         Dict with 'stdout', 'stderr', 'exit_code'
     """
-    # Escape quotes in script
-    escaped = script.replace('"', '\\"')
-    cmd = f'powershell -Command "{escaped}"'
-
-    result = await session.run_command(cmd)
-
-    return {
-        "stdout": result.stdout if hasattr(result, "stdout") else str(result),
-        "stderr": result.stderr if hasattr(result, "stderr") else "",
-        "exit_code": result.exit_code if hasattr(result, "exit_code") else 0,
-    }
-
-
-async def run_python(session, code: str) -> Dict[str, Any]:
-    """Run Python code on the VM and return the result.
-
-    Args:
-        session: cua-bench DesktopSession
-        code: Python code to execute
-
-    Returns:
-        Dict with 'stdout', 'stderr', 'exit_code'
-    """
-    # Escape quotes and newlines
-    escaped = code.replace('"', '\\"').replace("\n", "; ")
-    cmd = f'python -c "{escaped}"'
-
-    result = await session.run_command(cmd)
+    # Encoded: cmd.exe, which runs the command, would end a script at its first
+    # newline and expand its quotes. Progress records would end up in stderr.
+    script = f"$ProgressPreference = 'SilentlyContinue'\n{script}"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = await session.run_command(f"powershell -NoProfile -EncodedCommand {encoded}")
 
     return {
         "stdout": result.stdout if hasattr(result, "stdout") else str(result),
@@ -87,7 +81,7 @@ async def get_registry_value(session, key_path: str, value_name: str) -> Optiona
         The value as a string, or None if not found
     """
     result = await run_powershell(
-        session, f"Get-ItemPropertyValue -Path '{key_path}' -Name '{value_name}'"
+        session, f"Get-ItemPropertyValue -Path {ps_quote(key_path)} -Name {ps_quote(value_name)}"
     )
 
     if result["exit_code"] == 0 and result["stdout"]:
@@ -109,7 +103,7 @@ async def get_registry_binary(session, key_path: str, value_name: str) -> Option
     # Get binary value as comma-separated bytes
     result = await run_powershell(
         session,
-        f"(Get-ItemProperty -Path '{key_path}' -Name '{value_name}').{value_name} -join ','",
+        f"(Get-ItemPropertyValue -Path {ps_quote(key_path)} -Name {ps_quote(value_name)}) -join ','",
     )
 
     if result["exit_code"] == 0 and result["stdout"]:
@@ -119,27 +113,3 @@ async def get_registry_binary(session, key_path: str, value_name: str) -> Option
         except (ValueError, TypeError):
             return None
     return None
-
-
-async def download_file_from_vm(session, vm_path: str, local_dest: str) -> Optional[str]:
-    """Download a file from the VM to local cache.
-
-    Args:
-        session: cua-bench DesktopSession
-        vm_path: Path to file on VM
-        local_dest: Filename in cache directory
-
-    Returns:
-        Local path to downloaded file, or None if failed
-    """
-    try:
-        content = await session.read_bytes(vm_path)
-        if content is None:
-            return None
-
-        local_path = get_cache_path(local_dest)
-        local_path.write_bytes(content)
-        return str(local_path)
-    except Exception as e:
-        logger.error(f"Failed to download {vm_path}: {e}")
-        return None

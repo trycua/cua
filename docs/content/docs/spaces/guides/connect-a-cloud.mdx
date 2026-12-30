@@ -1,0 +1,231 @@
+---
+title: Connect a cloud
+description: Steps an agent follows to link the user's AWS, Google Cloud, Hetzner, or Modal account to Cua Spaces using local credentials, set a budget and a largest computer, and verify it.
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+<Callout type="warn">
+  Cua's hosted OIDC issuer (`--oidc`) and synced sealed tokens (`--sealed`) have
+  been retired. Connect AWS, Google Cloud, and Modal using their local CLI
+  sign-in on the machine, or Hetzner with a Read & Write project API token
+  stored locally in this machine's Cua credential store. Azure CLI sign-in is
+  not supported yet.
+</Callout>
+
+Link your AWS, Google Cloud, Hetzner, or Modal account to Cua Spaces using local
+credentials, and set a monthly budget and largest machine. This page is written
+for the coding agent that does it for you. The Cua Spaces app gives you a prompt
+like this one to paste into your agent:
+
+> Connect my AWS account to Cua Spaces: region us-west-2, $200 monthly
+> budget, computers up to 4 vCPU and 16 GB. Follow `cua cloud connect aws --help`
+> and https://cua.ai/docs/spaces/guides/connect-a-cloud until `cua cloud status aws`
+> says connected.
+
+## How every run ends
+
+`cua cloud connect` never prompts and is safe to run again. Each run ends
+with these fields (`--json` prints them as one object):
+
+| Field | What it holds |
+| --- | --- |
+| `status` | `connected` or `failed` |
+| `next.run` | The exact command to run next, when one applies |
+| `next.why` | What the step or error is about, in plain words |
+| `verify` | The command that confirms it: `cua cloud status aws` |
+| `checks` | What the check found (`name`, `ok`, `detail`) |
+
+The exit code says what happened:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Connected |
+| `10` | Failed with a suggested next command in `next.run` |
+| `1` | Error: read `next.why` and `checks` |
+
+## AWS
+
+AWS connects using the local AWS CLI sign-in on this computer (`~/.aws` profile,
+SSO, or assumed role). Cua stores only the profile and region names, never AWS
+keys. Every computer Cua creates is tagged `cua-managed=true`.
+
+### 1. Ask the person for the limits
+
+Ask for three things, unless the prompt already gave them (plus `--profile` if
+they use a non-default AWS profile):
+
+- the region (for example `us-west-2`);
+- a monthly budget in US dollars (Cua refuses new computers once it is reached,
+  and stopping and deleting always works);
+- the largest computer, as vCPUs and GB (for example 4 vCPU and 16 GB).
+
+Make sure the person is already signed in to the AWS CLI on this computer, then
+run:
+
+```bash test="cli-shape" id="agents-connect-aws-start"
+cua cloud connect aws --region us-west-2 --budget 200 --max-size 4x16
+```
+
+The command checks the local AWS credentials and dry-runs a computer before
+saving the link. Nothing is created and nothing is billed. Pass
+`--profile <name>` to pick a named AWS profile.
+
+- `connected` (exit code 0): done. Go to step 2.
+- `failed`: read `checks` and `next.why`, fix what they say (for example missing
+  AWS CLI sign-in or permissions), and run the command again.
+
+### 2. Verify
+
+```bash test="cli-shape" id="agents-connect-aws-verify"
+cua cloud status aws
+```
+
+The AWS line says `connected`. The line under it shows the budget, what was
+spent this month, and the largest computer. Spaces can now go there:
+
+```bash test="cli-shape" id="agents-connect-aws-use"
+cua spaces create --on aws
+```
+
+### Change the limits later
+
+Run `cua cloud connect <cloud>` again with the new `--budget` or `--max-size`
+values. Existing limits you omit are kept as they are.
+
+## What it costs
+
+Cua estimates what its computers cost from each one's list price and how long
+it ran. The cloud's own bill is the final word. To see the month so far by
+Space, by agent, by day or by cloud:
+
+```bash test="cli-shape" id="agents-connect-cost"
+cua cloud cost
+cua cloud cost --by agent
+cua cloud cost --cloud aws --by day --since 2026-10-01 --format csv
+```
+
+The CSV starts with the header `key,usd,hours,machines`. When a cloud has a
+budget, Cua tells the person once each month when its spend passes half the
+budget, then 80%, then all of it. The note shows in the Cua Spaces app and in
+`cua cloud audit`. At the full budget, new computers are refused until the
+next month; stopping and deleting still work.
+
+## Already connected?
+
+A cloud linked with local credentials (through the AWS CLI, `gcloud`, a local
+Hetzner token, or a Modal profile) keeps working as it is. There is nothing to
+do after an update: the link, its region, its budget, its largest computer, the
+computers Cua made there, and the cleanup of them all carry over.
+
+A cloud previously linked through the retired hosted OIDC issuer (`--oidc`) or
+synced sealed tokens (`--sealed`) reports `failed` in `cua cloud status`.
+Reconnect it using the local commands on this page (which replaces the stale
+link and keeps any omitted `--budget` and `--max-size`), or run
+`cua cloud disconnect <cloud>` without `--delete` to clear the stale link.
+
+## Hetzner and Modal
+
+Synced sealed tokens (`--sealed`) were retired with Cua's hosted OIDC issuer.
+
+- **Hetzner** uses a Read & Write project API token stored locally in this
+  computer's Cua credential store (system vault on a Cua-signed Mac, private
+  `0600` file elsewhere). Pipe the token on standard input; never print it or
+  put it in a command line.
+- **Modal** uses the local `~/.modal.toml` sign-in (`modal token new`), or
+  `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in the environment. Do not pass
+  `--token-stdin` for Modal; pass `--profile` or `--environment` if needed.
+
+```bash test="cli-shape" id="agents-connect-hetzner"
+cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8
+```
+
+```bash test="cli-shape" id="agents-connect-modal"
+cua cloud connect modal --environment spaces --budget 50
+```
+
+The command checks credentials first without creating or billing anything. A
+read-only Hetzner token fails the `permissions` check; ask for a Read & Write
+token. Verify with:
+
+```bash test="cli-shape" id="agents-connect-hetzner-verify"
+cua cloud status hetzner
+cua cloud status modal
+```
+
+### Replace or revoke credentials
+
+- **Hetzner**: run `cua cloud connect hetzner --token-stdin` again with the new
+  token on standard input (existing `--budget` and `--max-size` are kept when
+  omitted). To revoke it, delete the token in the Hetzner Cloud console, or run
+  `cua cloud disconnect hetzner` to clear it from this computer's credential
+  store.
+- **Modal**: run `modal token new` to refresh the local profile in
+  `~/.modal.toml`, then run `cua cloud connect modal` if you want to re-verify or
+  update the profile or environment.
+
+## Google Cloud
+
+Google Cloud connects using the local `gcloud` CLI sign-in on this computer
+(`gcloud auth login`) for a project with the Compute Engine API enabled. Cua
+stores only the project, region, and zone names.
+
+### 1. Ask for the limits and the project
+
+Ask for the project id (for example `my-project`), the region, the monthly
+budget, and the largest computer. Then run:
+
+```bash test="cli-shape" id="agents-connect-gcp-start"
+cua cloud connect gcp --project my-project --region us-central1 --budget 200 --max-size 4x16
+```
+
+The command checks `gcloud` credentials and Compute Engine permissions without
+creating anything.
+
+### 2. Verify
+
+```bash test="cli-shape" id="agents-connect-gcp-verify"
+cua cloud status gcp
+```
+
+## Azure
+
+Azure is currently unavailable. Cua previously connected Azure only through the
+retired hosted OIDC issuer, and Azure local CLI sign-in is not supported yet.
+Running `cua cloud connect azure` returns an error noting the retirement.
+
+If you have a stale Azure link from before the retirement, delete any remaining
+Cua resources in Azure, run `cua cloud disconnect azure` without `--delete` to
+remove the local link, and remove the `cua-spaces` managed identity if you no
+longer need it. See
+[Link a cloud without a key](/cua-sdk/guides/your-cloud-without-a-key#azure) for
+reference.
+
+## What to ask the person, and what not to
+
+- Ask for: the cloud, the region, any optional profile, project, or environment
+  name, the monthly budget, the largest computer, and for Hetzner a Read & Write
+  project API token.
+- Never ask for AWS access keys, Google Cloud service account keys, Modal API
+  tokens (ask the person to sign in with `modal token new` instead), client
+  secrets, or a password.
+- Never print, log, or store a Hetzner token yourself. Pipe it to
+  `cua cloud connect hetzner --token-stdin` and nothing else.
+
+## Remove it
+
+```bash test="cli-shape" id="agents-disconnect"
+cua cloud disconnect aws
+```
+
+Disconnecting removes the local link (and for Hetzner, clears the saved token
+from this computer's credential store). Add `--delete` to remove Cua-managed
+resources in that cloud before disconnecting. For a stale link created under the
+retired hosted OIDC issuer or synced sealed tokens, `--delete` is refused:
+delete any remaining resources in the cloud console (or reconnect with local
+credentials first), then run `cua cloud disconnect <cloud>` without `--delete`.
+
+If you previously set up IAM trust for the retired hosted issuer, delete it in
+the cloud console: the `cua-spaces` stack in CloudFormation, the `cua` workload
+identity pool in Google Cloud, or the `cua-spaces` managed identity in Azure.
+Cua never deletes IAM resources.

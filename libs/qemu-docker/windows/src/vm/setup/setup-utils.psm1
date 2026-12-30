@@ -12,35 +12,6 @@ function Write-Log {
     Write-Host "$timestamp`t$Message"
 }
 
-function Resolve-ChocoPath {
-    param(
-        [switch]$SkipInstall
-    )
-
-    $inst = [Environment]::GetEnvironmentVariable('ChocolateyInstall','Machine')
-    if ($inst) {
-        $exe = Join-Path $inst 'bin\choco.exe'
-        if (Test-Path $exe) { return $exe }
-    }
-    $fallback = 'C:\ProgramData\chocolatey\bin\choco.exe'
-    if (Test-Path $fallback) { return $fallback }
-    try {
-        $cmd = (Get-Command choco -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
-        if ($cmd) { return $cmd }
-    } catch {}
-
-    if (-not $SkipInstall) {
-        Write-Host "Chocolatey not found. Installing..."
-        Set-ExecutionPolicy Bypass -Scope Process -Force
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-        Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-
-        return Resolve-ChocoPath -SkipInstall
-    }
-
-    return $null
-}
-
 function Add-ToEnvPath {
     param (
         [string]$NewPath
@@ -60,7 +31,7 @@ function Add-ToEnvPath {
 }
 
 # =============================================================================
-# Tools Config Helpers (for Windows Arena apps)
+# Tools Config Helpers
 # =============================================================================
 
 function Get-Tools {
@@ -87,22 +58,38 @@ function Get-ToolDetails {
 function Invoke-DownloadFileFromAvailableMirrors {
     param (
         [string[]]$mirrorUrls,
+        [string]$sha256,
         [string]$outfile
     )
+    if ($sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        Write-Host "Refusing to download ${outfile}: tools_config.json has no SHA-256 for it."
+        return $false
+    }
+
     foreach ($url in $mirrorUrls) {
+        $partial = "$outfile.$([guid]::NewGuid().ToString('N')).partial"
         try {
-            $result = Invoke-DownloadFile -url $url -outfile $outfile
-            if ($result -eq $true) {
-                Write-Host "Downloaded using $url"
-                return $true
+            if (Invoke-DownloadFile -url $url -outfile $partial) {
+                $actual = (Get-FileHash -LiteralPath $partial -Algorithm SHA256 -ErrorAction Stop).Hash
+                if ($actual -eq $sha256) {
+                    Move-Item -LiteralPath $partial -Destination $outfile -Force -ErrorAction Stop
+                    Write-Host "Downloaded using $url"
+                    return $true
+                }
+                Write-Host "Rejected the file from ${url}: SHA-256 is $actual, expected $sha256."
             }
         } catch {
-            Write-Host "Error downloading from $url"
+            Write-Host "Error downloading from ${url}: $($_.Exception.Message)"
+        } finally {
+            Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
         }
     }
-    Write-Host "All mirrors failed for $outfile"
+
+    Write-Host "Downloading from the provided mirrors failed. Please check and update the mirrors."
     return $false
 }
+
+# Installs one executable out of a verified .zip release.
 
 function Invoke-DownloadFile {
     param (
@@ -122,7 +109,7 @@ function Invoke-DownloadFile {
 
     while ($retryCount -lt $maxRetries) {
         try {
-            Invoke-RestMethod -Uri $url -OutFile $outfile -Headers @{"User-Agent" = $userAgent}
+            Invoke-RestMethod -Uri $url -OutFile $outfile -Headers @{"User-Agent" = $userAgent} -ErrorAction Stop
             Write-Host "Download successful: $outfile"
             return $true
         } catch {

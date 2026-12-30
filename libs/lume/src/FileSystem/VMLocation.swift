@@ -45,6 +45,7 @@ enum VMLocationError: Error, LocalizedError {
     case locationNotFound(name: String)
     case duplicateLocationName(name: String)
     case invalidLocationName(name: String)
+    case reservedLocationName(name: String)
     case defaultLocationCannotBeRemoved(name: String)
 
     var errorDescription: String? {
@@ -62,6 +63,8 @@ enum VMLocationError: Error, LocalizedError {
         case .invalidLocationName(let name):
             return
                 "Invalid location name: \(name). Names should be alphanumeric with underscores or dashes."
+        case .reservedLocationName(let name):
+            return "The location name '\(name)' is reserved for VMs in the temporary directory."
         case .defaultLocationCannotBeRemoved(let name):
             return "Cannot remove the default location '\(name)'. Set a new default location first."
         }

@@ -1,0 +1,8 @@
+# Standalone project: install with a plain `pnpm install --frozen-lockfile`
+# here, NOT `--ignore-workspace`. This file makes this directory its own
+# workspace root and carries its pnpm settings; `--ignore-workspace` skips
+# them, so the overrides below are not applied and the lockfile looks out of
+# date.
+# Security: semver 6.3.1 (via @babel/core) has an open advisory fixed in 6.3.2.
+overrides:
+  "semver@>=6.0.0 <6.3.2": "6.3.2"

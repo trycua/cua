@@ -8,19 +8,27 @@ final class MockVNCService: VNCService {
     private(set) var url: String?
     private(set) var isRunning = false
     private(set) var clientOpenCount = 0
-    private var _attachedVM: Any?
+    private(set) var startCallCount = 0
+    private(set) var stopCallCount = 0
+    private var _attachedVM: VZVirtualMachine?
     private let vmDirectory: VMDirectory
 
     init(vmDirectory: VMDirectory) {
         self.vmDirectory = vmDirectory
     }
 
-    nonisolated var attachedVM: String? {
+    nonisolated var hasAttachedVM: Bool {
         get async {
             await Task { @MainActor in
-                _attachedVM as? String
+                _attachedVM != nil
             }.value
         }
+    }
+
+    private(set) var relocatedTo: [String] = []
+
+    func relocate(to vmDirectory: VMDirectory) {
+        relocatedTo.append(vmDirectory.name)
     }
 
     // MARK: - VNCService Protocol
@@ -29,13 +37,24 @@ final class MockVNCService: VNCService {
         return nil
     }
 
-    func start(port: Int, password: String? = nil, virtualMachine: Any?) async throws {
+    private(set) var requestedListen: VNCListen?
+    /// How long the server takes to listen (a real one is polled for its port).
+    var startDelayNanos: UInt64 = 0
+
+    func start(
+        port: Int, password: String? = nil, listen: VNCListen = .loopback,
+        virtualMachine: VZVirtualMachine?
+    ) async throws {
+        requestedListen = listen
+        startCallCount += 1
+        if startDelayNanos > 0 { try? await Task.sleep(nanoseconds: startDelayNanos) }
         isRunning = true
         url = "vnc://localhost:\(port)"
         _attachedVM = virtualMachine
     }
 
     func stop() {
+        stopCallCount += 1
         isRunning = false
         url = nil
         _attachedVM = nil

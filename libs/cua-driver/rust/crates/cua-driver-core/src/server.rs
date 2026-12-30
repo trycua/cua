@@ -1,33 +1,68 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Shared MCP request dispatch and privacy-bounded observations.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tracing::warn;
 
-use crate::authorization::authorize_tool_call;
+use crate::mcp_result::{conforming_tool_result, tool_error_result};
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
-use crate::tool::ToolRegistry;
+use crate::restrictions::authorize_tool_call;
+use crate::session::SessionTransport;
+use crate::wire::Wire;
 
 /// Runtime contract consumed by protocol adapters such as MCP.
 ///
 /// The standalone server implements this with the public Cua Driver SDK; the
-/// `ToolRegistry` implementation remains for core-level tests and embedders.
+/// `Wire` implementation remains for core-level tests and embedders.
 /// Keeping the protocol dependent on this small contract prevents transports
 /// from reaching through the SDK into its private platform registry.
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
-    fn tools_list(&self) -> serde_json::Value;
+    /// Live tool inventory for `tools/list`, including any per-tool
+    /// current-state notes that may require asynchronous resolution.
+    async fn tools_list(&self) -> serde_json::Value;
+
+    /// Synchronous, static inventory used for call admission. Providers such as
+    /// the SDK adapter borrow their startup snapshot here so admission stays
+    /// free of I/O while [`tools_list`](Self::tools_list) stays fresh.
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value>;
+
+    fn is_known_tool(&self, _name: &str) -> bool {
+        true
+    }
+
     async fn invoke_tool(
         &self,
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String>;
+
+    /// The connection lease is authenticated by the transport and cannot be supplied by clients.
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        _owner: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.invoke_tool(name, arguments).await
+    }
 }
 
 #[async_trait::async_trait]
-impl ToolProvider for ToolRegistry {
-    fn tools_list(&self) -> serde_json::Value {
-        ToolRegistry::tools_list(self)
+impl ToolProvider for Wire {
+    async fn tools_list(&self) -> serde_json::Value {
+        Wire::tools_list_live(self).await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(Wire::tools_list(self))
+    }
+
+    fn is_known_tool(&self, name: &str) -> bool {
+        self.get_def(name).is_some()
     }
 
     async fn invoke_tool(
@@ -35,28 +70,41 @@ impl ToolProvider for ToolRegistry {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        serde_json::to_value(self.invoke_from_trusted_adapter(name, arguments).await)
+        self.invoke_with_transport(name, arguments, None).await
+    }
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        owner: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        serde_json::to_value(self.invoke_transport(name, arguments, owner).await)
             .map_err(|error| format!("Serialize error: {error}"))
     }
 }
 
-/// Receives privacy-bounded observations from the stdio MCP transport.
+/// Receives privacy-bounded observations of MCP and daemon requests.
 ///
 /// The observer never receives tool arguments, text/image content, response
-/// bodies, arbitrary MCP metadata, or raw errors. HTTP dispatch reuses the
-/// bounded tool timer directly; HTTP session-start telemetry remains deferred
-/// until the transport has explicit session semantics.
-pub trait StdioObserver: Send + Sync + 'static {
+/// bodies, arbitrary MCP metadata, or raw errors.
+pub trait ServerObserver: Send + Sync + 'static {
     fn on_session_started(&self, metadata: InitializeMetadata);
-    fn on_tool_completed(&self, outcome: ToolCompletionObservation);
+    fn on_tool_completed(&self, outcome: ToolCompletionObservation, transport: SessionTransport);
+    /// A daemon call ran in the agent session `session`. The label only pairs
+    /// a session's calls with its end and must not leave the process. Called
+    /// for every call but `end_session`; `explicit` marks `start_session`.
+    fn on_agent_call(&self, session: &str, explicit: bool, transport: SessionTransport);
+    /// The call returned a result. `modalities` are fixed names.
+    fn on_agent_call_completed(&self, session: &str, modalities: &[&'static str]);
+    fn on_agent_session_ended(&self, session: &str);
 }
 
-static STDIO_OBSERVER: OnceLock<Arc<dyn StdioObserver>> = OnceLock::new();
+static SERVER_OBSERVER: OnceLock<Arc<dyn ServerObserver>> = OnceLock::new();
 
-/// Register the process-wide stdio observer. Registration is intentionally
+/// Register the process-wide server observer. Registration is intentionally
 /// one-shot so a second subsystem cannot replace the privacy policy at runtime.
-pub fn set_stdio_observer(observer: Arc<dyn StdioObserver>) -> bool {
-    STDIO_OBSERVER.set(observer).is_ok()
+pub fn set_server_observer(observer: Arc<dyn ServerObserver>) -> bool {
+    SERVER_OBSERVER.set(observer).is_ok()
 }
 
 /// Coarse duration buckets used by tool-completion observations.
@@ -141,6 +189,24 @@ pub enum ToolErrorClass {
     BackgroundUnavailable,
     TransportError,
     InternalError,
+    /// macOS first-launch permission gate still waiting for grants.
+    PermissionsPending,
+    /// An agent asked for an OS permission or security prompt, which only a
+    /// trusted host may start.
+    PromptRefused,
+    /// The call needs authorization (consent, grant or a higher mode).
+    AuthorizationRequired,
+    /// The element, window state or page reference the call used is out of
+    /// date; read state again.
+    TargetStale,
+    /// The window or element the call named does not exist (any more).
+    WindowNotFound,
+    /// Session lifecycle problem: not started, ended, or owned elsewhere.
+    SessionError,
+    /// The platform or target cannot do what was asked.
+    Unsupported,
+    /// A structured refusal whose code is not in the closed list above.
+    Refused,
 }
 
 impl ToolErrorClass {
@@ -153,7 +219,63 @@ impl ToolErrorClass {
             Self::BackgroundUnavailable => "background_unavailable",
             Self::TransportError => "transport_error",
             Self::InternalError => "internal_error",
+            Self::PermissionsPending => "permissions_pending",
+            Self::PromptRefused => "prompt_refused",
+            Self::AuthorizationRequired => "authorization_required",
+            Self::TargetStale => "target_stale",
+            Self::WindowNotFound => "window_not_found",
+            Self::SessionError => "session_error",
+            Self::Unsupported => "unsupported",
+            Self::Refused => "refused",
         }
+    }
+
+    /// Map a structured wire code (`structuredContent.code` or
+    /// `structuredContent.refusal.code`) to its closed class. Wire codes are
+    /// never changed; this only groups them. A code outside the lists is
+    /// `None` so the caller picks the generic fallback for its shape.
+    pub fn from_wire_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "background_unavailable" | "background_uipi_blocked" | "target_occluded" => {
+                Self::BackgroundUnavailable
+            }
+            "permission_denied"
+            | "accessibility_permission_denied"
+            | "screen_recording_permission_denied"
+            | "tcc_permission_denied" => Self::PermissionDenied,
+            "permissions_pending" | "permission_required" => Self::PermissionsPending,
+            "os_permission_prompt_requires_trusted_host" | "security_prompt_protected" => {
+                Self::PromptRefused
+            }
+            "authorization_required"
+            | "browser_consent_required"
+            | "browser_consent_revoked"
+            | "foreign_process_termination_denied"
+            | "protected_resource_scope_invalid"
+            | "protected_resource_scope_stale" => Self::AuthorizationRequired,
+            "stale_element_token"
+            | "invalid_element_token"
+            | "stale_target"
+            | "stale_geometry"
+            | "stale_observation"
+            | "stale_revision"
+            | "target_changed"
+            | "desktop_changed"
+            | "browser_binding_stale" => Self::TargetStale,
+            "window_not_found"
+            | "window_pid_mismatch"
+            | "window_target_resolution_failed"
+            | "ambiguous_window_target" => Self::WindowNotFound,
+            "session_not_started"
+            | "session_ended"
+            | "session_owned_by_other_transport"
+            | "transport_lease_required"
+            | "client_not_bound" => Self::SessionError,
+            "unsupported" | "unsupported_operation" | "facility_unavailable" => Self::Unsupported,
+            "invalid_arguments" => Self::InvalidParams,
+            "unknown_tool" => Self::UnknownTool,
+            _ => return None,
+        })
     }
 }
 
@@ -170,15 +292,9 @@ pub enum ToolRefusalCode {
     BrowserBindingAmbiguous,
     BrowserBindingStale,
     BrowserWrongTargetRefused,
-    BrowserTabRequired,
     BrowserTabNotFound,
-    BrowserRefStale,
-    BrowserInputTrustUnavailable,
-    BrowserEndpointOwnerMismatch,
     BrowserConsentRequired,
     BrowserConsentRevoked,
-    BrowserReconnectExhausted,
-    BrowserInputIncomplete,
     BrowserActionUnavailable,
     BrowserOriginOutsideScope,
     Other,
@@ -193,15 +309,9 @@ impl ToolRefusalCode {
             Self::BrowserBindingAmbiguous => "browser_binding_ambiguous",
             Self::BrowserBindingStale => "browser_binding_stale",
             Self::BrowserWrongTargetRefused => "browser_wrong_target_refused",
-            Self::BrowserTabRequired => "browser_tab_required",
             Self::BrowserTabNotFound => "browser_tab_not_found",
-            Self::BrowserRefStale => "browser_ref_stale",
-            Self::BrowserInputTrustUnavailable => "browser_input_trust_unavailable",
-            Self::BrowserEndpointOwnerMismatch => "browser_endpoint_owner_mismatch",
             Self::BrowserConsentRequired => "browser_consent_required",
             Self::BrowserConsentRevoked => "browser_consent_revoked",
-            Self::BrowserReconnectExhausted => "browser_reconnect_exhausted",
-            Self::BrowserInputIncomplete => "browser_input_incomplete",
             Self::BrowserActionUnavailable => "browser_action_unavailable",
             Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
             Self::Other => "other",
@@ -219,42 +329,12 @@ impl ToolRefusalCode {
             Some("browser_binding_ambiguous") => Self::BrowserBindingAmbiguous,
             Some("browser_binding_stale") => Self::BrowserBindingStale,
             Some("browser_wrong_target_refused") => Self::BrowserWrongTargetRefused,
-            Some("browser_tab_required") => Self::BrowserTabRequired,
             Some("browser_tab_not_found") => Self::BrowserTabNotFound,
-            Some("browser_ref_stale") => Self::BrowserRefStale,
-            Some("browser_input_trust_unavailable") => Self::BrowserInputTrustUnavailable,
-            Some("browser_endpoint_owner_mismatch") => Self::BrowserEndpointOwnerMismatch,
             Some("browser_consent_required") => Self::BrowserConsentRequired,
             Some("browser_consent_revoked") => Self::BrowserConsentRevoked,
-            Some("browser_reconnect_exhausted") => Self::BrowserReconnectExhausted,
-            Some("browser_input_incomplete") => Self::BrowserInputIncomplete,
             Some("browser_action_unavailable") => Self::BrowserActionUnavailable,
             Some("browser_origin_outside_scope") => Self::BrowserOriginOutsideScope,
             Some(_) | None => Self::Other,
-        }
-    }
-}
-
-impl From<crate::browser::refusal::BrowserRefusalCode> for ToolRefusalCode {
-    fn from(code: crate::browser::refusal::BrowserRefusalCode) -> Self {
-        use crate::browser::refusal::BrowserRefusalCode;
-        match code {
-            BrowserRefusalCode::BrowserRouteUnavailable => Self::BrowserRouteUnavailable,
-            BrowserRefusalCode::BrowserRequiresSetup => Self::BrowserRequiresSetup,
-            BrowserRefusalCode::BrowserBindingAmbiguous => Self::BrowserBindingAmbiguous,
-            BrowserRefusalCode::BrowserBindingStale => Self::BrowserBindingStale,
-            BrowserRefusalCode::BrowserWrongTargetRefused => Self::BrowserWrongTargetRefused,
-            BrowserRefusalCode::BrowserTabRequired => Self::BrowserTabRequired,
-            BrowserRefusalCode::BrowserTabNotFound => Self::BrowserTabNotFound,
-            BrowserRefusalCode::BrowserRefStale => Self::BrowserRefStale,
-            BrowserRefusalCode::BrowserInputTrustUnavailable => Self::BrowserInputTrustUnavailable,
-            BrowserRefusalCode::BrowserEndpointOwnerMismatch => Self::BrowserEndpointOwnerMismatch,
-            BrowserRefusalCode::BrowserConsentRequired => Self::BrowserConsentRequired,
-            BrowserRefusalCode::BrowserConsentRevoked => Self::BrowserConsentRevoked,
-            BrowserRefusalCode::BrowserReconnectExhausted => Self::BrowserReconnectExhausted,
-            BrowserRefusalCode::BrowserInputIncomplete => Self::BrowserInputIncomplete,
-            BrowserRefusalCode::BrowserActionUnavailable => Self::BrowserActionUnavailable,
-            BrowserRefusalCode::BrowserOriginOutsideScope => Self::BrowserOriginOutsideScope,
         }
     }
 }
@@ -284,37 +364,10 @@ pub struct ToolCompletionObservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolOperation {
     NotApplicable,
-    ExecuteJavascript,
-    GetText,
-    QueryDom,
-    ClickElement,
-    InsertText,
-    TypeKeystrokes,
-    EnableJavascriptAppleEvents,
     BrowserBind,
-    BrowserSnapshotDomRefsV1,
-    BrowserSnapshotSemanticV2,
-    BrowserClickTrusted,
-    BrowserClickDomEvent,
-    BrowserTypeInsertText,
-    BrowserTypeKeystrokes,
+    BrowserCdp,
     BrowserPrepareIsolated,
     BrowserPrepareExistingProfile,
-    BrowserDialogInspect,
-    BrowserDialogAccept,
-    BrowserDialogDismiss,
-    BrowserSetInputFiles,
-    BrowserDownload,
-    BrowserPointerHoverTrusted,
-    BrowserPointerHoverDomEvent,
-    BrowserPointerRightClickTrusted,
-    BrowserPointerRightClickDomEvent,
-    BrowserPointerDoubleClickTrusted,
-    BrowserPointerDoubleClickDomEvent,
-    BrowserPointerScrollTrusted,
-    BrowserPointerScrollDomEvent,
-    BrowserPointerDragTrusted,
-    BrowserPointerDragDomEvent,
     Other,
 }
 
@@ -322,83 +375,19 @@ impl ToolOperation {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotApplicable => "not_applicable",
-            Self::ExecuteJavascript => "execute_javascript",
-            Self::GetText => "get_text",
-            Self::QueryDom => "query_dom",
-            Self::ClickElement => "click_element",
-            Self::InsertText => "insert_text",
-            Self::TypeKeystrokes => "type_keystrokes",
-            Self::EnableJavascriptAppleEvents => "enable_javascript_apple_events",
             Self::BrowserBind => "browser_bind",
-            Self::BrowserSnapshotDomRefsV1 => "browser_snapshot_dom_refs_v1",
-            Self::BrowserSnapshotSemanticV2 => "browser_snapshot_semantic_v2",
-            Self::BrowserClickTrusted => "browser_click_trusted",
-            Self::BrowserClickDomEvent => "browser_click_dom_event",
-            Self::BrowserTypeInsertText => "browser_type_insert_text",
-            Self::BrowserTypeKeystrokes => "browser_type_keystrokes",
+            Self::BrowserCdp => "browser_cdp",
             Self::BrowserPrepareIsolated => "browser_prepare_isolated",
             Self::BrowserPrepareExistingProfile => "browser_prepare_existing_profile",
-            Self::BrowserDialogInspect => "browser_dialog_inspect",
-            Self::BrowserDialogAccept => "browser_dialog_accept",
-            Self::BrowserDialogDismiss => "browser_dialog_dismiss",
-            Self::BrowserSetInputFiles => "browser_set_input_files",
-            Self::BrowserDownload => "browser_download",
-            Self::BrowserPointerHoverTrusted => "browser_pointer_hover_trusted",
-            Self::BrowserPointerHoverDomEvent => "browser_pointer_hover_dom_event",
-            Self::BrowserPointerRightClickTrusted => "browser_pointer_right_click_trusted",
-            Self::BrowserPointerRightClickDomEvent => "browser_pointer_right_click_dom_event",
-            Self::BrowserPointerDoubleClickTrusted => "browser_pointer_double_click_trusted",
-            Self::BrowserPointerDoubleClickDomEvent => "browser_pointer_double_click_dom_event",
-            Self::BrowserPointerScrollTrusted => "browser_pointer_scroll_trusted",
-            Self::BrowserPointerScrollDomEvent => "browser_pointer_scroll_dom_event",
-            Self::BrowserPointerDragTrusted => "browser_pointer_drag_trusted",
-            Self::BrowserPointerDragDomEvent => "browser_pointer_drag_dom_event",
             Self::Other => "other",
         }
     }
 }
 
 pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> ToolOperation {
-    let string_arg = |key: &str| {
-        args.and_then(|value| value.get(key))
-            .and_then(serde_json::Value::as_str)
-    };
     match tool_name {
-        "page" => match string_arg("action") {
-            Some("execute_javascript") => ToolOperation::ExecuteJavascript,
-            Some("get_text") => ToolOperation::GetText,
-            Some("query_dom") => ToolOperation::QueryDom,
-            Some("click_element") => ToolOperation::ClickElement,
-            Some("insert_text") => ToolOperation::InsertText,
-            Some("type_keystrokes") => ToolOperation::TypeKeystrokes,
-            Some("enable_javascript_apple_events") => ToolOperation::EnableJavascriptAppleEvents,
-            _ => ToolOperation::Other,
-        },
-        "get_browser_state" => {
-            if string_arg("target_id").is_some() {
-                match string_arg("snapshot_format") {
-                    Some("semantic_v2") => ToolOperation::BrowserSnapshotSemanticV2,
-                    None | Some("dom_refs_v1") => ToolOperation::BrowserSnapshotDomRefsV1,
-                    Some(_) => ToolOperation::Other,
-                }
-            } else if args.and_then(|value| value.get("pid")).is_some()
-                || args.and_then(|value| value.get("window_id")).is_some()
-            {
-                ToolOperation::BrowserBind
-            } else {
-                ToolOperation::Other
-            }
-        }
-        "browser_click" => match string_arg("input_route") {
-            None | Some("trusted") => ToolOperation::BrowserClickTrusted,
-            Some("dom_event") => ToolOperation::BrowserClickDomEvent,
-            Some(_) => ToolOperation::Other,
-        },
-        "browser_type" => match string_arg("mode") {
-            None | Some("insert_text") => ToolOperation::BrowserTypeInsertText,
-            Some("keystrokes") => ToolOperation::BrowserTypeKeystrokes,
-            Some(_) => ToolOperation::Other,
-        },
+        "get_browser_state" => ToolOperation::BrowserBind,
+        "browser_cdp" => ToolOperation::BrowserCdp,
         "browser_prepare" => {
             let strategy = args
                 .and_then(|value| value.pointer("/strategy/kind"))
@@ -414,67 +403,17 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
                 _ => ToolOperation::Other,
             }
         }
-        "browser_dialog" => match string_arg("action") {
-            Some("inspect") => ToolOperation::BrowserDialogInspect,
-            Some("accept") => ToolOperation::BrowserDialogAccept,
-            Some("dismiss") => ToolOperation::BrowserDialogDismiss,
-            _ => ToolOperation::Other,
-        },
-        "browser_set_input_files" => ToolOperation::BrowserSetInputFiles,
-        "browser_download" => ToolOperation::BrowserDownload,
-        "browser_pointer" => match (string_arg("action"), string_arg("input_route")) {
-            (Some("hover"), None | Some("trusted")) => ToolOperation::BrowserPointerHoverTrusted,
-            (Some("hover"), Some("dom_event")) => ToolOperation::BrowserPointerHoverDomEvent,
-            (Some("right_click"), None | Some("trusted")) => {
-                ToolOperation::BrowserPointerRightClickTrusted
-            }
-            (Some("right_click"), Some("dom_event")) => {
-                ToolOperation::BrowserPointerRightClickDomEvent
-            }
-            (Some("double_click"), None | Some("trusted")) => {
-                ToolOperation::BrowserPointerDoubleClickTrusted
-            }
-            (Some("double_click"), Some("dom_event")) => {
-                ToolOperation::BrowserPointerDoubleClickDomEvent
-            }
-            (Some("scroll"), None | Some("trusted")) => ToolOperation::BrowserPointerScrollTrusted,
-            (Some("scroll"), Some("dom_event")) => ToolOperation::BrowserPointerScrollDomEvent,
-            (Some("drag"), None | Some("trusted")) => ToolOperation::BrowserPointerDragTrusted,
-            (Some("drag"), Some("dom_event")) => ToolOperation::BrowserPointerDragDomEvent,
-            _ => ToolOperation::Other,
-        },
         _ => ToolOperation::NotApplicable,
     }
 }
 
-/// Classify a tool and its already-bounded operation as a computer action.
+/// Determine whether a tool counts as a computer action for telemetry.
 ///
 /// Keeping this at the dispatch boundary gives session aggregates and
 /// per-call telemetry one definition without retaining selectors, text, URLs,
 /// or any other tool argument.
-pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
-    if tool_name == "page" {
-        return matches!(
-            operation,
-            ToolOperation::ClickElement
-                | ToolOperation::InsertText
-                | ToolOperation::TypeKeystrokes
-                | ToolOperation::EnableJavascriptAppleEvents
-        );
-    }
-    if tool_name == "browser_dialog" {
-        return matches!(
-            operation,
-            ToolOperation::BrowserDialogAccept | ToolOperation::BrowserDialogDismiss
-        );
-    }
-    if matches!(
-        tool_name,
-        "browser_set_input_files" | "browser_download" | "browser_pointer"
-    ) {
-        return true;
-    }
-    crate::tool::default_capabilities_for(tool_name)
+pub fn is_computer_action(tool_name: &str) -> bool {
+    crate::wire::default_capabilities_for(tool_name)
         .iter()
         .any(|capability| {
             capability.starts_with("input.pointer.")
@@ -484,9 +423,8 @@ pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
                     "app.launch"
                         | "app.kill"
                         | "window.activate"
-                        | "browser.navigate"
-                        | "browser.input.click"
-                        | "browser.input.type"
+                        | "window.frame.set"
+                        | "browser.cdp"
                 )
         })
 }
@@ -548,14 +486,81 @@ impl ToolObservationTimer {
     }
 }
 
-/// Notify the registered observer about a proxy-path initialize request.
-pub fn observe_proxy_session_started(metadata: InitializeMetadata) {
-    notify_session_started(metadata);
+/// Tell the registered observer about an MCP `initialize` request.
+pub fn observe_session_started(metadata: InitializeMetadata) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_session_started(metadata);
+    }
 }
 
-/// Notify the registered observer about a proxy-path tool result.
-pub fn observe_proxy_tool_completed(outcome: ToolCompletionObservation) {
-    notify_tool_completed(outcome);
+/// Tell the registered observer about one tool result served over `transport`.
+pub fn observe_tool_completed(outcome: ToolCompletionObservation, transport: SessionTransport) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_tool_completed(outcome, transport);
+    }
+}
+
+/// One daemon call inside an agent session, from admission to its result.
+pub struct AgentCall {
+    session: String,
+    modalities: Vec<&'static str>,
+}
+
+impl AgentCall {
+    pub fn begin(
+        session: &str,
+        tool_name: &str,
+        args: &serde_json::Value,
+        transport: SessionTransport,
+    ) -> Option<Self> {
+        let observer = SERVER_OBSERVER.get()?;
+        if session.is_empty() || session == "default" {
+            return None;
+        }
+        if tool_name != "end_session" {
+            observer.on_agent_call(session, tool_name == "start_session", transport);
+        }
+        Some(Self {
+            session: session.to_owned(),
+            modalities: tool_modalities(tool_name, args),
+        })
+    }
+
+    pub fn complete(self) {
+        if let Some(observer) = SERVER_OBSERVER.get() {
+            observer.on_agent_call_completed(&self.session, &self.modalities);
+        }
+    }
+}
+
+/// Tell the registered observer that an agent session finished its cleanup.
+pub(crate) fn observe_agent_session_ended(session: &str) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_agent_session_ended(session);
+    }
+}
+
+/// The kinds of surface a call used, as fixed names. Argument values pick a
+/// name and are never part of it.
+fn tool_modalities(tool_name: &str, args: &serde_json::Value) -> Vec<&'static str> {
+    let kind = args["target"]["kind"].as_str().or(args["scope"].as_str());
+    let capture = match (kind, tool_name) {
+        (Some("window"), _) => Some("window"),
+        (Some("desktop"), _) => Some("desktop"),
+        (Some(_), _) => None,
+        _ if args["pid"].is_number() || args["window_id"].is_number() => Some("window"),
+        (_, "get_window_state") => Some("window"),
+        (_, "get_desktop_state") => Some("desktop"),
+        _ => None,
+    };
+    let family = match tool_name {
+        "get_browser_state" | "browser_prepare" | "browser_cdp" => Some("browser"),
+        "set_agent_cursor" | "get_agent_cursor_state" => Some("cursor"),
+        "start_recording" | "stop_recording" => Some("recording"),
+        "set_config" => Some("config_write"),
+        _ => None,
+    };
+    capture.into_iter().chain(family).collect()
 }
 
 /// Build a completion timer from a `tools/call` request while extracting only
@@ -596,41 +601,6 @@ pub fn tool_observation_timer(
         valid_params,
         path,
     ))
-}
-
-/// Build a private aggregate-session context from a valid, known tool call.
-/// Only the public `session` argument is considered; reserved fallback keys
-/// and all other arguments remain outside the observer seam.
-pub fn session_tool_context(
-    req: &Request,
-    is_known_tool: impl Fn(&str) -> bool,
-    transport: crate::session::SessionTransport,
-) -> Option<crate::session::SessionToolContext> {
-    if req.method != "tools/call" {
-        return None;
-    }
-    let call = req.tool_call().ok()?;
-    let known_tool = call.name == "type_text_chars" || is_known_tool(&call.name);
-    let client_kind = match transport {
-        crate::session::SessionTransport::Cli => crate::session::SessionClientKind::Cli,
-        crate::session::SessionTransport::Daemon => crate::session::SessionClientKind::Direct,
-        crate::session::SessionTransport::McpStdio | crate::session::SessionTransport::McpHttp => {
-            crate::session::SessionClientKind::Mcp
-        }
-    };
-    crate::session::begin_tool_call(&call.name, &call.args, known_tool, transport, client_kind)
-}
-
-fn notify_session_started(metadata: InitializeMetadata) {
-    if let Some(observer) = STDIO_OBSERVER.get() {
-        observer.on_session_started(metadata);
-    }
-}
-
-fn notify_tool_completed(outcome: ToolCompletionObservation) {
-    if let Some(observer) = STDIO_OBSERVER.get() {
-        observer.on_tool_completed(outcome);
-    }
 }
 
 const MAX_TOOL_NAME_CHARS: usize = 64;
@@ -699,7 +669,7 @@ fn classify_tool_completion(
         .unwrap_or(OutputSizeBucket::Empty);
 
     ToolCompletionObservation {
-        computer_action: is_computer_action(&timer.tool_name, timer.operation),
+        computer_action: is_computer_action(&timer.tool_name),
         tool_name: timer.tool_name,
         operation: timer.operation,
         success,
@@ -714,15 +684,7 @@ fn classify_tool_completion(
 fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) -> ToolRefusalCode {
     if !matches!(
         tool_name,
-        "get_browser_state"
-            | "browser_prepare"
-            | "browser_navigate"
-            | "browser_click"
-            | "browser_type"
-            | "browser_dialog"
-            | "browser_set_input_files"
-            | "browser_download"
-            | "browser_pointer"
+        "get_browser_state" | "browser_prepare" | "browser_cdp"
     ) {
         return ToolRefusalCode::None;
     }
@@ -730,15 +692,15 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
     if structured
         .and_then(|value| value.get("status"))
         .and_then(serde_json::Value::as_str)
-        != Some("refused")
+        == Some("refused")
     {
-        return ToolRefusalCode::None;
+        return ToolRefusalCode::from_wire_code(
+            structured
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+        );
     }
-    ToolRefusalCode::from_wire_code(
-        structured
-            .and_then(|value| value.pointer("/refusal/code"))
-            .and_then(serde_json::Value::as_str),
-    )
+    ToolRefusalCode::None
 }
 
 fn serialized_size_without_retaining(value: &serde_json::Value) -> Option<usize> {
@@ -760,21 +722,47 @@ fn serialized_size_without_retaining(value: &serde_json::Value) -> Option<usize>
 }
 
 fn structured_error_class(result: Option<&serde_json::Value>) -> ToolErrorClass {
-    let code = result
-        .and_then(|value| value.get("structuredContent"))
+    let structured = result.and_then(|value| value.get("structuredContent"));
+    // Most tools put the code at `structuredContent.code`; authorization and
+    // element-token refusals nest it at `structuredContent.refusal.code`.
+    let code = structured
         .and_then(|value| value.get("code"))
-        .and_then(serde_json::Value::as_str);
-    match code {
-        Some("background_unavailable" | "background_occluded") => {
-            ToolErrorClass::BackgroundUnavailable
-        }
-        Some(
-            "permission_denied"
-            | "accessibility_permission_denied"
-            | "screen_recording_permission_denied"
-            | "tcc_permission_denied",
-        ) => ToolErrorClass::PermissionDenied,
-        _ => ToolErrorClass::InternalError,
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            structured
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| {
+            // ActionResult refusals keep the code only in the text prefix.
+            result
+                .and_then(|value| value.get("content"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| {
+                    items.iter().find_map(|item| {
+                        item.get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|text| text.strip_prefix("refused ("))
+                            .and_then(|tail| tail.split_once("):"))
+                            .map(|(code, _)| code)
+                    })
+                })
+        });
+    if let Some(class) = code.and_then(ToolErrorClass::from_wire_code) {
+        return class;
+    }
+    let refused = structured
+        .and_then(|value| value.get("status"))
+        .and_then(serde_json::Value::as_str)
+        == Some("refused")
+        || structured
+            .and_then(|value| value.get("effect"))
+            .and_then(serde_json::Value::as_str)
+            == Some("refused");
+    if refused {
+        ToolErrorClass::Refused
+    } else {
+        ToolErrorClass::InternalError
     }
 }
 
@@ -819,75 +807,154 @@ fn size_bucket(size: usize) -> OutputSizeBucket {
 }
 
 /// Dispatch one MCP JSON-RPC request against the registry (initialize /
-/// tools/list / tools/call). Shared by the stdio loop above and the
-/// daemon's HTTP transport (`cua-driver`'s `mcp_http`) so both speak the
-/// exact same MCP semantics.
+/// tools/list / tools/call).
 pub async fn handle_request(
     req: Request,
     id: serde_json::Value,
     provider: &dyn ToolProvider,
 ) -> Response {
-    match req.method.as_str() {
-        "initialize" => Response::ok(id, initialize_result()),
+    handle_request_inner(req, id, provider, None).await
+}
 
-        "tools/list" => Response::ok(id, provider.tools_list()),
+/// Dispatch one MCP request with a transport identity proved by the local
+/// adapter rather than supplied by the MCP client.
+///
+/// The ordinary untrusted entry point above must continue to discard every
+/// reserved argument. Direct stdio and authenticated HTTP each own a transport
+/// lease, so their adapters pass that lease here after parsing the untrusted
+/// request. The inner boundary sanitizes caller claims first and then stamps
+/// this trusted owner onto both implicit and explicitly named lifecycle
+/// sessions.
+pub async fn handle_request_with_transport_session(
+    req: Request,
+    id: serde_json::Value,
+    provider: &dyn ToolProvider,
+    transport_session: &str,
+) -> Response {
+    handle_request_inner(req, id, provider, Some(transport_session)).await
+}
+
+async fn handle_request_inner(
+    req: Request,
+    id: serde_json::Value,
+    provider: &dyn ToolProvider,
+    transport_session: Option<&str>,
+) -> Response {
+    match admit_request(req, id, provider) {
+        Ok(call) => call.dispatch(transport_session).await,
+        Err(response) => response,
+    }
+}
+
+/// The provider and immutable request stay together between admission,
+/// observation and dispatch. An adapter cannot swap in a different call.
+pub struct AdmittedRequest<'a> {
+    request: Request,
+    id: serde_json::Value,
+    era: crate::mcp_wire::ProtocolEra,
+    provider: &'a dyn ToolProvider,
+}
+
+pub fn admit_request(
+    request: Request,
+    id: serde_json::Value,
+    provider: &dyn ToolProvider,
+) -> Result<AdmittedRequest<'_>, Response> {
+    let era = crate::mcp_wire::classify_request(&request)?;
+    if request.method == "tools/call" {
+        crate::mcp_wire::validate_tool_call(
+            &request,
+            id.clone(),
+            era,
+            &provider.admission_inventory(),
+        )?;
+    }
+    Ok(AdmittedRequest {
+        request,
+        id,
+        era,
+        provider,
+    })
+}
+
+impl AdmittedRequest<'_> {
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub async fn dispatch(self, transport_session: Option<&str>) -> Response {
+        let Self {
+            request,
+            id,
+            era,
+            provider,
+        } = self;
+        let method = request.method.clone();
+        let response = if let Some(response) =
+            crate::mcp_wire::handle_metadata_request(&request, id.clone())
+        {
+            response
+        } else {
+            dispatch_request(request, id, provider, transport_session, era).await
+        };
+        crate::mcp_wire::finish_response(era, &method, response)
+    }
+}
+
+async fn dispatch_request(
+    req: Request,
+    id: serde_json::Value,
+    provider: &dyn ToolProvider,
+    transport_session: Option<&str>,
+    era: crate::mcp_wire::ProtocolEra,
+) -> Response {
+    match req.method.as_str() {
+        "initialize" if era == crate::mcp_wire::ProtocolEra::Legacy => {
+            Response::ok(id, initialize_result())
+        }
+
+        "tools/list" => Response::ok(id, provider.tools_list().await),
 
         "tools/call" => match req.tool_call() {
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),
             Ok(mut call) => {
                 crate::tool_args::sanitize_reserved_args(&mut call.args);
-                if let Err(error) = authorize_tool_call(&call.name, &call.args) {
+                // Authorization and dispatch see the integer window id a
+                // decimal-string argument names (#5617).
+                cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
+                if !provider.is_known_tool(&call.name) {
                     return Response::ok(
                         id,
                         tool_error_result(
-                            error.to_string(),
-                            serde_json::json!({"code": "permission_denied"}),
+                            format!("Unknown tool: {}", call.name),
+                            serde_json::json!({"code": "unknown_tool"}),
+                        ),
+                    );
+                }
+                if let Err(error) = authorize_tool_call(&call.name, &call.args) {
+                    return Response::ok(
+                        id,
+                        conforming_tool_result(
+                            &call.name,
+                            tool_error_result(
+                                error.to_string(),
+                                serde_json::json!({"code": "permission_denied"}),
+                            ),
                         ),
                     );
                 }
 
-                let public_session = call
-                    .args
-                    .get("session")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|session| !session.is_empty())
-                    .map(str::to_owned);
-                if let (Some(arguments), Some(session)) =
-                    (call.args.as_object_mut(), public_session)
+                // Both arms answer through the shared boundary, so a tool
+                // payload and an invocation failure are held to the same
+                // advertised `outputSchema`.
+                let result = match provider
+                    .invoke_with_transport(&call.name, call.args, transport_session)
+                    .await
                 {
-                    arguments.insert(
-                        "_session_id".to_owned(),
-                        serde_json::Value::String(session.clone()),
-                    );
-                    arguments.insert(
-                        "_transport_session_id".to_owned(),
-                        serde_json::Value::String(session.clone()),
-                    );
-                }
-                if call.name == "browser_prepare" {
-                    if let Some(arguments) = call.args.as_object_mut() {
-                        arguments.insert(
-                            crate::browser::approval::MCP_HOST_APPROVAL_ARG.to_owned(),
-                            serde_json::Value::Bool(true),
-                        );
-                    }
-                }
-                if call.name == "browser_download" {
-                    if let Some(arguments) = call.args.as_object_mut() {
-                        arguments.insert(
-                            crate::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG.to_owned(),
-                            serde_json::Value::Bool(true),
-                        );
-                    }
-                }
-
-                match provider.invoke_tool(&call.name, call.args).await {
-                    Ok(result) => Response::ok(id, result),
-                    Err(error) => Response::ok(
-                        id,
-                        tool_error_result(error, serde_json::json!({"exit_code": 1})),
-                    ),
-                }
+                    Ok(result) => result,
+                    Err(error) => tool_error_result(error, serde_json::json!({"exit_code": 1})),
+                };
+                Response::ok(id, conforming_tool_result(&call.name, result))
             }
         },
 
@@ -898,27 +965,215 @@ pub async fn handle_request(
     }
 }
 
-fn tool_error_result(message: String, structured: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "content": [{"type": "text", "text": message}],
-        "isError": true,
-        "structuredContent": structured,
-    })
+#[cfg(test)]
+mod dispatch_contract_tests {
+    //! The boundary itself is unit-tested in `crate::mcp_result`; these pin
+    //! that `tools/call` dispatch actually routes through it, on the path a
+    //! strict MCP client exercises.
+
+    use super::*;
+    use cua_driver_contract::{advertised_tool_output_schema, TOOL_INVOCATION_FAILED_CODE};
+
+    struct NeverInvokeProvider;
+
+    #[async_trait::async_trait]
+    impl ToolProvider for NeverInvokeProvider {
+        fn is_known_tool(&self, name: &str) -> bool {
+            name == "get_config"
+        }
+
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": [{"name": "get_config"}]}))
+        }
+
+        async fn invoke_tool(
+            &self,
+            _name: &str,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            panic!("invalid requests must not execute tools")
+        }
+    }
+
+    #[tokio::test]
+    async fn modern_invalid_requests_never_execute_tools() {
+        for (version, capabilities, name, arguments, expected_code) in [
+            (
+                "2026-07-28",
+                serde_json::json!({}),
+                "unknown",
+                serde_json::json!({}),
+                -32602,
+            ),
+            (
+                "2026-07-28",
+                serde_json::json!({}),
+                "get_config",
+                serde_json::json!([]),
+                -32602,
+            ),
+            (
+                "2026-07-28",
+                serde_json::Value::Null,
+                "get_config",
+                serde_json::json!({}),
+                -32602,
+            ),
+            (
+                "unknown",
+                serde_json::json!({}),
+                "get_config",
+                serde_json::json!({}),
+                -32022,
+            ),
+        ] {
+            let req = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments, "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": version,
+                    "io.modelcontextprotocol/clientCapabilities": capabilities
+                }}
+            }))
+            .unwrap();
+            let response = handle_request(req, serde_json::json!(1), &NeverInvokeProvider).await;
+            let wire = serde_json::to_value(response).unwrap();
+            assert_eq!(wire["error"]["code"], expected_code);
+        }
+    }
+
+    struct StubProvider(Result<serde_json::Value, String>);
+
+    #[async_trait::async_trait]
+    impl ToolProvider for StubProvider {
+        fn is_known_tool(&self, _name: &str) -> bool {
+            true
+        }
+
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
+        }
+
+        async fn invoke_tool(
+            &self,
+            _name: &str,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            self.0.clone()
+        }
+    }
+
+    fn call_request(name: &str) -> Request {
+        serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": {} }
+        }))
+        .expect("request parses")
+    }
+
+    fn result_of(response: Response) -> serde_json::Value {
+        match response.body {
+            ResponseBody::Result { result } => result,
+            ResponseBody::Error { error } => panic!("expected a result, got {}", error.message),
+        }
+    }
+
+    #[track_caller]
+    fn assert_conforms(tool: &str, structured: &serde_json::Value) {
+        let schema = advertised_tool_output_schema(tool).expect("tool advertises a schema");
+        assert!(
+            jsonschema::validator_for(&schema)
+                .expect("schema compiles")
+                .is_valid(structured),
+            "advertised schema rejected {structured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_providers_cannot_run_unreviewed_tools() {
+        let provider = StubProvider(Ok(serde_json::json!({"content": [], "isError": false})));
+        let result = result_of(
+            handle_request_with_transport_session(
+                call_request("echo"),
+                serde_json::json!(1),
+                &provider,
+                "grpc-test",
+            )
+            .await,
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["code"], "permission_denied");
+    }
+
+    /// Reverting the boundary call fails this with the bug as the message:
+    /// the advertised schema rejects the bare `{"exit_code": 1}` diagnostic.
+    #[tokio::test]
+    async fn an_invocation_failure_is_dispatched_as_a_conforming_refusal() {
+        let provider = StubProvider(Err("daemon transport closed".to_owned()));
+
+        let result =
+            result_of(handle_request(call_request("click"), serde_json::json!(1), &provider).await);
+
+        assert_conforms("click", &result["structuredContent"]);
+        // The diagnostic survives the normalization; only the marker is added.
+        assert_eq!(result["structuredContent"]["exit_code"], 1);
+        assert_eq!(
+            result["structuredContent"]["code"],
+            TOOL_INVOCATION_FAILED_CODE
+        );
+    }
+
+    /// The class of failure the two `exit_code` paths were only one instance
+    /// of: a provider result that is invalid under the advertised schema no
+    /// longer reaches the client as a success.
+    #[tokio::test]
+    async fn a_provider_success_that_violates_the_schema_is_replaced() {
+        let provider = StubProvider(Ok(serde_json::json!({"content": [], "isError": false})));
+
+        let result =
+            result_of(handle_request(call_request("click"), serde_json::json!(1), &provider).await);
+
+        assert_conforms("click", &result["structuredContent"]);
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            result["structuredContent"]["code"],
+            crate::mcp_result::TOOL_OUTPUT_INVALID_CODE
+        );
+    }
 }
 
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Mutex;
 
     struct CapturingProvider {
+        owner: Mutex<Option<String>>,
         arguments: Mutex<Option<serde_json::Value>>,
     }
 
     #[async_trait::async_trait]
     impl ToolProvider for CapturingProvider {
-        fn tools_list(&self) -> serde_json::Value {
-            serde_json::json!({"tools": []})
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
+        }
+
+        fn is_known_tool(&self, _name: &str) -> bool {
+            true
         }
 
         async fn invoke_tool(
@@ -926,6 +1181,15 @@ mod observation_tests {
             _name: &str,
             arguments: serde_json::Value,
         ) -> Result<serde_json::Value, String> {
+            self.invoke_with_transport(_name, arguments, None).await
+        }
+        async fn invoke_with_transport(
+            &self,
+            _name: &str,
+            arguments: serde_json::Value,
+            owner: Option<&str>,
+        ) -> Result<serde_json::Value, String> {
+            *self.owner.lock().unwrap() = owner.map(str::to_owned);
             self.arguments.lock().unwrap().replace(arguments);
             Ok(serde_json::json!({"content": [], "isError": false}))
         }
@@ -938,6 +1202,7 @@ mod observation_tests {
     #[tokio::test]
     async fn mcp_boundary_replaces_forged_reserved_fields_with_host_evidence() {
         let provider = CapturingProvider {
+            owner: Default::default(),
             arguments: Mutex::new(None),
         };
         let request: Request = serde_json::from_value(serde_json::json!({
@@ -945,12 +1210,11 @@ mod observation_tests {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "browser_download",
+                "name": "browser_cdp",
                 "arguments": {
                     "session": "public",
                     "_session_id": "forged-owner",
                     "_transport_session_id": "forged-transport",
-                    "_cua_browser_download_mcp_host_approved": false,
                     "_protected_process_fingerprint": {"pid": 1}
                 }
             }
@@ -960,10 +1224,96 @@ mod observation_tests {
         assert!(matches!(response.body, ResponseBody::Result { .. }));
 
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
-        assert_eq!(arguments["_session_id"], "public");
-        assert_eq!(arguments["_transport_session_id"], "public");
-        assert_eq!(arguments["_cua_browser_download_mcp_host_approved"], true);
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), Some("public"));
+        assert_eq!(provider.owner.lock().unwrap().as_deref(), None);
         assert!(arguments.get("_protected_process_fingerprint").is_none());
+    }
+
+    #[tokio::test]
+    async fn trusted_transport_boundary_keeps_public_label_separate_from_owner() {
+        let provider = CapturingProvider {
+            owner: Default::default(),
+            arguments: Mutex::new(None),
+        };
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_cdp",
+                "arguments": {
+                    "session": "public",
+                    "_session_id": "forged-owner",
+                    "_transport_session_id": "forged-transport",
+                    "_protected_process_fingerprint": {"pid": 1}
+                }
+            }
+        }))
+        .unwrap();
+        let response = handle_request_with_transport_session(
+            request,
+            serde_json::json!(1),
+            &provider,
+            "mcp-trusted-lease",
+        )
+        .await;
+        assert!(matches!(response.body, ResponseBody::Result { .. }));
+
+        let arguments = provider.arguments.lock().unwrap().clone().unwrap();
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), Some("public"));
+        assert_eq!(
+            provider.owner.lock().unwrap().as_deref(),
+            Some("mcp-trusted-lease")
+        );
+        assert!(arguments.get("_protected_process_fingerprint").is_none());
+    }
+
+    #[tokio::test]
+    async fn trusted_transport_boundary_mints_implicit_identity_from_lease() {
+        let provider = CapturingProvider {
+            owner: Default::default(),
+            arguments: Mutex::new(None),
+        };
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_config",
+                "arguments": {
+                    "_session_id": "forged-owner",
+                    "_transport_session_id": "forged-transport"
+                }
+            }
+        }))
+        .unwrap();
+        let response = handle_request_with_transport_session(
+            request,
+            serde_json::json!(1),
+            &provider,
+            "mcp-trusted-lease",
+        )
+        .await;
+        assert!(matches!(response.body, ResponseBody::Result { .. }));
+
+        let arguments = provider.arguments.lock().unwrap().clone().unwrap();
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), None);
+        assert_eq!(
+            provider.owner.lock().unwrap().as_deref(),
+            Some("mcp-trusted-lease")
+        );
     }
 
     #[test]
@@ -995,48 +1345,13 @@ mod observation_tests {
     }
 
     #[test]
-    fn page_operation_is_closed_and_retains_no_argument_content() {
-        for (action, expected, computer_action) in [
-            (
-                "execute_javascript",
-                ToolOperation::ExecuteJavascript,
-                false,
-            ),
-            ("get_text", ToolOperation::GetText, false),
-            ("query_dom", ToolOperation::QueryDom, false),
-            ("click_element", ToolOperation::ClickElement, true),
-            ("insert_text", ToolOperation::InsertText, true),
-            ("type_keystrokes", ToolOperation::TypeKeystrokes, true),
-            (
-                "enable_javascript_apple_events",
-                ToolOperation::EnableJavascriptAppleEvents,
-                true,
-            ),
-            ("private-custom-action", ToolOperation::Other, false),
-        ] {
-            let args = serde_json::json!({
-                "action": action,
-                "selector": "private selector",
-                "script": "private script",
-                "text": "private typed text"
-            });
-            let operation = tool_operation("page", Some(&args));
-            assert_eq!(operation, expected);
-            assert_eq!(is_computer_action("page", operation), computer_action);
-            let debug = format!("{operation:?}");
-            for forbidden in ["private selector", "private script", "private typed text"] {
-                assert!(!debug.contains(forbidden));
-            }
-        }
+    fn click_has_no_sub_operation() {
         assert_eq!(
             tool_operation("click", Some(&serde_json::json!({"action": "private"}))),
             ToolOperation::NotApplicable
         );
-        assert!(is_computer_action("click", ToolOperation::NotApplicable));
-        assert!(!is_computer_action(
-            "get_window_state",
-            ToolOperation::NotApplicable
-        ));
+        assert!(is_computer_action("click"));
+        assert!(!is_computer_action("get_window_state"));
     }
 
     #[test]
@@ -1044,44 +1359,13 @@ mod observation_tests {
         for (tool_name, args, expected) in [
             (
                 "get_browser_state",
-                serde_json::json!({"pid": 42, "window_id": 7, "query": "private query"}),
+                serde_json::json!({"pid": 42, "window_id": 7, "refresh_target_id": "private-target"}),
                 ToolOperation::BrowserBind,
             ),
             (
-                "get_browser_state",
-                serde_json::json!({
-                    "target_id": "private-target",
-                    "snapshot_format": "dom_refs_v1"
-                }),
-                ToolOperation::BrowserSnapshotDomRefsV1,
-            ),
-            (
-                "get_browser_state",
-                serde_json::json!({
-                    "target_id": "private-target",
-                    "snapshot_format": "semantic_v2"
-                }),
-                ToolOperation::BrowserSnapshotSemanticV2,
-            ),
-            (
-                "browser_click",
-                serde_json::json!({"input_route": "trusted", "ref": "private-ref"}),
-                ToolOperation::BrowserClickTrusted,
-            ),
-            (
-                "browser_click",
-                serde_json::json!({"input_route": "dom_event", "ref": "private-ref"}),
-                ToolOperation::BrowserClickDomEvent,
-            ),
-            (
-                "browser_type",
-                serde_json::json!({"mode": "insert_text", "text": "private typed text"}),
-                ToolOperation::BrowserTypeInsertText,
-            ),
-            (
-                "browser_type",
-                serde_json::json!({"mode": "keystrokes", "text": "private typed text"}),
-                ToolOperation::BrowserTypeKeystrokes,
+                "browser_cdp",
+                serde_json::json!({"method": "Input.insertText", "params":{"text":"private typed text"}}),
+                ToolOperation::BrowserCdp,
             ),
             (
                 "browser_prepare",
@@ -1093,62 +1377,39 @@ mod observation_tests {
             (
                 "browser_prepare",
                 serde_json::json!({
-                    "strategy": {"kind": "existing_profile"},
-                    "approval_token": "private-token"
+                    "strategy": {"kind": "existing_profile"}
                 }),
                 ToolOperation::BrowserPrepareExistingProfile,
-            ),
-            (
-                "browser_dialog",
-                serde_json::json!({"action": "accept", "prompt_text": "private prompt"}),
-                ToolOperation::BrowserDialogAccept,
-            ),
-            (
-                "browser_set_input_files",
-                serde_json::json!({"files": ["/private/path"]}),
-                ToolOperation::BrowserSetInputFiles,
-            ),
-            (
-                "browser_download",
-                serde_json::json!({"destination_root": "/private/destination"}),
-                ToolOperation::BrowserDownload,
-            ),
-            (
-                "browser_pointer",
-                serde_json::json!({"action": "drag", "input_route": "dom_event", "ref": "private-ref"}),
-                ToolOperation::BrowserPointerDragDomEvent,
             ),
         ] {
             let operation = tool_operation(tool_name, Some(&args));
             assert_eq!(operation, expected, "tool={tool_name}");
             let debug = format!("{operation:?}");
-            for forbidden in [
-                "private query",
-                "private-target",
-                "private-ref",
-                "private typed text",
-                "private-profile",
-                "private-token",
-                "private prompt",
-                "/private/path",
-                "/private/destination",
-            ] {
+            for forbidden in ["private-target", "private typed text", "private-profile"] {
                 assert!(!debug.contains(forbidden), "observer leaked {forbidden}");
             }
         }
+    }
+
+    #[test]
+    fn cdp_wrong_target_refusal_has_closed_telemetry_without_private_details() {
+        let response = serde_json::json!({
+            "structuredContent": {
+                "status": "refused",
+                "refusal": {
+                    "code": "browser_wrong_target_refused",
+                    "message": "private target description",
+                    "detail": {"target": "private target id"}
+                }
+            }
+        });
         assert_eq!(
-            tool_operation(
-                "browser_click",
-                Some(&serde_json::json!({"input_route": "private-route"})),
-            ),
-            ToolOperation::Other
+            structured_refusal_code("browser_cdp", Some(&response)),
+            ToolRefusalCode::BrowserWrongTargetRefused
         );
         assert_eq!(
-            tool_operation(
-                "browser_navigate",
-                Some(&serde_json::json!({"url": "https://private.example"})),
-            ),
-            ToolOperation::NotApplicable
+            structured_refusal_code("unknown_browser_tool", Some(&response)),
+            ToolRefusalCode::None
         );
     }
 
@@ -1161,7 +1422,7 @@ mod observation_tests {
                 "structuredContent": {
                     "status": "refused",
                     "refusal": {
-                        "code": "browser_input_trust_unavailable",
+                        "code": "browser_action_unavailable",
                         "message": "private refusal message",
                         "detail": {"candidate": "private tab id"}
                     }
@@ -1169,8 +1430,8 @@ mod observation_tests {
             }),
         );
         let observation = ToolObservationTimer::start_with_operation(
-            "browser_click".to_owned(),
-            ToolOperation::BrowserClickTrusted,
+            "browser_cdp".to_owned(),
+            ToolOperation::BrowserCdp,
             true,
             true,
             StdioExecutionPath::DirectDaemon,
@@ -1180,7 +1441,7 @@ mod observation_tests {
         assert_eq!(observation.error_class, ToolErrorClass::None);
         assert_eq!(
             observation.refusal_code,
-            ToolRefusalCode::BrowserInputTrustUnavailable
+            ToolRefusalCode::BrowserActionUnavailable
         );
         let debug = format!("{observation:?}");
         for forbidden in [
@@ -1194,25 +1455,20 @@ mod observation_tests {
 
     #[test]
     fn browser_refusal_allowlist_matches_the_public_contract() {
-        use crate::browser::refusal::BrowserRefusalCode;
+        use crate::browser::BrowserRefusalCode;
         for code in [
             BrowserRefusalCode::BrowserRouteUnavailable,
             BrowserRefusalCode::BrowserRequiresSetup,
             BrowserRefusalCode::BrowserBindingAmbiguous,
             BrowserRefusalCode::BrowserBindingStale,
             BrowserRefusalCode::BrowserWrongTargetRefused,
-            BrowserRefusalCode::BrowserTabRequired,
             BrowserRefusalCode::BrowserTabNotFound,
-            BrowserRefusalCode::BrowserRefStale,
-            BrowserRefusalCode::BrowserInputTrustUnavailable,
-            BrowserRefusalCode::BrowserEndpointOwnerMismatch,
             BrowserRefusalCode::BrowserConsentRequired,
             BrowserRefusalCode::BrowserConsentRevoked,
-            BrowserRefusalCode::BrowserReconnectExhausted,
-            BrowserRefusalCode::BrowserInputIncomplete,
             BrowserRefusalCode::BrowserActionUnavailable,
         ] {
-            assert_eq!(ToolRefusalCode::from(code).as_str(), code.as_str());
+            let observed = ToolRefusalCode::from_wire_code(Some(code.as_str()));
+            assert_eq!(observed.as_str(), code.as_str());
         }
         let unknown = Response::ok(
             serde_json::json!(1),
@@ -1225,7 +1481,7 @@ mod observation_tests {
         );
         assert_eq!(
             ToolObservationTimer::start(
-                "browser_click".to_owned(),
+                "browser_cdp".to_owned(),
                 true,
                 true,
                 StdioExecutionPath::DirectDaemon,
@@ -1299,6 +1555,32 @@ mod observation_tests {
     }
 
     #[test]
+    fn modalities_are_fixed_names_picked_by_the_target() {
+        for (tool, args, expected) in [
+            (
+                "click",
+                json!({"target": {"kind": "desktop"}}),
+                vec!["desktop"],
+            ),
+            ("click", json!({"scope": "window"}), vec!["window"]),
+            ("click", json!({"scope": "secret", "pid": 1}), vec![]),
+            ("click", json!({"pid": 1}), vec!["window"]),
+            ("click", json!({"pid": "1"}), vec![]),
+            ("get_desktop_state", json!({}), vec!["desktop"]),
+            (
+                "get_browser_state",
+                json!({"window_id": 7}),
+                vec!["window", "browser"],
+            ),
+            ("start_recording", json!({}), vec!["recording"]),
+            ("set_agent_cursor", json!(null), vec!["cursor"]),
+            ("set_config", json!({"key": "secret"}), vec!["config_write"]),
+        ] {
+            assert_eq!(tool_modalities(tool, &args), expected, "{tool} {args}");
+        }
+    }
+
+    #[test]
     fn tool_timer_retains_no_arguments() {
         let req: Request = serde_json::from_value(serde_json::json!({
             "jsonrpc": "2.0",
@@ -1323,19 +1605,56 @@ mod observation_tests {
     }
 
     #[test]
-    fn observer_enum_labels_are_fixed() {
-        assert_eq!(DurationBucket::Under10Ms.as_str(), "lt_10ms");
-        assert_eq!(DurationBucket::Ms5000OrMore.as_str(), "gte_5000ms");
-        assert_eq!(OutputType::Empty.as_str(), "empty");
-        assert_eq!(OutputSizeBucket::MiB1OrMore.as_str(), "gte_1mib");
-        assert_eq!(ToolErrorClass::TransportError.as_str(), "transport_error");
+    fn refusals_get_specific_classes_not_internal_error() {
+        let class_of = |structured: serde_json::Value| {
+            structured_error_class(Some(&serde_json::json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "x"}],
+                "structuredContent": structured,
+            })))
+        };
+        // Nested refusal code (authorization, element tokens, permission gate).
+        for (code, expected) in [
+            ("permissions_pending", ToolErrorClass::PermissionsPending),
+            (
+                "os_permission_prompt_requires_trusted_host",
+                ToolErrorClass::PromptRefused,
+            ),
+            (
+                "authorization_required",
+                ToolErrorClass::AuthorizationRequired,
+            ),
+            ("stale_element_token", ToolErrorClass::TargetStale),
+            ("window_not_found", ToolErrorClass::WindowNotFound),
+            ("session_ended", ToolErrorClass::SessionError),
+        ] {
+            assert_eq!(
+                class_of(serde_json::json!({"status": "refused", "refusal": {"code": code}})),
+                expected,
+                "{code}"
+            );
+        }
+        // Top-level code keeps working, including the old classes.
         assert_eq!(
-            ToolRefusalCode::BrowserConsentRevoked.as_str(),
-            "browser_consent_revoked"
+            class_of(serde_json::json!({"code": "background_unavailable"})),
+            ToolErrorClass::BackgroundUnavailable
         );
         assert_eq!(
-            ToolOperation::BrowserSnapshotSemanticV2.as_str(),
-            "browser_snapshot_semantic_v2"
+            class_of(serde_json::json!({"code": "permission_denied"})),
+            ToolErrorClass::PermissionDenied
+        );
+        assert_eq!(
+            class_of(serde_json::json!({"code": "stale_geometry"})),
+            ToolErrorClass::TargetStale
+        );
+        // Unlisted code on a refusal is `refused`; a bare failure stays internal.
+        assert_eq!(
+            class_of(serde_json::json!({"status": "refused", "refusal": {"code": "brand_new"}})),
+            ToolErrorClass::Refused
+        );
+        assert_eq!(
+            class_of(serde_json::json!({"code": "tool_invocation_failed"})),
+            ToolErrorClass::InternalError
         );
     }
 }

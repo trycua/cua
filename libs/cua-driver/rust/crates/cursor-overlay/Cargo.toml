@@ -2,20 +2,18 @@
 name = "cursor-overlay"
 version.workspace = true
 edition.workspace = true
-
-[features]
-default = []
-theme-authoring = []
+license.workspace = true
 
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
-serde = { workspace = true }
+# Shared agent cursor lifecycle (idle timeout, fade, session end).
+cua-driver-core = { path = "../cua-driver-core", default-features = false }
 serde_json = { workspace = true }
-anyhow = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
-postcard.workspace = true
-sha2.workspace = true
-zstd.workspace = true
 
 tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+fontdue = { version = "0.9", default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

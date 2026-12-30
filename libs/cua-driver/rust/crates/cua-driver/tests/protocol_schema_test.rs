@@ -1,24 +1,53 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Pure `tools/list` schema-shape assertions.
 //!
-//! These never invoke a tool — they only inspect the advertised inputSchemas:
-//! that `type_text_chars` is hidden, the `list_windows.on_screen_only` knob, the
-//! `set_agent_cursor_motion` Bezier knobs, delivery and scope enums, and the
-//! `set_config.capture_mode` enum and the per-session capture-scope contract.
+//! These never invoke a tool — they only inspect the advertised schemas: that
+//! every tool keeps its top-level schema provider-compatible, that every
+//! advertised `enum` is string-only, the `list_windows.on_screen_only` knob,
+//! element targeting by token only, and delivery and scope enums. Every advertised top-level parameter
+//! must carry a non-empty description: the generated Cua Driver MCP reference
+//! renders it verbatim.
 
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
-use cua_driver_testkit::{Driver, McpDriver, RawDriver};
+use cua_driver_testkit::RawDriver;
 use std::collections::BTreeSet;
+
+/// Gemini function calling accepts `enum` only on string schemas and rejects
+/// the whole request otherwise, so one boolean or numeric enum in any
+/// advertised schema breaks every call from that client (#4220).
+fn assert_string_enums(value: &serde_json::Value, path: &str) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(values) = map.get("enum") {
+                let values = values
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{path}.enum must be an array: {values}"));
+                for (index, item) in values.iter().enumerate() {
+                    assert!(
+                        item.is_string(),
+                        "{path}.enum[{index}] must be a string for Gemini-compatible clients: {item}"
+                    );
+                }
+            }
+            for (key, child) in map {
+                assert_string_enums(child, &format!("{path}.{key}"));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                assert_string_enums(item, &format!("{path}[{index}]"));
+            }
+        }
+        _ => {}
+    }
+}
 
 #[test]
 fn tools_list_schema_shape() {
-    //! `type_text_chars` is an accepted-but-deprecated invoke alias that stays
-    //! HIDDEN from tools/list on every platform (the live Windows roster carries
-    //! no `type_text_chars` either — the old Windows mirror asserted it was
-    //! exposed, but that had never been run). The advertised schemas must still
-    //! carry their expected knobs.
     let mut d = RawDriver::spawn().expect("spawn source-built driver for schema test");
-
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
 
@@ -27,6 +56,41 @@ fn tools_list_schema_shape() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
+    assert!(!tools.is_empty(), "tools/list must not be empty");
+    assert!(
+        list_resp["result"]["nextCursor"].is_null(),
+        "unread tool page"
+    );
+    let names: BTreeSet<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), tools.len(), "duplicate tool name");
+    assert!(
+        names.contains("run_steps"),
+        "runtime-only batch tool missing"
+    );
+    assert!(
+        names.contains("check_for_update"),
+        "host update tool missing"
+    );
+    let platform = if cfg!(target_os = "macos") {
+        cua_driver_contract::Platform::Macos
+    } else if cfg!(target_os = "windows") {
+        cua_driver_contract::Platform::Windows
+    } else {
+        cua_driver_contract::Platform::Linux
+    };
+    for tool in cua_driver_contract::manifest().tools {
+        if tool.platforms.contains(&platform) {
+            assert!(
+                names.contains(tool.name.as_str()),
+                "missing portable tool {}",
+                tool.name
+            );
+        }
+    }
+    eprintln!("linted {} live tool input schemas", tools.len());
 
     let properties = |name: &str| {
         &tools
@@ -35,6 +99,43 @@ fn tools_list_schema_shape() {
             .unwrap_or_else(|| panic!("{name} not found in tools/list"))["inputSchema"]
             ["properties"]
     };
+    let mut undocumented = Vec::new();
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["type"], "object",
+            "{name} must advertise a plain object input schema"
+        );
+        if let Some(params) = schema["properties"].as_object() {
+            for (param, param_schema) in params {
+                let described = param_schema["description"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty());
+                if !described {
+                    undocumented.push(format!("{name}.{param}"));
+                }
+            }
+        }
+        for unsupported in ["anyOf", "oneOf", "allOf"] {
+            assert!(
+                schema.get(unsupported).is_none(),
+                "{name} top-level {unsupported} is rejected by Bedrock: {schema}"
+            );
+        }
+        assert_string_enums(&tool["outputSchema"], &format!("{name}.outputSchema"));
+        let violations = cua_driver_testkit::vertex::input_schema_violations(schema);
+        assert!(
+            violations.is_empty(),
+            "{name} inputSchema is outside the Vertex AI Schema object (#4798):\n{}",
+            violations.join("\n")
+        );
+    }
+    assert!(
+        undocumented.is_empty(),
+        "advertised parameters without a description (add one at the tool's schema source): {}",
+        undocumented.join(", ")
+    );
     let enum_contains = |schema: &serde_json::Value, expected: &str| {
         schema["enum"]
             .as_array()
@@ -42,27 +143,16 @@ fn tools_list_schema_shape() {
             .unwrap_or(false)
     };
 
-    // Deprecated alias is hidden from tools/list (accepted at invoke time only).
-    assert!(
-        tools.iter().all(|t| t["name"] != "type_text_chars"),
-        "type_text_chars should be hidden from tools/list"
+    let mut browser_names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| name.starts_with("browser_") || *name == "get_browser_state")
+        .collect();
+    browser_names.sort_unstable();
+    assert_eq!(
+        browser_names,
+        ["browser_cdp", "browser_prepare", "get_browser_state"]
     );
-
-    // Browser v1 is a cross-platform source-owned surface. Keep its full
-    // roster, capability inputs, and read-only boundary pinned at the spawned
-    // driver layer so platform registration drift cannot pass core-only tests.
-    for name in [
-        "get_browser_state",
-        "browser_prepare",
-        "browser_navigate",
-        "browser_click",
-        "browser_type",
-    ] {
-        assert!(
-            tools.iter().any(|tool| tool["name"] == name),
-            "browser tool {name} missing from tools/list"
-        );
-    }
     let browser_state = tools
         .iter()
         .find(|tool| tool["name"] == "get_browser_state")
@@ -71,21 +161,52 @@ fn tools_list_schema_shape() {
         browser_state["annotations"]["readOnlyHint"], true,
         "get_browser_state must remain side-effect free"
     );
-    for field in ["pid", "window_id", "target_id", "tab_id", "session"] {
+    let fields = [
+        "pid",
+        "window_id",
+        "refresh_target_id",
+        "session",
+        "tab_id",
+        "include_snapshot",
+        "query",
+        "include_screenshot",
+        "region",
+    ];
+    for opt_in in ["include_snapshot", "include_screenshot"] {
+        assert_eq!(properties("get_browser_state")[opt_in]["default"], false);
+    }
+    for tool in ["get_window_state", "get_desktop_state", "get_browser_state"] {
+        let region = &properties(tool)["region"];
+        assert_eq!(region["additionalProperties"], false);
+        assert_eq!(
+            region["required"],
+            serde_json::json!(["x", "y", "width", "height"])
+        );
+    }
+    assert_eq!(
+        properties("click")["hold"]["enum"],
+        serde_json::json!(["down", "up"])
+    );
+    assert_eq!(
+        browser_state["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .len(),
+        fields.len()
+    );
+    assert_eq!(
+        browser_state["inputSchema"]["required"],
+        serde_json::json!(["pid", "window_id"])
+    );
+    for field in fields {
         assert!(
             browser_state["inputSchema"]["properties"][field].is_object(),
             "get_browser_state schema missing {field}"
         );
     }
-    assert_eq!(
-        browser_state["inputSchema"]["properties"]["include_screenshot"]["default"], false,
-        "get_browser_state should advertise opt-in exact-tab capture"
-    );
     for (name, required) in [
-        ("browser_prepare", &["pid"][..]),
-        ("browser_navigate", &["target_id", "tab_id", "url"][..]),
-        ("browser_click", &["target_id", "tab_id"][..]),
-        ("browser_type", &["target_id", "tab_id", "ref", "text"][..]),
+        ("browser_prepare", &[][..]),
+        ("browser_cdp", &["target_id", "tab_id", "method"][..]),
     ] {
         let tool = tools
             .iter()
@@ -109,17 +230,26 @@ fn tools_list_schema_shape() {
             );
         }
     }
-
     const DELIVERY_MODE_TOOLS: &[&str] = &[
         "click",
-        "double_click",
-        "right_click",
+        "hover",
         "drag",
         "type_text",
         "press_key",
-        "hotkey",
         "scroll",
-        "browser_dialog",
+        // Foreground may activate the window and open menus (Linux).
+        "invoke_menu",
+        // Trusted browser input may activate the browser window (Linux
+        // Chromium); foreground accepts that.
+        "browser_cdp",
+        // Existing-profile attachment that would bring the browser forward
+        // (macOS Chrome); foreground accepts that.
+        "browser_prepare",
+        // The batch's default for its steps' own delivery_mode.
+        "run_steps",
+        // macOS set_value has no delivery ladder.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        "set_value",
     ];
     for tool in DELIVERY_MODE_TOOLS {
         let delivery = &properties(tool)["delivery_mode"];
@@ -133,61 +263,19 @@ fn tools_list_schema_shape() {
         .filter(|tool| tool["inputSchema"]["properties"]["delivery_mode"].is_object())
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    let capability_tools: BTreeSet<&str> = tools
-        .iter()
-        .filter(|tool| {
-            tool["capabilities"].as_array().is_some_and(|capabilities| {
-                capabilities
-                    .iter()
-                    .any(|capability| capability == "input.delivery_mode")
-            })
-        })
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
     let expected_tools: BTreeSet<&str> = DELIVERY_MODE_TOOLS.iter().copied().collect();
+    // The matching `input.delivery_mode` capability claim is owned by
+    // `schema_consistency_test::registered_tool_contracts_match_on_active_backend`.
     assert_eq!(
         schema_tools, expected_tools,
         "unexpected delivery_mode schema set"
     );
-    assert_eq!(
-        capability_tools, expected_tools,
-        "input.delivery_mode must match the exact runtime schema support set"
-    );
-    assert_eq!(
-        list_resp["result"]["capability_version"], "1",
-        "adding one capability token is additive and must not bump the vocabulary version"
-    );
-    // Capture scope belongs to the session lifecycle on every platform. The
-    // action-level `scope` selects a coordinate/transport form but cannot
-    // override the session policy enforced by the registry.
-    let capture_scope = &properties("start_session")["capture_scope"];
-    for expected in ["auto", "window", "desktop"] {
-        assert!(
-            enum_contains(capture_scope, expected),
-            "start_session.capture_scope should advertise {expected}: {capture_scope:?}"
+    for action in ["click", "hover", "type_text", "press_key", "scroll", "drag"] {
+        assert_eq!(
+            properties(action)["capture_id"]["type"],
+            "string",
+            "{action}"
         );
-    }
-    assert!(
-        tools.iter().any(|tool| tool["name"] == "escalate_session"),
-        "escalate_session missing from tools/list"
-    );
-    assert!(
-        tools.iter().any(|tool| tool["name"] == "get_session_state"),
-        "get_session_state missing from tools/list"
-    );
-    assert!(
-        properties("set_config")["capture_scope"].is_null(),
-        "persistent set_config.capture_scope must remain retired"
-    );
-    for action in [
-        "click",
-        "type_text",
-        "press_key",
-        "hotkey",
-        "scroll",
-        "drag",
-        "move_cursor",
-    ] {
         let scope = &properties(action)["scope"];
         assert!(
             enum_contains(scope, "window") && enum_contains(scope, "desktop"),
@@ -206,101 +294,28 @@ fn tools_list_schema_shape() {
         lw["inputSchema"]["properties"]
     );
 
-    // set_agent_cursor_motion has the Bezier motion knobs.
-    let sacm = tools
-        .iter()
-        .find(|t| t["name"] == "set_agent_cursor_motion")
-        .expect("set_agent_cursor_motion not found in tools/list");
-    let sacm_props = &sacm["inputSchema"]["properties"];
-    for knob in &[
-        "arc_size",
-        "spring",
-        "glide_duration_ms",
-        "dwell_after_click_ms",
-        "idle_hide_ms",
-    ] {
+    // Actions address an element by its opaque token only, never by an index
+    // into a snapshot that may have changed.
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let input = &tool["inputSchema"]["properties"];
         assert!(
-            sacm_props[knob].is_object(),
-            "set_agent_cursor_motion schema missing {knob}: {sacm_props:?}"
+            input["element_index"].is_null() && input["snapshot_id"].is_null(),
+            "{name} accepts a mutable element reference"
         );
     }
-
-    // capture_mode enum restriction. On macOS, capture_mode is a per-call param
-    // on get_window_state (removed from set_config — behavior knobs are per-call
-    // now, not settings). On Windows it is still also a set_config field.
-    #[cfg(target_os = "macos")]
-    {
-        let gws = tools
-            .iter()
-            .find(|t| t["name"] == "get_window_state")
-            .expect("get_window_state not found in tools/list");
-        assert!(
-            gws["inputSchema"]["properties"]["capture_mode"]["enum"].is_array(),
-            "get_window_state capture_mode should have enum: {:?}",
-            gws["inputSchema"]["properties"]
+    for tool in ["click", "scroll", "type_text", "press_key", "set_value"] {
+        assert_eq!(
+            properties(tool)["element_token"]["type"],
+            "string",
+            "{tool}"
         );
     }
-    #[cfg(target_os = "windows")]
-    {
-        let sc = tools
-            .iter()
-            .find(|t| t["name"] == "set_config")
-            .expect("set_config not found in tools/list");
-        assert!(
-            sc["inputSchema"]["properties"]["capture_mode"]["enum"].is_array(),
-            "set_config capture_mode should have enum: {:?}",
-            sc["inputSchema"]["properties"]
-        );
-    }
+    assert!(properties("invoke_menu")["path"].is_object());
+    assert!(properties("invoke_menu")["element_token"].is_null());
 }
 
-#[test]
-fn legacy_page_mutation_requires_unrestricted_launch_and_operator_opt_in() {
-    let args = serde_json::json!({
-        "action": "enable_javascript_apple_events",
-        "user_has_confirmed_enabling": false
-    });
-
-    {
-        let mut driver = McpDriver::spawn().expect("spawn default source-built driver");
-        let response = driver.call("page", args.clone());
-        assert!(response.is_error(), "mutation must refuse by default");
-        assert!(
-            response.text().contains("requires unrestricted mode"),
-            "default refusal must name the trusted launch gate: {}",
-            response.text()
-        );
-    }
-
-    let mut driver = McpDriver::spawn_with_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-        ("CUA_DRIVER_ENABLE_LEGACY_PAGE_MUTATIONS", "1"),
-    ])
-    .expect("spawn source-built driver with unrestricted legacy compatibility enabled");
-    let response = driver.call("page", args);
-    assert!(
-        response.is_error(),
-        "unconfirmed mutation must still refuse"
-    );
-    assert!(
-        response
-            .text()
-            .contains("Set user_has_confirmed_enabling=true"),
-        "enabled daemon should reach the explicit confirmation gate: {}",
-        response.text()
-    );
-    assert!(
-        !response.text().contains("disabled by default"),
-        "the daemon did not observe its startup environment: {}",
-        response.text()
-    );
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn linux_cursor_motion_knobs_are_applied() {
-    let mut driver = RawDriver::spawn().expect("spawn source-built Linux driver");
+fn update_cursor(mut driver: RawDriver) -> serde_json::Value {
     driver.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -314,28 +329,41 @@ fn linux_cursor_motion_knobs_are_applied() {
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "set_agent_cursor_motion",
+            "name": "set_agent_cursor",
             "arguments": {
-                "session": "schema-linux",
-                "arc_size": 0.4,
-                "spring": 0.85,
-                "glide_duration_ms": 500,
-                "dwell_after_click_ms": 200,
-                "idle_hide_ms": 5000
+                "session": "schema-cursor",
+                "enabled": false,
+                "badge": {"show_session_label": false}
             }
         }
     }));
-    let response = driver.recv();
+    driver.recv()
+}
+
+#[test]
+fn live_cursor_settings_require_a_renderer() {
+    let response = update_cursor(RawDriver::spawn().expect("spawn source-built driver"));
+    assert_eq!(response["result"]["isError"], true);
+    let refusal = &response["result"]["structuredContent"];
+    assert_eq!(refusal["code"], "facility_unavailable");
+    assert_eq!(refusal["reason"], "not_enabled_by_host");
+}
+
+#[test]
+#[ignore = "host desktop: requires a running overlay on an isolated display"]
+fn cursor_settings_are_applied() {
+    let response = update_cursor(
+        RawDriver::spawn_with_overlay_and_env(&[]).expect("spawn driver with overlay"),
+    );
     assert!(
         !response["result"]["isError"].as_bool().unwrap_or(false),
-        "Linux cursor motion update failed: {response:?}"
+        "cursor update failed: {response:?}"
     );
     let structured = &response["result"]["structuredContent"];
-    assert_eq!(structured["session"].as_str(), Some("schema-linux"));
-    assert_eq!(structured["motion"]["arc_size"].as_f64(), Some(0.4));
+    assert_eq!(structured["session"].as_str(), Some("schema-cursor"));
+    assert_eq!(structured["enabled"].as_bool(), Some(false));
     assert_eq!(
-        structured["motion"]["glide_duration_ms"].as_f64(),
-        Some(500.0)
+        structured["badge"]["show_session_label"].as_bool(),
+        Some(false)
     );
-    assert_eq!(structured["motion"]["idle_hide_ms"].as_f64(), Some(5000.0));
 }

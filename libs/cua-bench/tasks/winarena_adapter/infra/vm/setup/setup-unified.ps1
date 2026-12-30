@@ -144,24 +144,15 @@ Write-Host "Windows annoyances disabled."
 
 Write-Host ""
 Write-Host "Installing uv (Python package manager)..."
-$uvInstallerScript = "$env:TEMP\uv_installer.ps1"
-Invoke-WebRequest -Uri "https://astral.sh/uv/install.ps1" -OutFile $uvInstallerScript
-powershell -ExecutionPolicy Bypass -File $uvInstallerScript
-
 $uvPath = "$env:USERPROFILE\.local\bin"
+$uvExePath = Join-Path $uvPath "uv.exe"
+$uvToolDetails = Get-ToolDetails -toolsList $toolsList -toolName "uv"
+if (-not (Install-ExecutableFromZip -toolDetails $uvToolDetails -executable "uv.exe" -destination $uvExePath)) {
+    throw "uv could not be installed; everything else in the setup needs it."
+}
 $env:PATH = "$uvPath;$env:PATH"
 Add-ToEnvPath -NewPath $uvPath
-
-$uvExePath = Join-Path $uvPath "uv.exe"
-if (Test-Path $uvExePath) {
-    Write-Host "[OK] uv installed at: $uvExePath"
-} else {
-    Write-Host "Waiting for uv installation..."
-    Start-Sleep -Seconds 5
-    if (-not (Test-Path $uvExePath)) {
-        Write-Error "uv installation failed!"
-    }
-}
+Write-Host "[OK] uv installed at: $uvExePath"
 
 # ============================================================================
 # CORE: Python 3.12 - ALWAYS INSTALL
@@ -191,7 +182,7 @@ try {
     Write-Host "[OK] Git already installed."
 } catch {
     $gitInstallerFilePath = "$env:TEMP\git_installer.exe"
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gitToolDetails.mirrors -outfile $gitInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gitToolDetails.mirrors -sha256 $gitToolDetails.sha256 -outfile $gitInstallerFilePath
     if ($downloadResult) {
         Start-Process -FilePath $gitInstallerFilePath -Args "/VERYSILENT /NORESTART /NOCANCEL /SP-" -Wait
         Add-ToEnvPath -NewPath "C:\Program Files\Git\bin"
@@ -213,7 +204,7 @@ $caddyExecutablePath = "C:\Users\$env:USERNAME\caddy_windows_amd64.exe"
 if (Test-Path $caddyExecutablePath) {
     Write-Host "[OK] Caddy already installed."
 } else {
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $caddyToolDetails.mirrors -outfile $caddyExecutablePath
+    $downloadResult = Install-ExecutableFromZip -toolDetails $caddyToolDetails -executable "caddy.exe" -destination $caddyExecutablePath
     if ($downloadResult) {
         $setAliasExpression = "Set-Alias -Name caddy -Value `"$caddyExecutablePath`""
         Add-Content -Path $PROFILE -Value $setAliasExpression
@@ -285,7 +276,7 @@ if ($installWinarenaApps) {
         Write-Host "[OK] 7-Zip already installed."
     } else {
         $7ZipInstallerFilePath = "$env:TEMP\7_zip.exe"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $7ZipToolDetails.mirrors -outfile $7ZipInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $7ZipToolDetails.mirrors -sha256 $7ZipToolDetails.sha256 -outfile $7ZipInstallerFilePath
         if ($downloadResult) {
             Start-Process -FilePath $7ZipInstallerFilePath -Args "/S" -Verb RunAs -Wait
             Remove-Item $7ZipInstallerFilePath -ErrorAction SilentlyContinue
@@ -302,7 +293,7 @@ if ($installWinarenaApps) {
         Write-Host "[OK] ffmpeg already installed."
     } else {
         $ffmpegInstallerFilePath = "C:\ffmpeg.7z"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $ffmpegToolDetails.mirrors -outfile $ffmpegInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $ffmpegToolDetails.mirrors -sha256 $ffmpegToolDetails.sha256 -outfile $ffmpegInstallerFilePath
         if ($downloadResult) {
             7z x -y -o"C:\" "C:\ffmpeg.7z"
             $ffmpegFolder = Get-ChildItem -Path "C:\" -Filter "ffmpeg-*" -Directory
@@ -330,9 +321,9 @@ if ($installWinarenaApps) {
         Write-Host "[OK] Chrome already installed."
     } else {
         $chromeInstallerFilePath = "$env:TEMP\chrome_installer.exe"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $chromeToolDetails.mirrors -outfile $chromeInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $chromeToolDetails.mirrors -sha256 $chromeToolDetails.sha256 -outfile $chromeInstallerFilePath
         if ($downloadResult) {
-            Start-Process -FilePath $chromeInstallerFilePath -ArgumentList "/silent", "/install" -Verb RunAs -Wait
+            Start-Process -FilePath $chromeInstallerFilePath -ArgumentList "--do-not-launch-chrome", "--system-level" -Verb RunAs -Wait
             Remove-Item -Path $chromeInstallerFilePath -ErrorAction SilentlyContinue
             Add-ToEnvPath -NewPath "${env:ProgramFiles}\Google\Chrome\Application"
             # Disable auto updates
@@ -353,7 +344,7 @@ if ($installWinarenaApps) {
         Write-Host "[OK] LibreOffice already installed."
     } else {
         $libreOfficeInstallerFilePath = "$env:TEMP\libreOffice_installer.msi"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $libreOfficeToolDetails.mirrors -outfile $libreOfficeInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $libreOfficeToolDetails.mirrors -sha256 $libreOfficeToolDetails.sha256 -outfile $libreOfficeInstallerFilePath
         if ($downloadResult) {
             Start-Process "msiexec.exe" -ArgumentList "/i `"$libreOfficeInstallerFilePath`" /quiet" -Wait -NoNewWindow
             Add-ToEnvPath -NewPath "C:\Program Files\LibreOffice\program"
@@ -370,7 +361,7 @@ if ($installWinarenaApps) {
         Write-Host "[OK] VLC already installed."
     } else {
         $vlcInstallerFilePath = "$env:TEMP\vlc_installer.exe"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $vlcToolDetails.mirrors -outfile $vlcInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $vlcToolDetails.mirrors -sha256 $vlcToolDetails.sha256 -outfile $vlcInstallerFilePath
         if ($downloadResult) {
             Start-Process -FilePath $vlcInstallerFilePath -ArgumentList "/S" -Verb RunAs -Wait
             Remove-Item -Path $vlcInstallerFilePath -ErrorAction SilentlyContinue
@@ -388,7 +379,7 @@ if ($installWinarenaApps) {
         Write-Host "[OK] GIMP already installed."
     } else {
         $gimpInstallerFilePath = "$env:TEMP\gimp_installer.exe"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gimpToolDetails.mirrors -outfile $gimpInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gimpToolDetails.mirrors -sha256 $gimpToolDetails.sha256 -outfile $gimpInstallerFilePath
         if ($downloadResult) {
             Start-Process -FilePath $gimpInstallerFilePath -ArgumentList "/VERYSILENT /ALLUSERS" -Verb RunAs -Wait
             Remove-Item -Path $gimpInstallerFilePath -ErrorAction SilentlyContinue
@@ -406,7 +397,7 @@ if ($installWinarenaApps) {
         Write-Host "[OK] VS Code already installed."
     } else {
         $vsCodeInstallerFilePath = "$env:TEMP\VSCodeSetup.exe"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $vsCodeToolDetails.mirrors -outfile $vsCodeInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $vsCodeToolDetails.mirrors -sha256 $vsCodeToolDetails.sha256 -outfile $vsCodeInstallerFilePath
         if ($downloadResult) {
             Start-Process -FilePath $vsCodeInstallerFilePath -ArgumentList "/VERYSILENT", "/mergetasks=!runcode" -Verb RunAs -Wait
             Remove-Item -Path $vsCodeInstallerFilePath -ErrorAction SilentlyContinue
@@ -431,7 +422,7 @@ if ($installWinarenaApps) {
         Write-Host "[OK] Thunderbird already installed."
     } else {
         $thunderbirdInstallerFilePath = "$env:TEMP\ThunderbirdSetup.exe"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $thunderbirdToolDetails.mirrors -outfile $thunderbirdInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $thunderbirdToolDetails.mirrors -sha256 $thunderbirdToolDetails.sha256 -outfile $thunderbirdInstallerFilePath
         if ($downloadResult) {
             Start-Process -FilePath $thunderbirdInstallerFilePath -ArgumentList "/S" -Verb RunAs -Wait
             Remove-Item -Path $thunderbirdInstallerFilePath -ErrorAction SilentlyContinue

@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Local daemon server and client for `cua-driver serve`/`stop`/`status`.
 //!
-//! Protocol: line-delimited JSON over a Unix domain socket or Windows named
-//! pipe.
+//! The peer-authenticated socket or named pipe speaks ipc::lanes. Released
+//! CLI and SDK clients may send the following JSON lines without negotiation.
 //!
 //! Request shapes:
 //!   {"method":"call","name":"<tool>","args":{...}}
@@ -20,1522 +23,83 @@
 //!
 //! Source-installed local builds use the corresponding `cua-driver-local`
 //! namespace on every platform.
+//!
+//! `claim` reserves the endpoint, `listener` binds it and authenticates
+//! clients, `connection` answers their requests, `grants` confirms live
+//! authorization grants, and `control` holds the client commands.
 
-use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+mod claim;
+mod connection;
+mod control;
+mod grants;
+mod listener;
 
+use std::future::{pending, Future};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+pub use claim::INHERITED_SOCKET_LOCK_FD_ENV;
+pub use claim::{claim_socket_for_launch, PidFile};
+#[cfg(target_os = "macos")]
+/// Mark whether the macOS first-launch gate is still waiting for TCC grants.
+/// The daemon socket and lifecycle diagnostics remain reachable, but the
+/// runtime refuses every tool call with `permissions_pending` until fresh
+/// child-process probes confirm grants.
+pub fn set_permission_gate_pending(driver: &cua_driver_sdk::CuaDriver, pending: bool) {
+    driver.set_awaiting_permissions(pending);
+}
+
+#[cfg(target_os = "macos")]
+/// Settle the gate after its interactive phase. A pass opens tool calls now.
+/// A timeout keeps them gated while `wait_after_timeout` keeps polling on its
+/// own thread, so a later grant opens them without a restart.
+pub fn settle_permission_gate(
+    driver: Arc<cua_driver_sdk::CuaDriver>,
+    gate_passed: bool,
+    wait_after_timeout: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    if gate_passed {
+        set_permission_gate_pending(&driver, false);
+        return None;
+    }
+    let poll = std::thread::Builder::new()
+        .name("cua-permissions-poll".into())
+        .spawn(move || {
+            if wait_after_timeout().is_ok() {
+                set_permission_gate_pending(&driver, false);
+            }
+        })
+        .expect("spawn permissions poll thread");
+    Some(poll)
+}
+
+pub(crate) use control::{ask_or_exit, wait_for_release};
+pub use control::{run_revoke_cmd, run_sessions_list_cmd, run_status_cmd, run_stop_cmd};
 pub use cua_driver_core::daemon::{
-    is_daemon_listening, send_request, socket_path_for_namespace, DaemonRequest, DaemonResponse,
-    ToolObservationOrigin,
+    is_daemon_listening, send_request, DaemonRequest, DaemonResponse,
 };
 
-static ACTIVE_PROXY_SESSIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn active_proxy_sessions() -> &'static Mutex<HashSet<String>> {
-    ACTIVE_PROXY_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn is_active_proxy_session(session: Option<&str>) -> bool {
-    session.is_some_and(|session| active_proxy_sessions().lock().unwrap().contains(session))
-}
-
-fn inject_browser_approvals(tool_name: &str, args: &mut serde_json::Value, session: Option<&str>) {
-    if tool_name == "browser_prepare" && is_active_proxy_session(session) {
-        if let Some(arguments) = args.as_object_mut() {
-            arguments.insert(
-                cua_driver_core::browser::approval::MCP_HOST_APPROVAL_ARG.to_owned(),
-                serde_json::Value::Bool(true),
-            );
-        }
-    }
-    if tool_name == "browser_download" && is_active_proxy_session(session) {
-        if let Some(arguments) = args.as_object_mut() {
-            arguments.insert(
-                cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG.to_owned(),
-                serde_json::Value::Bool(true),
-            );
-        }
-    }
-}
-
-/// Resolve + apply the session identity for a tool call at the daemon boundary.
-///
-/// A session is a **caller-declared** identity (the public `session` arg), not a
-/// property of the MCP connection. We mirror an explicit `session` into the
-/// reserved `_session_id` key that every session-aware tool already reads
-/// (cursor key, per-session config override, recording owner). When no `session`
-/// was declared we fall back to the per-connection minted id for `_session_id`
-/// ONLY — that preserves connection-EOF cleanup of recording / config as before.
-/// The cursor is deliberately NOT driven by that fallback: `resolve_cursor_key`
-/// reads the explicit `session`/`cursor_id` arg only, so a cursor appears
-/// exactly when a run declares its session (explicit-required).
-///
-/// The registry refreshes the runtime-private idle-TTL key after authorization;
-/// this transport helper only returns the effective `_session_id` for the
-/// resurrection guard.
-fn apply_session_identity(args: &mut serde_json::Value, minted: &Option<String>) -> Option<String> {
-    let explicit = args
-        .as_object()
-        .and_then(|o| o.get("session"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_owned());
-    if let Some(obj) = args.as_object_mut() {
-        obj.remove("_session_id");
-        obj.remove("_transport_session_id");
-        if let Some(id) = explicit.clone().or_else(|| minted.clone()) {
-            obj.insert("_session_id".to_owned(), serde_json::Value::String(id));
-        }
-        if let Some(id) = minted.clone() {
-            obj.insert(
-                "_transport_session_id".to_owned(),
-                serde_json::Value::String(id),
-            );
-        }
-    }
-    args.as_object()
-        .and_then(|o| o.get("_session_id"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_owned())
-}
-
-/// Whether `tool_name` manages session lifecycle and so must be EXEMPT from the
-/// resurrection guard. `start_session` revives an ended id (the explicit,
-/// caller-intended way to reuse one) and `end_session` is idempotent — both
-/// would be wrongly rejected if the guard gated them on an already-ended id.
-fn is_session_lifecycle_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "start_session" | "end_session")
-}
-
-// ── Paths ─────────────────────────────────────────────────────────────────────
+use cua_driver_live::SdkAdapter;
 
 /// Returns the platform default socket/pipe path.
 pub fn default_socket_path() -> String {
-    socket_path_for_namespace(crate::bundle::state_namespace())
+    crate::bundle::app_paths().socket
 }
 
-/// On Windows, returns the reserved named-pipe path of the uiAccess-elevated
-/// worker (`cua-driver-uia.exe`). Public CLI, MCP, and SDK clients never connect
-/// to this endpoint. It remains available only for a future daemon-internal
-/// forwarding path that authenticates the exact parent process. Until that path
-/// exists, elevated/AppContainer pixel input uses an interactively launched
-/// High-IL daemon. See #1602 / the `cua-driver-uia` crate for the worker side.
-#[cfg(target_os = "windows")]
-pub fn default_uia_pipe_path() -> String {
-    if crate::bundle::is_local_installation() {
-        r"\\.\pipe\cua-driver-local-uia".to_owned()
-    } else {
-        r"\\.\pipe\cua-driver-uia".to_owned()
-    }
-}
-
-/// Returns the platform default PID file path.
-pub fn default_pid_file_path() -> String {
-    let namespace = crate::bundle::state_namespace();
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        format!("{home}/Library/Caches/{namespace}/{namespace}.pid")
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        format!("{home}/.cache/{namespace}/{namespace}.pid")
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:/Temp".into());
-        format!("{local}/{namespace}/{namespace}.pid")
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        "/tmp/cua-driver.pid".to_owned()
-    }
-}
-
-// ── Protocol types ────────────────────────────────────────────────────────────
-
-fn daemon_observation_transport(req: &DaemonRequest) -> Option<crate::telemetry::Transport> {
-    match req.observation_origin {
-        Some(ToolObservationOrigin::McpProxy) => Some(crate::telemetry::Transport::McpStdio),
-        Some(ToolObservationOrigin::Direct) => Some(crate::telemetry::Transport::Daemon),
-        // Legacy callers did not declare ownership. Leaving them unobserved
-        // preserves the legacy proxy as the single emitter during rollout;
-        // current direct callers explicitly select `Direct` above.
-        None => None,
-    }
-}
-
-fn observe_daemon_result(
-    observation: Option<(
-        cua_driver_core::server::ToolObservationTimer,
-        crate::telemetry::Transport,
-    )>,
-    session_context: Option<cua_driver_core::session::SessionToolContext>,
-    result: serde_json::Value,
-) -> serde_json::Value {
-    let Some((timer, transport)) = observation else {
-        return result;
-    };
-    let response = cua_driver_core::protocol::Response::ok(serde_json::Value::Null, result);
-    let outcome = timer.finish(&response);
-    if let Some(context) = session_context {
-        context.complete(&outcome);
-    }
-    crate::telemetry::capture_tool_completed(outcome, transport);
-    match response.body {
-        cua_driver_core::protocol::ResponseBody::Result { result } => result,
-        cua_driver_core::protocol::ResponseBody::Error { .. } => {
-            unreachable!("constructed ok response")
-        }
-    }
-}
-
-fn observe_daemon_error(
-    observation: Option<(
-        cua_driver_core::server::ToolObservationTimer,
-        crate::telemetry::Transport,
-    )>,
-    exit_code: i32,
-) {
-    let Some((timer, transport)) = observation else {
-        return;
-    };
-    let response = cua_driver_core::protocol::Response::ok(
-        serde_json::Value::Null,
-        serde_json::json!({
-            "content": [],
-            "isError": true,
-            "structuredContent": { "exit_code": exit_code },
-        }),
-    );
-    crate::telemetry::capture_tool_completed(timer.finish(&response), transport);
-}
-
-async fn invoke_daemon_tool(
-    sdk: &std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
-    req: DaemonRequest,
-) -> DaemonResponse {
-    let observation_transport = daemon_observation_transport(&req);
-    let direct_client_kind = req.client_kind;
-    let raw_name = req.name.as_deref().unwrap_or("").to_owned();
-    let tool_name = if raw_name == "type_text_chars" {
-        eprintln!(
-            "[cua-driver-rs] deprecated tool name 'type_text_chars' — use 'type_text' instead."
-        );
-        "type_text".to_owned()
-    } else {
-        raw_name
-    };
-    let known_tool = sdk.is_known_tool(&tool_name);
-    let mut args = req
-        .args
-        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-    cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
-    let effective_session = apply_session_identity(&mut args, &req.session_id);
-    let operation = cua_driver_core::server::tool_operation(&tool_name, Some(&args));
-    let observation = observation_transport.map(|transport| {
-        (
-            cua_driver_core::server::ToolObservationTimer::start_with_operation(
-                tool_name.clone(),
-                operation,
-                known_tool,
-                true,
-                cua_driver_core::server::StdioExecutionPath::DirectDaemon,
-            ),
-            transport,
-        )
-    });
-
-    if let Some(sid) = &effective_session {
-        if !is_session_lifecycle_tool(&tool_name) && sdk.is_session_ended(sid) {
-            observe_daemon_error(observation, 1);
-            return DaemonResponse::err(
-                format!(
-                    "session '{sid}' has ended; tool call '{tool_name}' was rejected. \
-                     Call start_session with this id to revive it before issuing further \
-                     actions, or use a new session id."
-                ),
-                1,
-            );
-        }
-    }
-
-    // Policy enforcement — defense-in-depth for direct daemon socket connections.
-    // Evaluate before registry lookup so a deny-by-default policy does not leak
-    // whether an unapproved name happens to be registered. This also preserves
-    // the MCP policy contract now that every call passes through the daemon.
-    if let Err(error) = cua_driver_core::authorization::authorize_tool_call(&tool_name, &args) {
-        observe_daemon_error(observation, 1);
-        return DaemonResponse::err(error.to_string(), 1);
-    }
-
-    if !known_tool {
-        observe_daemon_error(observation, 64);
-        return DaemonResponse::err(format!("Unknown tool: {tool_name}"), 64);
-    }
-
-    inject_browser_approvals(&tool_name, &mut args, req.session_id.as_deref());
-
-    let session_context = observation_transport.and_then(|transport| {
-        let transport = match transport {
-            crate::telemetry::Transport::McpStdio => {
-                cua_driver_core::session::SessionTransport::McpStdio
-            }
-            crate::telemetry::Transport::McpHttp => {
-                cua_driver_core::session::SessionTransport::McpHttp
-            }
-            crate::telemetry::Transport::Cli => cua_driver_core::session::SessionTransport::Cli,
-            crate::telemetry::Transport::Daemon => {
-                cua_driver_core::session::SessionTransport::Daemon
-            }
-        };
-        let client_kind = match transport {
-            cua_driver_core::session::SessionTransport::McpStdio
-            | cua_driver_core::session::SessionTransport::McpHttp => {
-                cua_driver_core::session::SessionClientKind::Mcp
-            }
-            cua_driver_core::session::SessionTransport::Cli => {
-                cua_driver_core::session::SessionClientKind::Cli
-            }
-            cua_driver_core::session::SessionTransport::Daemon => match direct_client_kind {
-                Some(cua_driver_core::daemon::DaemonClientKind::Cli) => {
-                    cua_driver_core::session::SessionClientKind::Cli
-                }
-                Some(cua_driver_core::daemon::DaemonClientKind::PythonSdk) => {
-                    cua_driver_core::session::SessionClientKind::PythonSdk
-                }
-                Some(cua_driver_core::daemon::DaemonClientKind::TypescriptSdk) => {
-                    cua_driver_core::session::SessionClientKind::TypescriptSdk
-                }
-                Some(cua_driver_core::daemon::DaemonClientKind::Unknown) | None => {
-                    cua_driver_core::session::SessionClientKind::Direct
-                }
-            },
-        };
-        sdk.begin_tool_call(&tool_name, &args, transport, client_kind)
-    });
-
-    let result_value = match sdk.invoke_raw(&tool_name, args).await {
-        Ok(result) => result,
-        Err(error) => {
-            observe_daemon_error(observation, 1);
-            return DaemonResponse::err(error, 1);
-        }
-    };
-    DaemonResponse::ok(observe_daemon_result(
-        observation,
-        session_context,
-        result_value,
-    ))
-}
-
-/// Read the PID stored in `pid_file_path`, if any.
-pub fn read_pid_file(pid_file_path: &str) -> Option<u32> {
-    std::fs::read_to_string(pid_file_path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-}
-
-// ── Server ────────────────────────────────────────────────────────────────────
-
-#[cfg(unix)]
-#[derive(Clone, Copy)]
-struct SocketIdentity {
-    device: u64,
-    inode: u64,
-}
-
-#[cfg(unix)]
-fn socket_identity(socket_path: &str) -> anyhow::Result<SocketIdentity> {
-    use std::os::unix::fs::MetadataExt as _;
-    let metadata = std::fs::symlink_metadata(socket_path)?;
-    Ok(SocketIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
-}
-
-#[cfg(unix)]
-fn remove_owned_socket(socket_path: &str, identity: SocketIdentity) {
-    let Ok(current) = socket_identity(socket_path) else {
-        return;
-    };
-    if current.device == identity.device && current.inode == identity.inode {
-        let _ = std::fs::remove_file(socket_path);
-    }
-}
-
-#[cfg(unix)]
-fn secure_local_socket(socket_path: &str) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let permissions = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(socket_path, permissions)
-        .map_err(|e| anyhow::anyhow!("secure local daemon socket {socket_path}: {e}"))
-}
-
-#[cfg(unix)]
-fn prepare_embedded_socket_path(socket_path: &str, embedded: bool) -> anyhow::Result<()> {
-    if !embedded {
-        // Preserve the legacy standalone stale-socket recovery behavior.
-        let _ = std::fs::remove_file(socket_path);
-        return Ok(());
-    }
-    match std::fs::symlink_metadata(socket_path) {
-        Ok(_) => anyhow::bail!(
-            "embedded daemon endpoint already exists at {socket_path}; the owning host must prove and remove its stale socket before spawn"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn daemon_metadata_response() -> DaemonResponse {
-    DaemonResponse::ok(
-        serde_json::to_value(cua_driver_core::daemon::current_daemon_metadata())
-            .expect("daemon metadata is serializable"),
-    )
-}
-
-async fn wait_for_parent_stdin_eof() {
-    use tokio::io::AsyncReadExt as _;
-
-    let mut stdin = tokio::io::stdin();
-    let mut buffer = [0_u8; 64];
-    loop {
-        match stdin.read(&mut buffer).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-    }
-}
-
-#[cfg(unix)]
-fn authenticate_unix_peer(stream: &tokio::net::UnixStream) -> anyhow::Result<()> {
-    let credentials = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read Unix peer credentials: {error}"))?;
-    let expected_uid = unsafe { libc::geteuid() };
-    authenticate_unix_uid(expected_uid, credentials.uid())
-}
-
-#[cfg(unix)]
-fn authenticate_unix_uid(expected_uid: u32, actual_uid: u32) -> anyhow::Result<()> {
-    if actual_uid != expected_uid {
-        anyhow::bail!("reject Unix peer uid {actual_uid} for runtime owned by uid {expected_uid}");
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn authenticate_embedded_host_connection(stream: &tokio::net::UnixStream) -> anyhow::Result<()> {
-    if !cua_driver_core::embedded_mode() {
-        anyhow::bail!("trusted service sessions are disabled for a standalone shared daemon");
-    }
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read trusted host peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("trusted host peer PID is unavailable"))?;
-    let expected_parent = unsafe { libc::getppid() };
-    if peer_pid != expected_parent {
-        anyhow::bail!(
-            "trusted service session peer pid {peer_pid} does not match embedded host pid {expected_parent}"
-        );
-    }
-    Ok(())
-}
-
-fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Value {
-    let mut status = cua_driver_core::authorization::status_json();
-    if trusted_host_connection {
-        let object = status
-            .as_object_mut()
-            .expect("authorization status is always an object");
-        object.insert(
-            "session_mode_delegation_enabled".into(),
-            serde_json::Value::Bool(true),
-        );
-        object.insert(
-            "session_mode_delegation_ready".into(),
-            serde_json::Value::Bool(true),
-        );
-        object.insert(
-            "session_mode_delegation_blocker".into(),
-            serde_json::Value::Null,
-        );
-        object.insert(
-            "session_mode_binding".into(),
-            serde_json::Value::String("authenticated_embedded_host_connection".into()),
-        );
-    }
-    status
-}
-
-#[cfg(all(test, unix))]
-mod peer_authentication_tests {
-    use super::{authenticate_unix_peer, authenticate_unix_uid};
-
-    #[tokio::test]
-    async fn same_user_unix_peer_is_accepted() {
-        let (left, right) = tokio::net::UnixStream::pair().expect("Unix stream pair");
-        authenticate_unix_peer(&left).expect("left peer must be current user");
-        authenticate_unix_peer(&right).expect("right peer must be current user");
-    }
-
-    #[test]
-    fn foreign_unix_uid_is_rejected_before_request_parsing() {
-        let error = authenticate_unix_uid(501, 502).unwrap_err();
-        assert!(error.to_string().contains("reject Unix peer uid 502"));
-    }
-}
-
-/// Run the daemon server. Binds `socket_path`, writes `pid_file_path`,
-/// accepts connections, and serves requests until `{"method":"shutdown"}`.
-///
-/// This is `async` and must be called from a tokio runtime.
-#[cfg(unix)]
-pub async fn run_serve(
-    sdk: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
-    socket_path: &str,
-    pid_file_path: Option<&str>,
-) -> anyhow::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
-
-    cua_driver_core::authorization::validate_startup_authorization()?;
-
-    // Create parent directory.
-    if let Some(dir) = std::path::Path::new(socket_path).parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-
-    let embedded = cua_driver_core::embedded_mode();
-    // Embedded endpoints are host-owned. The daemon must never unlink an
-    // arbitrary pre-existing path between the host's safety check and bind.
-    prepare_embedded_socket_path(socket_path, embedded)?;
-
-    let listener =
-        UnixListener::bind(socket_path).map_err(|e| anyhow::anyhow!("bind {socket_path}: {e}"))?;
-    secure_local_socket(socket_path)?;
-    let bound_socket = socket_identity(socket_path)?;
-
-    eprintln!("Cua Driver daemon listening on {socket_path}");
-
-    // Write PID file.
-    if let Some(pid_path) = pid_file_path {
-        if let Some(dir) = std::path::Path::new(pid_path).parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(pid_path, std::process::id().to_string());
-    }
-
-    // Shutdown channel.
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
-    let parent_liveness = async {
-        if cua_driver_core::parent_liveness_stdin_enabled() {
-            wait_for_parent_stdin_eof().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-    tokio::pin!(parent_liveness);
-
-    // Idle-session and recording maintenance is owned by the SDK runtime so
-    // direct embedded applications and daemon-backed clients behave alike.
-    if let Some(port) = crate::mcp_http::configured_port()? {
-        crate::mcp_http::spawn(sdk.clone(), port)?;
-    }
-
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                let (stream, _) = result?;
-                if let Err(error) = authenticate_unix_peer(&stream) {
-                    tracing::warn!("service connection rejected before request parsing: {error}");
-                    continue;
-                }
-                let trusted_host_connection =
-                    authenticate_embedded_host_connection(&stream).is_ok();
-                let reg = sdk.clone();
-                let shutdown_tx2 = shutdown_tx.clone();
-
-                tokio::spawn(async move {
-                    let (reader, mut writer) = stream.into_split();
-                    let mut lines = BufReader::new(reader).lines();
-
-                    // Set ONLY by a `session_begin` on this connection — i.e.
-                    // the proxy's persistent control connection. Per-call
-                    // connections (call/list/describe) leave this None, so
-                    // their immediate EOF triggers NO teardown. When a control
-                    // connection EOFs (graceful proxy exit OR kill -9, both
-                    // kernel-guaranteed), the post-loop block reaps the session.
-                    let mut control_session_id: Option<String> = None;
-                    let mut trusted_session: Option<
-                        std::sync::Arc<cua_driver_sdk::CuaDriverSession>,
-                    > = None;
-
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let req: DaemonRequest = match serde_json::from_str(&line) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let resp = DaemonResponse::err(
-                                    format!("JSON parse error: {e}"), 65
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                continue;
-                            }
-                        };
-
-                        match req.method.as_str() {
-                            "metadata" => {
-                                let resp = daemon_metadata_response();
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "shutdown" => {
-                                let resp = DaemonResponse::ok(serde_json::json!({"shutdown": true}));
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                let mut guard = shutdown_tx2.lock().await;
-                                if let Some(tx) = guard.take() {
-                                    let _ = tx.send(());
-                                }
-                                return;
-                            }
-                            "list" => {
-                                // Include full ToolDef (input_schema + annotation
-                                // hints + capabilities) so MCP proxy callers can
-                                // build a complete `tools/list` response from
-                                // one daemon round-trip. Older clients that only
-                                // read name/description still work — the extra
-                                // fields are ignored.
-                                //
-                                // `capabilities` is sourced from the centralised
-                                // name + concrete-schema resolver so daemon
-                                // responses match the core MCP capability contract.
-                                let resp = DaemonResponse::ok(reg.daemon_tools_list());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "describe" => {
-                                let name = req.name.as_deref().unwrap_or("");
-                                match reg.describe(name) {
-                                    Some(description) => {
-                                        let resp = DaemonResponse::ok(description);
-                                        let _ = writer.write_all(
-                                            (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                        ).await;
-                                    }
-                                    None => {
-                                        let resp = DaemonResponse::err(
-                                            format!("Unknown tool: {name}"), 64
-                                        );
-                                        let _ = writer.write_all(
-                                            (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                        ).await;
-                                    }
-                                }
-                            }
-                            "authorization_status" => {
-                                let resp =
-                                    DaemonResponse::ok(service_authorization_status(
-                                        trusted_host_connection,
-                                    ));
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "revoke_authorization" => {
-                                let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
-                                let all = args.get("all").and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                let session = args.get("session")
-                                    .and_then(serde_json::Value::as_str)
-                                    .filter(|value| !value.is_empty());
-                                let result: Result<serde_json::Value, String> = if all && session.is_none() {
-                                    let count = reg.revoke_all_sessions().await;
-                                    Ok(serde_json::json!({"revoked": count, "scope": "all"}))
-                                } else if !all {
-                                    match session {
-                                        Some(session) => reg.end_session(session).await.map(|()| {
-                                            serde_json::json!({"revoked": 1, "scope": "session"})
-                                        }),
-                                        None => Err(
-                                            "revoke_authorization requires session or all=true"
-                                                .to_owned(),
-                                        ),
-                                    }
-                                } else {
-                                    Err("revoke_authorization accepts exactly one of session or all=true".to_owned())
-                                };
-                                let resp = match result {
-                                    Ok(value) => DaemonResponse::ok(value),
-                                    Err(error) => DaemonResponse::err(error, 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "call" => {
-                                let resp = invoke_daemon_tool(&reg, req).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_begin" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let options = req.args
-                                        .ok_or_else(|| "trusted_session_begin omitted options".to_owned())
-                                        .and_then(|value| {
-                                            serde_json::from_value(value)
-                                                .map_err(|error| format!("invalid trusted session options: {error}"))
-                                        });
-                                    match options.and_then(|options| reg.create_trusted_session(options)) {
-                                        Ok(session) => {
-                                            trusted_session = Some(session);
-                                            DaemonResponse::ok(serde_json::json!({
-                                                "bound": true,
-                                                "connection_bound": true,
-                                            }))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_call" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(session) => {
-                                        let name = req.name.unwrap_or_default();
-                                        let arguments = req.args.unwrap_or_else(|| {
-                                            serde_json::Value::Object(serde_json::Map::new())
-                                        });
-                                        match session.call_tool(name, arguments.to_string()).await {
-                                            Ok(result) => match serde_json::from_str(&result.raw_json) {
-                                                Ok(value) => DaemonResponse::ok(value),
-                                                Err(error) => DaemonResponse::err(
-                                                    format!("trusted session returned invalid result: {error}"),
-                                                    70,
-                                                ),
-                                            },
-                                            Err(error) => DaemonResponse::err(error.to_string(), 77),
-                                        }
-                                    }
-                                    None => DaemonResponse::err(
-                                        "this accepted connection has no trusted session binding",
-                                        77,
-                                    ),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_end" => {
-                                if let Some(session) = trusted_session.take() {
-                                    session.close();
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"closed": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_begin" => {
-                                // The proxy's persistent control connection.
-                                // Record the session_id so this connection's EOF
-                                // (graceful proxy exit OR kill -9) reaps the
-                                // session in the post-loop block below. This is
-                                // the ONLY place a connection is marked control;
-                                // per-call connections never send this. ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    control_session_id = Some(sid.to_owned());
-                                    active_proxy_sessions()
-                                        .lock()
-                                        .unwrap()
-                                        .insert(sid.to_owned());
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_begin": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_end" => {
-                                // Legacy back-compat: a new-daemon/old-proxy
-                                // pairing still sends this explicitly on graceful
-                                // stdin EOF. It arrives on a per-call connection
-                                // (control_session_id stays None) so it does NOT
-                                // double-fire against the EOF reaper, and
-                                // fire_session_end is idempotent regardless. New
-                                // proxies never send it — the control-connection
-                                // EOF is the single teardown path. Always ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    if let Err(error) = reg.end_session(sid).await {
-                                        tracing::warn!("legacy session_end failed: {error}");
-                                    }
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_end": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            other => {
-                                let resp = DaemonResponse::err(
-                                    format!("Unknown method: {other}"), 65
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                        }
-                    }
-
-                    // Reader EOF (`while let` exited): the kernel closes the
-                    // socket on graceful proxy exit AND on kill -9. If this was
-                    // the proxy's persistent control connection, reap the
-                    // session now — the reliable ungraceful-death teardown that
-                    // the old graceful-only proxy-exit hook could not provide.
-                    // Per-call connections leave control_session_id None, so
-                    // their (immediate) EOF is a no-op here. fire_session_end is
-                    // idempotent, so racing a legacy explicit session_end is
-                    // benign.
-                    if let Some(sid) = control_session_id {
-                        active_proxy_sessions().lock().unwrap().remove(&sid);
-                        if let Err(error) = reg.end_session(&sid).await {
-                            tracing::warn!("control-session cleanup failed: {error}");
-                        }
-                    }
-                    if let Some(session) = trusted_session {
-                        session.close();
-                    }
-                });
-            }
-            _ = &mut shutdown_rx => {
-                eprintln!("Cua Driver daemon shutting down.");
-                break;
-            }
-            _ = &mut parent_liveness => {
-                eprintln!("Cua Driver embedded host closed its lifetime pipe; shutting down.");
-                break;
-            }
-        }
-    }
-
-    // Do not unlink a replacement socket created after this listener was bound.
-    remove_owned_socket(socket_path, bound_socket);
-    if let Some(pid_path) = pid_file_path {
-        let _ = std::fs::remove_file(pid_path);
-    }
-    sdk.shutdown()
-        .await
-        .map_err(|error| anyhow::anyhow!("shut down SDK runtime: {error}"))?;
-
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn security_attrs_from_sddl(
-    sddl: &str,
-) -> Option<(SecurityAttributesRaw, *mut std::ffi::c_void)> {
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            string_security_descriptor: *const u16,
-            string_sd_revision: u32,
-            security_descriptor: *mut *mut std::ffi::c_void,
-            security_descriptor_size: *mut u32,
-        ) -> i32;
-    }
-    let sddl: Vec<u16> = format!("{sddl}\0").encode_utf16().collect();
-    let mut sd_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut sd_size: u32 = 0;
-    let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        sddl.as_ptr(),
-        1, // SDDL_REVISION_1
-        &mut sd_ptr,
-        &mut sd_size,
-    );
-    if ok == 0 || sd_ptr.is_null() {
-        return None;
-    }
-    let attrs = SecurityAttributesRaw {
-        n_length: std::mem::size_of::<SecurityAttributesRaw>() as u32,
-        lp_security_descriptor: sd_ptr,
-        b_inherit_handle: 0,
-    };
-    Some((attrs, sd_ptr))
-}
-
-/// Return the current process token's user SID as an SDDL string. Embedded
-/// named pipes use this identity instead of the standalone daemon's historical
-/// Everyone DACL.
-#[cfg(target_os = "windows")]
-unsafe fn current_user_sid_string() -> Option<String> {
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut std::ffi::c_void,
-        attributes: u32,
-    }
-    #[repr(C)]
-    struct TokenUserRaw {
-        user: SidAndAttributes,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process: *mut std::ffi::c_void,
-            desired_access: u32,
-            token: *mut *mut std::ffi::c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token: *mut std::ffi::c_void,
-            information_class: u32,
-            information: *mut std::ffi::c_void,
-            information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
-    }
-
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    let mut token = std::ptr::null_mut();
-    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
-        return None;
-    }
-    let mut required = 0_u32;
-    let _ = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        std::ptr::null_mut(),
-        0,
-        &mut required,
-    );
-    if required == 0 {
-        let _ = CloseHandle(token);
-        return None;
-    }
-    let mut buffer = vec![0_u8; required as usize];
-    let ok = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        buffer.as_mut_ptr().cast(),
-        required,
-        &mut required,
-    );
-    let _ = CloseHandle(token);
-    if ok == 0 {
-        return None;
-    }
-    // GetTokenInformation writes into a byte buffer whose alignment is not
-    // guaranteed to match TOKEN_USER. Copy the small header out rather than
-    // creating a potentially unaligned reference into the buffer.
-    let token_user = std::ptr::read_unaligned(buffer.as_ptr().cast::<TokenUserRaw>());
-    let mut string_sid = std::ptr::null_mut();
-    if ConvertSidToStringSidW(token_user.user.sid, &mut string_sid) == 0 || string_sid.is_null() {
-        return None;
-    }
-    let length = (0..)
-        .find(|&index| *string_sid.add(index) == 0)
-        .unwrap_or(0);
-    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length));
-    let _ = LocalFree(string_sid.cast());
-    (!sid.is_empty()).then_some(sid)
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn named_pipe_client_process_id(pipe: *mut std::ffi::c_void) -> Option<u32> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetNamedPipeClientProcessId(
-            pipe: *mut std::ffi::c_void,
-            client_process_id: *mut u32,
-        ) -> i32;
-    }
-    let mut client_process_id = 0_u32;
-    (GetNamedPipeClientProcessId(pipe, &mut client_process_id) != 0 && client_process_id != 0)
-        .then_some(client_process_id)
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn named_pipe_client_sid(pipe: *mut std::ffi::c_void) -> Option<String> {
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut std::ffi::c_void,
-        attributes: u32,
-    }
-    #[repr(C)]
-    struct TokenUserRaw {
-        user: SidAndAttributes,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(
-            desired_access: u32,
-            inherit_handle: i32,
-            process_id: u32,
-        ) -> *mut std::ffi::c_void;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process: *mut std::ffi::c_void,
-            desired_access: u32,
-            token: *mut *mut std::ffi::c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token: *mut std::ffi::c_void,
-            information_class: u32,
-            information: *mut std::ffi::c_void,
-            information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
-    }
-
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    let client_process_id = named_pipe_client_process_id(pipe)?;
-    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_process_id);
-    if process.is_null() {
-        return None;
-    }
-    let mut token = std::ptr::null_mut();
-    let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-    let _ = CloseHandle(process);
-    if opened == 0 || token.is_null() {
-        return None;
-    }
-    let mut required = 0_u32;
-    let _ = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        std::ptr::null_mut(),
-        0,
-        &mut required,
-    );
-    if required == 0 {
-        let _ = CloseHandle(token);
-        return None;
-    }
-    let mut buffer = vec![0_u8; required as usize];
-    let ok = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        buffer.as_mut_ptr().cast(),
-        required,
-        &mut required,
-    );
-    let _ = CloseHandle(token);
-    if ok == 0 {
-        return None;
-    }
-    let token_user = std::ptr::read_unaligned(buffer.as_ptr().cast::<TokenUserRaw>());
-    let mut string_sid = std::ptr::null_mut();
-    if ConvertSidToStringSidW(token_user.user.sid, &mut string_sid) == 0 || string_sid.is_null() {
-        return None;
-    }
-    let length = (0..)
-        .find(|&index| *string_sid.add(index) == 0)
-        .unwrap_or(0);
-    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length));
-    let _ = LocalFree(string_sid.cast());
-    (!sid.is_empty()).then_some(sid)
-}
-
-#[cfg(target_os = "windows")]
-fn named_pipe_sid_is_authorized(expected: Option<&str>, actual: Option<&str>) -> bool {
-    matches!((expected, actual), (Some(expected), Some(actual)) if expected.eq_ignore_ascii_case(actual))
-}
-
-#[cfg(target_os = "windows")]
-fn named_pipe_host_pid_is_authorized(expected: Option<u32>, actual: Option<u32>) -> bool {
-    matches!((expected, actual), (Some(expected), Some(actual)) if expected == actual)
-}
-
-/// Build the named-pipe ACL for one daemon mode.
-///
-/// Both service and embedded modes are private to the current user while
-/// retaining the low mandatory label needed when host and runtime integrity
-/// levels differ. Every accepted instance is additionally checked against the
-/// connected client's process token before request parsing.
-#[cfg(target_os = "windows")]
-unsafe fn build_pipe_security_attrs(
-    _embedded: bool,
-) -> Option<(SecurityAttributesRaw, *mut std::ffi::c_void)> {
-    let sid = current_user_sid_string()?;
-    security_attrs_from_sddl(&format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;LW)"))
-}
-
-#[cfg(target_os = "windows")]
-#[repr(C)]
-struct SecurityAttributesRaw {
-    n_length: u32,
-    lp_security_descriptor: *mut std::ffi::c_void,
-    b_inherit_handle: i32,
-}
-
-#[cfg(target_os = "windows")]
-pub async fn run_serve(
-    sdk: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
-    socket_path: &str,
-    pid_file_path: Option<&str>,
-) -> anyhow::Result<()> {
-    use std::os::windows::io::AsRawHandle as _;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    cua_driver_core::authorization::validate_startup_authorization()?;
-
-    eprintln!("Cua Driver daemon listening on {socket_path}");
-
-    // Build the current-user descriptor once and reuse it for every pipe
-    // instance. Both service and embedded mode fail closed if the ACL cannot
-    // be created; an Everyone ACL would expose the desktop-action endpoint to
-    // unrelated local principals.
-    let embedded = cua_driver_core::embedded_mode();
-    let security_attrs = unsafe { build_pipe_security_attrs(embedded) };
-    if security_attrs.is_none() {
-        anyhow::bail!("failed to build current-user security descriptor for named pipe");
-    }
-    // Hold the SD pointer alive for the lifetime of run_serve. We never
-    // free it — the daemon process exit reclaims it.
-    let sec_attrs_ptr: *mut std::ffi::c_void = match &security_attrs {
-        Some((attrs, _sd_ptr)) => attrs as *const _ as *mut _,
-        None => std::ptr::null_mut(),
-    };
-
-    // Write PID file.
-    if let Some(pid_path) = pid_file_path {
-        if let Some(dir) = std::path::Path::new(pid_path).parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(pid_path, std::process::id().to_string());
-    }
-
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
-    let parent_liveness = async {
-        if cua_driver_core::parent_liveness_stdin_enabled() {
-            wait_for_parent_stdin_eof().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-    tokio::pin!(parent_liveness);
-
-    // Idle-session and recording maintenance is owned by the SDK runtime.
-    if let Some(port) = crate::mcp_http::configured_port()? {
-        crate::mcp_http::spawn(sdk.clone(), port)?;
-    }
-
-    let mut first_pipe = true;
-    loop {
-        // All daemons use the current-user descriptor. Embedded daemons also
-        // reserve the pipe name with their first instance.
-        let first_pipe_instance = embedded && first_pipe;
-        let server = if sec_attrs_ptr.is_null() {
-            ServerOptions::new()
-                .first_pipe_instance(first_pipe_instance)
-                .create(socket_path)
-                .map_err(|e| anyhow::anyhow!("create named pipe {socket_path}: {e}"))?
-        } else {
-            unsafe {
-                ServerOptions::new()
-                    .first_pipe_instance(first_pipe_instance)
-                    .create_with_security_attributes_raw(socket_path, sec_attrs_ptr)
-                    .map_err(|e| anyhow::anyhow!("create named pipe {socket_path}: {e}"))?
-            }
-        };
-        first_pipe = false;
-
-        tokio::select! {
-            result = server.connect() => {
-                result.map_err(|e| anyhow::anyhow!("named pipe connect: {e}"))?;
-                let expected_sid = unsafe { current_user_sid_string() };
-                let client_process_id =
-                    unsafe { named_pipe_client_process_id(server.as_raw_handle().cast()) };
-                let client_sid = unsafe {
-                    named_pipe_client_sid(server.as_raw_handle().cast())
-                };
-                if !named_pipe_sid_is_authorized(
-                    expected_sid.as_deref(),
-                    client_sid.as_deref(),
-                ) {
-                    tracing::warn!(
-                        "service named-pipe connection rejected before request parsing"
-                    );
-                    let _ = server.disconnect();
-                    continue;
-                }
-                let expected_host_process_id = std::env::var("CUA_DRIVER_EMBEDDED_HOST_PID")
-                    .ok()
-                    .and_then(|value| value.parse::<u32>().ok());
-                let trusted_host_connection = embedded
-                    && named_pipe_host_pid_is_authorized(
-                        expected_host_process_id,
-                        client_process_id,
-                    );
-
-                let reg = sdk.clone();
-                let shutdown_tx2 = shutdown_tx.clone();
-
-                tokio::spawn(async move {
-                    let (reader, mut writer) = tokio::io::split(server);
-                    let mut lines = BufReader::new(reader).lines();
-
-                    // See the unix branch: set only by `session_begin` on the
-                    // proxy's persistent control connection; drives the post-loop
-                    // EOF reaper. Named-pipe peer death surfaces as
-                    // ERROR_BROKEN_PIPE on the next read, ending the while-let
-                    // loop equally reliably.
-                    let mut control_session_id: Option<String> = None;
-                    let mut trusted_session: Option<
-                        std::sync::Arc<cua_driver_sdk::CuaDriverSession>,
-                    > = None;
-
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let req: DaemonRequest = match serde_json::from_str(&line) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let resp = DaemonResponse::err(format!("JSON parse error: {e}"), 65);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                continue;
-                            }
-                        };
-
-                        match req.method.as_str() {
-                            "metadata" => {
-                                let resp = daemon_metadata_response();
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "shutdown" => {
-                                let resp = DaemonResponse::ok(serde_json::json!({"shutdown": true}));
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                let mut guard = shutdown_tx2.lock().await;
-                                if let Some(tx) = guard.take() { let _ = tx.send(()); }
-                                return;
-                            }
-                            "list" => {
-                                // Include full ToolDef so MCP proxy callers can
-                                // build a complete `tools/list` response from
-                                // one daemon round-trip. See the unix branch
-                                // above for rationale (capabilities map, etc.).
-                                let resp = DaemonResponse::ok(reg.daemon_tools_list());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "describe" => {
-                                let name = req.name.as_deref().unwrap_or("");
-                                let resp = match reg.describe(name) {
-                                    Some(description) => DaemonResponse::ok(description),
-                                    None => DaemonResponse::err(format!("Unknown tool: {name}"), 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "authorization_status" => {
-                                let resp =
-                                    DaemonResponse::ok(service_authorization_status(
-                                        trusted_host_connection,
-                                    ));
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "revoke_authorization" => {
-                                let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
-                                let all = args.get("all").and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                let session = args.get("session")
-                                    .and_then(serde_json::Value::as_str)
-                                    .filter(|value| !value.is_empty());
-                                let result: Result<serde_json::Value, String> = if all && session.is_none() {
-                                    let count = reg.revoke_all_sessions().await;
-                                    Ok(serde_json::json!({"revoked": count, "scope": "all"}))
-                                } else if !all {
-                                    match session {
-                                        Some(session) => reg.end_session(session).await.map(|()| {
-                                            serde_json::json!({"revoked": 1, "scope": "session"})
-                                        }),
-                                        None => Err(
-                                            "revoke_authorization requires session or all=true"
-                                                .to_owned(),
-                                        ),
-                                    }
-                                } else {
-                                    Err("revoke_authorization accepts exactly one of session or all=true".to_owned())
-                                };
-                                let resp = match result {
-                                    Ok(value) => DaemonResponse::ok(value),
-                                    Err(error) => DaemonResponse::err(error, 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "call" => {
-                                let resp = invoke_daemon_tool(&reg, req).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_begin" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let options = req.args
-                                        .ok_or_else(|| "trusted_session_begin omitted options".to_owned())
-                                        .and_then(|value| {
-                                            serde_json::from_value(value)
-                                                .map_err(|error| format!("invalid trusted session options: {error}"))
-                                        });
-                                    match options.and_then(|options| reg.create_trusted_session(options)) {
-                                        Ok(session) => {
-                                            trusted_session = Some(session);
-                                            DaemonResponse::ok(serde_json::json!({
-                                                "bound": true,
-                                                "connection_bound": true,
-                                            }))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_call" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(session) => {
-                                        let name = req.name.unwrap_or_default();
-                                        let arguments = req.args.unwrap_or_else(|| {
-                                            serde_json::Value::Object(serde_json::Map::new())
-                                        });
-                                        match session.call_tool(name, arguments.to_string()).await {
-                                            Ok(result) => match serde_json::from_str(&result.raw_json) {
-                                                Ok(value) => DaemonResponse::ok(value),
-                                                Err(error) => DaemonResponse::err(
-                                                    format!("trusted session returned invalid result: {error}"),
-                                                    70,
-                                                ),
-                                            },
-                                            Err(error) => DaemonResponse::err(error.to_string(), 77),
-                                        }
-                                    }
-                                    None => DaemonResponse::err(
-                                        "this accepted connection has no trusted session binding",
-                                        77,
-                                    ),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_end" => {
-                                if let Some(session) = trusted_session.take() {
-                                    session.close();
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"closed": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_begin" => {
-                                // The proxy's persistent control connection (see
-                                // the unix branch). Record the session_id so this
-                                // pipe instance's EOF / broken-pipe reaps the
-                                // session in the post-loop block below. ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    control_session_id = Some(sid.to_owned());
-                                    active_proxy_sessions()
-                                        .lock()
-                                        .unwrap()
-                                        .insert(sid.to_owned());
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_begin": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_end" => {
-                                // Legacy back-compat (see the unix branch). Per-call
-                                // connection; control_session_id stays None so no
-                                // EOF double-fire. fire_session_end is idempotent.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    if let Err(error) = reg.end_session(sid).await {
-                                        tracing::warn!("legacy session_end failed: {error}");
-                                    }
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_end": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            other => {
-                                let resp = DaemonResponse::err(format!("Unknown method: {other}"), 65);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                        }
-                    }
-
-                    // Reader EOF / ERROR_BROKEN_PIPE: named-pipe peer death on
-                    // graceful proxy exit AND kill -9. Reap the session if this
-                    // was the proxy's control connection (see the unix branch for
-                    // the full rationale). Per-call connections leave
-                    // control_session_id None.
-                    if let Some(sid) = control_session_id {
-                        active_proxy_sessions().lock().unwrap().remove(&sid);
-                        if let Err(error) = reg.end_session(&sid).await {
-                            tracing::warn!("control-session cleanup failed: {error}");
-                        }
-                    }
-                    if let Some(session) = trusted_session {
-                        session.close();
-                    }
-                });
-            }
-            _ = &mut shutdown_rx => {
-                eprintln!("Cua Driver daemon shutting down.");
-                break;
-            }
-            _ = &mut parent_liveness => {
-                eprintln!("Cua Driver embedded host closed its lifetime pipe; shutting down.");
-                break;
-            }
-        }
-    }
-
-    if let Some(pid_path) = pid_file_path {
-        let _ = std::fs::remove_file(pid_path);
-    }
-    sdk.shutdown()
-        .await
-        .map_err(|error| anyhow::anyhow!("shut down SDK runtime: {error}"))?;
-    Ok(())
-}
-
-#[cfg(all(test, target_os = "windows"))]
-mod named_pipe_authentication_tests {
-    use super::{named_pipe_host_pid_is_authorized, named_pipe_sid_is_authorized};
-
-    #[test]
-    fn missing_or_foreign_sid_is_rejected_before_request_parsing() {
-        assert!(!named_pipe_sid_is_authorized(None, Some("S-1-5-21-1")));
-        assert!(!named_pipe_sid_is_authorized(Some("S-1-5-21-1"), None));
-        assert!(!named_pipe_sid_is_authorized(
-            Some("S-1-5-21-1"),
-            Some("S-1-5-21-2")
-        ));
-        assert!(named_pipe_sid_is_authorized(
-            Some("S-1-5-21-1"),
-            Some("s-1-5-21-1")
-        ));
-    }
-
-    #[test]
-    fn missing_or_foreign_host_pid_cannot_bind_trusted_authority() {
-        assert!(!named_pipe_host_pid_is_authorized(None, Some(42)));
-        assert!(!named_pipe_host_pid_is_authorized(Some(42), None));
-        assert!(!named_pipe_host_pid_is_authorized(None, None));
-        assert!(!named_pipe_host_pid_is_authorized(Some(42), Some(43)));
-        assert!(named_pipe_host_pid_is_authorized(Some(42), Some(42)));
-    }
-}
-
-#[cfg(not(any(unix, target_os = "windows")))]
-pub async fn run_serve(
-    _sdk: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
-    _socket_path: &str,
-    _pid_file_path: Option<&str>,
-) -> anyhow::Result<()> {
-    anyhow::bail!("cua-driver serve is not supported on this platform");
-}
-
-// ── CLI helpers ───────────────────────────────────────────────────────────────
-
-/// `cua-driver serve` implementation.
+/// `cua-driver serve` implementation, on a socket [`claim_socket_for_launch`]
+/// claimed.
 pub fn run_serve_cmd(
-    driver: std::sync::Arc<cua_driver_sdk::CuaDriver>,
+    driver: Arc<cua_driver_sdk::CuaDriver>,
     socket_path: &str,
-    pid_file_path: Option<&str>,
+    pid_file: PidFile,
+    socket_lock: Option<std::fs::File>,
 ) {
     let socket_path = socket_path.to_owned();
-    let pid_file_path = pid_file_path.map(str::to_owned);
-
-    // Fail fast if another daemon is already running.
-    if is_daemon_listening(&socket_path) {
-        let pid_hint = pid_file_path
-            .as_deref()
-            .and_then(read_pid_file)
-            .map(|pid| format!(" (pid {pid})"))
-            .unwrap_or_default();
-        eprintln!(
-            "Cua Driver daemon is already running on {socket_path}{pid_hint}. \
-             Run `cua-driver stop` first."
-        );
-        std::process::exit(1);
-    }
 
     // Session-0 warning banner (Windows). The daemon runs fine in services
     // / SSH contexts for tools that don't touch the desktop, but every
-    // window-driving tool (click, type_text, screenshot, get_window_state,
+    // window-driving tool (click, type_text, get_window_state, get_desktop_state,
     // list_windows, launch_app for UWP) will fail or return empty when
     // invoked from this daemon. Surfacing this at startup saves users
     // hours of debugging tools that are working as designed.
@@ -1544,8 +108,8 @@ pub fn run_serve_cmd(
         if matches!(platform_windows::diagnostics::current_session_id(), Some(0),) {
             eprintln!(
                 "WARNING: cua-driver serve is starting in Session 0 (services). \
-                 Window-driving tools — click, type_text, screenshot, \
-                 get_window_state, list_windows, and UWP launches — need an \
+                 Window-driving tools — click, type_text, get_window_state, \
+                 get_desktop_state, list_windows, and UWP launches — need an \
                  attached interactive desktop and will fail or return empty \
                  here. Re-run from an interactive logon (RDP, console, or a \
                  scheduled task in the user's session) for the GUI tools to \
@@ -1560,656 +124,399 @@ pub fn run_serve_cmd(
         .build()
         .expect("tokio runtime");
 
-    let sdk = match rt.block_on(crate::sdk_adapter::SdkAdapter::load(driver)) {
+    let sdk = match rt.block_on(SdkAdapter::load(driver)) {
         Ok(sdk) => sdk,
         Err(error) => {
             eprintln!("cua-driver serve error: {error}");
             std::process::exit(1);
         }
     };
-    if let Err(e) = rt.block_on(run_serve(sdk, &socket_path, pid_file_path.as_deref())) {
+    let result = rt.block_on(async {
+        let termination = termination_signal()
+            .map_err(|error| anyhow::anyhow!("watch termination signals: {error}"))?;
+        serve_claimed_socket(sdk, &socket_path, Some(&pid_file), socket_lock, termination).await
+    });
+    rt.shutdown_timeout(Duration::from_secs(30));
+    cua_driver_core::session::release_process_state_for_shutdown();
+    if let Err(e) = result {
         eprintln!("cua-driver serve error: {e}");
         std::process::exit(1);
     }
 }
 
-/// `cua-driver stop` implementation.
-pub fn run_stop_cmd(socket_path: &str) {
-    if !is_daemon_listening(socket_path) {
-        eprintln!("Cua Driver daemon is not running");
-        std::process::exit(1);
+/// Serve on a socket path [`claim::claim_socket`] reserved: bind it, write
+/// `pid_file`, and answer clients until `{"method":"shutdown"}` or
+/// `termination` resolves.
+async fn serve_claimed_socket(
+    sdk: Arc<SdkAdapter>,
+    socket_path: &str,
+    pid_file: Option<&PidFile>,
+    // On Unix, held until return so a racing launch cannot unlink this
+    // daemon's socket.
+    socket_lock: Option<std::fs::File>,
+    termination: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    cua_driver_core::restrictions::validate_startup_authorization()?;
+
+    #[cfg(target_os = "linux")]
+    platform_linux::recover_orphaned_mpx_devices();
+
+    let mut listener = listener::Listener::bind(socket_path, socket_lock.as_ref())?;
+
+    // Bind first so a competing launch cannot replay a live daemon's journal.
+    #[cfg(target_os = "macos")]
+    let _displays = {
+        use sha2::{Digest, Sha256};
+        let key = Sha256::digest(socket_path.as_bytes());
+        let path = crate::bundle::app_paths()
+            .state_dir
+            .join(format!("parked-windows-{key:x}.json"));
+        platform_macos::virtual_display::start_daemon(path)
+    };
+
+    // Idle-session and recording maintenance is owned by the SDK runtime so
+    // direct embedded applications and daemon-backed clients behave alike.
+
+    // Announce and record the PID only once the endpoint is bound, so a launch
+    // that lost it never overwrites the PID file of the daemon that holds it.
+    eprintln!("Cua Driver daemon listening on {socket_path}");
+    let pid_path = pid_file.and_then(|file| file.path(|| listener.is_default_endpoint()));
+    if let Some(pid_path) = &pid_path {
+        if let Some(dir) = std::path::Path::new(pid_path).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(pid_path, std::process::id().to_string());
     }
 
-    let req = DaemonRequest {
-        method: "shutdown".into(),
-        name: None,
-        args: None,
-        session_id: None,
-        observation_origin: None,
-        client_kind: None,
+    let (service, shutdown_requested) = connection::Service::new(sdk.clone());
+    #[cfg(target_os = "macos")]
+    let service = {
+        let display_frame_root =
+            display_frame_root_for_socket(socket_path, listener.is_default_endpoint());
+        if display_frame_root.is_some() {
+            platform_macos::capture::prewarm_visible_frame();
+        }
+        service.with_display_frame_root(display_frame_root)
     };
-    match send_request(socket_path, &req) {
-        Ok(_) => {
-            // Poll until daemon stops responding (up to 2 seconds).
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                // On Windows the pipe path isn't a filesystem file; probe liveness instead.
-                let gone = if std::path::Path::new(socket_path).exists() {
-                    false
-                } else {
-                    !is_daemon_listening(socket_path)
-                };
-                if gone {
-                    // Swift's `stop` exits silently on success (no stdout
-                    // line) — match that for byte-for-byte parity.
-                    return;
+    let shutdown_reason = async {
+        tokio::select! {
+            _ = shutdown_requested => "Cua Driver daemon shutting down.",
+            () = embedded_host_exit() => {
+                "Cua Driver embedded host closed its lifetime pipe; shutting down."
+            }
+            () = executable_replacement() => {
+                "Cua Driver was updated on disk; shutting down so the next launch runs the new install."
+            }
+            () = termination => "Cua Driver daemon received a termination signal; shutting down.",
+        }
+    };
+    tokio::pin!(shutdown_reason);
+
+    let mut connections = tokio::task::JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            client = listener.accept() => match client {
+                Ok(client) => {
+                    reap_finished_connections(&mut connections);
+                    connections.spawn(service.clone().serve(client));
                 }
-                if std::time::Instant::now() >= deadline {
-                    eprintln!("Cua Driver daemon did not release socket within 2s");
-                    std::process::exit(1);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                Err(error) => break Err(error),
+            },
+            reason = &mut shutdown_reason => {
+                eprintln!("{reason}");
+                break Ok(());
             }
         }
-        Err(e) => {
-            eprintln!("stop: {e}");
-            std::process::exit(1);
+    };
+
+    // Accepted connections may still own SDK/session state after the listener
+    // stops. Abort and join them before tearing down the SDK runtime.
+    connections.shutdown().await;
+    drop(listener);
+    if let Some(pid_path) = &pid_path {
+        claim::remove_owned_pid_file(pid_path);
+    }
+    // The last pipe instance is gone, so a successor may take the name while
+    // this process finishes tearing down.
+    #[cfg(target_os = "windows")]
+    drop(socket_lock);
+    sdk.shutdown()
+        .await
+        .map_err(|error| anyhow::anyhow!("shut down SDK runtime: {error}"))?;
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn display_frame_root_for_socket(
+    socket_path: &str,
+    is_default_endpoint: bool,
+) -> Option<std::path::PathBuf> {
+    (!is_default_endpoint)
+        .then(|| {
+            std::path::Path::new(socket_path)
+                .parent()
+                .filter(|parent| parent.is_absolute())
+                .map(std::path::Path::to_path_buf)
+        })
+        .flatten()
+}
+
+fn reap_finished_connections(connection_tasks: &mut tokio::task::JoinSet<()>) {
+    while let Some(result) = connection_tasks.try_join_next() {
+        if let Err(error) = result {
+            if error.is_panic() {
+                tracing::warn!("service connection task panicked: {error}");
+            }
         }
     }
 }
 
-/// `cua-driver status` implementation.
-pub fn run_status_cmd(socket_path: &str, pid_file_path: &str) {
-    if is_daemon_listening(socket_path) {
-        println!("Cua Driver daemon is running");
-        println!("  socket: {socket_path}");
-        if let Some(pid) = read_pid_file(pid_file_path) {
-            println!("  pid: {pid}");
-        } else {
-            println!("  pid: unknown (no pid file)");
-        }
-        let request = DaemonRequest {
-            method: "authorization_status".to_owned(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: Some(ToolObservationOrigin::Direct),
-            client_kind: None,
-        };
-        if let Ok(response) = send_request(socket_path, &request) {
-            if let Some(status) = response.result {
-                println!(
-                    "  permission mode: {} ({})",
-                    status["permission_mode"].as_str().unwrap_or("invalid"),
-                    status["permission_mode_source"]
-                        .as_str()
-                        .unwrap_or("unknown source")
-                );
-                println!(
-                    "  user policy: configured={}, active={}, valid={}",
-                    status["user_policy_configured"].as_bool().unwrap_or(false),
-                    status["user_policy_active"].as_bool().unwrap_or(false),
-                    status["user_policy_valid"].as_bool().unwrap_or(false),
-                );
-                if let Some(hash) = status["user_policy_sha256"].as_str() {
-                    println!("  user policy sha256: {hash}");
-                }
-                println!(
-                    "  managed policy: configured={}, active={}, valid={}",
-                    status["managed_policy_configured"]
-                        .as_bool()
-                        .unwrap_or(false),
-                    status["managed_policy_active"].as_bool().unwrap_or(false),
-                    status["managed_policy_valid"].as_bool().unwrap_or(false),
-                );
-                if let Some(hash) = status["managed_policy_sha256"].as_str() {
-                    println!("  managed policy sha256: {hash}");
-                }
-                println!(
-                    "  protected consent collector: {}",
-                    status["protected_consent_collector"]
-                        .as_str()
-                        .unwrap_or("unavailable")
-                );
-                println!(
-                    "  session policy: configured={}, approved_at_startup={}, valid={}",
-                    status["session_policy_configured"]
-                        .as_bool()
-                        .unwrap_or(false),
-                    status["session_policy_approved_at_startup"]
-                        .as_bool()
-                        .unwrap_or(false),
-                    status["session_policy_valid"].as_bool().unwrap_or(false),
-                );
-                if let Some(manifest) = status["session_policy"].as_object() {
-                    println!(
-                        "  session policy sha256: {}",
-                        manifest
-                            .get("sha256")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown")
-                    );
-                }
+/// Resolve when the host that embeds this daemon closes its lifetime pipe.
+async fn embedded_host_exit() {
+    use tokio::io::AsyncReadExt as _;
+
+    if !cua_driver_core::parent_liveness_stdin_enabled() {
+        return pending().await;
+    }
+    let mut stdin = tokio::io::stdin();
+    let mut buffer = [0_u8; 64];
+    while matches!(stdin.read(&mut buffer).await, Ok(read) if read > 0) {}
+}
+
+/// Resolve once an update has replaced the executable this daemon runs.
+/// macOS checks the TCC grants of a daemon left running the old image against
+/// an install that is gone, so its permission gate never opens (#7461). The
+/// daemon exits instead; launchd or the next client launch starts the new one.
+/// An embedded host owns this process's lifetime, so its daemon stays.
+async fn executable_replacement() {
+    #[cfg(target_os = "macos")]
+    if !cua_driver_core::embedded_mode() {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            if platform_macos::running_image::was_replaced() {
+                return;
             }
         }
+    }
+    pending().await
+}
+
+/// Resolve on SIGTERM, SIGINT or SIGHUP. A signal the launcher left ignored
+/// (`nohup`, a background job) stays ignored.
+#[cfg(unix)]
+fn termination_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut signals = Vec::new();
+    // Embedded hosts keep control of their own signal handlers.
+    let kinds = if cua_driver_core::embedded_mode() {
+        Vec::new()
     } else {
-        eprintln!("Cua Driver daemon is not running");
-        std::process::exit(1);
-    }
-}
-
-/// Revoke one authorization/session scope or every live scope. This local
-/// control is intentionally deny-only and never accepts a grant token.
-pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
-    let request = DaemonRequest {
-        method: "revoke_authorization".to_owned(),
-        name: None,
-        args: Some(if all {
-            serde_json::json!({"all": true})
-        } else {
-            serde_json::json!({"session": session})
-        }),
-        session_id: None,
-        observation_origin: Some(ToolObservationOrigin::Direct),
-        client_kind: None,
+        vec![
+            SignalKind::terminate(),
+            SignalKind::interrupt(),
+            SignalKind::hangup(),
+        ]
     };
-    match send_request(socket_path, &request) {
-        Ok(response) if response.ok => {
-            let result = response.result.unwrap_or_default();
-            println!(
-                "Revoked {} authorization scope(s).",
-                result["revoked"].as_u64().unwrap_or(0)
-            );
+    for kind in kinds {
+        if !signal_is_ignored(kind.as_raw_value()) {
+            signals.push(signal(kind)?);
         }
-        Ok(response) => {
-            eprintln!(
-                "{}",
-                response
-                    .error
-                    .unwrap_or_else(|| "authorization revocation failed".to_owned())
-            );
-            std::process::exit(response.exit_code.unwrap_or(1));
+    }
+    Ok(std::future::poll_fn(move |cx| {
+        if signals
+            .iter_mut()
+            .any(|signal| signal.poll_recv(cx).is_ready())
+        {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
         }
-        Err(error) => {
-            eprintln!("authorization revocation failed: {error}");
-            std::process::exit(1);
-        }
+    }))
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_is_ignored(signal: libc::c_int) -> bool {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    unsafe {
+        libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) == 0
+            && action.assume_init().sa_sigaction == libc::SIG_IGN
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────
-
-#[cfg(all(test, unix))]
-mod socket_tests {
-    use super::{remove_owned_socket, secure_local_socket, socket_identity};
-    use std::os::unix::fs::PermissionsExt as _;
-
-    #[test]
-    fn every_local_service_socket_is_forced_private() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("driver.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o770)).unwrap();
-
-        secure_local_socket(socket.to_str().unwrap()).unwrap();
-        assert_eq!(
-            std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
-    #[test]
-    fn cleanup_preserves_a_replacement_socket() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("driver.sock");
-        let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let first_identity = socket_identity(socket.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&socket).unwrap();
-        let _replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-
-        remove_owned_socket(socket.to_str().unwrap(), first_identity);
-
-        assert!(socket.exists());
-        drop(first);
-    }
+/// Resolve on Ctrl+C or Ctrl+Break from the daemon's console.
+#[cfg(target_os = "windows")]
+fn termination_signal() -> std::io::Result<impl Future<Output = ()>> {
+    // Embedded hosts keep control of their own console handlers.
+    let watched = if cua_driver_core::embedded_mode() {
+        None
+    } else {
+        Some((
+            tokio::signal::windows::ctrl_c()?,
+            tokio::signal::windows::ctrl_break()?,
+        ))
+    };
+    Ok(async move {
+        let Some((mut interrupt, mut ctrl_break)) = watched else {
+            return pending().await;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = ctrl_break.recv() => {}
+        }
+    })
 }
 
+/// Run the daemon server on `socket_path` after claiming it.
 #[cfg(all(test, unix))]
-mod gate_tests {
-    //! Ended-session resurrection guard wired into the `call` dispatch.
-    //!
-    //! Closes PR #1779's gap: `is_session_ended()` was dead code, so an
-    //! in-flight per-call request landing AFTER `session_end` fired would
-    //! re-create session-owned metadata (cursor registry / config override)
-    //! the reaper already passed. The gate REJECTS a `call` carrying an ended
-    //! session id LOUDLY (isError) — a silent benign-ok was a trap that looked
-    //! like success while doing nothing. The session-lifecycle tools are exempt:
-    //! a `start_session` re-declare REVIVES the id so its subsequent actions run
-    //! again. Live and anonymous calls always pass through.
+pub(crate) async fn run_serve(
+    sdk: Arc<SdkAdapter>,
+    socket_path: &str,
+    pid_file: Option<&PidFile>,
+) -> anyhow::Result<()> {
+    let socket_lock = claim::claim_socket(socket_path)?;
+    serve_claimed_socket(sdk, socket_path, pid_file, socket_lock, pending()).await
+}
 
-    use super::{run_serve, send_request, DaemonRequest};
-    use async_trait::async_trait;
-    use cua_driver_core::protocol::ToolResult;
-    use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
-    use serde_json::Value;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(all(test, target_os = "windows"))]
+mod pipe_shutdown_tests {
+    use super::{serve_claimed_socket, PidFile};
+    use std::future::pending;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
-    static PROBE_INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
-    struct ProbeTool {
-        def: ToolDef,
-    }
-
-    impl ProbeTool {
-        fn new() -> Self {
-            Self {
-                def: ToolDef {
-                    name: "probe".into(),
-                    description: "test probe; bumps a shared invocation counter".into(),
-                    input_schema: serde_json::json!({"type": "object"}),
-                    read_only: false,
-                    destructive: false,
-                    idempotent: true,
-                    open_world: false,
-                },
+    async fn connect(pipe: &str) -> BufReader<NamedPipeClient> {
+        for _ in 0..250 {
+            if let Ok(client) = ClientOptions::new().open(pipe) {
+                return BufReader::new(client);
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        panic!("daemon never opened {pipe}");
     }
 
-    fn register_probe(registry: &mut ToolRegistry) {
-        registry.register(Box::new(ProbeTool::new()));
-    }
-
-    #[async_trait]
-    impl Tool for ProbeTool {
-        fn def(&self) -> &ToolDef {
-            &self.def
-        }
-        async fn invoke(&self, _args: Value) -> ToolResult {
-            PROBE_INVOCATIONS.fetch_add(1, Ordering::SeqCst);
-            ToolResult::text("probe ran")
-        }
-    }
-
-    fn call_req(sid: Option<&str>) -> DaemonRequest {
-        DaemonRequest {
-            method: "call".into(),
-            name: Some("probe".into()),
-            args: Some(serde_json::json!({})),
-            session_id: sid.map(|s| s.to_owned()),
-            observation_origin: None,
-            client_kind: None,
-        }
+    async fn request(client: &mut BufReader<NamedPipeClient>, line: serde_json::Value) {
+        let mut line = line.to_string();
+        line.push('\n');
+        client.get_mut().write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        client.read_line(&mut reply).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ended_session_call_is_gated_live_and_anon_pass() {
-        let _runtime_guard = crate::test_runtime_lock().lock().await;
-        PROBE_INVOCATIONS.store(0, Ordering::SeqCst);
-
-        let driver =
-            cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..cursor_overlay::CursorConfig::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                claude_code_compatibility: false,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register_probe),
-            });
-        let direct_driver = driver.clone();
-        let sdk = crate::sdk_adapter::SdkAdapter::load(driver)
-            .await
-            .expect("SDK adapter");
-        let direct = direct_driver
-            .call_tool("probe".into(), "{}".into())
-            .await
-            .expect("direct SDK probe");
-        assert!(direct.raw_json.contains("probe ran"));
-        assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 1);
-        PROBE_INVOCATIONS.store(0, Ordering::SeqCst);
-
-        // Unique temp socket — never the default socket / CuaDriver.app daemon.
-        let socket = format!(
-            "/tmp/cua-driver-gate-test-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+    async fn shutdown_drains_open_control_connections() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let pipe = format!(
+            r"\\.\pipe\cua-driver-drain-{}",
+            uuid::Uuid::new_v4().simple()
         );
-        let socket_for_server = socket.clone();
-        let reg_for_server = sdk.clone();
-        let server = tokio::spawn(async move {
-            let _ = run_serve(reg_for_server, &socket_for_server, None).await;
-        });
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("driver.pid");
+        let session = format!("drain-{}", uuid::Uuid::new_v4().simple());
 
-        // Wait for the daemon to bind.
-        for _ in 0..100 {
-            if std::path::Path::new(&socket).exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // The Windows serve future is not `Send`, so drive it beside the
+        // clients on this task instead of spawning it.
+        let pid_file_arg = PidFile::At(pid_file.to_str().unwrap().to_owned());
+        let serve = serve_claimed_socket(sdk, &pipe, Some(&pid_file_arg), None, pending());
+        let clients = async {
+            let mut control = connect(&pipe).await;
+            request(
+                &mut control,
+                serde_json::json!({"method": "session_begin", "session_id": session}),
+            )
+            .await;
+            assert_eq!(
+                std::fs::read_to_string(&pid_file).unwrap(),
+                std::process::id().to_string()
+            );
+
+            let mut stopper = connect(&pipe).await;
+            request(&mut stopper, serde_json::json!({"method": "shutdown"})).await;
+            control
+        };
+        let (served, mut control) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve, clients)
+        })
+        .await
+        .expect("the daemon exits after shutdown");
+        served.unwrap();
+
+        // The control connection was still open; shutdown must have closed it.
+        let mut rest = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), control.read_line(&mut rest))
+            .await
+            .expect("shutdown closes connections it accepted");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?} {rest:?}");
+        assert!(!pid_file.exists());
+    }
+}
+
+#[cfg(all(test, any(unix, target_os = "windows")))]
+mod connection_reaping_tests {
+    use super::reap_finished_connections;
+
+    #[tokio::test]
+    async fn finished_connection_tasks_are_released() {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            tasks.spawn(async {});
+        }
+        let live = tokio::sync::Notify::new();
+        let live = std::sync::Arc::new(live);
+        let waiter = live.clone();
+        tasks.spawn(async move { waiter.notified().await });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
         }
 
-        let sid = "gate-test-session-A1B2C3";
+        reap_finished_connections(&mut tasks);
 
-        // 1. LIVE session call → tool runs.
-        let socket1 = socket.clone();
-        let s1 = sid.to_owned();
-        let resp =
-            tokio::task::spawn_blocking(move || send_request(&socket1, &call_req(Some(&s1))))
-                .await
-                .unwrap()
-                .expect("live call response");
-        assert!(resp.ok, "live-session call should succeed");
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            1,
-            "live-session call must invoke the tool"
-        );
-
-        // 2. End the session (mirrors the control-conn EOF reaper path).
-        let socket2 = socket.clone();
-        let end = DaemonRequest {
-            method: "session_end".into(),
-            name: None,
-            args: None,
-            session_id: Some(sid.to_owned()),
-            observation_origin: None,
-            client_kind: None,
-        };
-        let resp = tokio::task::spawn_blocking(move || send_request(&socket2, &end))
-            .await
-            .unwrap()
-            .expect("session_end response");
-        assert!(resp.ok, "session_end should ack ok");
-
-        // 3. ENDED session call carrying the same sid → REJECTED LOUDLY. The
-        //    tool must NOT run, and the caller must see a failure (not a phantom
-        //    success that silently does nothing).
-        let socket3 = socket.clone();
-        let s3 = sid.to_owned();
-        let resp =
-            tokio::task::spawn_blocking(move || send_request(&socket3, &call_req(Some(&s3))))
-                .await
-                .unwrap()
-                .expect("ended call response");
-        assert!(
-            !resp.ok,
-            "ended-session call must be rejected loudly (not ok)"
-        );
-        assert!(
-            resp.error.as_deref().unwrap_or("").contains("has ended"),
-            "rejection must explain the session ended; got {:?}",
-            resp.error
-        );
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            1,
-            "rejected ended-session call must not invoke the tool — resurrection closed"
-        );
-
-        // 3b. Explicit re-declare via start_session REVIVES the id.
-        let socket3b = socket.clone();
-        let s3b = sid.to_owned();
-        let start = DaemonRequest {
-            method: "call".into(),
-            name: Some("start_session".into()),
-            // Session policy is caller-declared. The transport session id is
-            // cleanup/ownership metadata and must not grant policy authority.
-            args: Some(serde_json::json!({ "session": s3b.clone() })),
-            session_id: Some(s3b),
-            observation_origin: None,
-            client_kind: None,
-        };
-        let resp = tokio::task::spawn_blocking(move || send_request(&socket3b, &start))
-            .await
-            .unwrap()
-            .expect("start_session response");
-        assert!(
-            resp.ok,
-            "start_session must run even for an ended id (lifecycle-exempt)"
-        );
-
-        // 3c. A call on the revived id now RUNS again.
-        let socket3c = socket.clone();
-        let s3c = sid.to_owned();
-        let resp =
-            tokio::task::spawn_blocking(move || send_request(&socket3c, &call_req(Some(&s3c))))
-                .await
-                .unwrap()
-                .expect("revived call response");
-        assert!(resp.ok, "call on a revived session should succeed");
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            2,
-            "revived-session call must invoke the tool again"
-        );
-
-        // 3d. Bulk revocation must update the adapter-local public tombstone
-        // mirror as well as the runtime-private core tracker.
-        let socket3d = socket.clone();
-        let revoke_all = DaemonRequest {
-            method: "revoke_authorization".into(),
-            name: None,
-            args: Some(serde_json::json!({"all": true})),
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
-        let resp = tokio::task::spawn_blocking(move || send_request(&socket3d, &revoke_all))
-            .await
-            .unwrap()
-            .expect("revoke-all response");
-        assert!(resp.ok, "revoke-all should ack ok");
-
-        let socket3e = socket.clone();
-        let s3e = sid.to_owned();
-        let resp =
-            tokio::task::spawn_blocking(move || send_request(&socket3e, &call_req(Some(&s3e))))
-                .await
-                .unwrap()
-                .expect("bulk-revoked call response");
-        assert!(
-            !resp.ok,
-            "bulk-revoked session call must preserve the loud legacy transport refusal"
-        );
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            2,
-            "bulk-revoked session call must not invoke the tool"
-        );
-
-        // 4. Anonymous call (no session id) still passes — no false positive.
-        let socket4 = socket.clone();
-        let resp = tokio::task::spawn_blocking(move || send_request(&socket4, &call_req(None)))
-            .await
-            .unwrap()
-            .expect("anon call response");
-        assert!(resp.ok, "anonymous call should succeed");
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            3,
-            "anonymous (no session id) call must still invoke the tool"
-        );
-
-        // Tear down the daemon.
-        let socket5 = socket.clone();
-        let shutdown = DaemonRequest {
-            method: "shutdown".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
-        let _ = tokio::task::spawn_blocking(move || send_request(&socket5, &shutdown)).await;
-        let _ = server.await;
-        let _ = std::fs::remove_file(&socket);
+        assert_eq!(tasks.len(), 1, "only the still-running connection remains");
+        live.notify_one();
     }
-}
 
-#[cfg(test)]
-mod telemetry_routing_tests {
-    use super::*;
-
-    fn request(origin: Option<ToolObservationOrigin>) -> DaemonRequest {
-        DaemonRequest {
-            method: "call".into(),
-            name: Some("browser_click".into()),
-            args: Some(serde_json::json!({})),
-            session_id: Some("bounded-session".into()),
-            observation_origin: origin,
-            client_kind: None,
+    #[tokio::test]
+    async fn a_panicked_connection_task_is_reaped_without_panicking_the_daemon() {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async { panic!("connection task panic") });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
         }
-    }
-
-    #[test]
-    fn observation_origin_selects_exactly_one_transport() {
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::McpProxy))),
-            Some(crate::telemetry::Transport::McpStdio)
-        );
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::Direct))),
-            Some(crate::telemetry::Transport::Daemon)
-        );
-        assert_eq!(daemon_observation_transport(&request(None)), None);
-    }
-
-    #[test]
-    fn observation_origin_is_additive_and_backward_compatible() {
-        let legacy: DaemonRequest = serde_json::from_value(serde_json::json!({
-            "method": "call",
-            "name": "click",
-            "args": {},
-            "session_id": "bounded-session"
-        }))
-        .unwrap();
-        assert_eq!(legacy.observation_origin, None);
-
-        let current = serde_json::to_value(request(Some(ToolObservationOrigin::McpProxy))).unwrap();
-        assert_eq!(current["observation_origin"], "mcp_proxy");
+        reap_finished_connections(&mut tasks);
+        assert!(tasks.is_empty());
     }
 }
 
-#[cfg(test)]
-mod service_authorization_status_tests {
-    use super::service_authorization_status;
+#[cfg(all(test, target_os = "macos"))]
+mod display_frame_root_tests {
+    use super::display_frame_root_for_socket;
+    use std::path::PathBuf;
 
     #[test]
-    fn only_an_embedded_authenticated_service_reports_binding_ready() {
-        let standalone = service_authorization_status(false);
-        assert_eq!(standalone["session_mode_delegation_ready"], false);
-
-        let embedded = service_authorization_status(true);
-        assert_eq!(embedded["session_mode_delegation_enabled"], true);
-        assert_eq!(embedded["session_mode_delegation_ready"], true);
+    fn requires_non_default_absolute_socket_parent() {
         assert_eq!(
-            embedded["session_mode_delegation_blocker"],
-            serde_json::Value::Null
+            display_frame_root_for_socket("/var/tmp/sockdir/cua-driver.sock", false),
+            Some(PathBuf::from("/var/tmp/sockdir"))
         );
         assert_eq!(
-            embedded["session_mode_binding"],
-            "authenticated_embedded_host_connection"
+            display_frame_root_for_socket("/var/tmp/sockdir/cua-driver.sock", true),
+            None
         );
-    }
-}
-
-#[cfg(test)]
-mod session_boundary_tests {
-    use super::{active_proxy_sessions, apply_session_identity, inject_browser_approvals};
-    use cua_driver_core::browser::approval::MCP_HOST_APPROVAL_ARG;
-    use cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG;
-    use serde_json::json;
-
-    #[test]
-    fn explicit_session_becomes_session_id_and_is_returned() {
-        let mut args = json!({ "x": 1, "session": "research-1" });
-        let eff = apply_session_identity(&mut args, &None);
-        assert_eq!(eff.as_deref(), Some("research-1"));
-        assert_eq!(args["_session_id"], "research-1");
-        assert!(args.get("_transport_session_id").is_none());
-    }
-
-    #[test]
-    fn public_and_transport_sessions_remain_independent() {
-        let mut args = json!({ "session": "capability-session" });
-        let eff = apply_session_identity(&mut args, &Some("proxy-session".to_owned()));
-        assert_eq!(eff.as_deref(), Some("capability-session"));
-        assert_eq!(args["_session_id"], "capability-session");
-        assert_eq!(args["_transport_session_id"], "proxy-session");
-    }
-
-    #[test]
-    fn no_session_falls_back_to_minted_for_session_id_only() {
-        // The minted per-connection id drives `_session_id` (recording / config
-        // lifecycle) but there is NO explicit `session`, so the cursor resolver
-        // — which reads `session`/`cursor_id`, not `_session_id` — sees nothing.
-        let mut args = json!({ "x": 1 });
-        let eff = apply_session_identity(&mut args, &Some("mcp-123".to_owned()));
-        assert_eq!(args["_session_id"], "mcp-123");
-        assert_eq!(eff.as_deref(), Some("mcp-123"));
-        assert_eq!(args["_transport_session_id"], "mcp-123");
-        assert!(args.get("session").is_none());
-    }
-
-    #[test]
-    fn anonymous_when_no_session_and_no_minted() {
-        let mut args = json!({ "x": 1 });
-        let eff = apply_session_identity(&mut args, &None);
-        assert!(eff.is_none());
-        assert!(args.get("_session_id").is_none());
-    }
-
-    #[test]
-    fn caller_set_session_id_is_replaced_by_minted() {
-        let mut args = json!({ "_session_id": "caller-set" });
-        let eff = apply_session_identity(&mut args, &Some("mcp-999".to_owned()));
-        assert_eq!(args["_session_id"], "mcp-999");
-        assert_eq!(args["_transport_session_id"], "mcp-999");
-        assert_eq!(eff.as_deref(), Some("mcp-999"));
-    }
-
-    #[test]
-    fn browser_prepare_approval_requires_a_live_proxy_session() {
-        let session = "approval-boundary-test";
-        let mut raw_args = json!({"pid": 42});
-        inject_browser_approvals("browser_prepare", &mut raw_args, Some(session));
-        assert!(raw_args.get(MCP_HOST_APPROVAL_ARG).is_none());
-
-        active_proxy_sessions()
-            .lock()
-            .unwrap()
-            .insert(session.to_owned());
-        let mut proxy_args = json!({"pid": 42});
-        inject_browser_approvals("browser_prepare", &mut proxy_args, Some(session));
-        active_proxy_sessions().lock().unwrap().remove(session);
-        assert_eq!(proxy_args[MCP_HOST_APPROVAL_ARG], true);
-
-        let mut other_tool = json!({"pid": 42});
-        active_proxy_sessions()
-            .lock()
-            .unwrap()
-            .insert(session.to_owned());
-        inject_browser_approvals("get_browser_state", &mut other_tool, Some(session));
-        active_proxy_sessions().lock().unwrap().remove(session);
-        assert!(other_tool.get(MCP_HOST_APPROVAL_ARG).is_none());
-
-        let mut raw_download = json!({"destination_root": "/private/path"});
-        inject_browser_approvals("browser_download", &mut raw_download, Some(session));
-        assert!(raw_download.get(MCP_HOST_DOWNLOAD_APPROVAL_ARG).is_none());
-
-        active_proxy_sessions()
-            .lock()
-            .unwrap()
-            .insert(session.to_owned());
-        let mut proxy_download = json!({"destination_root": "/private/path"});
-        inject_browser_approvals("browser_download", &mut proxy_download, Some(session));
-        active_proxy_sessions().lock().unwrap().remove(session);
-        assert_eq!(proxy_download[MCP_HOST_DOWNLOAD_APPROVAL_ARG], true);
+        assert_eq!(
+            display_frame_root_for_socket("cua-driver.sock", false),
+            None
+        );
+        assert_eq!(
+            display_frame_root_for_socket("./cua-driver.sock", false),
+            None
+        );
+        assert_eq!(
+            display_frame_root_for_socket("relative/dir/cua-driver.sock", false),
+            None
+        );
     }
 }

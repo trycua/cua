@@ -7,19 +7,26 @@ implementations, testkit, and helper crates.
 
 | Crate | Purpose |
 | --- | --- |
-| `cua-driver` | Main CLI/MCP daemon and integration tests |
+| `cua-driver` | Main CLI/MCP daemon and hermetic integration tests |
+| `cua-driver-e2e` | Desktop E2E suites that the canonical OS runners select; never shipped |
 | `cua-driver-core` | Shared protocol, tool models, config, and CDP helpers |
 | `platform-macos` | macOS AX, capture, input, browser, and daemon support |
 | `platform-windows` | Windows UIA, capture, input, overlay, and diagnostics |
 | `platform-linux` | Linux AT-SPI, X11/Wayland, capture, and input support |
 | `cua-driver-testkit` | Test-only helpers for spawning the daemon and parsing responses |
 | `cua-driver-uia` | Windows UIAccess worker |
-| `cursor-overlay` | Cross-platform semantic cursor renderer and bounded compiled-theme loader |
-| `cursor-theme-cli` | Short-lived dotLottie validation, compilation, preview, and installation sidecar |
-| `pip-preview` | Packaging preview helper |
+| `cursor-overlay` | Agent cursor state, tile rasterizer, and the one overlay host behind each platform's window |
 
 Platform crates are selected with `cfg(target_os)` from the main driver crate.
 Keep platform-specific behavior inside the matching `platform-<os>` crate.
+
+## Local daemon sessions
+
+The [internal protocol](scripts/daemon-lanes/protocol.md) pairs one ordered
+JSON command and event stream with a read-only local frame ring. See the
+[TLA+ model](crates/cua-driver-live/models/daemon_lanes.md) for the concurrency
+properties and the [Linux replay](scripts/daemon-lanes/README.md) for the
+performance comparison and reproduction steps.
 
 ## Build
 
@@ -54,18 +61,28 @@ Default tests should be headless and safe for CI:
 
 ```bash
 cargo test -p cua-driver-core
-cargo test -p cua-driver --test protocol_mcp_test
+cargo test -p cua-driver --test protocol_schema_test
 ```
 
-GUI and VM-backed tests are marked `#[ignore]` and require harness apps from
-`../tests/fixtures/build/` plus a real interactive desktop session:
+GUI and VM-backed tests live in `cua-driver-e2e`, are marked `#[ignore]`, and
+require a built driver, harness apps from `../tests/fixtures/build/`, and a
+real interactive desktop session:
 
 ```bash
-cargo test -p cua-driver --test harness_appkit_test -- --ignored --nocapture
-cargo test -p cua-driver --test harness_wpf_test -- --ignored --nocapture
+cargo build -p cua-driver
+cargo test -p cua-driver-e2e --test harness_appkit_test -- --ignored --nocapture
+cargo test -p cua-driver-e2e --test harness_wpf_test -- --ignored --nocapture
 ```
 
-See `crates/cua-driver/tests/README.md` for the test matrix.
+See `crates/cua-driver-e2e/tests/README.md` for the desktop E2E suites and
+`crates/cua-driver/tests/README.md` for the hermetic driver tests.
+
+Testkit-owned daemons use a temporary `CUA_DRIVER_RS_HOME` on every platform.
+On Windows this isolates driver state without redirecting `LOCALAPPDATA`,
+`APPDATA`, or `USERPROFILE`, which Windows app discovery needs. Explicit caller
+environment values take precedence; `SHARE_HOST_STATE` opts a testkit spawn out
+of isolation. Use separate roots for independent driver instances. This isolates
+files, not the operating system's credential store.
 
 ## Generated Outputs
 
@@ -73,23 +90,100 @@ See `crates/cua-driver/tests/README.md` for the test matrix.
 - `test-apps/harness-*/`: staged harness apps, ignored.
 - `test-apps/README.md`: explains how staged harness outputs are produced.
 
+## Capture visibility and session context
+
+`CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy::sensitive())`
+enables the password-manager preset in an embedded runtime. Add app identifiers
+to `exclude_bundle_ids` or OS process IDs to `exclude_pids`. A host can instead
+use `create_with_policy_file` to load the same YAML or JSON document as the
+daemon. An `excluded_apps` section augments the host's tool restrictions.
+Invalid configuration fails at creation. Changing a loaded exclusion file
+blocks image and input operations until the original file is restored or
+the runtime is restarted.
+
+```rust
+use cua_driver_sdk::{CaptureFilter, CuaDriver, DriverError, ExcludedAppsPolicy};
+
+async fn inspect() -> Result<(), DriverError> {
+    let driver = CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy::sensitive())?;
+    let context = driver.active_context().await?;
+    if !context.excluded && !context.screen_locked {
+        if let Some(id) = context.frontmost_window_id {
+            let filter = CaptureFilter {
+                include_window_ids: vec![id],
+                ..Default::default()
+            };
+            let frame = driver.capture_frame(context.display_id, filter).await?;
+            println!("{} by {}", frame.width, frame.height);
+        }
+    }
+    driver.shutdown().await
+}
+```
+
+`capture_frame` returns raw pixels in an embedded runtime. Use
+`get_desktop_state_filtered` or `get_window_state_filtered` for ordinary SDK
+observations. An empty filter preserves the original capture. A per-read filter
+can further narrow the policy. Exclusions take precedence over included windows.
+
+`screen_lock()` returns the current state. Pass the last state and a timeout
+of up to 30,000 ms to `wait_for_screen_lock_change`. A timeout returns the
+current state. Core hosts can use `Session::run` with `ActiveContextInput`
+or `ScreenLockInput`. A missing monitor, title or document is represented
+by `None`. Treat `Unknown` and `Unavailable` as distinct from `Unlocked`.
+
+For C ABI v1.1, pass `excluded_apps` or `policy_file` in the existing creation
+options. The additive `cua_driver_active_context_v1`, `cua_driver_screen_lock_v1`
+and `cua_driver_capture_filtered_v1` functions use the existing cancellable
+operation and callback ownership rules. The filtered entry point requires a
+nonempty `capture_filter` in the desktop arguments. For a session or window
+capture, use the existing invoke functions with the corresponding tool name
+and the same JSON arguments. See [the public header](include/cua_driver_abi.h).
+
+## Default and preferred apps
+
+Call `driver.default_apps().await?` or `session.default_apps().await?` when
+choosing an app. The returned `DefaultApps` has optional `browser`, `mail`,
+`editor`, `pdf`, `terminal`, `music`, `chat`, and `notes` fields. Each
+`PreferredApp` gives the display name, native identifier and source. Python
+exposes `await driver.default_apps()` and TypeScript exposes
+`await driver.defaultApps()`.
+
+The driver checks native URL and file handlers first (`os_default`). For
+categories without a permitted handler, it prefers a running third-party app
+(`running`), then an installed one (`installed`). A stock app is the fallback.
+The driver uses LaunchServices on macOS, XDG MIME associations on Linux and
+Windows shell associations on Windows. It caches native candidates for two
+seconds and applies the current host and session exclusions on each read.
+A missing category means there is no verified, permitted choice.
+
+`cua-driver list_apps` and the MCP `list_apps` tool include `default_apps`
+alongside the inventory. Pass `{"defaults_only":true}` to skip that inventory.
+The compact `apps` tool includes just the preferred names when the session has
+`list_apps` access. Reading `active_context` does no app discovery.
+
 ## Permission Policies
 
-Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce a deny-by-default policy
-on all tool calls from MCP and CLI clients. If the variable is unset, or points to a path that does
-not exist, the driver keeps its backward-compatible behavior with no policy
-enforcement. Supported paths are:
+Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce restrictions on all
+tool calls from MCP and CLI clients. An allowlist denies unlisted tools.
+Supported paths include the following.
 
-- `.yaml` / `.yml`: a single YAML policy file.
+- `.yaml` / `.yml` / `.json` for a single policy document.
 - `.rego`: a single Rego policy file.
 - A directory: all top-level `.rego` files are loaded in sorted order.
+
+If `CUA_DRIVER_POLICY_FILE` is **unset**, the driver keeps its
+backward-compatible behavior with no policy enforcement. If it is **set to a
+path that does not exist, or that fails to load**, startup is a hard error: the
+daemon refuses to expose an action endpoint rather than silently running
+unconstrained.
 
 YAML policies allow unconstrained tools through `allow.tools`, constrained
 calls through `allow.rules`, and explicit overrides through `deny.tools`:
 
 ```yaml
 allow:
-  tools: [screenshot, scroll, wait]
+  tools: [get_window_state, get_desktop_state, scroll, wait]
   rules:
     - tool: click
       constraints:
@@ -103,7 +197,7 @@ allow:
         app:
           allowed: [Calculator, TextEdit, Safari]
 deny:
-  tools: [shell_execute, file_delete]
+  tools: [kill_app, browser_cdp]
 ```
 
 Rego policies must expose a boolean rule at `data.cua.policy.allow`. The input

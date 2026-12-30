@@ -51,11 +51,8 @@ class AgUVisStage1Processor(BaseProcessor):
             # Create annotated image
             annotated_path = self._annotate_image(shot, snapshot_html)
 
-            # Load images as PIL objects for HuggingFace datasets
-            from PIL import Image
-
-            screenshot_img = Image.open(shot)
-            annotated_img = Image.open(annotated_path)
+            screenshot_img = self._image_reference(shot)
+            annotated_img = self._image_reference(annotated_path)
 
             row = {
                 "images": [screenshot_img],
@@ -85,14 +82,8 @@ class AgUVisStage1Processor(BaseProcessor):
             if tag.get("data-bbox-center-hit") != "true":
                 continue
             # Extract bbox from this tag if present
-            try:
-                x = float(tag.get("data-bbox-x"))
-                y = float(tag.get("data-bbox-y"))
-                w = float(tag.get("data-bbox-width"))
-                h = float(tag.get("data-bbox-height"))
-                bbox = {"x": x, "y": y, "width": w, "height": h}
-            except (TypeError, ValueError):
-                # Skip items without bbox
+            bbox = self._bbox_of(tag)
+            if bbox is None:
                 continue
             if text not in seen:
                 items.append((text, bbox))
@@ -113,15 +104,10 @@ class AgUVisStage1Processor(BaseProcessor):
                 continue
             if tag.get("data-bbox-center-hit") != "true":
                 continue
-            try:
-                x = float(tag.get("data-bbox-x"))
-                y = float(tag.get("data-bbox-y"))
-                w = float(tag.get("data-bbox-width"))
-                h = float(tag.get("data-bbox-height"))
-                bbox = {"x": x, "y": y, "width": w, "height": h}
-            except (TypeError, ValueError):
+            bbox = self._bbox_of(tag)
+            if bbox is None:
                 continue
-            key = (label, x, y, w, h)
+            key = (label, *bbox.values())
             if key in seen:
                 continue
             out.append((label, bbox))
@@ -179,18 +165,13 @@ class AgUVisStage1Processor(BaseProcessor):
             cur = el
             bbox = None
             while cur is not None:
-                try:
-                    x = float(cur.get("data-bbox-x"))
-                    y = float(cur.get("data-bbox-y"))
-                    w = float(cur.get("data-bbox-width"))
-                    h = float(cur.get("data-bbox-height"))
-                    bbox = {"x": x, "y": y, "width": w, "height": h}
+                bbox = self._bbox_of(cur)
+                if bbox is not None:
                     # Require that the center hits the element bearing the bbox
                     if cur.get("data-bbox-center-hit") != "true":
                         bbox = None
                     break
-                except (TypeError, ValueError):
-                    cur = cur.parent if hasattr(cur, "parent") else None
+                cur = cur.parent
             if not bbox:
                 continue
             key = (txt, bbox["x"], bbox["y"], bbox["width"], bbox["height"])
@@ -394,6 +375,12 @@ class AgUVisStage1Processor(BaseProcessor):
                 r"drag\(.*?from_coord=\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]\s*,\s*to_coord=\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\].*?\)"
             )
 
+            def _floats(match: _re.Match) -> List[float] | None:
+                try:
+                    return [float(group) for group in match.groups()]
+                except ValueError:  # the page's author wrote something like 1..5
+                    return None
+
             def _norm_val(v: float, denom: float) -> float:
                 # If v > 1, treat as pixels; else assume already normalized
                 if v > 1.0:
@@ -408,8 +395,10 @@ class AgUVisStage1Processor(BaseProcessor):
                 # Normalize click x=, y=
                 m = click_xy.search(a)
                 if m:
-                    x = float(m.group(1))
-                    y = float(m.group(2))
+                    coords = _floats(m)
+                    if coords is None:
+                        continue
+                    x, y = coords
                     nx = _norm_val(x, W)
                     ny = _norm_val(y, H)
                     if not (0.0 < nx < 1.0 and 0.0 < ny < 1.0):
@@ -420,10 +409,10 @@ class AgUVisStage1Processor(BaseProcessor):
                 # Normalize drag from/to coords
                 m = drag_xy.search(a)
                 if m:
-                    fx = float(m.group(1))
-                    fy = float(m.group(2))
-                    tx = float(m.group(3))
-                    ty = float(m.group(4))
+                    coords = _floats(m)
+                    if coords is None:
+                        continue
+                    fx, fy, tx, ty = coords
                     nfx = _norm_val(fx, W)
                     nfy = _norm_val(fy, H)
                     ntx = _norm_val(tx, W)

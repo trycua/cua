@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Parity check for the `list-tools` CLI subcommand.
 //!
 //! Runs the binary directly and asserts:
@@ -5,6 +8,7 @@
 //! - Lines are sorted alphabetically by tool name (matches Swift's sort).
 //! - All expected core tools are present.
 
+#[cfg(target_os = "windows")]
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
@@ -36,21 +40,15 @@ fn main() {
     // All core tools are present.
     let expected = [
         "click",
-        "double_click",
-        "right_click",
+        "hover",
         "type_text",
         "press_key",
-        "hotkey",
         "scroll",
-        "screenshot",
         "list_apps",
         "list_windows",
-        "get_cursor_position",
-        "get_screen_size",
+        "get_desktop_state",
         "launch_app",
-        "move_cursor",
-        "set_agent_cursor_enabled",
-        "set_agent_cursor_motion",
+        "set_agent_cursor",
         "get_agent_cursor_state",
         "set_value",
         "get_config",
@@ -62,7 +60,7 @@ fn main() {
     ];
     for tool in expected {
         assert!(
-            names.iter().any(|n| *n == tool),
+            names.contains(&tool),
             "missing tool `{tool}` in list-tools output"
         );
     }

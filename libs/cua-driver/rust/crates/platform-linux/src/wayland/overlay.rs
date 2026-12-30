@@ -1,646 +1,475 @@
-//! Native-Wayland agent-cursor overlay via `zwlr_layer_shell_v1`.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! The Wayland overlay surface, on compositors with `zwlr_layer_shell_v1`.
 //!
-//! Replaces the X11-only `overlay.rs` render loop on wlroots compositors
-//! (sway, labwc, kwin 5.27+, hyprland) by creating a full-screen,
-//! click-through, always-on-top `wl_surface` anchored to the first output
-//! via `zwlr_layer_shell_v1`. The surface renders the same gradient-arrow
-//! cursor as the X11 path by sharing `cursor_overlay::RenderStateCore` —
-//! bloom, click-pulse, idle-fade, and motion all work identically.
-//!
-//! GNOME mutter does not expose `zwlr_layer_shell_v1` — those sessions
-//! either fall through to the X11 path (XWayland) or the nested-compositor
-//! mode that spawns labwc internally.
-//!
-//! Architecture mirrors the existing `wayland/persistent_vptr.rs`: one
-//! owner thread (`cua-overlay-wl`) holds the wayland Connection +
-//! EventQueue + layer surface; commands flow in over a `crossbeam-channel`.
-//! The render core is ticked at ~60Hz via a calloop timer so motion +
-//! spring physics + click pulse advance smoothly even when no new
-//! Position command has arrived.
+//! Each output that shows a cursor gets one transparent layer above
+//! everything, with an empty input region and no keyboard. It covers the
+//! output but holds a single pixel, stretched by `wp_viewporter`. A cursor is
+//! a small subsurface of it, so moving one commits a new position and no
+//! pixels, and a compositor that animates layers never animates a cursor.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
-use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
-use cursor_overlay::{CursorConfig, OverlayCommand, OverlayMsg, RenderStateCore};
-use wayland_client::{
-    protocol::{
-        wl_buffer::WlBuffer,
-        wl_compositor::WlCompositor,
-        wl_output::WlOutput,
-        wl_region::WlRegion,
-        wl_registry,
-        wl_shm::{self, WlShm},
-        wl_shm_pool::WlShmPool,
-        wl_surface::WlSurface,
-    },
-    Connection, Dispatch, Proxy, QueueHandle,
+use anyhow::Context as _;
+use cua_driver_core::agent_cursor::OverlayUnavailableReason;
+use cursor_overlay::{Display, Opened, OverlaySurface, SessionKey, SurfaceLost, Tile};
+use wayland_client::protocol::{
+    wl_buffer::{self, WlBuffer},
+    wl_compositor::WlCompositor,
+    wl_region::WlRegion,
+    wl_shm::{Format, WlShm},
+    wl_shm_pool::WlShmPool,
+    wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface,
+    wl_surface::WlSurface,
+};
+use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
-    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_shell_v1::{Layer as Level, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
-/// Commands the overlay owner thread accepts. The richer commands the
-/// cross-platform [`RenderStateCore`] understands (MoveTo, ClickPulse,
-/// SetPressed) are forwarded as-is so the layer-shell overlay matches the
-/// X11 visual: bloom + animated arrow + click pulse + press ring.
-enum WlOverlayCmd {
-    Cmd { cmd: OverlayCommand },
-    Remove,
-    Shutdown,
+use super::connection::{client_state, ignore_events, Client, Global, Globals};
+use super::logical_layout::{output_scale, track_outputs, Output, Outputs};
+use super::shm::Buffer;
+
+/// How long the compositor may take to answer. Commands never wait for it.
+const ANSWER_WITHIN: Duration = Duration::from_secs(1);
+
+/// The transparent parent of one output's cursors.
+struct Layer {
+    surface: WlSurface,
+    role: ZwlrLayerSurfaceV1,
+    viewport: Option<WpViewport>,
+    /// The size the compositor asked for, and the one last attached.
+    configured: Option<(u32, u32)>,
+    attached: Option<(u32, u32)>,
+    cursors: HashMap<SessionKey, Cursor>,
+    order: Vec<SessionKey>,
 }
 
-static TX: OnceLock<Sender<WlOverlayCmd>> = OnceLock::new();
-
-fn tx() -> Option<&'static Sender<WlOverlayCmd>> {
-    TX.get()
+struct Cursor {
+    surface: WlSurface,
+    place: WlSubsurface,
+    /// The tile and its offset inside the buffer, in device pixels.
+    shown: Option<(u64, (i32, i32))>,
 }
 
-/// Lazily start the owner thread. Idempotent — safe to call from every
-/// MCP tool invocation; subsequent calls are no-ops.
-pub fn ensure_started() {
-    TX.get_or_init(|| {
-        let (tx, rx) = bounded::<WlOverlayCmd>(64);
-        thread::Builder::new()
-            .name("cua-overlay-wl".into())
-            .spawn(move || {
-                if let Err(e) = owner_thread(rx) {
-                    tracing::warn!("cua-overlay-wl thread exited with error: {e}");
-                }
-            })
-            .expect("spawn cua-overlay-wl thread");
-        tx
-    });
-}
-
-/// Translate a generic [`OverlayMsg`] (the cross-platform command shape)
-/// to the layer-shell owner thread. The owner-thread render core consumes
-/// every variant the X11 path handles; only `ShowFocusRect` (macOS-only)
-/// is silently dropped here.
-pub fn forward(msg: &OverlayMsg) -> bool {
-    // Lazy startup: spawning the layer-shell owner thread + connecting to
-    // the Wayland compositor takes 100-300ms. Doing that at cua-driver mcp
-    // boot (the old eager-init path) was tipping the borderline CI
-    // cursor-click-gif test over its 20s budget. ensure_started is
-    // idempotent so calling it on every forward is fine — the OnceLock
-    // bypasses the spawn after the first call.
-    ensure_started();
-    let Some(tx) = tx() else { return false };
-    match msg {
-        OverlayMsg::Remove(k) => {
-            let _ = k;
-            let _ = tx.try_send(WlOverlayCmd::Remove);
-            true
-        }
-        OverlayMsg::Cmd(kc) => {
-            if matches!(&kc.cmd, OverlayCommand::ShowFocusRect(_)) {
-                return false;
-            }
-            let _ = tx.try_send(WlOverlayCmd::Cmd {
-                cmd: kc.cmd.clone(),
-            });
-            true
-        }
+impl Cursor {
+    fn destroy(self) {
+        self.place.destroy();
+        self.surface.destroy();
     }
 }
 
-/// Cleanly stop the owner thread. Tests use this; production code typically
-/// lets the thread die at process exit.
-pub fn shutdown() {
-    if let Some(tx) = tx() {
-        let _ = tx.send(WlOverlayCmd::Shutdown);
+impl Layer {
+    fn destroy(mut self) {
+        self.cursors
+            .drain()
+            .for_each(|(_, cursor)| cursor.destroy());
+        self.viewport.iter().for_each(WpViewport::destroy);
+        self.role.destroy();
+        self.surface.destroy();
     }
 }
 
-// ── owner thread ─────────────────────────────────────────────────────────
-
-struct OverlayState {
+#[derive(Default)]
+struct State {
     compositor: Option<WlCompositor>,
+    subcompositor: Option<WlSubcompositor>,
     shm: Option<WlShm>,
-    layer_shell: Option<ZwlrLayerShellV1>,
-    output: Option<WlOutput>,
-    output_w: u32,
-    output_h: u32,
-    surface: Option<WlSurface>,
-    layer_surface: Option<ZwlrLayerSurfaceV1>,
-    configured: bool,
-    /// Cross-platform render core: position, animation, gradient arrow,
-    /// bloom, click pulse, idle-fade. Shared verbatim with the X11 path.
-    core: RenderStateCore,
-    /// In-flight wl_shm buffers awaiting `wl_buffer.release` from the
-    /// compositor. Keyed by `WlBuffer` object id; value is the
-    /// `(mmap ptr, mmap size, memfd fd)` triple that must be unmapped +
-    /// closed once the compositor signals it's done with the buffer.
-    /// Replaces the per-redraw `mem::forget` leak: the previous frame's
-    /// memory is reclaimed as soon as the compositor releases it.
-    pending_buffers: HashMap<u32, (*mut libc::c_void, usize, i32)>,
+    shell: Option<ZwlrLayerShellV1>,
+    viewporter: Option<WpViewporter>,
+    outputs: Outputs,
+    layers: HashMap<u32, Layer>,
+    /// Buffers the compositor may still read, until it releases them.
+    held: HashMap<u32, Buffer>,
 }
 
-// SAFETY: the raw pointers in pending_buffers point at mmap regions owned
-// exclusively by this thread (the owner thread). OverlayState is never
-// shared across threads — wayland-client's EventQueue<State> is !Send so
-// it stays pinned to the owner thread. The Send/Sync bounds wayland-client
-// requires for State types apply to the struct as a whole, hence the
-// explicit assertion.
-unsafe impl Send for OverlayState {}
+impl Globals for State {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.compositor, 6);
+        global.bind_to(&mut self.subcompositor, 1);
+        global.bind_to(&mut self.shm, 1);
+        global.bind_to(&mut self.shell, 4);
+        global.bind_to(&mut self.viewporter, 1);
+        self.outputs.global(&global);
+    }
 
-impl Default for OverlayState {
-    fn default() -> Self {
-        Self {
-            compositor: None,
-            shm: None,
-            layer_shell: None,
-            output: None,
-            output_w: 0,
-            output_h: 0,
-            surface: None,
-            layer_surface: None,
-            configured: false,
-            core: RenderStateCore::new(CursorConfig::default()),
-            pending_buffers: HashMap::new(),
+    fn removed(&mut self, name: u32) {
+        if let Some(layer) = self.layers.remove(&name) {
+            layer.destroy();
         }
+        self.outputs.removed(name);
     }
 }
 
-fn dbg(msg: &str) {
-    if std::env::var_os("CUA_OVERLAY_DEBUG").is_some() {
-        eprintln!("[cua-overlay-wl] {msg}");
-    }
-}
+client_state!(State);
+track_outputs!(State, outputs);
+ignore_events!(State: WlCompositor, WlSubcompositor, WlSubsurface, WlShm, WlShmPool, WlSurface,
+    WlRegion, WpViewporter, WpViewport, ZwlrLayerShellV1);
 
-fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<OverlayState>();
-    let qh = queue.handle();
-    let _registry = conn.display().get_registry(&qh, ());
-
-    let mut state = OverlayState::default();
-    queue.roundtrip(&mut state)?;
-    for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
-    }
-
-    let compositor = state
-        .compositor
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose wl_compositor"))?;
-    let shm = state
-        .shm
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose wl_shm"))?;
-    let layer_shell = state
-        .layer_shell
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose zwlr_layer_shell_v1"))?;
-    let output = state
-        .output
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output"))?;
-
-    // Build the layer surface: fullscreen, overlay layer, click-through.
-    let surface = compositor.create_surface(&qh, ());
-    let layer_surface = layer_shell.get_layer_surface(
-        &surface,
-        Some(&output),
-        Layer::Overlay,
-        "cua-agent-cursor".to_string(),
-        &qh,
-        (),
-    );
-    // Anchor to all four edges = full screen.
-    layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-    layer_surface.set_size(0, 0);
-    layer_surface.set_exclusive_zone(-1);
-    layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-
-    // Click-through: empty input region.
-    let region: WlRegion = compositor.create_region(&qh, ());
-    surface.set_input_region(Some(&region));
-    region.destroy();
-
-    state.surface = Some(surface);
-    state.layer_surface = Some(layer_surface);
-
-    // First commit kicks off the configure handshake.
-    if let Some(s) = state.surface.as_ref() {
-        s.commit();
-    }
-
-    // Wait for the first configure event so we know the output dimensions
-    // before drawing.
-    for _ in 0..10 {
-        queue.roundtrip(&mut state)?;
-        if state.configured && state.output_w > 0 && state.output_h > 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-
-    if !state.configured {
-        anyhow::bail!("layer surface never received configure event");
-    }
-    dbg(&format!(
-        "configured: w={} h={}",
-        state.output_w, state.output_h
-    ));
-
-    // Main loop. Tick the render core at ~60Hz so motion + spring physics
-    // + click pulse animate smoothly; redraw every tick when the cursor is
-    // visible. Commands arriving via the channel update the render core
-    // first, then the next tick paints the result.
-    redraw(&mut state, &shm, &qh)?;
-    queue.roundtrip(&mut state)?;
-
-    let frame_dur = std::time::Duration::from_millis(16);
-    let mut last_tick = Instant::now();
-    loop {
-        // Drain all pending commands without blocking.
-        let mut shutdown = false;
-        loop {
-            match rx.try_recv() {
-                Ok(WlOverlayCmd::Shutdown) => {
-                    shutdown = true;
-                    break;
-                }
-                Ok(WlOverlayCmd::Cmd { cmd }) => {
-                    // Seed: if the cursor is still at the off-screen sentinel
-                    // `(-200, -200)` from `RenderStateCore::new`, snap to a
-                    // point near the MoveTo / SnapTo target so the spring
-                    // animation starts on-screen. Mirrors X11 overlay.rs's
-                    // `seed_start_if_sentinel` helper — without it, the
-                    // spring oscillates around the sentinel and the cursor
-                    // never reaches the screen.
-                    let seed_target = match &cmd {
-                        OverlayCommand::MoveTo { x, y, .. }
-                        | OverlayCommand::SnapTo { x, y, .. }
-                        | OverlayCommand::ClickPulse { x, y } => Some((*x, *y)),
-                        _ => None,
-                    };
-                    if let Some((tx, ty)) = seed_target {
-                        if state.core.pos.0 < -50.0 {
-                            const SEED_OFFSET: f64 = 16.0;
-                            let sx = (tx - SEED_OFFSET).max(2.0);
-                            let sy = (ty - SEED_OFFSET).max(2.0);
-                            state.core.pos = (sx, sy);
-                        }
-                    }
-                    // apply_command_base consumes every variant the X11
-                    // path handles. `move_to_snap_sentinel` / `click_pulse
-                    // _sentinel_only` are both `false` here — same as X11.
-                    let _ = state.core.apply_command_base(cmd, false, false);
-                }
-                Ok(WlOverlayCmd::Remove) => {
-                    // Single-cursor overlay: removing the active cursor
-                    // hides it. Multi-cursor wlroots support can layer on
-                    // top of this in a follow-up if needed.
-                    state.core.visible = false;
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => break,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    shutdown = true;
-                    break;
-                }
-            }
-        }
-        if shutdown {
-            break;
-        }
-
-        // Tick animation forward and repaint if anything changed.
-        let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f64().min(0.05);
-        last_tick = now;
-        state.core.tick_motion(dt);
-        if state.configured {
-            redraw(&mut state, &shm, &qh)?;
-        }
-        queue.dispatch_pending(&mut state)?;
-
-        // Sleep for the remainder of the frame budget so the loop doesn't
-        // spin. Channel-driven wakeups would be lower-latency, but layer
-        // overlays only need to keep up with display refresh.
-        let elapsed = last_tick.elapsed();
-        if elapsed < frame_dur {
-            std::thread::sleep(frame_dur - elapsed);
-        }
-    }
-
-    if let Some(ls) = state.layer_surface.take() {
-        ls.destroy();
-    }
-    if let Some(s) = state.surface.take() {
-        s.destroy();
-    }
-    queue.roundtrip(&mut state)?;
-    Ok(())
-}
-
-/// Render one cursor frame into a fresh wl_shm ARGB8888 buffer and attach
-/// it to the layer surface.
-///
-/// Pipeline:
-/// 1. Allocate a memfd-backed wl_shm pool sized at output_w × output_h.
-/// 2. Paint the cross-platform cursor (bloom + click pulse + gradient
-///    arrow) into a `tiny_skia::Pixmap` via `cursor_overlay::paint_cursor`
-///    — same call the X11 path uses.
-/// 3. Channel-swap RGBA → BGRA into the wl_shm buffer (wl_shm Argb8888
-///    is little-endian BGRA in memory). This is the inverse of the swap
-///    in `ext_screencopy::encode_buffer_to_png`.
-/// 4. Attach + damage + commit on the layer surface.
-///
-/// When the cursor is hidden (`core.visible == false`, idle-faded, or
-/// off-screen sentinel) the pixmap is all zeros — the surface remains
-/// transparent and click-through.
-fn redraw(
-    state: &mut OverlayState,
-    shm: &WlShm,
-    qh: &QueueHandle<OverlayState>,
-) -> anyhow::Result<()> {
-    let Some(surface) = state.surface.as_ref() else {
-        return Ok(());
-    };
-    let w = state.output_w.max(1);
-    let h = state.output_h.max(1);
-    let stride = w as i32 * 4;
-    let size = (stride as usize) * (h as usize);
-
-    // Reuses the same anon_shm pattern as the screencopy path in mod.rs.
-    let (fd, ptr) =
-        super::anon_shm(size).map_err(|e| anyhow::anyhow!("overlay shm allocation failed: {e}"))?;
-
-    // SAFETY: ptr came from mmap of `size` bytes, lifetime bounded to this
-    // function.
-    let pixels: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, size) };
-
-    // Paint the cursor into a tiny_skia pixmap. paint_cursor early-returns
-    // when the cursor is hidden / off-screen / idle-faded, so the pixmap
-    // is left fully transparent in those cases (which is also what we want
-    // for the click-through layer surface).
-    let pm_result = tiny_skia::Pixmap::new(w, h);
-    let mut pm = match pm_result {
-        Some(p) => p,
-        // tiny_skia::Pixmap::new only fails on OOM at sizes that fit u32.
-        // We refuse to fall back to a 1x1 pixmap because the subsequent
-        // RGBA → BGRA loop indexes `src[i+3]` over the full `size` range —
-        // a 1x1 source would crash. Surface the allocation failure
-        // properly instead.
-        None => anyhow::bail!(
-            "tiny_skia::Pixmap::new({w}, {h}) failed — out of memory for the overlay buffer"
-        ),
-    };
-    // backing_scale=1.0 matches the X11 path; per-output Wayland scale is
-    // a follow-up (would consume `wl_output.scale` and `preferred_buffer
-    // _scale` from wl_surface v6).
-    cursor_overlay::paint_cursor(&mut pm, &state.core, 0.0, 0.0, None, 1.0);
-
-    // CUA_OVERLAY_DEBUG=1 paints a 60x60 magenta square at the cursor's
-    // current pos on top of the gradient arrow. Useful when validating
-    // layer-shell visibility on a new compositor — the gradient arrow is
-    // small at native scale and easy to miss in a screenshot, while the
-    // magenta block is impossible to miss.
-    if std::env::var_os("CUA_OVERLAY_DEBUG").is_some() {
-        let (cx, cy) = state.core.pos;
-        let cx = cx as i32;
-        let cy = cy as i32;
-        let half = 30i32;
-        for dy in -half..half {
-            for dx in -half..half {
-                let px = cx + dx;
-                let py = cy + dy;
-                if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
-                    continue;
-                }
-                let off = ((py as usize) * (w as usize) + (px as usize)) * 4;
-                pm.data_mut()[off] = 0xFF; // R
-                pm.data_mut()[off + 1] = 0x00; // G
-                pm.data_mut()[off + 2] = 0xFF; // B
-                pm.data_mut()[off + 3] = 0xFF; // A
-            }
-        }
-    }
-
-    // RGBA → BGRA channel swap. tiny_skia stores pixels as RGBA8888
-    // (premultiplied); wl_shm Argb8888 is little-endian = BGRA in memory.
-    // Mirrors the inverse swap in ext_screencopy::encode_buffer_to_png.
-    let src = pm.data();
-    for i in (0..size).step_by(4) {
-        // pm.data() is already RGBA premultiplied; just swap R↔B.
-        pixels[i] = src[i + 2]; // B ← R
-        pixels[i + 1] = src[i + 1]; // G
-        pixels[i + 2] = src[i]; // R ← B
-        pixels[i + 3] = src[i + 3]; // A
-    }
-
-    use std::os::fd::AsFd as _;
-    let pool_fd = unsafe { super::borrowed_fd(fd) };
-    let pool: WlShmPool = shm.create_pool(pool_fd.as_fd(), size as i32, qh, ());
-    let buffer: WlBuffer = pool.create_buffer(
-        0,
-        w as i32,
-        h as i32,
-        stride,
-        wl_shm::Format::Argb8888,
-        qh,
-        (),
-    );
-
-    // Track the (mmap, fd) by buffer object id so the wl_buffer.release
-    // event Dispatch handler can clean up exactly when the compositor is
-    // done with the underlying memory — no leak, no use-after-free.
-    let buffer_id = buffer.id().protocol_id();
-    state.pending_buffers.insert(buffer_id, (ptr, size, fd));
-
-    dbg(&format!(
-        "redraw w={w} h={h} stride={stride} buf_id={buffer_id} pos=({:.1},{:.1}) visible={}",
-        state.core.pos.0, state.core.pos.1, state.core.visible
-    ));
-    surface.attach(Some(&buffer), 0, 0);
-    surface.damage_buffer(0, 0, w as i32, h as i32);
-    surface.commit();
-    pool.destroy();
-    Ok(())
-}
-
-// ── Wayland Dispatch impls ───────────────────────────────────────────────
-
-impl Dispatch<wl_registry::WlRegistry, ()> for OverlayState {
+impl Dispatch<ZwlrLayerSurfaceV1, u32> for State {
     fn event(
         state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _data: &(),
-        _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        role: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        output: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor =
-                        Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                role.ack_configure(serial);
+                if let Some(layer) = state.layers.get_mut(output) {
+                    layer.configured = Some((width, height));
                 }
-                "wl_shm" => {
-                    state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
-                }
-                "wl_output" => {
-                    if state.output.is_none() {
-                        state.output =
-                            Some(registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ()));
-                    }
-                }
-                "zwlr_layer_shell_v1" => {
-                    state.layer_shell =
-                        Some(registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(4), qh, ()));
-                }
-                _ => {}
             }
+            // The next frame makes a new one if the output is still there.
+            zwlr_layer_surface_v1::Event::Closed => {
+                if let Some(layer) = state.layers.remove(output) {
+                    layer.destroy();
+                }
+            }
+            _ => {}
         }
     }
 }
 
-impl Dispatch<WlCompositor, ()> for OverlayState {
-    fn event(
-        _state: &mut Self,
-        _: &WlCompositor,
-        _: <WlCompositor as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlShm, ()> for OverlayState {
-    fn event(
-        _state: &mut Self,
-        _: &WlShm,
-        _: <WlShm as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlOutput, ()> for OverlayState {
-    fn event(
-        state: &mut Self,
-        _: &WlOutput,
-        event: <WlOutput as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        use wayland_client::protocol::wl_output;
-        if let wl_output::Event::Mode { width, height, .. } = event {
-            if width > 0 && height > 0 {
-                state.output_w = width as u32;
-                state.output_h = height as u32;
-            }
-        }
-    }
-}
-
-impl Dispatch<ZwlrLayerShellV1, ()> for OverlayState {
-    fn event(
-        _state: &mut Self,
-        _: &ZwlrLayerShellV1,
-        _: <ZwlrLayerShellV1 as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<ZwlrLayerSurfaceV1, ()> for OverlayState {
-    fn event(
-        state: &mut Self,
-        layer: &ZwlrLayerSurfaceV1,
-        event: <ZwlrLayerSurfaceV1 as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let zwlr_layer_surface_v1::Event::Configure {
-            serial,
-            width,
-            height,
-        } = event
-        {
-            layer.ack_configure(serial);
-            if width > 0 {
-                state.output_w = width;
-            }
-            if height > 0 {
-                state.output_h = height;
-            }
-            state.configured = true;
-        }
-    }
-}
-
-impl Dispatch<WlSurface, ()> for OverlayState {
-    fn event(
-        _: &mut Self,
-        _: &WlSurface,
-        _: <WlSurface as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlShmPool, ()> for OverlayState {
-    fn event(
-        _: &mut Self,
-        _: &WlShmPool,
-        _: <WlShmPool as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlBuffer, ()> for OverlayState {
+impl Dispatch<WlBuffer, ()> for State {
     fn event(
         state: &mut Self,
         buffer: &WlBuffer,
-        event: <WlBuffer as wayland_client::Proxy>::Event,
+        event: wl_buffer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use wayland_client::protocol::wl_buffer;
         if matches!(event, wl_buffer::Event::Release) {
-            // Compositor is done with the underlying mmap. Free it +
-            // close the memfd + destroy the wayland object.
-            let id = buffer.id().protocol_id();
-            if let Some((ptr, size, fd)) = state.pending_buffers.remove(&id) {
-                super::cleanup_mmap(ptr, size, fd);
-            }
-            buffer.destroy();
+            state.held.remove(&buffer.id().protocol_id());
         }
     }
 }
 
-impl Dispatch<WlRegion, ()> for OverlayState {
-    fn event(
-        _: &mut Self,
-        _: &WlRegion,
-        _: <WlRegion as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+/// `output` in the layout that cursor positions use. The buffer scale is a
+/// whole number, so a fractional output gets its next larger one.
+fn display(output: &Output) -> Display {
+    let scale = output_scale(&output.rect).ceil();
+    Display {
+        x: f64::from(output.rect.x),
+        y: f64::from(output.rect.y),
+        width: f64::from(output.rect.width),
+        height: f64::from(output.rect.height),
+        scale,
+        pixels_per_unit: scale,
+    }
+}
+
+/// Where a tile goes on an output that starts at `start`: the surface's whole
+/// logical position, and the device pixels the artwork is moved inside it.
+fn split(at: f64, start: f64, scale: i32) -> (i32, i32) {
+    let pixels = ((at - start) * f64::from(scale)).round() as i32;
+    (pixels.div_euclid(scale), pixels.rem_euclid(scale))
+}
+
+impl State {
+    fn bound(&self) -> anyhow::Result<(&WlCompositor, &WlSubcompositor, &WlShm)> {
+        Ok((
+            self.compositor.as_ref().context("no wl_compositor")?,
+            self.subcompositor.as_ref().context("no wl_subcompositor")?,
+            self.shm.as_ref().context("no wl_shm")?,
+        ))
+    }
+
+    /// A surface that never takes input.
+    fn surface(&self, qh: &QueueHandle<Self>) -> anyhow::Result<WlSurface> {
+        let (compositor, ..) = self.bound()?;
+        let surface = compositor.create_surface(qh, ());
+        let nowhere = compositor.create_region(qh, ());
+        surface.set_input_region(Some(&nowhere));
+        nowhere.destroy();
+        Ok(surface)
+    }
+
+    fn open_layer(&mut self, index: usize, qh: &QueueHandle<Self>) -> anyhow::Result<()> {
+        let surface = self.surface(qh)?;
+        let output = &self.outputs.all[index];
+        let shell = self.shell.as_ref().context("no zwlr_layer_shell_v1")?;
+        let role = shell.get_layer_surface(
+            &surface,
+            Some(&output.object),
+            Level::Overlay,
+            "cua-agent-cursor".into(),
+            qh,
+            output.id,
+        );
+        role.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        role.set_exclusive_zone(-1);
+        role.set_keyboard_interactivity(KeyboardInteractivity::None);
+        let viewporter = self.viewporter.as_ref();
+        let layer = Layer {
+            viewport: viewporter.map(|viewporter| viewporter.get_viewport(&surface, qh, ())),
+            surface,
+            role,
+            configured: None,
+            attached: None,
+            cursors: HashMap::new(),
+            order: Vec::new(),
+        };
+        // The answer to this empty commit is the layer's size.
+        layer.surface.commit();
+        self.layers.insert(output.id, layer);
+        Ok(())
+    }
+
+    /// Give the layer of `output` one transparent pixel over its whole size.
+    fn attach_layer(&mut self, output: u32, qh: &QueueHandle<Self>) -> anyhow::Result<()> {
+        let (_, _, shm) = self.bound()?;
+        let Some(layer) = self.layers.get(&output) else {
+            return Ok(());
+        };
+        let Some((width, height)) = layer
+            .configured
+            .filter(|_| layer.configured != layer.attached)
+        else {
+            return Ok(());
+        };
+        let (across, down) = if layer.viewport.is_some() {
+            (1, 1)
+        } else {
+            (width, height)
+        };
+        let buffer = Buffer::create(shm, qh, (Format::Argb8888, across, down, across * 4))?;
+        layer.surface.attach(Some(&buffer.object), 0, 0);
+        layer.surface.damage(0, 0, i32::MAX, i32::MAX);
+        if let Some(viewport) = &layer.viewport {
+            viewport.set_destination(width as i32, height as i32);
+        }
+        self.held.insert(buffer.object.id().protocol_id(), buffer);
+        if let Some(layer) = self.layers.get_mut(&output) {
+            layer.attached = layer.configured;
+        }
+        Ok(())
+    }
+
+    /// Show `tile` on the layer of `output`, which starts at `start`.
+    fn place(
+        &mut self,
+        output: u32,
+        start: (f64, f64),
+        tile: &Tile,
+        qh: &QueueHandle<Self>,
+    ) -> anyhow::Result<()> {
+        let scale = tile.scale as i32;
+        let (x, inset_x) = split(tile.x, start.0, scale);
+        let (y, inset_y) = split(tile.y, start.1, scale);
+        let look = (tile.serial, (inset_x, inset_y));
+
+        let Some(mut layer) = self.layers.remove(&output) else {
+            return Ok(());
+        };
+        let cursor = match layer.cursors.remove(&tile.session) {
+            Some(cursor) => Ok(cursor),
+            None => self.cursor(&layer, qh),
+        };
+        let drawn = cursor.and_then(|mut cursor| {
+            cursor.place.set_position(x, y);
+            if cursor.shown != Some(look) {
+                let buffer = self.buffer(tile, look.1, scale as u32, qh)?;
+                cursor.surface.attach(Some(&buffer.object), 0, 0);
+                cursor.surface.set_buffer_scale(scale);
+                cursor.surface.damage(0, 0, i32::MAX, i32::MAX);
+                cursor.surface.commit();
+                self.held.insert(buffer.object.id().protocol_id(), buffer);
+                cursor.shown = Some(look);
+            }
+            layer.cursors.insert(tile.session.clone(), cursor);
+            Ok(())
+        });
+        self.layers.insert(output, layer);
+        drawn
+    }
+
+    fn cursor(&self, layer: &Layer, qh: &QueueHandle<Self>) -> anyhow::Result<Cursor> {
+        let (_, subcompositor, _) = self.bound()?;
+        let surface = self.surface(qh)?;
+        Ok(Cursor {
+            place: subcompositor.get_subsurface(&surface, &layer.surface, qh, ()),
+            surface,
+            shown: None,
+        })
+    }
+
+    /// The tile's pixels, `inset` device pixels into a buffer whose size is a
+    /// multiple of `scale`, as the protocol requires.
+    fn buffer(
+        &self,
+        tile: &Tile,
+        inset: (i32, i32),
+        scale: u32,
+        qh: &QueueHandle<Self>,
+    ) -> anyhow::Result<Buffer> {
+        let (_, _, shm) = self.bound()?;
+        let (inset_x, inset_y) = (inset.0 as u32, inset.1 as u32);
+        let width = (tile.width + inset_x).next_multiple_of(scale);
+        let height = (tile.height + inset_y).next_multiple_of(scale);
+        let buffer = Buffer::create(shm, qh, (Format::Argb8888, width, height, width * 4))?;
+        buffer.paint_tile(&mut tile.pixels.to_vec(), inset_x, inset_y, tile.width)?;
+        Ok(buffer)
+    }
+}
+
+pub(crate) struct LayerSurface {
+    client: Client<State>,
+}
+
+impl LayerSurface {
+    pub(crate) fn open() -> Opened {
+        let connection =
+            Connection::connect_to_env().map_err(|_| OverlayUnavailableReason::NoDisplay)?;
+        let deadline = Instant::now() + ANSWER_WITHIN;
+        let client = Client::open(connection, State::default(), Some(deadline));
+        let client = client.map_err(|error| {
+            tracing::warn!("cursor overlay: the compositor did not answer: {error:#}");
+            OverlayUnavailableReason::InitializationFailed
+        })?;
+        if client.state.bound().is_err() || client.state.shell.is_none() {
+            return Err(OverlayUnavailableReason::UnsupportedCompositor);
+        }
+        if client.state.outputs.all.is_empty() {
+            return Err(OverlayUnavailableReason::NoDisplay);
+        }
+        Ok(Box::new(Self { client }))
+    }
+
+    /// Wait until the compositor has applied every request so far.
+    fn settle(&mut self) -> anyhow::Result<()> {
+        self.client.roundtrip(Some(Instant::now() + ANSWER_WITHIN))
+    }
+
+    fn sync(&mut self) -> anyhow::Result<Vec<Display>> {
+        // A new output is announced in the first and measured in the second.
+        self.settle()?;
+        let qh = self.client.qh();
+        let outputs = &mut self.client.state.outputs;
+        outputs
+            .ask_logical(&qh)
+            .context("no zxdg_output_manager_v1")?;
+        self.settle()?;
+        let outputs = self.client.state.outputs.all.iter();
+        Ok(outputs
+            .filter(|output| output.rect.width > 0)
+            .map(display)
+            .collect())
+    }
+
+    fn draw(&mut self, tiles: &[Tile]) -> anyhow::Result<()> {
+        let qh = self.client.qh();
+        let state = &mut self.client.state;
+        let mut shown = Vec::new();
+        for (index, output) in state.outputs.all.iter().enumerate() {
+            let display = display(output);
+            let here: Vec<&Tile> = tiles.iter().filter(|tile| display.shows(tile)).collect();
+            shown.push((index, output.id, display, here));
+        }
+        let missing: Vec<usize> = shown
+            .iter()
+            .filter(|(_, id, _, here)| !here.is_empty() && !state.layers.contains_key(id))
+            .map(|(index, ..)| *index)
+            .collect();
+        for index in &missing {
+            state.open_layer(*index, &qh)?;
+        }
+        if !missing.is_empty() {
+            self.settle()?;
+        }
+
+        let state = &mut self.client.state;
+        for (_, output, display, here) in shown {
+            state.attach_layer(output, &qh)?;
+            for tile in &here {
+                state.place(output, (display.x, display.y), tile, &qh)?;
+            }
+            let Some(layer) = state.layers.get_mut(&output) else {
+                continue;
+            };
+            let order: Vec<SessionKey> = here.iter().map(|tile| tile.session.clone()).collect();
+            let gone: Vec<SessionKey> = layer
+                .cursors
+                .keys()
+                .filter(|key| !order.contains(key))
+                .cloned()
+                .collect();
+            for cursor in gone.iter().filter_map(|key| layer.cursors.remove(key)) {
+                cursor.destroy();
+            }
+            if layer.order != order {
+                let mut below = &layer.surface;
+                for cursor in order.iter().filter_map(|key| layer.cursors.get(key)) {
+                    cursor.place.place_above(below);
+                    below = &cursor.surface;
+                }
+                layer.order = order;
+            }
+            // Applies the positions, stacking and pixels of all its cursors.
+            layer.surface.commit();
+        }
+        self.settle()
+    }
+}
+
+impl OverlaySurface for LayerSurface {
+    fn sync_displays(&mut self) -> Result<Vec<Display>, SurfaceLost> {
+        self.sync().map_err(lost)
+    }
+
+    fn present(&mut self, tiles: &[Tile]) -> Result<(), SurfaceLost> {
+        self.draw(tiles).map_err(lost)
+    }
+
+    /// Layers and subsurfaces are in no window list and have no global id.
+    fn excluded_window_ids(&self) -> Vec<u64> {
+        Vec::new()
+    }
+}
+
+fn lost(error: anyhow::Error) -> SurfaceLost {
+    SurfaceLost(format!("Wayland compositor: {error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_keeps_its_device_pixel_on_a_scaled_output() {
+        // Half a logical pixel at scale 2 is one device pixel of inset.
+        assert_eq!(split(100.5, 0.0, 2), (100, 1));
+        assert_eq!(split(100.0, 0.0, 2), (100, 0));
+        assert_eq!(split(30.0, 0.0, 1), (30, 0));
+        // An output left of the origin, and a tile over its left edge.
+        assert_eq!(split(-1900.0, -1920.0, 1), (20, 0));
+        assert_eq!(split(-3.5, 0.0, 2), (-4, 1));
+    }
+
+    #[test]
+    fn a_missing_compositor_is_no_display_instead_of_a_hang() {
+        // `connect_to_env` reads the environment, which tests share: only
+        // assert when this run has no compositor of its own.
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            assert!(matches!(
+                LayerSurface::open(),
+                Err(OverlayUnavailableReason::NoDisplay)
+            ));
+        }
     }
 }

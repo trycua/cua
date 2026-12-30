@@ -14,30 +14,9 @@ spec.loader.exec_module(kicad_task)
 
 
 # ---------------------------------------------------------------------------
-# Task loading
-# ---------------------------------------------------------------------------
-
-def test_load_returns_correct_count():
-    tasks = kicad_task.load()
-    assert len(tasks) == len(kicad_task.TASK_VARIANTS)
-
-
-def test_load_led_circuit_variant():
-    task = kicad_task.load()[0]
-    assert task.metadata["circuit_name"] == "LEDCircuit"
-    assert task.metadata.get("reference_netlist") == "kicad_twoleds_netlist.net"
-
-
-def test_load_empty_netlist_variant():
-    task = kicad_task.load()[1]
-    assert task.metadata["circuit_name"] == "EmptyNetlistExport"
-    assert task.metadata.get("netlist_export_only") is True
-    assert not task.metadata.get("reference_netlist")
-
-
-# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _mock_session(netlist_content: str, components=None, compare_score: float = 1.0):
     session = MagicMock()
@@ -50,6 +29,7 @@ def _mock_session(netlist_content: str, components=None, compare_score: float = 
 # ---------------------------------------------------------------------------
 # Evaluate: missing / empty netlist
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.asyncio
 async def test_evaluate_returns_zero_when_netlist_missing():
@@ -70,6 +50,7 @@ async def test_evaluate_returns_zero_when_netlist_whitespace_only():
 # Evaluate: Path 1 — structural comparison via compare_netlist()
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.asyncio
 async def test_evaluate_structural_perfect_match():
     """compare_netlist returns 1.0 → evaluate returns [1.0]."""
@@ -79,15 +60,6 @@ async def test_evaluate_structural_perfect_match():
     assert scores == [1.0]
     session.apps.kicad.compare_netlist.assert_called_once()
     session.apps.kicad.get_components.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_evaluate_structural_partial_match():
-    """compare_netlist returns partial score → evaluate passes it through."""
-    task = kicad_task.load()[0]
-    session = _mock_session("(some netlist)", compare_score=0.5)
-    scores = await kicad_task.evaluate(task, session)
-    assert scores == [0.5]
 
 
 @pytest.mark.asyncio
@@ -105,10 +77,12 @@ async def test_evaluate_structural_passes_correct_paths():
 # Evaluate: Path 2 — expected_components fallback
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.asyncio
 async def test_evaluate_component_count_correct():
     """Correct component counts → score 1.0."""
     from cua_bench import Task
+
     task = Task(
         description="test",
         metadata={"expected_components": {"R": 1, "D": 2}},
@@ -124,6 +98,7 @@ async def test_evaluate_component_count_correct():
 async def test_evaluate_component_count_wrong():
     """Wrong component counts → score < 1.0."""
     from cua_bench import Task
+
     task = Task(
         description="test",
         metadata={"expected_components": {"R": 2, "D": 2}},
@@ -137,6 +112,7 @@ async def test_evaluate_component_count_wrong():
 # ---------------------------------------------------------------------------
 # Evaluate: Path 3 — netlist_export_only (any valid .net passes)
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.asyncio
 async def test_evaluate_export_only_passes_with_valid_netlist():

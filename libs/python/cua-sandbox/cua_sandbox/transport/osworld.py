@@ -11,9 +11,25 @@ The OSWorld computer-server exposes:
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 import httpx
 from cua_sandbox.transport.base import Transport
+
+OSWORLD_SERVER_PORT = 5000
+"""Port the OSWorld Flask control server listens on inside the guest."""
+
+
+def normalize_execute_result(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Shape an OSWorld ``/execute`` (or ``/run_bash_script``) reply like a computer-server result."""
+    returncode = payload.get("returncode")
+    if returncode is None:
+        returncode = 0 if payload.get("status") == "success" else 1
+    return {
+        "stdout": payload.get("output", "") or "",
+        "stderr": payload.get("error", payload.get("message", "")) or "",
+        "returncode": returncode,
+    }
 
 
 class OSWorldTransport(Transport):
@@ -33,6 +49,8 @@ class OSWorldTransport(Transport):
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=self._timeout,
+            # A proxy from the environment cannot reach a VM on this machine.
+            trust_env=urlsplit(self._base_url).hostname not in ("localhost", "127.0.0.1", "::1"),
         )
 
     async def disconnect(self) -> None:
@@ -42,6 +60,22 @@ class OSWorldTransport(Transport):
 
     async def send(self, action: str, **params: Any) -> Any:
         assert self._client is not None, "Transport not connected"
+        if action == "run_command":
+            # Sandbox.shell.run() speaks the computer-server vocabulary; map it
+            # onto the OSWorld server's /execute (shell=true), which every
+            # OSWorld server generation exposes (the golden image predates
+            # /run_bash_script).
+            limits = httpx.Timeout(self._timeout)
+            timeout = params.get("timeout", 30)
+            # None: no limit on the command, only on reaching the server.
+            limits.read = None if timeout is None else max(self._timeout, float(timeout) + 5)
+            resp = await self._client.post(
+                "/execute",
+                json={"command": params["command"], "shell": True},
+                timeout=limits,
+            )
+            resp.raise_for_status()
+            return normalize_execute_result(resp.json())
         if action in ("execute", "run_bash_script", "run_python"):
             resp = await self._client.post(f"/{action}", json=params)
             resp.raise_for_status()

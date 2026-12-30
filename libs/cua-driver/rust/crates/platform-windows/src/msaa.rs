@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! MSAA (Microsoft Active Accessibility) tree walker.
 //!
 //! Fallback for SAL/VCL window classes (LibreOffice, OpenOffice) where the
@@ -20,11 +23,15 @@
 
 use std::ptr::null_mut;
 
-use windows::core::{Interface, VARIANT};
+use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 
 use crate::uia::{UiaNode, UiaTreeResult};
+use cua_driver_core::accessibility::walk::{child_depths, Walk};
+use cua_driver_core::accessibility::{TreeText, Unread};
+use cua_driver_core::walk_budget::WalkBudget;
 
 const OBJID_CLIENT: u32 = 0xFFFFFFFC;
 
@@ -61,15 +68,33 @@ const ROLE_SYSTEM_PAGETABLIST: i32 = 0x3C;
 const ROLE_SYSTEM_SPLITBUTTON: i32 = 0x3E;
 
 const MAX_DEPTH: usize = 25;
-const MAX_TOTAL_ELEMENTS: usize = 5000;
 
-/// Walk the MSAA tree for the window with the given HWND. Used as fallback
-/// for SAL/VCL targets where the UIA walker would hang.
-pub fn walk_msaa_tree(hwnd: u64) -> UiaTreeResult {
-    unsafe { walk_unsafe(hwnd) }
+/// Walk the MSAA tree under the caller's node and time budget, as the UIA
+/// walker runs: a `query` spends `max_elements` on matching rows and filters
+/// the tree to them, and `max_depth` bounds the logical depth, which an
+/// anonymous wrapper does not spend ([`crate::uia::is_anonymous_wrapper`]).
+/// The raw depth stays below [`MAX_DEPTH`], or within `max_depth` when it
+/// asks for more.
+pub fn walk_msaa_tree_budgeted(
+    hwnd: u64,
+    query: Option<&str>,
+    max_depth: usize,
+    budget: &mut WalkBudget,
+) -> UiaTreeResult {
+    if let Some(q) = query {
+        budget.count_matches(q);
+    }
+    unsafe { walk_unsafe(hwnd, query, max_depth, budget) }
 }
 
-unsafe fn walk_unsafe(hwnd: u64) -> UiaTreeResult {
+type MsaaWalk<'a> = Walk<'a, UiaNode, { MAX_DEPTH - 1 }>;
+
+unsafe fn walk_unsafe(
+    hwnd: u64,
+    query: Option<&str>,
+    max_depth: usize,
+    budget: &mut WalkBudget,
+) -> UiaTreeResult {
     let hwnd_win = HWND(hwnd as *mut _);
     let mut raw_root: *mut std::ffi::c_void = null_mut();
     // AccessibleObjectFromWindow returns IAccessible (as `*mut c_void` typed
@@ -83,50 +108,33 @@ unsafe fn walk_unsafe(hwnd: u64) -> UiaTreeResult {
     );
     if hr.is_err() || raw_root.is_null() {
         return UiaTreeResult {
-            tree_markdown: format!(
-                "- Window <SAL/VCL — MSAA fallback failed (AccessibleObjectFromWindow hr={hr:?})>\n"
-            ),
-            nodes: Vec::new(),
+            text: TreeText::unread(&Unread::Msaa(format!(
+                "AccessibleObjectFromWindow hr={hr:?}"
+            ))),
+            ..Default::default()
         };
     }
     let root: IAccessible = IAccessible::from_raw(raw_root);
 
-    let mut nodes: Vec<UiaNode> = Vec::new();
-    let mut lines: Vec<(usize, String)> = Vec::new();
-    let mut counter = 0usize;
-    let mut total = 0usize;
-
-    walk(
-        &root,
-        0,
-        None,
-        &mut nodes,
-        &mut lines,
-        &mut counter,
-        &mut total,
-    );
-
-    let tree_markdown = render_lines(&lines);
+    let mut state = MsaaWalk::new(budget, max_depth);
+    walk(&root, 0, 0, None, &mut state);
     UiaTreeResult {
-        tree_markdown,
-        nodes,
+        text: state.text(query),
+        nodes: state.nodes,
+        ..Default::default()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn walk(
     acc: &IAccessible,
     depth: usize,
+    logical_depth: usize,
     parent_index: Option<usize>,
-    nodes: &mut Vec<UiaNode>,
-    lines: &mut Vec<(usize, String)>,
-    counter: &mut usize,
-    total: &mut usize,
-) {
-    if depth >= MAX_DEPTH || *total >= MAX_TOTAL_ELEMENTS {
-        return;
+    state: &mut MsaaWalk<'_>,
+) -> bool {
+    if !state.enter(depth, logical_depth) {
+        return false;
     }
-    *total += 1;
 
     let self_var: VARIANT = VARIANT::from(0i32); // CHILDID_SELF
 
@@ -168,116 +176,69 @@ unsafe fn walk(
     let actions = actions_for(role_int.unwrap_or(0), default_action.as_deref());
     let is_actionable = !actions.is_empty();
     let has_content = name.is_some();
+    let (child_depth, child_logical_depth) = child_depths(
+        depth,
+        logical_depth,
+        crate::uia::is_anonymous_wrapper(
+            &control_type,
+            name.as_deref(),
+            None,
+            None,
+            None,
+            is_actionable,
+        ),
+    );
 
+    let mut next_parent = parent_index;
     if is_actionable || has_content {
-        // Retain the IAccessible pointer for the cache. Mirror what the UIA
-        // walker does: clone, get raw, forget the local — the cache's Drop
-        // releases via IUnknown.
-        let retained: IAccessible = acc.clone();
-        let ptr = retained.as_raw() as usize;
-        std::mem::forget(retained);
-
+        let element_index = is_actionable.then_some(state.indexed);
+        next_parent = element_index.or(parent_index);
         let (center_x, center_y) = rect
+            .filter(|_| is_actionable)
             .map(|(l, t, r, b)| ((l + r) / 2, (t + b) / 2))
-            .unwrap_or((0, 0));
-
-        let node = if is_actionable {
-            let idx = *counter;
-            *counter += 1;
-            UiaNode {
-                element_index: Some(idx),
-                control_type: control_type.clone(),
-                name: name.clone(),
-                value: None,
-                automation_id: None,
-                help_text: None,
-                actions: actions.clone(),
-                element_ptr: ptr,
-                center_x,
-                center_y,
-                rect,
-                msaa_role: role_int,
-                depth,
-                parent_element_index: parent_index,
-                in_web_content: false,
-            }
-        } else {
-            UiaNode {
-                element_index: None,
-                control_type: control_type.clone(),
-                name: name.clone(),
-                value: None,
-                automation_id: None,
-                help_text: None,
-                actions: Vec::new(),
-                element_ptr: ptr,
-                center_x: 0,
-                center_y: 0,
-                rect,
-                msaa_role: role_int,
-                depth,
-                parent_element_index: parent_index,
-                in_web_content: false,
-            }
+            .unwrap_or_default();
+        let node = UiaNode {
+            element_index,
+            control_type,
+            name,
+            actions,
+            element_ptr: acc.clone().into_raw() as usize,
+            center_x,
+            center_y,
+            rect,
+            msaa_role: role_int,
+            depth,
+            parent_element_index: parent_index,
+            ..Default::default()
         };
-        // Track this node as the parent_index for its descendants only when
-        // it received an element_index (mirrors what the markdown shows:
-        // only indexed rows are addressable).
-        let next_parent = node.element_index.or(parent_index);
-        lines.push((depth, crate::uia::format_node_line(&node)));
-        nodes.push(node);
-
-        // Recurse via accChildCount + get_accChild.
-        let child_count: i32 = acc.accChildCount().unwrap_or(0);
-        for i in 1..=child_count {
-            let child_var = VARIANT::from(i);
-            // accChild returns IDispatch — query for IAccessible.
-            if let Ok(child_disp) = acc.get_accChild(&child_var) {
-                if let Ok(child_acc) = child_disp.cast::<IAccessible>() {
-                    walk(
-                        &child_acc,
-                        depth + 1,
-                        next_parent,
-                        nodes,
-                        lines,
-                        counter,
-                        total,
-                    );
-                }
-            }
-        }
-        return;
+        let line = node.row().text(crate::uia::PLATFORM);
+        state.push(node, depth, element_index, Some(line));
     }
 
-    // Non-emitting path (filtered out by !is_actionable && !has_content):
-    // still recurse, propagating the same parent_index.
-    let child_count: i32 = acc.accChildCount().unwrap_or(0);
-    for i in 1..=child_count {
-        let child_var = VARIANT::from(i);
-        if let Ok(child_disp) = acc.get_accChild(&child_var) {
-            if let Ok(child_acc) = child_disp.cast::<IAccessible>() {
-                walk(
-                    &child_acc,
-                    depth + 1,
-                    parent_index,
-                    nodes,
-                    lines,
-                    counter,
-                    total,
-                );
+    if !state.can_fetch() {
+        return false;
+    }
+    // Even a child that fails to resolve is a provider call. Check the
+    // deadline between calls, and stop every level after a budget refusal.
+    for i in 1..=acc.accChildCount().unwrap_or(0) {
+        if !state.can_fetch() {
+            return false;
+        }
+        if let Ok(child) = acc
+            .get_accChild(&VARIANT::from(i))
+            .and_then(|d| d.cast::<IAccessible>())
+        {
+            if !walk(&child, child_depth, child_logical_depth, next_parent, state) {
+                break;
             }
         }
     }
+    state.can_fetch()
 }
 
-/// Extract i32 from a VARIANT — accRole returns VT_I4 in practice (sometimes
-/// VT_BSTR for custom roles, which we map to 0 = unknown).
 unsafe fn variant_to_i32(v: &VARIANT) -> Option<i32> {
-    let raw = v.as_raw();
-    let vt = raw.Anonymous.Anonymous.vt;
-    if vt == 3 {
-        // VT_I4
-        Some(raw.Anonymous.Anonymous.Anonymous.lVal)
+    if v.vt() == VT_I4 {
+        Some(v.Anonymous.Anonymous.Anonymous.lVal)
     } else {
         None
     }
@@ -362,14 +323,25 @@ fn actions_for(role: i32, default_action: Option<&str>) -> Vec<String> {
     actions
 }
 
-fn render_lines(lines: &[(usize, String)]) -> String {
-    let mut out = String::new();
-    for (depth, line) in lines {
-        for _ in 0..*depth {
-            out.push_str("  ");
-        }
-        out.push_str(line);
-        out.push('\n');
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The MSAA fallback bounds depth as the UIA walker does: `max_depth`
+    /// bounds the logical depth, and the raw cap stays (#6270).
+    #[test]
+    fn max_depth_bounds_the_logical_depth_under_a_raw_cap() {
+        let within_depth = |depth, logical_depth, max_depth| {
+            MsaaWalk::new(&mut WalkBudget::nodes_only(1), max_depth).enter(depth, logical_depth)
+        };
+        assert!(within_depth(5, 2, 2));
+        assert!(!within_depth(3, 3, 2));
+        assert!(!within_depth(MAX_DEPTH, 2, 2));
+        assert!(within_depth(MAX_DEPTH, MAX_DEPTH, MAX_DEPTH + 5));
+        // The default keeps the historical raw depth.
+        assert!(within_depth(MAX_DEPTH - 1, MAX_DEPTH - 1, MAX_DEPTH - 1));
+        assert!(!within_depth(MAX_DEPTH, MAX_DEPTH, MAX_DEPTH - 1));
+        // A huge caller max_depth cannot overflow the raw cap.
+        assert!(within_depth(usize::MAX, usize::MAX, usize::MAX));
     }
-    out
 }

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "window-streams",
+  "description": "One window with a panel per window of a Space: list those windows, and their streams, clipboard and presence.",
+  "windows": ["win-*"],
+  "permissions": [
+    "core:default",
+    "allow-close-space-stream",
+    "allow-list-remote-windows",
+    "allow-open-space-stream",
+    "allow-presence-join",
+    "allow-presence-leave",
+    "allow-presence-publish",
+    "allow-set-space-clipboard",
+    "allow-space-clipboard-setting",
+    "allow-telemetry-record-stream",
+    "allow-telemetry-set-ui-locale",
+    "allow-viewer-config"
+  ]
+}

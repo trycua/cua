@@ -1,0 +1,583 @@
+---
+title: Operate Cua Driver
+description: Keep the Cua Driver daemon running, update it, choose a release channel, personalize the agent cursor, record what an agent did, and control telemetry.
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+import { Tabs, Tab } from 'fumadocs-ui/components/tabs';
+
+How to run Cua Driver day to day: keep the daemon up, update it, change how
+the agent cursor looks and moves, record what an agent did, and decide what
+telemetry it sends.
+
+## Keep it running
+
+MCP clients on macOS and all one-shot `cua-driver call` commands need a
+running daemon. Apps that use `CuaDriver.create()` do not.
+
+<Tabs items={['macOS', 'Windows', 'Linux']}>
+  <Tab value="macOS">
+
+For the release app, run this once in your macOS desktop session. It creates
+a per-user LaunchAgent and refuses to overwrite an existing file. Customize
+the `serve` arguments and environment before running it. The example disables
+Automation prompts and sets the keyboard gap.
+
+```bash skip="host-install"
+(
+  set -eC
+  umask 077
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.trycua.cua-driver</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/CuaDriver.app/Contents/MacOS/cua-driver</string>
+    <string>serve</string>
+    <string>--no-automation-prompts</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CUA_DRIVER_KEY_GAP_MS</key>
+    <string>7</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+)
+```
+
+To authorize attachment to an existing browser profile at **every** start,
+add `<string>--grant</string>` and `<string>existing-profile</string>` as two
+entries after `serve`. Only add grants you intend to keep. Put other launch
+settings such as `CUA_DRIVER_BATCH_PACING` in `EnvironmentVariables`.
+
+Stop any manually started daemon with `cua-driver stop`, then load the job:
+
+```bash skip="host-install"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist"
+```
+
+To change settings, run `launchctl bootout "gui/$(id -u)/com.trycua.cua-driver"`,
+edit the file and repeat the bootstrap command. To disable autostart, boot
+out the job and move the file out of `~/Library/LaunchAgents`. The local
+development installer manages a separate `com.trycua.cua-driver-local` job.
+
+When the daemon is down, `cua-driver mcp` and `cua-driver permissions grant`
+start this LaunchAgent rather than a second daemon, so the daemon keeps the
+agent's `serve` arguments. While the plist is installed but unloaded, they stop
+and print the `launchctl load` command instead, so an agent you unloaded stays
+off.
+
+  </Tab>
+  <Tab value="Windows">
+
+Run once from RDP or the local console (not SSH or `SYSTEM`):
+
+```powershell test="cli-shape" id="cua-driver-autostart-enable"
+cua-driver autostart enable
+cua-driver autostart kick
+cua-driver autostart status
+```
+
+`enable` registers the `cua-driver-serve` Scheduled Task with
+`LogonType: Interactive` and `RunLevel: Highest`, so the daemon lives in your
+desktop session and runs elevated on administrator accounts. It is
+idempotent and survives RDP disconnects. Only `not-registered` from `status`
+means the task is absent. Remove it with `cua-driver autostart disable`.
+
+  </Tab>
+  <Tab value="Linux">
+
+Save `~/.config/systemd/user/cua-driver.service`:
+
+```ini skip="host-install"
+[Unit]
+Description=cua-driver background daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cua-driver serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+```bash skip="host-install"
+systemctl --user daemon-reload
+systemctl --user enable --now cua-driver.service
+```
+
+On a headless box, use `WantedBy=default.target` and run
+`loginctl enable-linger $USER`.
+
+  </Tab>
+</Tabs>
+
+```bash test="cli-shape" id="cua-driver-status"
+cua-driver status
+cua-driver stop
+```
+
+`stop` ends the daemon. With the macOS `KeepAlive` setting above, launchd
+starts it again immediately with the same arguments and environment.
+
+### Pin a permission mode
+
+Mode flags are read once at start, so put them in the autostart entry.
+
+<Tabs items={['macOS', 'Windows', 'Linux']}>
+  <Tab value="macOS">
+
+Add each flag as its own `<string>` after `serve`, with an absolute path
+(`launchd` does not expand `~`), then `launchctl unload` and `load` the plist:
+
+```xml skip="host-install"
+  <string>serve</string>
+  <string>--permission-mode</string>
+  <string>bounded</string>
+  <string>--capability-manifest</string>
+  <string>/Users/you/cua-session.yaml</string>
+  <string>--approve-capability-manifest</string>
+```
+
+  </Tab>
+  <Tab value="Windows">
+
+The task always runs a bare `serve`, so set User environment variables and
+restart:
+
+```powershell test="cli-shape" id="cua-driver-stop"
+setx CUA_DRIVER_PERMISSION_MODE bounded
+setx CUA_DRIVER_CAPABILITY_MANIFEST_FILE "$env:USERPROFILE\cua-capabilities.yaml"
+setx CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED 1
+cua-driver stop
+cua-driver autostart kick
+```
+
+  </Tab>
+  <Tab value="Linux">
+
+```ini skip="host-install"
+ExecStart=%h/.local/bin/cua-driver serve --permission-mode bounded --capability-manifest %h/cua-session.yaml --approve-capability-manifest
+```
+
+Then `systemctl --user daemon-reload` and `systemctl --user restart cua-driver.service`.
+
+  </Tab>
+</Tabs>
+
+A bad configuration fails startup instead of falling back to `standard`. A
+user policy file works the same way: set `CUA_DRIVER_POLICY_FILE` in the
+plist's `EnvironmentVariables`, the unit, or the User environment.
+
+### Allow a brief foreground step (macOS)
+
+Some actions can't finish in the background. Today that means a drag that
+starts a macOS drag-and-drop session in a native window, such as reordering a
+list, because macOS follows the real pointer for those. By default the driver
+refuses them with `background_unavailable`.
+
+To let the driver finish them, set `CUA_DRIVER_ALLOW_BRIEF_FOREGROUND=1` in
+the daemon's environment (the plist's `EnvironmentVariables`). Then only that
+one step runs in the foreground: the window comes forward and the pointer moves
+for the drag, and afterwards the previous frontmost app and the pointer go
+back. The result carries a `foreground_step` object that says whether both were
+restored, and the daemon log records the step. A call that passes
+`delivery_mode: "background"` explicitly is never escalated. Leave the
+variable unset on a Mac someone is using.
+
+## Update
+
+```bash test="cli-shape" id="cua-driver-check-update"
+cua-driver check-update
+cua-driver update --apply
+```
+
+`check-update` only checks (`--json` for scripts, `--no-cache` to skip the
+1-hour cache). `update --apply` runs the canonical installer for the newest
+release of your channel and keeps your settings. If the agent skill pack is
+installed, updating refreshes it too; the installer skips that with
+`--no-skills` or `CUA_DRIVER_NO_SKILLS=1`. 0.88.0 has neither command:
+run the installer yourself to leave it.
+
+<Tabs items={['macOS and Linux', 'Windows']}>
+  <Tab value="macOS and Linux">
+
+```bash skip="host-install"
+/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
+```
+
+  </Tab>
+  <Tab value="Windows">
+
+```powershell skip="host-install"
+irm https://cua.ai/driver/install.ps1 | iex
+```
+
+  </Tab>
+</Tabs>
+
+On macOS the installer reloads the active LaunchAgent above with its saved
+arguments and environment. An unloaded job stays unloaded. For other setups,
+restart the daemon with your usual start command, keeping any mode flags and
+environment settings.
+
+If pacman owns the executable, update with `sudo pacman -Syu`. The Cua Driver
+inside Cua Spaces for Mac updates with the app: use **Cua Spaces > Check for
+Updates…**. The Cua Driver inside the `cua-driver` Python package updates with
+`python -m pip install --upgrade cua-driver`. In all three, Driver's own update
+and channel commands refuse and say this. If you also use the standalone
+installer, the copy that comes first on your `PATH` is the one that runs.
+
+### Before updating to 0.88
+
+The command line is smaller, and its options are stricter. Restart the daemon
+after updating: clients and daemons from before 0.79 no longer connect to newer
+ones.
+
+1. **Skip 0.88.0 if you use `connect`, `mcp-config`, `skills`, `update`,
+   `check-update`, `channel`, `manifest`, `test`, `diagnose`, `doctor --fix`,
+   `telemetry inspect` or the `check_for_update` tool.** They are missing from
+   that release only; 0.88.1 has them again. 0.88.0 also refuses options before
+   the command (`cua-driver --socket <path> mcp`) and MCP options without one
+   (`cua-driver --legacy-mcp`).
+2. **Cua Driver serves MCP over stdio only.** `CUA_DRIVER_RS_MCP_HTTP_PORT`,
+   `CUA_DRIVER_RS_MCP_HTTP_TOKEN`, `CUA_DRIVER_MCP_ENVELOPES` and
+   `CUA_DRIVER_ENVELOPE_HTTP_PORT` do nothing.
+
+### Before updating to 0.35
+
+0.35 changes three things that scripts and wrappers may depend on. The typed
+Rust, Python and TypeScript SDKs keep the full `get_window_state` response, so
+they are only affected by item 3.
+
+1. **`get_window_state` is lean by default**
+   ([#4743](https://github.com/trycua/cua/pull/4743)). A read returns only the
+   compact `tree_markdown`, walks at most 250 nodes, and leaves out `_note` and
+   `background_input`. If you read `structuredContent.elements`, pass
+   `tree_format: "elements"` (or `"both"` if you also read `tree_markdown`).
+   Pass `verbose: true` for `_note` and `background_input`, and `max_elements`
+   for a larger walk. `full_output: true` returns the 0.34 response unchanged.
+   A row `[N]` of a read whose `snapshot_id` is `s0000002a` has the
+   `element_token` `s0000002a:N`.
+2. **macOS reads collapse closed menus**
+   ([#4892](https://github.com/trycua/cua/pull/4892)). A default read lists
+   only the menu bar's titles, in `tree_markdown` and in `elements`. Run a menu
+   item with `invoke_menu` and its path, or find it with `query`;
+   `full_output: true` still walks every menu. The walk diagnostics
+   `nodes_visited`, `nodes_pending`, `walk_elapsed_ms` and
+   `screenshot_refreshed_snapshot` need `verbose: true`.
+3. **macOS `type_text` sends `\n`, `\r` and `\t` as Return and Tab**
+   ([#4821](https://github.com/trycua/cua/pull/4821)) when it types keys
+   (Chromium and Electron fields, `delivery_mode: "foreground"`, pixel
+   targets). Text with a line break now submits a form or an address bar, and
+   a tab moves focus. Remove them from text that should not submit, or write
+   the value with `set_value` where the field supports it.
+
+Scripts that read raw `list_apps` JSON on macOS should also treat
+`bundle_id`, `launch_path`, `kind` and `last_used` as optional: since
+[#4916](https://github.com/trycua/cua/pull/4916) they are omitted when unknown
+instead of `null`, and the always-empty `windows: []` is gone. The typed SDKs
+already treat them as optional. For an app's windows, call
+`list_windows({app: "Name"})`.
+
+### Before updating to a release without cursor themes and motion
+
+The agent cursor has one built-in look and one short glide. Its themes, motion
+styles and effects were removed. The SDK contract moves to 0.12.0, so update the
+SDK and the daemon together: a mismatched pair refuses to connect.
+
+1. **Two tools take fewer fields.** `set_agent_cursor` takes `enabled` and
+   `badge`, and `start_session` takes `cursor_badge`. A call that still passes
+   `motion`, `theme`, `cursor_motion` or `cursor_theme` is refused.
+2. **Two commands and three options were removed.** Delete
+   `cua-driver cursor-theme`, `cua-driver cursor motion`, `--cursor-theme`,
+   `--glide-ms` and `--dwell-ms` from scripts, services and MCP client
+   settings. The driver does not start with an option it does not know. The
+   `cua-cursor-theme` program is no longer installed.
+3. **`set_config` keeps only `cursor.badges`.** `cursor.motion.*`,
+   `cursor.float`, `cursor.halo` and `cursor.rotate` are refused. Values already
+   saved in the config file do nothing.
+
+### Before updating to a release without `get_guide`
+
+Hovering is its own tool again and the read-only guide tool is gone. The SDK
+contract moves to 0.12.0, so update the SDK and the daemon together: a
+mismatched pair refuses to connect.
+
+1. **`click` no longer hovers.** `button: "none"` and `dwell_ms` are refused.
+   Call `hover` with the same `x`, `y` and target. In the SDK, replace
+   `ClickButton.NONE` / `ClickButton.None` with the `hover` method and
+   `HoverInput`. Add `hover` to client allowlists and session manifests that
+   list `click`.
+2. **`get_guide` was removed.** Remove the name from client allowlists, session
+   manifests and tool-count checks. Tool descriptions carry what a call needs.
+   The full guide is the `skill://cua-driver/SKILL.md` MCP resource.
+
+### Before updating to a release without `verify_state`
+
+Two features that searched and polled on the client's behalf were removed, and
+`tools/list` is one tool shorter. The SDK contract moves to 0.11.0, so update
+the SDK and the daemon together: a mismatched pair refuses to connect.
+
+1. **`verify_state` was removed.** Remove the name from client
+   allowlists, permission policies, session manifests and tool-count checks. A
+   session manifest that still names it does not load. A permission policy
+   still loads, and the entry does nothing. To check a result, read the window
+   with `get_window_state` (add `query` to narrow it) or end the batch with
+   `observe`, then compare the value you expect in your own code. The SDK's
+   `verify_state` / `verifyState` method and the `verification` field on results
+   were removed with it.
+2. **`run_steps` runs exact actions only.** A step no longer looks up a
+   control by `role`, `name`, `label`, `nth`, `app` or `window`, and `wait_for`,
+   `expect` and `timeout_ms` are refused before anything runs. Pass the
+   `element_token` from the read before the batch. When a step reveals a new
+   control, end the batch there, read the window and send another one. A token
+   whose element is gone now fails with `stale_element_token` instead of being
+   matched to a similar row. Tool names must be exact (`press_key`, not
+   `press`).
+3. **`cua-driver test` and `cua-driver diagnose` run `doctor`.** They no longer
+   type into TextEdit or print signing and permission-database details. On
+   macOS, `cua-driver permissions status` reports the Accessibility and Screen
+   Recording grants.
+
+The packed `computer` tool still accepts a control's name and `expect`.
+
+### Before updating to a release without `run_script`
+
+The `run_script` tool and its sandboxed JavaScript engine were removed, so
+`tools/list` is one tool shorter. Remove the name from client allowlists and
+tool-count checks. Send a fixed list of actions with `run_steps`, and keep
+loops, branches and retries in your own client code. `CUA_DRIVER_DISABLE_RUN_SCRIPT`,
+`CUA_DRIVER_EXPERIMENTAL_SCRIPT`, `"disable_run_script"` and
+`"experimental_script"` no longer do anything and can be deleted. Refusals also
+no longer end with a `Next:` line: the message itself says what to do next, and
+`hint` and `next_call` appear only when the tool has more to add.
+
+### Before updating to token-only element targeting
+
+Releases that include [#3873](https://github.com/trycua/cua/pull/3873) address
+accessibility elements only by `element_token`. Update scripts, agents, and
+wrappers that act on elements before you update:
+
+1. Pass `element_token` instead of `element_index` or `snapshot_id`. Read it
+   from `structuredContent.elements[].element_token` in the latest
+   `get_window_state` result (from 0.35, pass `tree_format: "elements"` to
+   get that array) and send it with the window's `pid`. The token
+   names its window, so `window_id` is optional; a different `window_id` is
+   refused with `conflicting_element_target`. `get_window_state` still returns
+   `element_index` and `snapshot_id` for display and correlation.
+2. Remove arguments that a tool does not advertise. Tools with closed input
+   schemas now refuse unknown argument names with `invalid_arguments`
+   (`<tool>: unknown argument <name>`) instead of ignoring them. This includes
+   `element_index` and `snapshot_id` on action tools. Pass window coordinates
+   or an `element_token` instead.
+3. Read a window before you use window-relative pixels. Pixel actions return
+   `screenshot_context_missing` until the same session has read that window
+   with a screenshot. Coordinates for a desktop target are unaffected.
+4. Re-read after a stale token. Each `get_window_state` call replaces the
+   previous snapshot of that window and lists the ids it replaced in
+   `invalidated_snapshot_ids`. An older token, or a token from another Driver
+   runtime, is refused with `stale_element_token`, which lists the process's
+   current snapshots. Earlier releases reported a token from another runtime
+   as `generation_mismatch`.
+
+Each one-shot `cua-driver call` without a `session` label runs in its own
+disposable session, and that session's snapshots are retired when the call
+returns. Pass the same `session` label to the read and to the actions that use
+its tokens or pixels.
+
+### Channels
+
+Stable is the default. Nightlies are immutable builds of `main`.
+
+```bash test="cli-shape" id="cua-driver-channel-set-nightly"
+cua-driver channel status
+cua-driver channel set nightly
+cua-driver update --apply
+```
+
+`channel set` only saves the preference; `update --apply` installs. Fresh
+installs can choose the channel directly:
+
+<Tabs items={['macOS and Linux', 'Windows']}>
+  <Tab value="macOS and Linux">
+
+```bash skip="host-install"
+curl -fsSL https://cua.ai/driver/install.sh | bash -s -- --channel nightly
+```
+
+  </Tab>
+  <Tab value="Windows">
+
+```powershell skip="host-install"
+& ([scriptblock]::Create((irm https://cua.ai/driver/install.ps1))) -Channel nightly
+```
+
+  </Tab>
+</Tabs>
+
+On Windows, the installer adds its directory to your User `Path`; to skip that:
+
+```powershell test="windows" id="install-no-path-update"
+& ([scriptblock]::Create((irm https://cua.ai/driver/install.ps1))) -NoPathUpdate
+```
+
+To pin one exact nightly for a single install, set `CUA_DRIVER_RS_VERSION` to
+its full `nightly-cua-driver-rs-v…` tag from the GitHub release before running
+the installer. The pin does not change the saved channel and never falls back
+to another release.
+
+### Download from a mirror
+
+The installers download release assets from GitHub Releases. Where GitHub is
+slow or unreachable, set `CUA_DRIVER_RS_DOWNLOAD_BASE_URL` to a mirror that
+serves the same files at `<url>/<tag>/<asset>`, including `SHA256SUMS` and the
+`.sigstore.json` bundles. The installer runs the same checksum and signature
+checks on what it downloads.
+
+<Tabs items={['macOS and Linux', 'Windows']}>
+  <Tab value="macOS and Linux">
+
+```bash skip="host-install"
+curl -fsSL https://cua.ai/driver/install.sh | CUA_DRIVER_RS_DOWNLOAD_BASE_URL=https://mirror.example/trycua/cua/releases/download bash
+```
+
+  </Tab>
+  <Tab value="Windows">
+
+```powershell skip="host-install"
+$env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL = "https://mirror.example/trycua/cua/releases/download"
+irm https://cua.ai/driver/install.ps1 | iex
+```
+
+  </Tab>
+</Tabs>
+
+Keep the variable set when you run the installer again to update.
+
+## Personalize the cursor
+
+The agent's cursor is an overlay, not the real pointer: a plain
+session-colored arrow. Its color tells agents apart. It is a visual aid, not an
+authorization signal. It glides straight to each target, shows a ring where it
+clicks, and fades out when it has been idle for a while. The glide never delays
+an action.
+
+The cursor shows its session name while two or more agent cursors are on screen.
+The `cursor.badges` setting changes this for every cursor at once: `minimal`
+(the default), `verbose` (always show the name), or `off`:
+
+```bash test="cli-shape" id="cua-driver-cursor-badges"
+cua-driver config set cursor.badges verbose
+```
+
+`set_agent_cursor` changes one session's cursor. `enabled` controls visibility
+and `badge.show_session_label` controls the session name. Labels longer than 28
+characters are shortened.
+
+```bash test="cli-shape" id="cua-driver"
+cua-driver start_session '{"session":"research"}'
+cua-driver set_agent_cursor '{"session":"research","enabled":true}'
+cua-driver get_agent_cursor_state '{"session":"research"}'
+```
+
+Live cursor controls require a running overlay. If the renderer is unavailable
+or the session carries human input, the tools return `facility_unavailable`.
+Check `refusal.reason` for the cause.
+
+To move the cursor without gliding, start the daemon with
+`--cursor-reduced-motion on`. To run without a cursor, use `--no-overlay`.
+
+## Record a trajectory
+
+A recording saves every action with its arguments and before-and-after
+screenshots, plus an optional display video. Rendering needs `ffmpeg` on every
+platform; capture also needs it on Windows and Linux (macOS 15+ uses
+ScreenCaptureKit).
+
+<VideoDemo
+  src="https://github.com/user-attachments/assets/9eafceca-1738-4e34-949a-2fb0dbe1832e"
+  poster="https://github.com/user-attachments/assets/d896dd2f-3f0a-4978-93a3-c9a5c562c3e8"
+  title="Turn an agent trajectory into a zoom-on-click demo"
+  sourceUrl="https://x.com/trycua/status/2047383207612645426"
+>
+  The agent clicks cells in a numbered grid, then Cua Driver renders the recorded actions.
+</VideoDemo>
+
+In a full registry session (`--legacy-mcp`), call `start_recording` before the task.
+
+```json test="config" id="json-config"
+{
+  "output_dir": "~/cua-trajectories/calendar-demo",
+  "record_video": true
+}
+```
+
+Actions such as `click`, `type_text`, `press_key`, and `scroll` are added
+automatically, one `turn-NNNNN` folder each. Call `stop_recording` with `{}`
+and wait for it: it finalizes `recording.mp4`. Then render:
+
+```bash test="cli-shape" id="cua-driver-recording-render"
+cua-driver recording render \
+  ~/cua-trajectories/calendar-demo \
+  ~/cua-trajectories/calendar-demo.mp4 \
+  --scale 2.5
+```
+
+The renderer zooms around each recorded action; `--scale` sets the strength
+and `--no-zoom` gives a plain render. `--fast-forward` keeps each action and
+the 1.5 s after it at real speed and squeezes each idle stretch between
+actions into 0.6 s, labelled with how long it really took (`+18 s`). The
+labels need an ffmpeg built with the `drawtext` filter. All options:
+[`cua-driver recording`](/cua-driver/reference/cli) and the
+[recording tools](/cua-driver/reference/mcp-tools).
+
+## Telemetry
+
+Cua Driver sends content-free, pseudonymous usage events to PostHog's EU
+endpoint, on by default. The installer shows a notice before the first event.
+
+```bash test="cli-shape" id="cua-driver-telemetry-status"
+cua-driver telemetry status --json
+cua-driver telemetry disable
+cua-driver telemetry inspect cua_driver_daily_summary --json
+cua-driver telemetry reset-id
+```
+
+`CUA_DRIVER_RS_TELEMETRY_ENABLED=false` overrides the saved setting for one
+process. The switches every Cua program shares also turn it off:
+`DO_NOT_TRACK=1`, `CUA_TELEMETRY=0` and `cua telemetry off` (see
+[Telemetry and privacy](/cua-sdk/concepts/telemetry)). `inspect` prints a
+sample event without sending it; `reset-id` creates a new installation ID. The uninstaller keeps your ID and preferences
+by default. To delete them and any local history files saved by older releases,
+pass `--purge` on Linux or macOS. On Windows, set
+`$env:CUA_DRIVER_RS_UNINSTALL_PURGE = '1'` before running the uninstaller.
+
+Usage is counted on your computer and sent as one summary a day. Separate events
+record a new installation, a new release, the steps of the macOS permission
+guide, and the start and result of `update --apply`. At most 10 events are sent
+in 24 hours. Events carry the product version, OS
+family and major version, architecture, transport, command and built-in tool names
+(any other tool is `other`), the kind of MCP client, how many sessions ran and
+which kinds of surface they used, and how many calls failed.
+GeoIP lookup is disabled on every event. Never collected: prompts, tool arguments or results, typed text,
+screenshots, accessibility trees, window titles, app names, file paths, URLs, or
+error messages. See the [privacy policy](https://cua.ai/privacy-policy).

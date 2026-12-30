@@ -1,0 +1,64 @@
+name: "CI: Cua Driver quick feedback (non-certifying)"
+
+on:
+  pull_request:
+    paths:
+      - "libs/cua-driver/rust/**"
+      - "libs/cua-driver/tests/fixtures/shared/web/**"
+      - ".github/workflows/ci-cua-driver-quick.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cua-driver-quick-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  # Cua programs and packages run here never send usage telemetry.
+  CUA_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  driver-release:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-driver-release-pr.yml
+
+  focused:
+    name: "Linux / focused contracts (not desktop certification)"
+    needs: driver-release
+    if: ${{ !failure() && !cancelled() && needs.driver-release.outputs.metadata_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+          components: rustfmt
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          # Reuse the main Linux unit build with the same debug profile.
+          shared-key: linux-unit
+          dev-debug: line-tables-only
+          save-if: "false"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Check formatting and shared web fixture journal
+        run: |
+          cargo fmt --manifest-path libs/cua-driver/rust/Cargo.toml --all -- --check
+          node --test libs/cua-driver/tests/fixtures/shared/web/journal.test.cjs
+      - name: Run focused perception and platform-independent contracts
+        working-directory: libs/cua-driver/rust
+        run: |
+          cargo test --locked -p cua-driver-contract --test visual_contract
+          cargo test --locked -p cua-perception --test protocol
+          cargo test --locked -p cua-driver-core --lib

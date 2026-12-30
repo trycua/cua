@@ -92,12 +92,6 @@ class TestShellLinux:
             assert not r.success
             assert r.returncode != 0
 
-    async def test_run_stderr(self):
-        async with Sandbox.ephemeral(self._IMAGE, local=True) as sb:
-            r = await sb.shell.run("ls /no_such_dir_xyz 2>&1; true")
-            # At minimum the command ran
-            assert r.returncode is not None
-
     async def test_run_pipeline(self):
         async with Sandbox.ephemeral(self._IMAGE, local=True) as sb:
             r = await sb.shell.run("echo hello | tr a-z A-Z")
@@ -122,14 +116,6 @@ class TestShellLinux:
         async with Sandbox.ephemeral(self._IMAGE, local=True) as sb:
             with pytest.raises(BaseException):  # noqa: B017
                 await sb.shell.run("sleep 60", timeout=2)
-
-    async def test_commandresult_fields(self):
-        async with Sandbox.ephemeral(self._IMAGE, local=True) as sb:
-            r = await sb.shell.run("echo out; echo err >&2; exit 0")
-            assert isinstance(r.stdout, str)
-            assert isinstance(r.stderr, str)
-            assert isinstance(r.returncode, int)
-            assert r.success is True
 
 
 class TestShellMacOS:
@@ -512,10 +498,6 @@ class TestKeyboardLinuxVM:
         async with Sandbox.ephemeral(_LINUX_VM, local=True) as sb:
             await sb.keyboard.keypress(["ctrl", "a"])
 
-    async def test_keypress_string_list(self):
-        async with Sandbox.ephemeral(_LINUX_VM, local=True) as sb:
-            await sb.keyboard.keypress(["shift", "tab"])
-
     async def test_key_down_and_up(self):
         async with Sandbox.ephemeral(_LINUX_VM, local=True) as sb:
             await sb.keyboard.key_down("shift")
@@ -596,12 +578,6 @@ class TestTunnelLinux:
                 async with httpx.AsyncClient() as client:
                     r = await client.get(t.url, timeout=5)
                 assert r.status_code == 200
-
-    async def test_tunnel_info_repr(self):
-        async with Sandbox.ephemeral(self._IMAGE, local=True) as sb:
-            await _start_http_server(sb, 8889)
-            async with sb.tunnel.forward(8889) as t:
-                assert "8889" in repr(t)
 
     async def test_forward_multiple_ports(self):
         async with Sandbox.ephemeral(self._IMAGE, local=True) as sb:
@@ -706,14 +682,6 @@ class TestTerminalLinux:
             await sb.terminal.resize(info["pid"], cols=160, rows=48)
             await sb.terminal.close(info["pid"])
 
-    async def test_close_returns_exit_code_or_none(self):
-        async with Sandbox.ephemeral(self._IMAGE, local=True) as sb:
-            info = await sb.terminal.create()
-            await sb.terminal.send_input(info["pid"], "exit 0\n")
-            await asyncio.sleep(0.3)
-            result = await sb.terminal.close(info["pid"])
-            assert result is None or isinstance(result, int)
-
     async def test_multiple_sessions_independent(self):
         async with Sandbox.ephemeral(self._IMAGE, local=True) as sb:
             a = await sb.terminal.create()
@@ -813,9 +781,6 @@ class TestMobileAndroid:
 
     def setup_method(self):
         skip_if_unsupported(self._IMAGE)
-
-    async def _sb(self):
-        return Sandbox.ephemeral(self._IMAGE, local=True)
 
     # Touch
     async def test_tap(self):

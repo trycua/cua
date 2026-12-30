@@ -10,11 +10,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import random
-import time
 from pathlib import Path
 from typing import Any
+
+from ..agent_options import web_agent_options
+from .batch_enrich import _name_key
+from .file_lock import file_lock
+from .onet import read_jsonl, write_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -42,32 +45,6 @@ Rules:
 """
 
 
-def _lock_path(output_path: Path) -> Path:
-    return output_path.with_suffix(".lock")
-
-
-def _acquire_lock(output_path: Path, timeout: float = 30.0) -> bool:
-    lock = _lock_path(output_path)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            lock.open("x").close()
-            return True
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > 300:
-                    lock.unlink(missing_ok=True)
-                    continue
-            except FileNotFoundError:
-                continue
-            time.sleep(0.3)
-    return False
-
-
-def _release_lock(output_path: Path) -> None:
-    _lock_path(output_path).unlink(missing_ok=True)
-
-
 def _count_catalog(catalog_path: Path) -> int:
     if not catalog_path.exists():
         return 0
@@ -80,23 +57,14 @@ def _count_catalog(catalog_path: Path) -> int:
 
 
 def _existing_names(catalog_path: Path) -> set[str]:
-    names = set()
-    if not catalog_path.exists():
-        return names
-    with open(catalog_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                names.add(json.loads(line).get("name", "").lower().strip())
-            except json.JSONDecodeError:
-                continue
-    return names
+    return {_name_key(entry) for entry in read_jsonl(catalog_path)} - {""}
 
 
-def _make_ingress_tool(catalog_path: Path):
-    """Create the submit_apps MCP tool that ingests entries into the catalog."""
+def _make_ingress_tool(catalog_path: Path, added: list[dict] | None = None):
+    """Create the submit_apps MCP tool that ingests entries into the catalog.
+
+    The entries that were new are also appended to ``added``.
+    """
     from claude_agent_sdk import tool
 
     @tool(
@@ -133,31 +101,28 @@ def _make_ingress_tool(catalog_path: Path):
         if not apps:
             return {"content": [{"type": "text", "text": "ERROR: No apps provided."}]}
 
-        existing = _existing_names(catalog_path)
         new_entries = []
         dupes = 0
         invalid = 0
 
-        for entry in apps:
-            name = entry.get("name", "").strip()
-            if not name:
-                invalid += 1
-                continue
-            if name.lower() in existing:
-                dupes += 1
-                continue
-            existing.add(name.lower())
-            new_entries.append(entry)
+        # The names are read under the lock, so two processes cannot add the same app.
+        with file_lock(catalog_path):
+            existing = _existing_names(catalog_path)
+            for entry in apps:
+                name = _name_key(entry)
+                if not name:
+                    invalid += 1
+                    continue
+                if name in existing:
+                    dupes += 1
+                    continue
+                existing.add(name)
+                new_entries.append(entry)
 
-        if new_entries:
-            _acquire_lock(catalog_path)
-            try:
-                catalog_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(catalog_path, "a", encoding="utf-8") as f:
-                    for e in new_entries:
-                        f.write(json.dumps(e, default=str) + "\n")
-            finally:
-                _release_lock(catalog_path)
+            if new_entries:
+                write_jsonl(new_entries, catalog_path)
+                if added is not None:
+                    added.extend(new_entries)
 
         total = _count_catalog(catalog_path)
         msg = (
@@ -226,10 +191,15 @@ async def discover_software_for_group(
 
     If the agent submits fewer than min_new_entries new items, it is re-prompted
     up to 2 extra times to search from a different sub-angle.
-    """
-    from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, query
 
-    submit_tool = _make_ingress_tool(catalog_path)
+    Returns how many entries this agent added. Raises its last error when no
+    session worked and nothing was added.
+    """
+    from claude_agent_sdk import create_sdk_mcp_server, query
+
+    # Not the growth of the catalog: other agents add to it at the same time.
+    added: list[dict] = []
+    submit_tool = _make_ingress_tool(catalog_path, added)
     ingress_server = create_sdk_mcp_server(
         name="ingress",
         version="1.0.0",
@@ -256,22 +226,18 @@ async def discover_software_for_group(
         f"Call submit_apps with whatever you find. Every new entry helps."
     )
 
-    count_before = _count_catalog(catalog_path)
-    total_added = 0
     session_id: str | None = None
+    completed = 0
+    error: Exception | None = None
 
     for attempt in range(3):
-        attempt_before = _count_catalog(catalog_path)
+        attempt_before = len(added)
         try:
-            options = ClaudeAgentOptions(
+            options = web_agent_options(
+                server_name="ingress",
+                server=ingress_server,
+                tools=["submit_apps"],
                 model=model,
-                mcp_servers={"ingress": ingress_server},
-                allowed_tools=[
-                    "WebSearch",
-                    "WebFetch",
-                    "mcp__ingress__submit_apps",
-                ],
-                permission_mode="dontAsk",
                 system_prompt=DISCOVERY_SYSTEM_PROMPT,
             )
             # Resume the same session on retry so the agent remembers what it already searched
@@ -284,34 +250,36 @@ async def discover_software_for_group(
                 # Capture session_id for potential resume
                 if hasattr(msg, "session_id") and msg.session_id:
                     session_id = msg.session_id
+            completed += 1
 
         except Exception as e:
+            error = e
             logger.error(
                 "Discovery agent failed for %s (attempt %d): %s", occupation_group, attempt, e
             )
 
-        added_this_attempt = _count_catalog(catalog_path) - attempt_before
-        total_added += added_this_attempt
         logger.info(
             "%s attempt %d: +%d new entries (total this call: %d)",
             occupation_group,
             attempt,
-            added_this_attempt,
-            total_added,
+            len(added) - attempt_before,
+            len(added),
         )
 
-        if total_added >= min_new_entries:
+        if len(added) >= min_new_entries:
             break
         if attempt < 2:
             logger.info(
                 "%s: only %d new entries (< %d), resuming session %s...",
                 occupation_group,
-                total_added,
+                len(added),
                 min_new_entries,
                 session_id,
             )
 
-    return total_added
+    if error is not None and not completed and not added:
+        raise error
+    return len(added)
 
 
 async def run_discovery(

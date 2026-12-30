@@ -1,0 +1,37 @@
+name: "Release: Spaces counts every fix"
+
+# A merged fix/feat under the Spaces paths must appear in the cua-spaces release
+# PR or the shipped changelog. If not, Release Please skipped it (path filter or
+# a non-conventional squash title) and Spaces would stop shipping.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  guard:
+    # Release Please needs a few minutes after a push; skip the job on push so
+    # GitHub does not allocate a runner, and let the nightly (and manual) runs
+    # check commits since the latest cua-spaces release tag (falling back to the
+    # last 3 days when no tag is reachable).
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/check_spaces_release_counts.py --repo "$GITHUB_REPOSITORY" --since "3 days ago"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Windows-specific environment probes used by `cua-driver doctor`.
 //!
 //! These are read-only checks against the process environment + Win32 APIs.
@@ -7,8 +10,8 @@
 //!
 //! ## Why the session-id probe matters
 //!
-//! Window-driving tools (`list_windows`, `click`, `type_text`, `screenshot`,
-//! `get_window_state`) all bottom out in Win32 APIs that are scoped to the
+//! Window-driving tools (`list_windows`, `click`, `type_text`, `get_window_state`,
+//! `get_desktop_state`) all bottom out in Win32 APIs that are scoped to the
 //! calling process's WindowStation + Desktop. A process that lives in
 //! Session 0 (services) — which is where Windows lands all SSH-launched
 //! processes by default — has no attached interactive desktop, so
@@ -21,11 +24,6 @@
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HANDLE;
 #[cfg(target_os = "windows")]
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
-};
-#[cfg(target_os = "windows")]
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 #[cfg(target_os = "windows")]
 use windows::Win32::System::StationsAndDesktops::{
@@ -34,8 +32,6 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-#[cfg(target_os = "windows")]
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -132,6 +128,23 @@ unsafe fn desktop_name(handle: HDESK) -> Result<String, String> {
     Ok(String::from_utf16_lossy(&buf[..end]))
 }
 
+/// Lock and UAC screens switch away from the interactive input desktop.
+/// Access denied is the normal observation for a non-elevated caller during
+/// a transition to the secure desktop. Never treat it as unlocked.
+#[cfg(target_os = "windows")]
+pub(crate) fn lock_state() -> cua_driver_core::screen_lock::LockState {
+    use cua_driver_core::screen_lock::LockState;
+    let state = desktop_state();
+    if state.session_id == Some(0) || !state.has_process_window_station {
+        return LockState::Unavailable("no interactive window station".into());
+    }
+    if state.input_desktop_is_default() {
+        LockState::Unlocked
+    } else {
+        LockState::Locked("the interactive input desktop is locked or inaccessible".into())
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn desktop_state() -> DesktopState {
     unsafe {
@@ -184,6 +197,91 @@ pub fn desktop_state() -> DesktopState {
     }
 }
 
+/// Why this session's desktop can't be seen or driven right now, in words
+/// a person can act on. `None` when it can (or when the cause is unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopUnavailable {
+    /// The Remote Desktop session is disconnected: Windows draws nothing.
+    Disconnected,
+    /// The input desktop is unnamed, inaccessible, or different from Default.
+    InputDesktopUnavailable,
+}
+
+impl DesktopUnavailable {
+    /// The sentence a remote viewer or agent sees.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Disconnected => {
+                "This PC's desktop isn't on screen: its Remote Desktop session is disconnected, \
+                 so Windows stopped drawing it. Reconnect, or sign in at the PC itself. To leave \
+                 a remote PC reachable, end Remote Desktop with \
+                 `tscon %sessionname% /dest:console` (as administrator) instead of closing the window."
+            }
+            Self::InputDesktopUnavailable => {
+                "The Windows desktop is unavailable. The PC may be locked or showing a secure \
+                 prompt such as User Account Control (UAC). Check the screen at the PC, then retry."
+            }
+        }
+    }
+}
+
+/// Decides from the session's connect state and its input desktop.
+pub fn classify_desktop_unavailable(
+    disconnected: bool,
+    input_desktop_name: Option<&str>,
+) -> Option<DesktopUnavailable> {
+    if disconnected {
+        return Some(DesktopUnavailable::Disconnected);
+    }
+    match input_desktop_name {
+        Some(name) if name.eq_ignore_ascii_case("Default") => None,
+        // Both a lock and a UAC prompt can put Winlogon on screen.
+        _ => Some(DesktopUnavailable::InputDesktopUnavailable),
+    }
+}
+
+/// Whether this process's session is a disconnected Remote Desktop session.
+#[cfg(target_os = "windows")]
+pub fn session_disconnected() -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::System::RemoteDesktop::{
+        WTSConnectState, WTSDisconnected, WTSFreeMemory, WTSQuerySessionInformationW,
+        WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+    };
+    unsafe {
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSConnectState,
+            &mut buffer,
+            &mut bytes,
+        )
+        .is_err()
+            || buffer.is_null()
+        {
+            return false;
+        }
+        let state = if bytes as usize >= std::mem::size_of::<WTS_CONNECTSTATE_CLASS>() {
+            *(buffer.0 as *const WTS_CONNECTSTATE_CLASS)
+        } else {
+            WTS_CONNECTSTATE_CLASS(-1)
+        };
+        WTSFreeMemory(buffer.0 as *mut std::ffi::c_void);
+        state == WTSDisconnected
+    }
+}
+
+/// Why the desktop can't be captured or driven now (`None`: it can, or the
+/// cause is unknown). Called after a capture fails, to say why.
+#[cfg(target_os = "windows")]
+pub fn desktop_unavailable() -> Option<DesktopUnavailable> {
+    let disconnected = session_disconnected();
+    let state = desktop_state();
+    classify_desktop_unavailable(disconnected, state.input_desktop_name.as_deref())
+}
+
 /// Whether the calling process has an attached interactive desktop.
 ///
 /// Two-step check:
@@ -225,45 +323,29 @@ fn classify_interactive_desktop(state: &DesktopState) -> Result<bool, String> {
     Ok(state.has_foreground_window())
 }
 
-/// Probe whether `CoCreateInstance(CUIAutomation)` succeeds — the same
-/// COM call used by `get_window_state` / `list_windows` element-walks.
-///
-/// Initialises COM (apartment-threaded) for the duration of the probe
-/// and uninitialises before returning so the rest of the doctor run is
-/// unaffected.
-///
-/// **COM lifecycle invariant** — the IUIAutomation interface produced by
-/// CoCreateInstance must be released BEFORE CoUninitialize tears down
-/// the apartment, or `IUnknown::Release` will dereference freed COM
-/// infrastructure and segfault (0xC0000005 ACCESS_VIOLATION). We flatten
-/// the probe result into a plain `Result<(), String>` first so the
-/// `IUIAutomation` is dropped at the end of the statement, then call
-/// CoUninitialize on the next line.
+/// Probe whether UI Automation can be activated and read the cached desktop
+/// root element without enumerating other windows' providers.
 #[cfg(target_os = "windows")]
 pub fn ui_automation_available() -> Result<(), String> {
-    unsafe {
-        // Failure here means COM is already initialised in this thread
-        // (likely apartment-threaded too); we only call CoUninitialize
-        // when our CoInitializeEx actually paired with a fresh init.
-        let init_result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let need_uninit = init_result.is_ok();
+    crate::uia::windows_enum::probe_desktop_availability()
+}
 
-        // Bind to `_` immediately so the IUIAutomation interface is
-        // dropped (and `Release()` runs while COM is still up) before
-        // we proceed to CoUninitialize. Holding the binding past
-        // CoUninitialize and letting Drop run at function return
-        // causes a use-after-free in the COM apartment.
-        let result =
-            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .map(|_| ())
-                .map_err(|e| format!("{e}"));
+pub(crate) const UIA_HEALTH_PROBE_TIMEOUT_PREFIX: &str = "UI Automation health probe exceeded ";
+pub(crate) const UIA_HEALTH_PROBE_BUSY_ERROR: &str =
+    "UI Automation is busy with an earlier timed-out health probe; window listing still uses Win32.";
 
-        if need_uninit {
-            CoUninitialize();
-        }
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn ui_automation_probe_timeout_error(timeout: std::time::Duration) -> String {
+    format!(
+        "{UIA_HEALTH_PROBE_TIMEOUT_PREFIX}{}ms; UI Automation did not answer in time. Window listing still uses Win32, and targeted UIA tools remain unaffected while this probe is running.",
+        timeout.as_millis()
+    )
+}
 
-        result
-    }
+/// Whether a UIA probe failure is a bounded timeout or an earlier probe still
+/// in flight rather than a failed COM/UIA activation.
+pub fn is_degraded_ui_automation_error(err: &str) -> bool {
+    err.starts_with(UIA_HEALTH_PROBE_TIMEOUT_PREFIX) || err == UIA_HEALTH_PROBE_BUSY_ERROR
 }
 
 // ── Non-Windows stubs so the cua-driver crate can call into us
@@ -371,23 +453,94 @@ mod tests {
     }
 
     #[test]
-    fn ui_automation_available_succeeds_in_test_runner() {
-        // On an interactive logon session, CoCreateInstance(CUIAutomation)
-        // must succeed. On non-interactive sessions (Session 0, SYSTEM-
-        // run CI agents, scheduled tasks without a desktop) it fails in
-        // a predictable way — we accept that as a valid outcome rather
-        // than failing the test, so the same suite runs green on both
-        // dev boxes and headless CI runners.
-        match ui_automation_available() {
-            Ok(()) => {}
-            Err(e) => {
-                let non_interactive =
-                    current_session_id() == Some(0) || is_non_interactive_error(&e);
-                assert!(
-                    non_interactive,
-                    "ui_automation_available failed in what looks like an interactive session: {e}",
-                );
+    fn ui_automation_probe_recognizes_expected_fallbacks() {
+        // Other tests in this crate (for example the health report) run the
+        // same probe concurrently through the health probe's dedicated
+        // single-flight gate, which answers "busy" instead of queueing. Wait
+        // for the gate rather than treating a sibling test's probe as a failure.
+        let mut result = ui_automation_available();
+        for _ in 0..100 {
+            match &result {
+                Err(e) if e.contains("UI Automation is busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    result = ui_automation_available();
+                }
+                _ => break,
             }
         }
+        if let Err(e) = result {
+            // Even on an interactive desktop, a slow provider can exhaust the
+            // probe budget. Use the same Win32 fallback classification as doctor.
+            let non_interactive = current_session_id() == Some(0) || is_non_interactive_error(&e);
+            assert!(
+                non_interactive || is_degraded_ui_automation_error(&e),
+                "unexpected UI Automation error in an interactive session: {e}",
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod error_classification_tests {
+    use std::time::Duration;
+
+    use super::{
+        is_degraded_ui_automation_error, ui_automation_probe_timeout_error,
+        UIA_HEALTH_PROBE_BUSY_ERROR,
+    };
+
+    #[test]
+    fn only_bounded_health_probe_failures_are_degraded() {
+        assert!(is_degraded_ui_automation_error(
+            &ui_automation_probe_timeout_error(Duration::from_secs(4))
+        ));
+        assert!(is_degraded_ui_automation_error(UIA_HEALTH_PROBE_BUSY_ERROR));
+        assert!(UIA_HEALTH_PROBE_BUSY_ERROR.contains("UI Automation is busy"));
+        for hard_failure in [
+            "CoCreateInstance(CUIAutomation) failed",
+            "CoCreateInstance(CUIAutomation) failed: Class not registered (0x80040154)",
+            "CreateCacheRequest: 0x8007000E",
+            "GetRootElementBuildCache: 0x80004005",
+            "UI Automation health worker is unavailable",
+            "FindAll(TreeScope_Children): operation timed out",
+            "provider is busy",
+        ] {
+            assert!(
+                !is_degraded_ui_automation_error(hard_failure),
+                "expected hard failure, not degraded: {hard_failure}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod desktop_unavailable_tests {
+    use super::{classify_desktop_unavailable, DesktopUnavailable};
+
+    #[test]
+    fn a_disconnected_session_says_so_first() {
+        assert_eq!(
+            classify_desktop_unavailable(true, Some("Default")),
+            Some(DesktopUnavailable::Disconnected)
+        );
+        assert!(DesktopUnavailable::Disconnected.message().contains("tscon"));
+    }
+
+    #[test]
+    fn an_inaccessible_or_non_default_desktop_does_not_prove_a_lock() {
+        for name in [None, Some("Winlogon"), Some("Custom")] {
+            let reason = classify_desktop_unavailable(false, name).unwrap();
+            assert_eq!(
+                reason.message(),
+                "The Windows desktop is unavailable. The PC may be locked or showing a secure \
+                 prompt such as User Account Control (UAC). Check the screen at the PC, then retry."
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_desktop_is_available() {
+        assert_eq!(classify_desktop_unavailable(false, Some("Default")), None);
+        assert_eq!(classify_desktop_unavailable(false, Some("default")), None);
     }
 }

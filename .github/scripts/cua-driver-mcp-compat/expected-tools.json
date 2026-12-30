@@ -1,0 +1,65 @@
+{
+  "serverName": "cua-driver",
+  "packedTools": [
+    "apps",
+    "browser",
+    "computer"
+  ],
+  "outputSchemaCountByPlatform": {
+    "darwin": 24,
+    "linux": 25,
+    "win32": 24
+  },
+  "baseTools": [
+    "active_context",
+    "bring_to_front",
+    "browser_cdp",
+    "browser_prepare",
+    "check_for_update",
+    "check_permissions",
+    "click",
+    "clipboard_read",
+    "clipboard_write",
+    "drag",
+    "end_session",
+    "get_agent_cursor_state",
+    "get_browser_state",
+    "get_config",
+    "get_desktop_state",
+    "get_recording_state",
+    "get_session",
+    "get_window_state",
+    "health_report",
+    "hover",
+    "invoke_menu",
+    "kill_app",
+    "launch_app",
+    "list_apps",
+    "list_sessions",
+    "list_windows",
+    "parse_visual_regions",
+    "press_key",
+    "run_steps",
+    "screen_lock",
+    "scroll",
+    "set_agent_cursor",
+    "set_config",
+    "set_value",
+    "set_window_frame",
+    "start_recording",
+    "start_session",
+    "stop_recording",
+    "type_text"
+  ],
+  "platformTools": {
+    "darwin": [
+      "agent_display"
+    ],
+    "linux": [
+      "parallel_mouse_drag"
+    ],
+    "win32": [
+      "debug_window_info"
+    ]
+  }
+}

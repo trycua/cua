@@ -72,13 +72,16 @@
              aria-label="txt-input" placeholder="type here"
              autocapitalize="off" autocorrect="off" spellcheck="false" />
       <span class="mirror" id="lbl-input-mirror" data-cua-id="lbl-input-mirror">mirror=</span>
+      <span hidden id="lbl-input-payload" data-cua-id="lbl-input-payload"></span>
+      <input type="number" id="number-input" data-cua-id="number-input"
+             aria-label="number-input" value="42" autofocus />
     </div>
   </fieldset>
 
   <fieldset>
     <legend>keyboard_task</legend>
     <div class="row">
-      <input type="text" id="keyboard-input" data-cua-id="keyboard-input" autofocus
+      <input type="text" id="keyboard-input" data-cua-id="keyboard-input"
              aria-label="keyboard-input" placeholder="keyboard input"
              autocapitalize="off" autocorrect="off" spellcheck="false" />
       <span class="mirror" id="keyboard-status" data-cua-id="keyboard-status">key_state=none</span>
@@ -142,6 +145,14 @@
   </fieldset>
 
   <fieldset>
+    <legend>child_window</legend>
+    <div class="row">
+      <button id="btn-open-child-window" data-cua-id="btn-open-child-window">Open child window</button>
+      <span class="mirror" id="lbl-child-window-state" data-cua-id="lbl-child-window-state">child_windows=0</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
     <legend>checkable_controls</legend>
     <div class="row">
       <label><input type="checkbox" id="chk-agreed" data-cua-id="chk-agreed" /> I agree</label>
@@ -166,6 +177,7 @@
         <option value="orange" data-cua-id="cbo-item-orange">orange</option>
       </select>
       <span class="mirror" id="lbl-combo-value" data-cua-id="lbl-combo-value">color=green</span>
+      <input type="date" id="date-input" data-cua-id="date-input" aria-label="date-input" />
     </div>
   </fieldset>
 
@@ -179,13 +191,6 @@
     <h3 id="section-target" data-cua-id="section-target">SECTION_TARGET_MARKER_v1</h3>
   </fieldset>
 
-  <fieldset>
-    <legend>child_window</legend>
-    <div class="row">
-      <button id="btn-open-child-window" data-cua-id="btn-open-child-window">Open child window</button>
-      <span class="mirror" id="lbl-child-window-state" data-cua-id="lbl-child-window-state">child_windows=0</span>
-    </div>
-  </fieldset>
   </main>
 
   <script>
@@ -208,6 +213,13 @@
     counter = 0;
     $('lbl-counter').textContent = 'counter=0';
   });
+  // A right click puts Reset where Increment was, so a test can move a button
+  // after its snapshot and leave a decoy in the old place.
+  $('btn-reset').addEventListener('contextmenu', e => {
+    e.preventDefault();
+    e.target.style.order = '-1';
+    $('lbl-counter').textContent = 'counter=swapped';
+  });
 
   $('editor-save').addEventListener('click', () => {
     const value = $('editor-document').value;
@@ -217,6 +229,10 @@
 
   $('txt-input').addEventListener('input', e => {
     $('lbl-input-mirror').textContent = `mirror=${e.target.value}`;
+    // Event-driven editors consume the inserted payload, not the field value.
+    if (e.data && e.inputType === 'insertText') {
+      $('lbl-input-payload').textContent += e.data;
+    }
   });
 
   $('keyboard-input').addEventListener('keydown', e => {
@@ -322,6 +338,48 @@
       window.__CUA_E2E_FIXTURE_JOURNAL_URL || '';
     if (!journalUrl) return;
 
+    // The Rust runner requests a new document between compatible cells.
+    // Keep the native window and process, but rebuild the DOM, JS closures,
+    // selection and event handlers. Never replay an input through the driver.
+    const reusable = journalUrl.endsWith('?reuse');
+    const generation = reusable ? Number(new URL(window.location.href).searchParams.get('cuaDocument')) : 0;
+    let navigating = false;
+    const checkForReset = async () => {
+      if (navigating) return;
+      try {
+        const response = await fetch(new URL('/generation', journalUrl), { cache: 'no-store' });
+        const next = Number(await response.text());
+        if (response.ok && Number.isSafeInteger(next) && next === generation + 1 && !navigating) {
+          const fresh = new URL(window.location.href);
+          fresh.searchParams.set('cuaDocument', String(next));
+          navigating = true;
+          window.location.replace(fresh.href);
+        }
+      } catch {
+        // A host unable to acknowledge the reset is replaced by a cold one.
+      }
+    };
+
+    const collapsedLayout = element => {
+      const style = getComputedStyle(element);
+      const root = document.documentElement.getBoundingClientRect();
+      return {
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        devicePixelRatio: window.devicePixelRatio,
+        readyState: document.readyState,
+        rootRect: { x: root.x, y: root.y, width: root.width, height: root.height },
+        scrollStyle: {
+          display: style.display,
+          visibility: style.visibility,
+          position: style.position,
+          width: style.width,
+          height: style.height,
+          overflowY: style.overflowY,
+        },
+      };
+    };
+
     let queued = false;
     const publish = () => {
       queued = false;
@@ -330,8 +388,24 @@
         const entry = { text: (element.textContent || '').trim() };
         if ('value' in element) entry.value = element.value;
         if ('checked' in element) entry.checked = element.checked;
+        if (element.dataset.cuaId === 'scroll-tall') {
+          // Scroll-event mirrors can lag the actual DOM offset.
+          entry.scrollTop = element.scrollTop;
+          entry.clientHeight = element.clientHeight;
+          // A fixed-height scroller with no height means the page has no
+          // layout; record what the host renderer reports so the harness
+          // can explain the collapse.
+          if (element.clientHeight === 0) entry.layout = collapsedLayout(element);
+        }
         state[element.dataset.cuaId] = entry;
       });
+      if (reusable) {
+        state.__cua_document = {
+          generation,
+          focused: document.hasFocus() && document.activeElement === document.querySelector('[autofocus]') &&
+            !window.scrollX && !window.scrollY && window.getSelection()?.isCollapsed === true,
+        };
+      }
       if (window.cuaE2E?.publishFixtureState) {
         window.cuaE2E.publishFixtureState(state);
         return;
@@ -363,6 +437,7 @@
     // backed by a custom scheme can otherwise keep the initial page load open
     // while the first loopback request is in flight.
     window.addEventListener('load', () => {
+      if (reusable) setInterval(checkForReset, 150);
       setInterval(queuePublish, 250);
       queuePublish();
     }, { once: true });

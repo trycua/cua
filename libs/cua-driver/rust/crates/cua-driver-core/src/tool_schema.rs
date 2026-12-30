@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Shared tool-parameter schema fragments + a cross-platform consistency gate.
 //!
 //! Every platform crate hand-writes its tool `input_schema` as an inline
@@ -15,23 +18,21 @@
 //!     required-set spec. Each platform calls it from a test against its own
 //!     registry, so CI fails the moment a platform drifts.
 //!
-//! Descriptions are intentionally NOT compared — prose can legitimately vary
+//! Descriptions are generally not compared because prose can legitimately vary
 //! per tool (a `delivery_mode` blurb mentioning "PIXEL click" vs "AX insert").
-//! The gate enforces *shape* (`type` / `enum` / `items`), which is what governs
-//! client compatibility.
+//! The `session` guidance is the exception: action tools must tell callers that
+//! public labels are preferred for multi-call work and must be repeated on each
+//! call. Lifecycle-management tools keep their resource-specific wording.
 
 use serde_json::{json, Value};
 
 // ── Fragments ────────────────────────────────────────────────────────────────
 
-/// `session` — the per-run agent-cursor identity. Uniform across every tool.
+/// `session` is an optional public lifecycle label. Uniform across every tool.
 pub fn session_schema() -> Value {
     json!({
         "type": "string",
-        "description": "Optional session id: declares/uses the agent cursor and \
-            per-session state for this run. The same id works over MCP, the CLI, \
-            or the raw socket, and follows the run across apps/windows. Omit to \
-            run cursor-less."
+        "description": cua_driver_contract::MULTI_CALL_SESSION_DESCRIPTION
     })
 }
 
@@ -45,11 +46,9 @@ pub fn delivery_mode_schema_with(description: &str) -> Value {
 /// `delivery_mode` with the generic, tool-agnostic blurb.
 pub fn delivery_mode_schema() -> Value {
     delivery_mode_schema_with(
-        "Best-effort-background ladder rung (default \"background\"). \
-         \"background\": inject without fronting or raising the target — no focus \
-         steal. \"foreground\": briefly front the target, act, then restore the \
-         prior frontmost — the explicit last resort when a background attempt \
-         didn't land. Re-call with \"foreground\" only for the action that needs it.",
+        "Default \"background\": no fronting or focus steal. \"foreground\": briefly \
+         front the target, act, then restore the prior app; the last resort when \
+         background did not land.",
     )
 }
 
@@ -83,25 +82,127 @@ pub fn scope_schema() -> Value {
     })
 }
 
-/// `element_index` — the integer handle from the last get_window_state.
-pub fn element_index_schema() -> Value {
-    json!({
-        "type": "integer",
-        "description": "Element index from the last get_window_state. REQUIRES \
-            `pid` and `window_id` alongside it — element_index alone (no pid) \
-            fails fast, it is not a silent no-op."
-    })
-}
-
 /// `element_token` — the opaque, validity-checked handle from get_window_state.
 pub fn element_token_schema() -> Value {
     json!({
         "type": "string",
-        "description": "Opaque per-snapshot element handle from \
-            `structuredContent.elements[].element_token`. Takes precedence over \
-            element_index when both are supplied. Returns an explicit \"stale\" \
-            error once a newer snapshot supersedes it — re-snapshot in that case."
+        "pattern": "^s[0-9a-f]{8}:[0-9]+$",
+        "description": "Element handle `<snapshot_id>:<row>` from get_window_state: \
+            row `[11]` of snapshot s0000002a is \"s0000002a:11\"."
     })
+}
+
+/// Default and bounds for the per-call accessibility-walk budget
+/// (`timeout_ms`), the same on every platform.
+pub const TIMEOUT_MS_DEFAULT: u64 = 1000;
+pub const TIMEOUT_MS_MIN: u64 = 100;
+pub const TIMEOUT_MS_MAX: u64 = 120_000;
+
+/// Shared `timeout_ms` parameter: wall-clock budget for the accessibility walk
+/// behind an observation tool, with the same default, bounds, and partial-tree
+/// semantics on every platform (see [`crate::walk_budget`]).
+pub fn timeout_ms_schema() -> Value {
+    window_timeout_schema(TIMEOUT_MS_DEFAULT)
+}
+
+fn window_timeout_schema(default: u64) -> Value {
+    json!({
+        "type": "integer",
+        "minimum": TIMEOUT_MS_MIN,
+        "maximum": TIMEOUT_MS_MAX,
+        "default": default,
+        "description": format!(
+            "Tree walk budget in ms (default {default}, configurable via get_window_state.timeout_ms). \
+             Linux allows 2000 ms on the first read (4000 ms for Chromium/Electron) if unset. On timeout the tree is partial \
+             (truncated:true, elements_complete:false). Raise the budget or narrow the read."
+        )
+    })
+}
+
+/// Refresh the parameter description and default on a copy of a cached
+/// get_window_state schema. Tool definitions outlive live set_config writes.
+pub fn refresh_window_timeout(schema: &mut Value) {
+    if let Some(timeout) = schema.pointer_mut("/properties/timeout_ms") {
+        let default = crate::walk_defaults::active().resolve_timeout(None, None);
+        *timeout = window_timeout_schema(default);
+    }
+}
+
+pub fn desktop_metadata_schema() -> Value {
+    json!({
+        "type":"string", "enum":["display","pointer"],
+        "description":"Read only display dimensions and scale, or OS pointer position. No screenshot is taken. Omit screenshot options."
+    })
+}
+
+/// Shared `get_desktop_state.max_image_dimension`: a long-edge cap whose
+/// downsizing is mapped back for later desktop-scope actions
+/// (`crate::coordinate_space`) and by the capture's `capture_id`.
+pub fn desktop_max_image_dimension_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Optional long-edge cap for the returned image, in pixels (aspect ratio \
+            preserved). Pass 0 for full-size native capture. When omitted, macOS uses the \
+            configured default (1366 unless changed via config), while Linux and Windows \
+            return the full-size capture. When the cap downsizes the image, the response \
+            reports `screenshot_original_width/height`, and x/y read off it for this \
+            session's later scope:\"desktop\" actions (or passed with its `capture_id`) \
+            are mapped back to the full-size frame automatically."
+    })
+}
+
+/// Clamp a caller-supplied `timeout_ms` to the shared bounds, or apply the
+/// default when absent / not an integer.
+pub fn resolve_timeout_ms(value: Option<&Value>) -> u64 {
+    value
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX))
+        .unwrap_or(TIMEOUT_MS_DEFAULT)
+}
+
+/// Default and bounds for the per-call macOS window-capture deadline
+/// (`capture_timeout_ms`) on `get_window_state`.
+pub const CAPTURE_TIMEOUT_MS_DEFAULT: u64 = 5_000;
+pub const CAPTURE_TIMEOUT_MS_MIN: u64 = 500;
+pub const CAPTURE_TIMEOUT_MS_MAX: u64 = 30_000;
+
+/// Schema for `get_window_state.capture_timeout_ms` on macOS: one monotonic
+/// wall-clock deadline covering the entire screenshot attempt across all
+/// capture backends.
+pub fn capture_timeout_ms_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": CAPTURE_TIMEOUT_MS_MIN,
+        "maximum": CAPTURE_TIMEOUT_MS_MAX,
+        "default": CAPTURE_TIMEOUT_MS_DEFAULT,
+        "description": format!(
+            "Unified screenshot capture deadline in ms covering every capture backend \
+             (default {CAPTURE_TIMEOUT_MS_DEFAULT}, allowed {CAPTURE_TIMEOUT_MS_MIN}-{CAPTURE_TIMEOUT_MS_MAX}). \
+             On expiry the accessibility tree is returned without an image \
+             (screenshot_error.code \"capture_unavailable\", capture_timed_out: true)."
+        )
+    })
+}
+
+/// Parse a caller-supplied `capture_timeout_ms`, returning the default when
+/// absent or null and rejecting non-integers or values outside the allowed
+/// range.
+pub fn parse_capture_timeout_ms(value: Option<&Value>) -> Result<u64, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(CAPTURE_TIMEOUT_MS_DEFAULT);
+    };
+    let invalid = || {
+        format!(
+            "get_window_state.capture_timeout_ms must be an integer from \
+             {CAPTURE_TIMEOUT_MS_MIN} through {CAPTURE_TIMEOUT_MS_MAX}."
+        )
+    };
+    let ms = value.as_u64().ok_or_else(invalid)?;
+    if !(CAPTURE_TIMEOUT_MS_MIN..=CAPTURE_TIMEOUT_MS_MAX).contains(&ms) {
+        return Err(invalid());
+    }
+    Ok(ms)
 }
 
 // ── The gate ─────────────────────────────────────────────────────────────────
@@ -117,9 +218,8 @@ fn shared_param_canonical(name: &str) -> Option<Value> {
         "modifier" => modifier_schema(),
         "button" => button_schema(),
         "scope" => scope_schema(),
-        "element_index" => element_index_schema(),
         "element_token" => element_token_schema(),
-        "capture_mode" => crate::capture_mode::capture_mode_schema(),
+        "timeout_ms" => timeout_ms_schema(),
         _ => return None,
     };
     Some(structural(&v))
@@ -135,17 +235,15 @@ fn required_canonical(tool: &str) -> Option<&'static [&'static str]> {
         // `pid` is conditionally required (validated in code: needed unless a
         // windowless desktop-scope call), so it is intentionally NOT pinned here.
         "click" => &[],
+        "set_value" => &["value"],
         "scroll" => &["direction"],
-        "zoom" => &["window_id", "x1", "y1", "x2", "y2"],
-        // double_click / right_click are already consistent across platforms —
-        // not pinned, so we don't force a behavior change on them.
         _ => return None,
     })
 }
 
 /// Reduce a param schema to the parts that govern client compatibility —
-/// `type`, `enum`, and (recursively) `items` — dropping `description` and any
-/// other prose so per-tool wording differences don't trip the gate.
+/// `type`, `enum`, `pattern`, and (recursively) `items` — dropping
+/// `description` and other prose so per-tool wording differences don't trip the gate.
 fn structural(schema: &Value) -> Value {
     let mut out = serde_json::Map::new();
     if let Some(t) = schema.get("type") {
@@ -154,10 +252,36 @@ fn structural(schema: &Value) -> Value {
     if let Some(e) = schema.get("enum") {
         out.insert("enum".into(), e.clone());
     }
+    if let Some(pattern) = schema.get("pattern") {
+        out.insert("pattern".into(), pattern.clone());
+    }
     if let Some(items) = schema.get("items") {
         out.insert("items".into(), structural(items));
     }
     Value::Object(out)
+}
+
+fn session_guidance_is_exempt(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "start_session"
+            | "end_session"
+            | "get_session"
+            | "list_sessions"
+            | "set_agent_cursor"
+            | "get_agent_cursor_state"
+    )
+}
+
+fn session_description_has_multi_call_guidance(schema: &Value) -> bool {
+    schema
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|description| description.split_whitespace().collect::<Vec<_>>().join(" "))
+        .is_some_and(|description| {
+            description.contains("prefer a short public session label")
+                && description.contains("repeat it on every call that accepts it")
+        })
 }
 
 /// Check one tool's `input_schema` against the shared canon. Returns a list of
@@ -176,6 +300,15 @@ pub fn shared_schema_violations(tool_name: &str, input_schema: &Value) -> Vec<St
                         "{tool_name}.{pname}: shape {got} diverges from shared canon {canon}"
                     ));
                 }
+            }
+            if pname == "session"
+                && !session_guidance_is_exempt(tool_name)
+                && !session_description_has_multi_call_guidance(pschema)
+            {
+                violations.push(format!(
+                    "{tool_name}.session: description must prefer a short public session label \
+                     for multi-call work and tell callers to repeat it on every accepting call"
+                ));
             }
         }
     }
@@ -210,10 +343,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timeout_ms_resolves_default_and_clamps() {
+        assert_eq!(resolve_timeout_ms(None), TIMEOUT_MS_DEFAULT);
+        assert_eq!(resolve_timeout_ms(Some(&json!("fast"))), TIMEOUT_MS_DEFAULT);
+        assert_eq!(resolve_timeout_ms(Some(&json!(5))), TIMEOUT_MS_MIN);
+        assert_eq!(resolve_timeout_ms(Some(&json!(5_000))), 5_000);
+        assert_eq!(resolve_timeout_ms(Some(&json!(10_000_000))), TIMEOUT_MS_MAX);
+        let schema = timeout_ms_schema();
+        assert_eq!(schema["default"], TIMEOUT_MS_DEFAULT);
+        assert!(schema["description"].as_str().is_some_and(
+            |d| d.contains("2000 ms on the first read (4000 ms for Chromium/Electron)")
+        ));
+        assert!(shared_schema_violations(
+            "get_window_state",
+            &json!({"type":"object","properties":{"timeout_ms": schema}})
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn structural_strips_description_keeps_type_and_enum() {
         let with_prose = json!({ "type": "string", "enum": ["a", "b"], "description": "x" });
         let s = structural(&with_prose);
         assert_eq!(s, json!({ "type": "string", "enum": ["a", "b"] }));
+    }
+
+    #[test]
+    fn action_session_description_without_repeat_guidance_is_flagged() {
+        let tool = json!({
+            "type": "object",
+            "properties": {
+                "session": { "type": "string", "description": "Optional session id." }
+            }
+        });
+        let violations = shared_schema_violations("clipboard_write", &tool);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].contains("repeat it on every accepting call"));
+    }
+
+    #[test]
+    fn lifecycle_session_tools_keep_resource_specific_descriptions() {
+        let tool = json!({
+            "type": "object",
+            "properties": {
+                "session": { "type": "string", "description": "Public label to end." }
+            }
+        });
+        assert!(shared_schema_violations("end_session", &tool).is_empty());
     }
 
     #[test]
@@ -230,15 +406,14 @@ mod tests {
 
     #[test]
     fn wrong_enum_is_flagged() {
-        // The exact capture_mode regression we just fixed: a stale 3-mode enum.
         let tool = json!({
             "type": "object",
             "properties": {
-                "capture_mode": { "type": "string", "enum": ["som", "vision", "ax"] }
+                "button": { "type": "string", "enum": ["left", "right"] }
             }
         });
-        let v = shared_schema_violations("get_window_state", &tool);
-        assert_eq!(v.len(), 1, "stale capture_mode enum must be flagged: {v:?}");
+        let v = shared_schema_violations("click", &tool);
+        assert_eq!(v.len(), 1, "stale button enum must be flagged: {v:?}");
     }
 
     #[test]
@@ -259,5 +434,94 @@ mod tests {
     fn canonical_click_required_passes() {
         let tool = json!({ "type": "object", "required": [], "properties": {} });
         assert!(shared_schema_violations("click", &tool).is_empty());
+    }
+
+    #[test]
+    fn element_token_tools_must_not_require_pid() {
+        let invalid = json!({ "type": "object", "required": ["pid", "value"], "properties": {} });
+        let violations = shared_schema_violations("set_value", &invalid);
+        assert!(
+            violations.iter().any(|s| s.contains("required")),
+            "{violations:?}"
+        );
+        let set_value = json!({ "type": "object", "required": ["value"], "properties": {} });
+        assert!(shared_schema_violations("set_value", &set_value).is_empty());
+    }
+    #[test]
+    fn element_token_pattern_matches_the_minted_wire_shape() {
+        let schema = element_token_schema();
+        let validator = jsonschema::validator_for(&schema).expect("element token schema compiles");
+        for (snapshot_id, element_index) in
+            [(0_u32, 0_usize), (1_u32, 42_usize), (u32::MAX, usize::MAX)]
+        {
+            let token = crate::element_token::token_for(snapshot_id, element_index);
+            assert!(
+                validator.is_valid(&json!(token)),
+                "advertised element_token schema rejected minted token {token}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_shared_element_token_pattern_is_flagged() {
+        let tool = json!({
+            "type": "object",
+            "properties": {
+                "element_token": { "type": "string" }
+            }
+        });
+        let violations = shared_schema_violations("click", &tool);
+        assert!(
+            violations.iter().any(|item| item.contains("element_token")),
+            "missing element_token pattern must be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn element_token_pattern_drift_is_flagged() {
+        let tool = json!({
+            "type": "object",
+            "properties": {
+                "element_token": { "type": "string", "pattern": "^wrong$" }
+            }
+        });
+        let violations = shared_schema_violations("click", &tool);
+        assert!(
+            violations.iter().any(|item| item.contains("element_token")),
+            "element_token pattern drift must be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn parse_capture_timeout_ms_enforces_default_and_bounds() {
+        assert_eq!(
+            parse_capture_timeout_ms(None).unwrap(),
+            CAPTURE_TIMEOUT_MS_DEFAULT
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&Value::Null)).unwrap(),
+            CAPTURE_TIMEOUT_MS_DEFAULT
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&json!(CAPTURE_TIMEOUT_MS_MIN))).unwrap(),
+            CAPTURE_TIMEOUT_MS_MIN
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&json!(CAPTURE_TIMEOUT_MS_MAX))).unwrap(),
+            CAPTURE_TIMEOUT_MS_MAX
+        );
+        assert_eq!(parse_capture_timeout_ms(Some(&json!(2500))).unwrap(), 2500);
+        for bad in [
+            json!(0),
+            json!(499),
+            json!(30_001),
+            json!(-100),
+            json!(1500.5),
+            json!("5000"),
+            json!(true),
+        ] {
+            let err = parse_capture_timeout_ms(Some(&bad)).unwrap_err();
+            assert!(err.contains("capture_timeout_ms"), "{bad}: {err}");
+        }
     }
 }

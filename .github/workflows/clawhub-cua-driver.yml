@@ -26,12 +26,21 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  # Cua programs and packages run here never send usage telemetry.
+  CUA_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
   CLAWHUB_CLI_VERSION: "0.23.1"
   CLAWHUB_SKILL_SLUG: "driver"
   SKILL_PATH: "libs/cua-driver/rust/Skills/cua-driver"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   dry-run:
@@ -41,7 +50,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -55,12 +64,13 @@ jobs:
 
           skill_text = Path("libs/cua-driver/rust/Skills/cua-driver/SKILL.md").read_text()
           frontmatter = skill_text.split("---", 2)[1]
-          match = re.search(r"^version:\s*([^\s#]+)", frontmatter, re.MULTILINE)
+          match = re.search(r"^  version:\s*([^\s#]+)", frontmatter, re.MULTILINE)
           if not match:
               raise SystemExit("SKILL.md frontmatter has no version")
           print(match.group(1))
           PY
           )"
+          set -o pipefail
           npx --yes "clawhub@${CLAWHUB_CLI_VERSION}" skill publish "${SKILL_PATH}" \
             --slug "${CLAWHUB_SKILL_SLUG}" \
             --name "Cua Driver" \
@@ -77,7 +87,7 @@ jobs:
 
       - name: Upload dry-run result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: clawhub-driver-dry-run
           path: ${{ runner.temp }}/clawhub-dry-run.json
@@ -90,7 +100,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Validate release inputs
         env:
@@ -113,7 +123,7 @@ jobs:
           cargo_version = cargo["workspace"]["package"]["version"]
           skill_text = Path(os.environ["SKILL_PATH"], "SKILL.md").read_text()
           frontmatter = skill_text.split("---", 2)[1]
-          match = re.search(r"^version:\s*([^\s#]+)", frontmatter, re.MULTILINE)
+          match = re.search(r"^  version:\s*([^\s#]+)", frontmatter, re.MULTILINE)
           if not match:
               raise SystemExit("SKILL.md frontmatter has no version")
           skill_version = match.group(1)
@@ -149,6 +159,7 @@ jobs:
           OWNER: ${{ inputs.owner }}
           VERSION: ${{ inputs.version }}
         run: |
+          set -o pipefail
           npx --yes "clawhub@${CLAWHUB_CLI_VERSION}" skill publish "${SKILL_PATH}" \
             --slug "${CLAWHUB_SKILL_SLUG}" \
             --name "Cua Driver" \
@@ -176,7 +187,7 @@ jobs:
 
       - name: Upload publish result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: clawhub-driver-publish-${{ inputs.version }}
           path: ${{ runner.temp }}/clawhub-publish.json

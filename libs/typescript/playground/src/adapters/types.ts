@@ -1,7 +1,7 @@
 // Adapter interfaces (contracts) for the playground
 // These define WHAT the playground needs, not HOW it's implemented
 
-import type { AgentMessage, Chat, ModelProvider } from '../types';
+import type { AgentMessage, Chat, Model, ModelProvider } from '../types';
 
 // =============================================================================
 // Main Adapter Bundle
@@ -24,7 +24,6 @@ export interface PlaygroundAdapters {
 /**
  * Contract: Where chats are stored
  * - Local implementation: localStorage
- * - Cloud implementation: CUA API
  */
 export interface PersistenceAdapter {
   /** Load all chats for the current user/session */
@@ -69,7 +68,6 @@ export interface ComputerInfo {
 /**
  * Contract: What computers are available
  * - Local implementation: user-provided URLs, stored in localStorage
- * - Cloud implementation: CUA API for VMs
  */
 export interface ComputerAdapter {
   /** List all available computers */
@@ -94,7 +92,7 @@ export interface ComputerAdapter {
 
 /**
  * Configuration for making inference requests.
- * Returned by the inference adapter based on the selected computer.
+ * Returned by the inference adapter for the computer and model the chat uses.
  */
 export interface InferenceConfig {
   /** Base URL for the inference API (optional, computer server has default) */
@@ -113,11 +111,13 @@ export interface InferenceConfig {
 /**
  * Contract: How inference is configured
  * - Local implementation: user-provided API keys
- * - Cloud implementation: CUA-managed keys
  */
 export interface InferenceAdapter {
-  /** Get inference configuration for a specific computer */
-  getConfig(computer: ComputerInfo): Promise<InferenceConfig>;
+  /**
+   * Get inference configuration for the computer the request will be sent to.
+   * Everything returned is sent to that computer, so return only the credentials `model` needs.
+   */
+  getConfig(computer: ComputerInfo, model: Model): Promise<InferenceConfig>;
 
   /** Get available model providers and their models */
   getAvailableModels(): Promise<ModelProvider[]>;
@@ -132,24 +132,15 @@ export interface InferenceAdapter {
  * Used when running the playground locally with user-provided resources.
  */
 export interface LocalAdapterConfig {
-  /** URL of the computer server (e.g., http://localhost:8443) */
-  computerServerUrl?: string;
+  /**
+   * URL of an agent endpoint exposing POST /responses (e.g., http://localhost:8080).
+   * Must use https:// unless the host is localhost, 127.0.0.1 or [::1].
+   */
+  agentUrl?: string;
 
   /** API keys for different providers */
   providerApiKeys?: {
     anthropic?: string;
     openai?: string;
   };
-}
-
-/**
- * Configuration for creating a cloud adapter.
- * Used when running the playground with CUA cloud infrastructure.
- */
-export interface CloudAdapterConfig {
-  /** CUA API key for authentication */
-  apiKey: string;
-
-  /** Base URL for the CUA API (defaults to https://api.cua.ai) */
-  baseUrl?: string;
 }

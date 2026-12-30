@@ -1,0 +1,279 @@
+name: "Rust build cache"
+description: >-
+  Drop-in replacement for Swatinem/rust-cache in Cua workflows.
+
+  rust-cache stores a whole target directory per job (1-3 GB each) and always
+  drops the workspace crates, so every job rebuilt them and the Actions cache
+  budget was evicted within minutes. This action routes rustc through sccache
+  instead. sccache is content addressed: a fresh checkout still reuses every
+  unchanged crate, in every workflow and job. The cache directory is one
+  size-capped entry per OS and family, restored by every run and saved by main
+  at most once per family per UTC day (pull requests restore main's entry and
+  never save, unless the pr-save input is "true"). sccache runs from a local
+  directory, not its GitHub backend: that backend writes thousands of small
+  objects and GitHub rate-limits most of them (measured: 70% of writes
+  failed), which left the cache empty. When sccache cannot start, cargo simply
+  compiles.
+
+  Read the sccache summary in rust-cache-save when using save-always.
+  Otherwise use the "Post Run mozilla-actions/sccache-action" step.
+
+  Do not use this action in release builds that must be reproducible from
+  scratch; those keep their own explicit cache settings.
+
+inputs:
+  fast-link:
+    description: "Disable release LTO for non-certifying checks. Only an explicit -fast family can save this profile."
+    default: "false"
+  dev-debug:
+    description: "Optional Cargo dev debug level (0 or line-tables-only) for large test builds."
+    default: ""
+  preload:
+    description: "Restore an additional family into the local directory before the job starts sccache. Never saves."
+    default: "false"
+  seed-workflow:
+    description: >-
+      Optional workflow filename. On a cold cache, try its last two completed
+      scheduled runs on main for a seed-name artifact. Needs actions: read.
+    default: ""
+  workspaces:
+    description: "Cargo workspaces of the job (as for rust-cache). The first one names the cache family."
+    default: ""
+  key:
+    description: "Accepted for compatibility and ignored: Swatinem keyed one cache per job; sccache shares one directory per family."
+    default: ""
+  shared-key:
+    description: >-
+      Cache family; defaults to the first workspace. Jobs that compile
+      different unit kinds (clippy `check` units versus builds and tests) use
+      different families so the entry a run saves holds what its siblings need.
+      Jobs of the same shape (same profile, features and target) share one
+      family on purpose: that is what lets one main run warm many jobs.
+    default: ""
+  save-if:
+    description: "Set to 'false' to restore only."
+    default: ""
+  cache-on-failure:
+    description: "Accepted for compatibility with Swatinem/rust-cache (ignored: the cache is saved only after success)."
+    default: ""
+  pr-save:
+    description: >-
+      "true" lets Linux pull request runs save their own cache entry. Off by
+      default: a PR entry is readable only by that PR, and every one of them
+      (1 to 4 GB each) counts against the repository's Actions cache budget and
+      evicts main's entries.
+    default: "false"
+  size:
+    description: >-
+      Cap of the sccache directory (sccache evicts its least recently used
+      objects beyond it). A family smaller than the cap saves only what it
+      holds. 4G fits the whole dependency tree of the largest families, which a
+      2G cap truncated on every run.
+    default: "4G"
+
+  save-always:
+    description: >-
+      "true" leaves the save to the caller: a later `./.github/actions/rust-cache-save`
+      step with `if: always()`. actions/cache saves only when the whole job
+      succeeds, so a test that fails after a 40 minute compile (the macOS swift
+      jobs) threw the warm cache away and the next run paid the compile again.
+    default: "false"
+
+outputs:
+  save:
+    description: "Whether this run saves the cache."
+    value: ${{ steps.plan.outputs.save }}
+  key:
+    description: "Cache key for rust-cache-save."
+    value: ${{ steps.plan.outputs.key }}
+  dir:
+    description: "sccache directory for rust-cache-save."
+    value: ${{ steps.plan.outputs.dir }}
+  exact-hit:
+    description: "Whether the exact key was already cached."
+    value: ${{ steps.restore.outputs.cache-hit }}
+  seed-name:
+    description: "Artifact name for a scheduled backup of this OS, architecture and family."
+    value: ${{ steps.plan.outputs.prefix }}seed
+
+runs:
+  using: composite
+  steps:
+    # sccache hashes CARGO_PROFILE_* even for crates unaffected by the
+    # override. Cargo config changes only the relevant rustc arguments.
+    # Apply it even if sccache cannot be installed.
+    - name: Configure Cargo profiles
+      if: inputs.fast-link == 'true' || inputs.dev-debug != ''
+      shell: bash
+      env:
+        FAST_LINK: ${{ inputs.fast-link }}
+        DEV_DEBUG: ${{ inputs.dev-debug }}
+      run: |
+        set -eu
+        home="${CARGO_HOME:-${USERPROFILE:-$HOME}/.cargo}"
+        mkdir -p "$home"
+        cd "$home"
+        # Cargo prefers the legacy name when both exist. Include the
+        # original from the same directory so relative paths still resolve
+        # and existing profile tables merge without duplicate TOML keys.
+        config=config.toml
+        if [ -f config ]; then config=config; fi
+        tmp="$(mktemp .cua-config.XXXXXX)"
+        if [ -f "$config" ]; then
+          cp -p "$config" "$tmp.toml"
+          printf 'include = ["%s.toml"]\n' "$tmp" > "$tmp"
+        fi
+        if [ "$FAST_LINK" = true ]; then
+          printf '%s\n' '[profile.release]' 'lto = "off"' 'codegen-units = 16' >> "$tmp"
+        fi
+        case "$DEV_DEBUG" in
+          '') ;;
+          0) printf '%s\n' '[profile.dev]' 'debug = 0' >> "$tmp" ;;
+          line-tables-only) printf '%s\n' '[profile.dev]' 'debug = "line-tables-only"' >> "$tmp" ;;
+          *) echo "::error::Invalid dev-debug level"; exit 1 ;;
+        esac
+        mv "$tmp" "$config"
+    - name: Plan the cache
+      id: plan
+      shell: bash
+      env:
+        WORKSPACES: ${{ inputs.workspaces }}
+        PR_SAVE: ${{ inputs.pr-save }}
+        SHARED: ${{ inputs.shared-key }}
+        SAVE_IF: ${{ inputs.save-if }}
+        FAST_LINK: ${{ inputs.fast-link }}
+        PRELOAD: ${{ inputs.preload }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+      run: |
+        set -eu
+        fam="$SHARED"
+        if [ -z "$fam" ]; then
+          first="$(printf '%s\n' "$WORKSPACES" | sed -n '/[^[:space:]]/{p;q;}' | sed 's/->.*//; s/[[:space:]]//g')"
+          fam="${first:-root}"
+        fi
+        fam="$(printf '%s' "$fam" | tr -c 'A-Za-z0-9\n' '-' | cut -c1-60)"
+        # Who saves. main saves on every OS (pushes, schedules and manual
+        # runs). A manual run on another branch saves too, into that branch's
+        # own scope: it is how a change to a workflow's cache is measured
+        # before it merges (run it twice and read the second run). Pull
+        # requests restore main's cache and save only when the pr-save input
+        # is "true", and then only on Linux.
+        save=false
+        if [ "$REF" = refs/heads/main ]; then save=true
+        elif [ "$EVENT" = workflow_dispatch ]; then save=true
+        elif [ "$PR_SAVE" = true ] && [ "$RUNNER_OS" = Linux ]; then save=true; fi
+        # Quick E2E builds can still reuse the full family's test units,
+        # but must never replace it. Only a dedicated fast family can save.
+        if [[ "$FAST_LINK" = true && "$fam" != *-fast ]]; then save=false; fi
+        if [[ "$SAVE_IF" = false || "$PRELOAD" = true ]]; then save=false; fi
+        dir="$RUNNER_TEMP/sccache"
+        # The prefix ends in "_", which the family never contains (it is
+        # reduced to letters, digits and "-"). With a "-" the family libs-cua
+        # was a prefix of libs-cua-build-fixtures, libs-cua-lint and the rest,
+        # and a run restored a sibling's entry instead of its own.
+        prefix="sccache-v2-$RUNNER_OS-$RUNNER_ARCH-${fam}_"
+        # One key per family per UTC day. A key with the commit sha was new on
+        # every push, so every main push saved a full copy of every family and
+        # the 50 GB budget turned over several times an hour. With the day in
+        # the key the first main run of the day saves, later runs that day see
+        # an exact hit and skip the save, and everything else restores the
+        # newest entry through the prefix.
+        bucket="$(date -u +%Y%m%d)"
+        {
+          echo "family=$fam"
+          echo "save=$save"
+          echo "dir=$dir"
+          echo "prefix=$prefix"
+          echo "key=$prefix$bucket"
+        } >> "$GITHUB_OUTPUT"
+        echo "sccache plan: family=$fam key=$prefix$bucket save=$save"
+    # The download is a GitHub release asset. When it fails (a 504 from the
+    # release CDN), the next step finds no sccache and cargo compiles without
+    # it. This also covers the action's post step, which then has no binary.
+    - name: Install sccache
+      if: inputs.preload != 'true'
+      continue-on-error: true
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+    - name: Restore the sccache directory
+      id: restore
+      if: steps.plan.outputs.save != 'true' || inputs.save-always == 'true'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.plan.outputs.dir }}
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.prefix }}
+    - name: Restore and later save the sccache directory
+      id: restore-save
+      if: steps.plan.outputs.save == 'true' && inputs.save-always != 'true'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.plan.outputs.dir }}
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.prefix }}
+    # A nightly-only family can be evicted before the next PR. Never load
+    # compiler objects from a PR or a dispatch. A failed sibling test job
+    # does not invalidate a completed build's seed.
+    - name: Restore a nightly seed on a cache miss
+      id: seed
+      if: inputs.seed-workflow != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        DIR: ${{ steps.plan.outputs.dir }}
+        SEED: ${{ steps.plan.outputs.prefix }}seed
+        WORKFLOW: ${{ inputs.seed-workflow }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [[ -d "$DIR" && -n "$(find "$DIR" -mindepth 1 -print -quit)" ]]; then exit 0; fi
+        runs="$(timeout 20 gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs?event=schedule&branch=main&status=completed&per_page=2" --jq '.workflow_runs[].id')"
+        [[ -n "$runs" ]] || exit 0
+        # The latest build may have failed before uploading. Stage each
+        # download separately so a partial one cannot enter the cache.
+        tmp="$(mktemp -d "$RUNNER_TEMP/seed.XXXXXX")"
+        trap 'rm -rf "$tmp"' EXIT
+        while read -r run; do
+          timeout 120 gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$SEED" --dir "$tmp/$run" || continue
+          if [[ -d "$DIR" ]]; then rmdir "$DIR"; fi
+          mv "$tmp/$run" "$DIR"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          exit 0
+        done <<< "$runs"
+        echo "::warning::No usable $SEED from recent scheduled runs; building cold"
+    - name: Route rustc through sccache
+      if: inputs.preload != 'true'
+      shell: bash
+      env:
+        DIR: ${{ steps.plan.outputs.dir }}
+        SIZE: ${{ inputs.size }}
+        FAMILY: ${{ steps.plan.outputs.family }}
+        SAVE: ${{ steps.plan.outputs.save }}
+        EXACT: ${{ steps.restore.outputs.cache-hit || steps.restore-save.outputs.cache-hit }}
+        MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
+        SEED_RUN: ${{ steps.seed.outputs.run }}
+      run: |
+        mkdir -p "$DIR"
+        files="$(find "$DIR" -type f | wc -l | tr -d '[:space:]')"
+        # Never let the server idle out: the end-of-job statistics come from
+        # it, and a job that compiles early and then runs tests for more than
+        # the default 10 minutes would report a fresh server's zeros.
+        export SCCACHE_DIR="$DIR" SCCACHE_CACHE_SIZE="$SIZE" SCCACHE_IDLE_TIMEOUT=0
+        if sccache --start-server >/dev/null 2>&1; then
+          {
+            echo "SCCACHE_DIR=$DIR"
+            echo "SCCACHE_CACHE_SIZE=$SIZE"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
+            echo "RUSTC_WRAPPER=sccache"
+            # Incremental artifacts cannot be cached and bloat the target dir.
+            echo "CARGO_INCREMENTAL=0"
+          } >> "$GITHUB_ENV"
+          if [ "$files" = 0 ]; then how="miss, starting cold"
+          elif [ -n "$SEED_RUN" ]; then how="nightly seed from $SEED_RUN"
+          elif [ "$EXACT" = true ]; then how="exact hit"
+          elif [ -n "$MATCHED" ]; then how="prefix hit on $MATCHED"
+          else how="prefix hit"; fi
+          echo "sccache enabled: family $FAMILY, cap $SIZE, restored $(du -sh "$DIR" | cut -f1) in $files files ($how), this run saves: $SAVE"
+        else
+          echo "::warning::sccache did not start; compiling without it"
+        fi

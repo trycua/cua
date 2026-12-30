@@ -1,0 +1,74 @@
+name: "CI: setup-protoc action"
+
+# Installs protoc with .github/actions/setup-protoc on every runner OS and
+# architecture that uses it, twice: a cold job that must miss the cache and
+# download, then a warm job that must restore the cache the cold job saved.
+# Each run gets its own HOME, so the cache path (part of the cache version)
+# is new and the cold job never restores an earlier entry.
+
+on:
+  pull_request:
+    paths:
+      - ".github/actions/setup-protoc/**"
+      - ".github/scripts/check_setup_protoc.sh"
+      - ".github/workflows/ci-setup-protoc.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CUA_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cold:
+    name: cold cache (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Install protoc
+        id: protoc
+        uses: ./.github/actions/setup-protoc
+        env:
+          HOME: ${{ runner.temp }}/protoc-home-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Check the cache missed and protoc works
+        env:
+          CACHE_HIT: ${{ steps.protoc.outputs.cache-hit }}
+        run: .github/scripts/check_setup_protoc.sh false
+
+  warm:
+    name: warm cache (${{ matrix.os }})
+    needs: cold
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Install protoc
+        id: protoc
+        uses: ./.github/actions/setup-protoc
+        env:
+          HOME: ${{ runner.temp }}/protoc-home-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Check the cache hit and protoc works
+        env:
+          CACHE_HIT: ${{ steps.protoc.outputs.cache-hit }}
+        run: .github/scripts/check_setup_protoc.sh true

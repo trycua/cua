@@ -1,0 +1,185 @@
+---
+title: Platform support
+description: Proven operating systems, Linux window systems, and browser routes, with known boundaries and remaining work.
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+A capability counts as supported only when a Rust harness test observes the
+result in application- or desktop-owned state (see
+[How Cua Driver works](/cua-driver/concepts/how-cua-driver-works#how-it-is-validated)).
+Unsupported routes return a structured refusal.
+
+| Level | Meaning |
+| --- | --- |
+| Supported | Proven against app-owned or desktop-owned state. |
+| Supported with limits | Common paths proven; some delivery shapes refuse. |
+| Experimental | Backend exists; coverage incomplete. Assume nothing unlisted works. |
+
+## Operating systems
+
+| Platform | APIs | State |
+| --- | --- | --- |
+| Windows | Win32, UI Automation, native input, window messages | Supported. Coverage: Electron, Tauri, WPF, WinUI 3, WebView2. Some background Chromium gestures and elevated-integrity targets refuse or are unproven. |
+| macOS | AppKit, Accessibility, Quartz/HID, ScreenCaptureKit | Supported. Coverage: Electron, Tauri, AppKit, SwiftUI, WKWebView. Needs Accessibility and Screen Recording. Some background scroll and drag shapes refuse. |
+| Linux X11 | X11/EWMH, XTest, AT-SPI | Supported with toolkit limits. Toolkits that reject synthetic background events get an explicit refusal. |
+| Linux Wayland | AT-SPI plus compositor-specific discovery, capture, activation, and portal input | Supported with compositor limits. Semantic background actions work where the app exposes them; raw input to an occluded window generally does not. |
+
+## Linux window systems
+
+"Wayland" is not one API: each compositor exposes different discovery,
+capture, activation, and input. The native Wayland backend is on by default on
+Hyprland and Omarchy, GNOME, KDE Plasma, Sway, niri, and the Cua compositors
+(`cua-compositor`, Umbriel). On any other compositor, Wayland sessions use
+XWayland routes, which reach only apps with a real X11 window.
+
+`CUA_DRIVER_RS_ENABLE_WAYLAND` overrides the default. Set it in the
+environment that starts the driver, then restart the driver:
+
+| Value | Effect in a Wayland session |
+| --- | --- |
+| unset | Native Wayland on the compositors above, XWayland routes elsewhere. |
+| `0` | XWayland routes on every compositor. |
+| `1` | Native Wayland on every compositor, including unproven ones. |
+
+An X11 session never uses the Wayland backend, whatever the value. A login that
+says it is X11 (`XDG_SESSION_TYPE=x11`) but carries a leftover
+`WAYLAND_DISPLAY` stays on X11 unless the value is `1`.
+
+| Environment | State | Proven | Main limits |
+| --- | --- | --- | --- |
+| X11/Xorg | Supported | Discovery, capture, AT-SPI, foreground input, semantic background actions, desktop scope | Raw background delivery depends on the toolkit. |
+| Sway (wlroots) | Supported with limits | The full Electron, Tauri, GTK, and capture catalog | Focus-bound raw background input refuses. Other wlroots compositors unproven. |
+| niri | Supported with limits | The full Electron, Tauri, GTK, and capture catalog on floating windows in a nested niri session; tiled windows once niri reports their position | Needs niri 25.08 or later. No background input. Releases after 26.04 expose per-toplevel capture (niri#4599), and window capture uses that exact toplevel source; 26.04 has no per-toplevel protocol, so placed windows are cropped from the output. Tiled windows get window-coordinate input, and cropped window capture, only on niri releases that report `tile_pos_in_workspace_view` for them (niri#4711, after 26.04), and only while they intersect the workspace view; on 26.04 both refuse a tiled window and point at `get_desktop_state`. Window capture copies the window's output, including with several outputs, and `get_desktop_state`/desktop-scope input use the composed bounding box; window-coordinate input still needs one output. Overlapping floating windows refuse pointer input and output crops; the toplevel source captures a covered window's own content. Keep animations under 1 s. Client-side-decorated apps need `prefer-no-csd` for element frames; when frames are omitted, `get_window_state` returns `frame_suppressed` and `frame_suppressed_reason`. |
+| GNOME/Mutter | Supported with limits | The full Electron, Tauri, GTK, and capture catalog on GNOME 46 | Needs the bundled [WinRects Shell helper](/cua-driver/quickstart) and one Shell restart. Portal video recording incomplete. |
+| KDE/KWin | Experimental | The full Electron, Tauri, GTK, and capture catalog on KWin 6.6, with the helper's input gate loaded and `kwin-capture` on | Raw target-addressed input runs only in the foreground with the optional Cua KWin helper's input gate loaded, and otherwise refuses. A right or double click there needs a pixel, not an element. On KWin 6.7 and older, desktop-entry grants follow the registered executable path; see [KDE and KWin](#kde-and-kwin). Desktop video through the portal ScreenCast needs the PipeWire client library (`libpipewire-0.3-0`) and a one-time portal monitor grant. |
+| Hyprland / Omarchy | Experimental | [Qualified isolated input](#hyprland-and-omarchy) since 0.24.0 | Does not inherit Sway coverage. |
+| `cua-compositor` (nested) | Experimental | Native GTK behavior, capture, per-surface raw input | Owns its own compositor; says nothing about stock Wayland. |
+| XWayland | Supported with limits | X11 routes for real X11 windows; AT-SPI fallback | Depends on whether the app actually uses X11. |
+
+X11 window capture supports packed 16-, 24-, and 32-bit TrueColor and
+DirectColor images. DirectColor capture reads the window's current colormap for
+each frame, including palette changes that do not repaint the window. Other
+indexed visual classes remain outside the native capture path.
+
+Live mode (`cua-driver mcp`) on Linux X11 watches the target window with
+`XDamage` and automatic `Composite` redirection. It needs the `Composite`,
+`DAMAGE` and `XFixes` extensions, which Xorg, Xvfb and TigerVNC enable by
+default. If one of them is disabled, the first `computer` observation returns
+an error instead of falling back to sampled capture.
+
+Distribution names (Ubuntu, Arch) do not matter much; what matters is the
+display session and the app's backend. A portal grant belongs to the runtime
+that received it and may prompt again after a restart.
+
+### KDE and KWin
+
+On KDE Plasma Wayland, exact window listing, window capture, and activation use `org_kde_plasma_window_management` and `org.kde.KWin.ScreenShot2` when enabled with `cua-driver kwin-capture on` (off by default; see [`cua-driver kwin-capture`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture)).
+
+On KWin 6.7 and older with permission checks enabled, those desktop-entry grants are stored in `~/.local/share/applications/ai.cua.driver.desktop` (under `$XDG_DATA_HOME` when set) and follow the registered executable path (`Exec`). KWin resolves symlinks when checking, so standard release installs registered through `packages/current` keep their grant across updates. KWin 6.8 and newer do not check this desktop entry.
+
+If you move the binary or upgrade to a new versioned executable path, the existing entry still names the previous executable and KWin 6.7 and older withhold `org_kde_plasma_window_management` and `ScreenShot2` from the new binary. Window listing then falls back to the optional read-only KWin helper when loaded, and foreground input against those helper IDs is refused. After moving or upgrading a binary, run `cua-driver kwin-capture status` (or `cua-driver doctor`) and rerun `cua-driver kwin-capture on` with that binary if the entry is missing or names another executable.
+
+### Hyprland and Omarchy
+
+Omarchy is an Arch setup built on Hyprland. Modern Hyprland is not wlroots, so
+Sway results do not carry over. An optional Hyprland plugin, off by default and
+outside the normal installer, adds two independent agent seats (`Cua-Agent`,
+`Cua-Agent-2`) for isolated background input:
+
+- Apps: any native Wayland app that binds the agent seats, such as GTK 3 and 4
+  and Qt 6 apps. Before every action the driver checks that the target is a
+  native Wayland window of that process, and the plugin refuses an app that never
+  bound the agent seat (`client_not_bound`). Chromium and Electron bind only the
+  user's seat, so drive their pages with the browser tools.
+- Qt 6 apps take background clicks, scrolls and drags but not keys: Qt sends keys
+  only to the window the user has active, so background keys refuse
+  (`client_drops_background_keys`). To admit a Qt app you have checked
+  yourself, list its absolute executable path in
+  `$XDG_CONFIG_HOME/cua-driver/hyprland-apps.txt`, one per line. Its results say
+  the user admitted it (`admission: "user"`). The list does not admit XWayland,
+  Chromium or Electron windows.
+- The plugin's Hyprland ABI and compiler toolchain must match the compositor.
+- Not covered: XWayland raw input; Unicode and IME; multiple layouts; modified
+  pointer gestures.
+- Explicit foreground actions change focus and pointer and do not restore them.
+
+Evidence for this feature is recorded in PRs
+[#3547](https://github.com/trycua/cua/pull/3547),
+[#3557](https://github.com/trycua/cua/pull/3557), and
+[#3572](https://github.com/trycua/cua/pull/3572). A menu or list an app opens
+in the background, for example from a combo box, opens without taking the
+user's keyboard, and a drag-and-drop it starts is cancelled rather than handed
+the user's pointer. General Hyprland support
+still needs an accepted input and permission design, packaged install and
+upgrade proof, and the full native catalog on an integrated candidate.
+
+## Browser routes
+
+The packed `browser` tool and the full registry use the same binding.
+The driver verifies the process and native window before sending CDP commands
+to a selected tab. In the full registry, bind with `get_browser_state` and
+pass its `target_id` and `tab_id` to `browser_cdp`.
+
+| Surface | Browser access | Limit |
+| --- | --- | --- |
+| Chrome and Edge on Windows | Tab navigation, page inspection, viewport screenshots and input | Elevated-integrity targets refuse. |
+| Chrome on macOS | Tab CDP including trusted pointer input in background tabs | Attaching to a running browser shows its permission prompt in front, so it needs the browser in front or foreground delivery. |
+| Chrome and Edge on Linux X11 | Tab CDP after an exact window match | Standalone Chromium can activate its window on `Input.*`. These commands require authorized foreground delivery. |
+| Chromium on Wayland | Window binding uses the compositor's geometry and window titles | A window that matches no browser window, or several, refuses. |
+| Electron on Windows, macOS, X11 and Sway | Tab CDP when one native window maps to one page | The app must expose an owned DevTools endpoint. Ambiguous bindings refuse. |
+| Tauri, WKWebView, WebKitGTK, WebView2, Safari and Firefox | Native accessibility and pixel actions | The tab CDP route is unavailable. |
+
+See [Browsers](/cua-driver/guides/browsers) for isolated profiles, existing-profile approval and command examples.
+
+## Boundaries and remaining work
+
+These are operating-system boundaries, not bugs; the driver refuses instead of
+working around them:
+
+- **Windows integrity levels:** a lower-integrity process cannot inject input
+  into a higher-integrity (elevated) app.
+- **Standard Wayland:** an ordinary client cannot send raw input to an
+  unfocused, occluded window. AT-SPI actions still work in the background.
+- **macOS:** off-Space SwiftUI trees, keyboard commits to minimized windows,
+  and apps that accept only HID-tap input. Workarounds are in
+  [Troubleshoot](/cua-driver/guides/troubleshoot#known-limits).
+
+### Off-Space windows on macOS
+
+macOS omits windows on other Spaces from an app's `AXWindows` list. For AppKit
+windows, the driver recovers the requested window by its exact CGWindowID, so
+`get_window_state`, element actions, and background pixel actions keep working
+while the window stays on its Space. The user's current Space, frontmost app,
+and keyboard focus do not change. Recovery probes the first 2,000 accessibility
+element ids of the app; a window beyond that limit reports
+`ax_window_unresolved`. The agent cursor does not paint while an action targets
+a window on another Space. Windows virtual desktops and Linux workspaces do not
+yet suppress the cursor for off-workspace targets.
+
+### Desktop captures leave out the agent cursor
+
+`get_desktop_state` keeps the driver's own agent cursor and session pill out of
+the PNG it returns. Every response reports the outcome in
+`structuredContent.agent_overlay_capture`: `excluded` with the native `method`,
+`not_present` when no overlay pixels were on screen, or `not_excluded` with a
+`reason`.
+
+| Platform | How the cursor is left out |
+| --- | --- |
+| macOS 14 or later | ScreenCaptureKit display filter; the `screencapture` fallback reports `not_excluded`. |
+| Windows 10 2004 or later | `WDA_EXCLUDEFROMCAPTURE` for the length of the capture; older builds report `not_excluded`. |
+| Linux X11 | The cursor hides for the capture (`overlay_hidden_for_capture`). If the window under it does not repaint in time, the capture reports `not_excluded`. |
+| Linux Wayland and GNOME | The cursor hides for the capture (`overlay_hidden_for_capture`). |
+| KDE Plasma 6.6.1 or later | The same. With [`kwin-capture`](#kde-and-kwin) on, KWin also leaves the driver's own windows out (`kwin_hide_caller_windows`), which covers a cursor that does not hide in time. |
+
+Open evidence gaps, with no dates promised: broader WPF and WinUI 3 gestures,
+WebView2 native input, a controlled `background_uipi_blocked` fixture, more
+AppKit actions and SwiftUI popovers, real-Xorg multi-pointer, and the full
+nested-compositor catalog. A row changes only when an unchanged catalog cell
+produces new app-owned evidence at an exact source commit.
+
+<Callout type="info">
+  Contributors: source layout, harnesses, and runner commands are in the repository's
+  `libs/cua-driver/README.md` and `libs/cua-driver/docs/test-harnesses-guide.md`.
+</Callout>

@@ -13,6 +13,17 @@ Install, uninstall, local-build, and VM sync helpers for cua-driver.
 | `sync-vm-worktree.sh` | Sync this checkout to verification VMs and pull artifacts back |
 | `post-install-hints.txt` | User-facing hints printed by install scripts |
 
+## KDE Plasma (KWin) desktop entry
+
+The installer grants nothing on KWin. When `kwin_wayland` is on the `PATH`,
+`install.sh` asks the installed driver for `cua-driver kwin-capture status`.
+While the switch is off, it logs that KWin window capture is off and that
+`cua-driver kwin-capture on` turns it on. When an earlier
+`cua-driver kwin-capture on` left it on, it logs that status instead. That command writes
+`$XDG_DATA_HOME/applications/ai.cua.driver.desktop` (default
+`~/.local/share/applications`). `uninstall.sh` removes the entry when it names
+that install.
+
 ## Stable macOS local signing
 
 macOS Accessibility and Screen Recording grants are tied to an app's
@@ -43,15 +54,28 @@ security unlock-keychain "$SIGNING_KEYCHAIN"
 export CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN="$SIGNING_KEYCHAIN"
 ```
 
+To use an existing certificate without allowing the installer to select a
+different identity from that keychain, also provide its exact SHA-1 fingerprint:
+
+```bash
+export CUA_DRIVER_LOCAL_SIGNING_IDENTITY="<40-hex-character SHA-1>"
+```
+
+The installer fails closed when that exact usable code-signing identity is not
+present in `CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN`.
+
 The first install creates `CuaDriver Local Signing (cua-driver-rs)` in that
-keychain. If `codesign` cannot use its private key non-interactively, unlock
-the keychain, trust the certificate in Keychain Access, and authorize Apple
-code-signing tools:
+keychain. Export `CUA_DRIVER_LOCAL_SIGNING_KEYCHAIN_PASSWORD` before that install
+to authorize the newly imported private key for code-signing tools automatically,
+then unset it. Both untrusted and trusted local certificates are accepted.
+If `codesign` cannot use an existing private key non-interactively, unlock
+the keychain and authorize the local signing key:
 
 ```bash
 read -r -s -p 'Keychain password: ' KEYCHAIN_PASSWORD; echo
 security set-key-partition-list \
-  -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" \
+  -S apple-tool:,apple:,codesign: -t private -s \
+  -l 'CuaDriver Local Signing (cua-driver-rs)' -k "$KEYCHAIN_PASSWORD" \
   "$SIGNING_KEYCHAIN"
 unset KEYCHAIN_PASSWORD
 ```
@@ -65,8 +89,9 @@ Released installers show a telemetry notice before asking the installed binary
 to record anything. Telemetry is enabled by default and can be persistently
 disabled with `cua-driver telemetry disable`. Installation events use the same
 consent decision as routine events. A normal uninstall preserves the pseudonymous
-installation ID and preference for a future reinstall; use `--purge` on Unix,
-or set `CUA_DRIVER_RS_UNINSTALL_PURGE=1` on Windows, to delete them.
+installation ID and preference for a future reinstall. To delete them and
+local history files from older versions, use `--purge` on Unix or set
+`CUA_DRIVER_RS_UNINSTALL_PURGE=1` on Windows.
 
 Keep source commits host-owned. Verification machines should sync from this
 checkout and return artifacts, not push code.
@@ -82,5 +107,22 @@ libs/cua-driver/scripts/uninstall-local.ps1
 ```
 
 The local uninstaller leaves `cua-driver`, `CuaDriver.app`, release services,
-release state, and release TCC grants untouched. On macOS it revokes only
-`com.trycua.driver.local`; pass `--keep-tcc` to retain that local grant.
+release state, and release TCC grants untouched. It also keeps the
+`com.trycua.driver.local` macOS permissions; pass `--reset-permissions` to
+revoke that local grant.
+
+The release Unix uninstaller shuts down the release service before removing
+anything. It first requires the systemd/launchd supervisor to stop, then uses
+the daemon PID file to validate the installed release process and invokes the
+trusted installed helper as `cua-driver --expected-pid <pid> stop`. A helper
+that supports this option reads daemon metadata and requires the daemon PID to
+match before sending shutdown; older helpers reject this argv shape instead of
+silently stopping an unrelated default-socket daemon. The uninstaller escalates
+only the already-validated release PID if graceful shutdown is unavailable, and
+verifies the daemon stays stopped before cleanup begins.
+
+With a missing or stale PID file, the script performs only a narrow
+release-executable process check. It never signals an ambiguous process. If
+supervisor shutdown, ownership validation, process inspection, or final
+shutdown verification cannot be proven safe, uninstall aborts non-zero while
+the runtime is still in place.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! End-to-end session lifecycle / disposal test (cross-platform; runs on the Mac
 //! via `cargo test -p cua-driver-core`).
 //!
@@ -26,15 +29,15 @@
 //! integration test. Here we assert the hooks those registries hang off of fire on
 //! both paths, which is the cross-platform half of the contract.
 
-use cua_driver_core::session::{
-    active_session_count, end_session, evict_idle, is_session_ended, register_session_end_hook,
-    revive_session, touch_session,
+use cua_driver_core::{
+    session::{self, end_session, is_session_ended, register_session_end_hook},
+    wire::Wire,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-/// `evict_idle` operates on the PROCESS-GLOBAL activity map, and the test binary
+/// `evict_idle` operates on the PROCESS-GLOBAL lifecycle records, and the test binary
 /// runs tests in parallel. A concurrent `evict_idle(ZERO)` from another test
 /// would otherwise steal (reap) this test's idle session before its own sweep
 /// observes it — making "my sweep returned my id" flaky. Serialize every test
@@ -47,19 +50,45 @@ fn eviction_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The sweep of every session in the process.
+fn runtime() -> &'static Wire {
+    static RUNTIME: OnceLock<Wire> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        let mut w = Wire::new();
+        w.register_session_tools();
+        w
+    })
+}
+fn evict_idle(ttl: Duration) -> Vec<String> {
+    runtime().sweep(ttl)
+}
+fn active_session_count() -> usize {
+    session::list_session_snapshots_with_prefix("", Duration::ZERO).len()
+}
+fn use_session(id: &str) -> bool {
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(runtime().invoke(
+            "start_session",
+            serde_json::json!({"session":id.split_once(':').unwrap().1}),
+        ));
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    result.structured_content.unwrap()["revived"] == true
+}
 /// Process-global session state is shared across every test in this binary, so
 /// each test uses its own unique session id and hooks that filter on it.
 fn unique_id(tag: &str) -> String {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("test-lifecycle-{tag}-{}-{n}", std::process::id())
+    runtime().runtime_session_key(&format!("test-lifecycle-{tag}-{}-{n}", std::process::id()))
 }
 
 /// The three disposal side-effects a session owns, each modelling one real
 /// production `register_session_end_hook` registration:
 /// - `cursor_removed`   → `platform-macos`: `CursorRegistry::remove` + overlay.
 /// - `config_cleared`   → `platform-macos`: `SessionConfigRegistry::clear`.
-/// - `recording_stopped`→ `serve.rs`: `RecordingSession::stop_owner(Some(sid))`.
+/// - `recording_stopped`→ `serve.rs`: `RecordingSession::stop(StopBy::Owner(sid))`.
 ///
 /// Each counts fires for ONE specific session id (hooks are process-global, so we
 /// filter). A correctly-disposed session shows all three == 1.
@@ -132,8 +161,8 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     //    clock. The agent cursor is created on the session's first action; in core
     //    the trackable, not-ended, counted state is the proxy for "registered /
     //    cursor present" (the CursorRegistry is platform-macos, daemon-level only).
-    revive_session(&sid);
-    touch_session(&sid);
+
+    use_session(&sid);
     assert!(
         !is_session_ended(&sid),
         "freshly started session must be live"
@@ -145,7 +174,7 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     disposal.assert_not_disposed("just started");
 
     // 2. After activity, the session is alive and NOT evicted under a long TTL.
-    touch_session(&sid);
+    use_session(&sid);
     let evicted = evict_idle(Duration::from_secs(3600));
     assert!(
         !evicted.contains(&sid),
@@ -168,11 +197,8 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     disposal.assert_fully_disposed_once("end_session is idempotent (no double-dispose)");
 
     // 4. Reuse the same id: it must start FRESH, not a leaked/poisoned remnant.
-    assert!(
-        revive_session(&sid),
-        "re-declaring a recycled id revives it"
-    );
-    touch_session(&sid);
+    assert!(use_session(&sid), "re-declaring a recycled id revives it");
+    use_session(&sid);
     assert!(
         !is_session_ended(&sid),
         "revived id is live again, actions no longer rejected"
@@ -187,7 +213,7 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
 }
 
 /// Idle-TTL auto-eviction disposes a session the SAME way `end_session` does:
-/// every cleanup hook fires — not merely that the id left the activity map.
+/// every cleanup hook fires — not merely that the id left the live records.
 #[test]
 fn idle_ttl_eviction_disposes_like_end_session() {
     let _guard = eviction_lock();
@@ -195,14 +221,14 @@ fn idle_ttl_eviction_disposes_like_end_session() {
     let disposal = Disposal::wire(&sid);
 
     // Start, then leave the session UNTOUCHED past a short TTL.
-    touch_session(&sid);
+    use_session(&sid);
     disposal.assert_not_disposed("before idle window");
 
     // Age the session well beyond the short TTL we'll sweep with.
     std::thread::sleep(Duration::from_millis(25));
     let evicted = evict_idle(Duration::from_millis(5));
 
-    // (a) the id left the activity map (the shallow signal)...
+    // (a) the id left the live records (the shallow signal)...
     assert!(
         evicted.contains(&sid),
         "idle session past the short TTL is evicted"
@@ -228,11 +254,11 @@ fn fresh_session_survives_short_ttl_that_evicts_idle_sibling() {
     let idle_disposal = Disposal::wire(&idle);
     let fresh_disposal = Disposal::wire(&fresh);
 
-    touch_session(&idle);
+    use_session(&idle);
     std::thread::sleep(Duration::from_millis(40));
     // Touch `fresh` immediately before the sweep so its age (~0) is far under the
     // 10ms TTL, while `idle` (~40ms) is far over it.
-    touch_session(&fresh);
+    use_session(&fresh);
     let evicted = evict_idle(Duration::from_millis(10));
 
     assert!(evicted.contains(&idle), "idle sibling evicted");
@@ -246,4 +272,23 @@ fn fresh_session_survives_short_ttl_that_evicts_idle_sibling() {
     fresh_disposal.assert_not_disposed("fresh session not disposed by the sweep");
 
     end_session(&fresh); // cleanup
+}
+
+/// A host that shares the process's authorization (cua-spacesd) sweeps through
+/// its surface, which must reach sessions no runtime scope owns.
+#[test]
+fn a_process_surface_ends_any_session_left_idle_past_its_ttl() {
+    let _guard = eviction_lock();
+    let idle = unique_id("surface-idle");
+    let busy = unique_id("surface-busy");
+    let disposal = Disposal::wire(&idle);
+    use_session(&idle);
+    std::thread::sleep(Duration::from_millis(400));
+    use_session(&busy);
+    let ended = evict_idle(Duration::from_millis(300));
+
+    assert!(ended.contains(&idle), "an idle session ends at its TTL");
+    disposal.assert_fully_disposed_once("surface sweep");
+    assert!(!is_session_ended(&busy), "a session in use is kept");
+    end_session(&busy);
 }

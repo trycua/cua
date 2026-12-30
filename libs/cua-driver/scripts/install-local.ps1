@@ -64,7 +64,6 @@ $RepoRoot    = (Resolve-Path "$ScriptDir\..\rust").Path
 $BinaryName  = "cua-driver-local.exe"
 $BuiltBinaryName = "cua-driver.exe"
 $UiaBinaryName = "cua-driver-uia-local.exe"
-$ThemeBinaryName = "cua-cursor-theme.exe"
 # Always release-config — matches the binary install.ps1 hands end users.
 $Config      = "release"
 
@@ -148,7 +147,18 @@ function Register-CuaDriverAutostart {
 }
 
 function Stop-CuaDriverLocalDaemons {
-    & schtasks.exe /End /TN "cua-driver-local-serve" 2>$null | Out-Null
+    # A missing task is the normal state for -NoAutoStart and for a first
+    # install. Windows PowerShell 5.1 promotes schtasks.exe stderr to an
+    # ErrorRecord, so temporarily relax the script-wide Stop preference for
+    # this deliberately best-effort cleanup.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & schtasks.exe /End /TN "cua-driver-local-serve" 2>$null | Out-Null
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
     Get-Process -Name "cua-driver-local","cua-driver-uia-local" -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
 }
@@ -173,13 +183,24 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 # ---------- Build ----------------------------------------------------------
 
-Write-Step "cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli"
+Write-Step "cargo build --release -p cua-driver -p cua-driver-uia"
 Push-Location $RepoRoot
 try {
-    & cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli
-    if ($LASTEXITCODE -ne 0) {
+    # Windows PowerShell 5.1 promotes native stderr into ErrorRecord objects.
+    # Cargo writes ordinary progress there, so the script-wide Stop preference
+    # would terminate a healthy build before its exit code can be inspected.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & cargo build --release -p cua-driver -p cua-driver-uia
+        $buildExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    if ($buildExit -ne 0) {
         Write-Host "Error: cargo build failed." -ForegroundColor Red
-        exit $LASTEXITCODE
+        exit $buildExit
     }
 }
 finally {
@@ -187,13 +208,8 @@ finally {
 }
 $BuiltBinary = Join-Path $RepoRoot "target\$Config\$BuiltBinaryName"
 $BuiltUiaBinary = Join-Path $RepoRoot "target\$Config\cua-driver-uia.exe"
-$BuiltThemeBinary = Join-Path $RepoRoot "target\$Config\$ThemeBinaryName"
 if (-not (Test-Path -LiteralPath $BuiltBinary)) {
     Write-Host "Error: build produced no binary at $BuiltBinary" -ForegroundColor Red
-    exit 1
-}
-if (-not (Test-Path -LiteralPath $BuiltThemeBinary)) {
-    Write-Host "Error: build produced no cursor-theme compiler at $BuiltThemeBinary" -ForegroundColor Red
     exit 1
 }
 
@@ -238,7 +254,6 @@ if (Test-Path -LiteralPath $DestBinary) {
 Write-Step "staging into $VersionedDir"
 New-Item -ItemType Directory -Path $VersionedDir -Force | Out-Null
 Copy-Item -LiteralPath $BuiltBinary -Destination $DestBinary -Force
-Copy-Item -LiteralPath $BuiltThemeBinary -Destination (Join-Path $VersionedDir $ThemeBinaryName) -Force
 $DestUiaBinary = Join-Path $VersionedDir $UiaBinaryName
 if (Test-Path -LiteralPath $BuiltUiaBinary) {
     Copy-Item -LiteralPath $BuiltUiaBinary -Destination $DestUiaBinary -Force
@@ -246,12 +261,12 @@ if (Test-Path -LiteralPath $BuiltUiaBinary) {
 $installedBinary = $DestBinary
 
 # Stage the skill pack alongside the binary. install-local mirrors what
-# install.ps1 does from a release zip — copies Skills/cua-driver-rs/ from
+# install.ps1 does from a release zip — copies Skills/cua-driver/ from
 # the repo into the versioned dir so the `current` junction below
 # transparently exposes it to agents.
-$SourceSkills = Join-Path $RepoRoot "Skills\cua-driver-rs"
+$SourceSkills = Join-Path $RepoRoot "Skills\cua-driver"
 if (Test-Path -LiteralPath $SourceSkills) {
-    $StagedSkills = Join-Path $VersionedDir "Skills\cua-driver-rs"
+    $StagedSkills = Join-Path $VersionedDir "Skills\cua-driver"
     if (Test-Path -LiteralPath $StagedSkills) {
         Remove-Item -LiteralPath $StagedSkills -Recurse -Force
     }
@@ -297,9 +312,7 @@ if (-not $NoPathUpdate) {
     Write-Step "skipping User PATH update (-NoPathUpdate)"
 }
 
-# Agent skill pack symlinks: NOT auto-created. Run
-# `cua-driver skills install --local` to symlink agent dirs to the
-# staged copy at $StagedSkills above.
+# Run `cua-driver-local skills install` to link the skill pack to detected agents.
 
 # ---------- Done -----------------------------------------------------------
 
@@ -309,10 +322,17 @@ Write-Host "  exe:    $(Join-Path $VisibleBinDir $BinaryName)"
 Write-Host "  source: $installedBinary"
 Write-Host ""
 
+# Tracks whether registration actually happened, so the closing summary
+# reports the outcome instead of merely restating that -AutoStart was
+# requested. A declined UAC prompt used to leave the summary claiming the
+# task was registered (trycua/cua#3179).
+$AutoStartRegistered = $false
+
 if ($AutoStart) {
     Write-Step "registering Scheduled Task 'cua-driver-local-serve'"
     try {
         Register-CuaDriverAutostart -InstalledBinary (Join-Path $VisibleBinDir $BinaryName)
+        $AutoStartRegistered = $true
         Write-Host "  Registered. cua-driver-local serve auto-starts at every interactive logon." -ForegroundColor Green
     }
     catch {
@@ -388,15 +408,24 @@ if (-not (Test-Path -LiteralPath $releaseBinary -PathType Leaf)) {
 }
 
 # Windows-specific autostart hint (kept inline; per-shell natural location).
-if ($AutoStart) {
-    # Default branch: autostart was enabled (either by default or explicitly).
-    # Surface the management subcommands so the user knows how to inspect /
-    # disable later without digging through Task Scheduler.
+if ($AutoStartRegistered) {
+    # Registration was requested AND succeeded. Surface the management
+    # subcommands so the user knows how to inspect / disable later without
+    # digging through Task Scheduler.
     Write-Host ""
     Write-Host "Auto-start: 'cua-driver-local-serve' is registered at RunLevel=Highest." -ForegroundColor Cyan
     Write-Host "  cua-driver-local autostart status    (inspect)" -ForegroundColor Cyan
     Write-Host "  cua-driver-local autostart disable   (remove)" -ForegroundColor Cyan
     Write-Host "  cua-driver-local autostart kick      (start now without re-logging)" -ForegroundColor Cyan
+    Write-Host ""
+} elseif ($AutoStart) {
+    # Requested but not registered — the failure was already reported above
+    # (declined UAC prompt, or the registration itself errored). Never claim
+    # the task exists here (trycua/cua#3179).
+    Write-Host ""
+    Write-Host "Auto-start: 'cua-driver-local-serve' is NOT registered - registration failed above." -ForegroundColor Yellow
+    Write-Host "  cua-driver-local autostart enable    (retry; accept the UAC prompt)" -ForegroundColor Yellow
+    Write-Host "  cua-driver-local autostart status    (inspect)" -ForegroundColor Yellow
     Write-Host ""
 } else {
     # Opt-out branch (-NoAutoStart or -AutoStart:`$false`).
@@ -408,3 +437,11 @@ if ($AutoStart) {
     Write-Host "  cua-driver-local autostart disable   (remove)" -ForegroundColor Cyan
     Write-Host ""
 }
+
+# Native tools such as `schtasks.exe /Query` leave `$LASTEXITCODE` unchanged
+# even after later PowerShell commands succeed. When this script is launched
+# through `powershell.exe -File`, that stale value can become the process exit
+# code and make a completed install look failed to CI callers. Every real
+# failure above exits or throws explicitly, so finish with an unambiguous
+# success status.
+exit 0

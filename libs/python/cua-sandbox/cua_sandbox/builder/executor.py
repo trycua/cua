@@ -1,118 +1,164 @@
-"""Layer executor — runs Image layers via computer-server API.
+"""Layer executor — runs Image layers through cua-spacesd.
 
-Given a running computer-server at some URL, translates each Image layer dict
-into shell commands and executes them sequentially.
+Given a sandbox's cua-spacesd (a ``cua.SpacesdClient``, a ``cua.Sandbox``
+handle, or its URL), translates each Image layer dict into shell commands and
+file uploads (ProcessService / FilesystemService) and executes them in order.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import json
 import logging
+import ntpath
 import os
-from typing import Any
+import re
+import shlex
+import time
+from pathlib import Path
+from typing import Any, Optional
 
-import httpx
+from cua_sandbox._guest_commands import (
+    PowerShellExpression,
+    check_packages,
+    powershell_command,
+    powershell_quote,
+    powershell_run,
+    private_guest_path,
+    sudo_prefix,
+    write_env,
+)
+from cua_sandbox.builder._downloads import INSTALL_UV_SH
 
 logger = logging.getLogger(__name__)
+
+#: Run as root with: the uploaded file, its destination and the name of its
+#: source, which it keeps in a destination that is a directory (as with ``cp``).
+_INSTALL_FILE_SH = r"""set -eu
+dst="$2"
+case "$dst" in
+*/) mkdir -p -- "$dst" ;;
+*) mkdir -p -- "$(dirname -- "$dst")" ;;
+esac
+[ ! -d "$dst" ] || dst="${dst%/}/$3"
+if [ -d "$dst" ]; then
+    echo "$dst is a directory" >&2
+    exit 1
+fi
+mv -f -- "$1" "$dst"
+"""
 
 _OS_EXT = {"linux": "sh", "macos": "sh", "android": "sh", "windows": "ps1"}
 
 
-def _find_app_install_script(app_id: str, os_type: str) -> str | None:
-    """Locate the install script for *app_id* from cua-sandbox-apps.
+#: As in the catalog. An ID can come from a serialized image, and is part of a path.
+_APP_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
-    Returns the script text, or None if not found.
-    """
-    ext = _OS_EXT.get(os_type, "sh")
-    # Try cua_sandbox_apps package path first
+
+def _find_app_script(app_id: str, os_type: str, kind: str) -> str | None:
+    """The text of a script of *app_id* in cua-sandbox-apps, or None if not found."""
+    if not isinstance(app_id, str) or not _APP_ID_RE.fullmatch(app_id):
+        raise ValueError(f"Invalid app id {app_id!r}: use lowercase letters, digits and hyphens")
     try:
-        from pathlib import Path
-
         import cua_sandbox_apps
+    except ImportError:
+        return None
+    ext = _OS_EXT.get(os_type, "sh")
+    apps_dir = Path(cua_sandbox_apps.__file__).parent / "apps"
+    script_path = apps_dir / app_id / os_type / f"{kind}.{ext}"
+    return script_path.read_text(encoding="utf-8") if script_path.is_file() else None
 
-        apps_dir = Path(cua_sandbox_apps.__file__).parent / "apps"
-        script_path = apps_dir / app_id / os_type / f"install.{ext}"
-        if script_path.exists():
-            return script_path.read_text(encoding="utf-8")
-    except (ImportError, Exception):
-        pass
-    return None
+
+def _find_app_install_script(app_id: str, os_type: str) -> str | None:
+    """Locate the install script for *app_id* from cua-sandbox-apps."""
+    return _find_app_script(app_id, os_type, "install")
 
 
 def _find_app_launch_script(app_id: str, os_type: str) -> str | None:
     """Locate the launch script for *app_id* from cua-sandbox-apps."""
-    ext = _OS_EXT.get(os_type, "sh")
-    try:
-        from pathlib import Path
-
-        import cua_sandbox_apps
-
-        apps_dir = Path(cua_sandbox_apps.__file__).parent / "apps"
-        script_path = apps_dir / app_id / os_type / f"launch.{ext}"
-        if script_path.exists():
-            return script_path.read_text(encoding="utf-8")
-    except (ImportError, Exception):
-        pass
-    return None
+    return _find_app_script(app_id, os_type, "launch")
 
 
 class LayerExecutor:
-    """Execute Image layer specs against a running computer-server."""
+    """Execute Image layer specs against a running cua-spacesd."""
 
-    def __init__(self, base_url: str, timeout: float = 600, os_type: str = "linux"):
-        self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
+    def __init__(
+        self,
+        target: Any,
+        timeout: float = 600,
+        os_type: str = "linux",
+        *,
+        token: Optional[str] = None,
+        ready_timeout: float = 300,
+    ):
+        """
+        Args:
+            target: the spacesd URL (``http://host:3211``) or a connected
+                ``cua.SpacesdClient``.
+            timeout: default per-command timeout in seconds.
+            os_type: guest OS; ``run`` layers are wrapped per OS.
+            token: spacesd token for a URL target.
+            ready_timeout: how long to wait for the driver to answer (a VM
+                that just booted starts it late).
+        """
         self.os_type = os_type  # "linux", "macos", "windows", "android"
+        self.timeout = timeout
+        self._token = token
+        self._ready_timeout = ready_timeout
+        if isinstance(target, str):
+            self.base_url = target.rstrip("/")
+            self._env: Any = None
+        else:
+            self.base_url = None
+            self._env = target
+
+    @classmethod
+    async def for_sandbox(
+        cls, handle: Any, *, os_type: str = "linux", ready_timeout: float = 300
+    ) -> "LayerExecutor":
+        """An executor for a ``cua.Sandbox`` handle (waits for the driver)."""
+        env = await _wait_for_env(lambda: handle.spacesd(15_000), ready_timeout)
+        return cls(env, os_type=os_type, ready_timeout=ready_timeout)
+
+    async def _client(self) -> Any:
+        if self._env is None:
+            from cua_sandbox._sdk import connect_url
+
+            url = self.base_url
+            assert url is not None
+            sandbox = await connect_url(url, self._token)
+            self._env = await _wait_for_env(lambda: sandbox.spacesd(15_000), self._ready_timeout)
+        return self._env
 
     async def run_command(self, command: str, timeout: float | None = None) -> dict:
-        """Run a shell command via computer-server and return the result."""
+        """Run a shell command in the guest and return the result dict."""
+        from cua_sandbox.transport.env import _output_dict
+
         t = timeout or self.timeout
-        async with httpx.AsyncClient(timeout=t) as client:
-            # computer-server uses SSE on /cmd
-            resp = await client.post(
-                f"{self.base_url}/cmd",
-                json={"command": "run_command", "params": {"command": command}},
-                timeout=t,
-            )
-            resp.raise_for_status()
+        env = await self._client()
+        return _output_dict(await env.sh(command, int(t * 1000)))
 
-            # Parse SSE response — collect all data lines
-            result: dict[str, Any] = {}
-            for line in resp.text.splitlines():
-                if line.startswith("data: "):
-                    try:
-                        data = json.loads(line[6:])
-                        if isinstance(data, dict):
-                            result.update(data)
-                    except (json.JSONDecodeError, ValueError):
-                        pass
+    async def write_file(
+        self,
+        path: str,
+        content_b64: str,
+        timeout: float | None = None,
+        *,
+        permissions: int | None = None,
+    ) -> dict:
+        """Upload a file to the guest (chunked, SHA-256 verified). It is created
+        with the Unix ``permissions``, or the default ones."""
+        env = await self._client()
+        options = None
+        if permissions is not None:
+            from cua_sandbox._sdk import native
 
-            return result
-
-    async def write_file(self, path: str, content_b64: str, timeout: float | None = None) -> dict:
-        """Write a file via computer-server write_bytes command."""
-        t = timeout or self.timeout
-        async with httpx.AsyncClient(timeout=t) as client:
-            resp = await client.post(
-                f"{self.base_url}/cmd",
-                json={
-                    "command": "write_bytes",
-                    "params": {"path": path, "content_b64": content_b64},
-                },
-                timeout=t,
-            )
-            resp.raise_for_status()
-            result: dict[str, Any] = {}
-            for line in resp.text.splitlines():
-                if line.startswith("data: "):
-                    try:
-                        data = json.loads(line[6:])
-                        if isinstance(data, dict):
-                            result.update(data)
-                    except (json.JSONDecodeError, ValueError):
-                        pass
-            return result
+            options = native().UploadOptions(permissions=permissions)
+        try:
+            await env.upload(path, base64.b64decode(content_b64), options)
+        except Exception as error:  # noqa: BLE001 - reported like a failed layer
+            return {"success": False, "return_code": 1, "error": str(error)}
+        return {"success": True, "return_code": 0}
 
     async def execute_layer(self, layer: dict) -> dict:
         """Execute a single Image layer and return the result."""
@@ -132,11 +178,9 @@ class LayerExecutor:
             rc = result.get("return_code", result.get("returncode", -1))
             success = result.get("success", rc == 0)
             if not success or rc not in (0, None):
-                logger.error(f"Layer {lt} failed (rc={rc}): {result.get('stderr', '')}")
-                raise RuntimeError(
-                    f"Layer {i + 1} ({lt}) failed with exit code {rc}: "
-                    f"{result.get('stderr', '')}"
-                )
+                detail = result.get("stderr") or result.get("error") or ""
+                logger.error(f"Layer {lt} failed (rc={rc}): {detail}")
+                raise RuntimeError(f"Layer {i + 1} ({lt}) failed with exit code {rc}: {detail}")
             logger.info(f"Layer {lt} completed successfully")
             results.append(result)
         return results
@@ -165,78 +209,59 @@ class LayerExecutor:
         return await self.run_command(cmd)
 
     async def _exec_apt_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
+        pkgs = shlex.join(check_packages("apt", layer["packages"]))
         return await self.run_command(
             f"sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
             f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y {pkgs}"
         )
 
     async def _exec_brew_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
+        pkgs = shlex.join(check_packages("brew", layer["packages"]))
         return await self.run_command(f"brew install {pkgs}", timeout=900)
 
     async def _exec_choco_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
-        return await self.run_command(f"choco install -y {pkgs}", timeout=900)
+        pkgs = check_packages("choco", layer["packages"])
+        return await self.run_command(
+            powershell_run(["choco", "install", "-y", *pkgs]), timeout=900
+        )
 
     async def _exec_winget_install(self, layer: dict) -> dict:
-        cmds = []
-        for pkg in layer["packages"]:
-            cmds.append(
-                f"winget install --accept-source-agreements "
-                f"--accept-package-agreements -e --id {pkg}"
-            )
-        combined = " && ".join(cmds)
-        return await self.run_command(combined, timeout=900)
+        install = [
+            "winget",
+            "install",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+            "-e",
+            "--id",
+        ]
+        pkgs = check_packages("winget", layer["packages"])
+        return await self.run_command(
+            powershell_run(*([*install, pkg] for pkg in pkgs)), timeout=900
+        )
 
     async def _exec_uv_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
+        pkgs = check_packages("uv", layer["packages"])
         if self._is_windows():
+            project = PowerShellExpression("(Join-Path $env:USERPROFILE 'cua-server')")
             return await self.run_command(
-                f"uv add --directory %USERPROFILE%\\cua-server {pkgs}",
-                timeout=600,
+                powershell_run(["uv", "add", "--directory", project, *pkgs]), timeout=600
             )
         # Linux/macOS: install uv if missing, then install packages system-wide
         return await self.run_command(
-            f"command -v uv >/dev/null 2>&1 || "
-            f"(curl -LsSf https://astral.sh/uv/install.sh | sh && "
-            f'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH") && '
-            f"uv pip install --system {pkgs}",
-            timeout=600,
+            f"{INSTALL_UV_SH}uv pip install --system {shlex.join(pkgs)}", timeout=600
         )
 
     async def _exec_pip_install(self, layer: dict) -> dict:
-        pkgs = " ".join(layer["packages"])
+        pkgs = check_packages("pip", layer["packages"])
         if self._is_windows():
-            return await self.run_command(f"pip install {pkgs}", timeout=600)
-        return await self.run_command(f"pip3 install --break-system-packages {pkgs}", timeout=600)
+            return await self.run_command(powershell_run(["pip", "install", *pkgs]), timeout=600)
+        return await self.run_command(
+            f"pip3 install --break-system-packages {shlex.join(pkgs)}", timeout=600
+        )
 
     async def _exec_env(self, layer: dict) -> dict:
-        import re as _re
-
         variables = layer.get("variables", {})
-        if not variables:
-            return {"success": True, "return_code": 0}
-        if self._is_windows():
-            cmds = [f'setx {k} "{v}"' for k, v in variables.items()]
-            return await self.run_command(" && ".join(cmds))
-        # Validate keys before composing any shell commands
-        for k in variables:
-            if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
-                raise ValueError(f"Unsafe env var name: {k!r}")
-        # Linux/macOS: append to /etc/environment for persistence.
-        # Write each line as a separate printf call so values are treated as
-        # literals — no heredoc expansion, no quote stripping.
-        sudo = "echo lume | sudo -S" if self.os_type == "macos" else "sudo"
-        result: dict = {"success": True, "return_code": 0}
-        for k, v in variables.items():
-            safe_v = v.replace("'", "'\\''")
-            result = await self.run_command(
-                f"printf '%s=%s\\n' '{k}' '{safe_v}' | {sudo} tee -a /etc/environment > /dev/null"
-            )
-            if not result.get("success"):
-                return result
-        return result
+        return await write_env(self, variables.items(), self.os_type, layer=True)
 
     async def _exec_copy(self, layer: dict) -> dict:
         src = layer["src"]
@@ -245,27 +270,33 @@ class LayerExecutor:
             return {"success": False, "return_code": 1, "error": f"Source not found: {src}"}
         with open(src, "rb") as f:
             content_b64 = base64.b64encode(f.read()).decode()
+        name = os.path.basename(src)
         if self._is_windows():
-            dst_dir = dst.rsplit("\\", 1)[0] if "\\" in dst else dst.rsplit("/", 1)[0]
+            if dst.endswith(("\\", "/")):
+                dst += name
+            dst_dir = ntpath.dirname(dst)
             if dst_dir:
-                await self.run_command(f'mkdir "{dst_dir}"')
+                made = await self.run_command(
+                    powershell_command(
+                        f"[void][IO.Directory]::CreateDirectory({powershell_quote(dst_dir)})"
+                    )
+                )
+                if not made.get("success"):
+                    return made
             result = await self.write_file(dst, content_b64)
             if not result.get("success", False):
                 return {"success": False, "return_code": 1, "error": result.get("error", "")}
             return {"success": True, "return_code": 0}
         # Linux/macOS: write to temp then sudo mv to handle root-owned destinations
-        import posixpath
-
-        basename = posixpath.basename(dst)
-        tmp_path = f"/tmp/_cua_copy_{basename}"
+        tmp_path = private_guest_path()
         result = await self.write_file(tmp_path, content_b64)
         if not result.get("success", False):
             return {"success": False, "return_code": 1, "error": result.get("error", "")}
-        sudo = "echo lume | sudo -S" if self.os_type == "macos" else "sudo"
-        dst_dir = posixpath.dirname(dst)
-        if dst_dir and dst_dir != "/":
-            await self.run_command(f"{sudo} mkdir -p {_sh_quote(dst_dir)}")
-        r = await self.run_command(f"{sudo} mv {_sh_quote(tmp_path)} {_sh_quote(dst)}")
+        r = await self.run_command(
+            f"{sudo_prefix(self.os_type)} sh -c {_sh_quote(_INSTALL_FILE_SH)} cua-copy "
+            f"{tmp_path} {_sh_quote(dst)} {_sh_quote(name)}; "
+            f"code=$?; rm -f {tmp_path}; exit $code"
+        )
         rc = r.get("return_code", r.get("returncode", -1))
         return {"success": rc == 0, "return_code": rc, "stderr": r.get("stderr", "")}
 
@@ -301,14 +332,38 @@ class LayerExecutor:
             remote_path = f"/data/local/tmp/{os.path.basename(apk_path)}"
             with open(apk_path, "rb") as f:
                 content_b64 = base64.b64encode(f.read()).decode()
-            await self.write_file(remote_path, content_b64)
-            r = await self.run_command(f"pm install -r {remote_path}", timeout=120)
+            r = await self.write_file(remote_path, content_b64)
+            if not r.get("success", False):
+                return r
+            r = await self.run_command(f"pm install -r {shlex.quote(remote_path)}", timeout=120)
+            if not r.get("success", False):
+                return r
             results.append(r)
         return results[-1] if results else {"success": True, "return_code": 0}
 
     async def _exec_pwa_install(self, layer: dict) -> dict:
         # PWA install — just a placeholder; actual install happens via the sandbox
         return {"success": True, "return_code": 0}
+
+
+async def _wait_for_env(open_env: Any, ready_timeout: float) -> Any:
+    """Connect to cua-spacesd, retrying while it is not up yet."""
+    from cua_sandbox._sdk import SpacesdNotAvailable, is_env_not_available
+
+    deadline = time.monotonic() + ready_timeout
+    delay = 1.0
+    while True:
+        try:
+            return await open_env()
+        except Exception as error:  # noqa: BLE001 - classified below
+            if not is_env_not_available(error):
+                raise
+            if time.monotonic() >= deadline:
+                raise SpacesdNotAvailable(
+                    f"cua-spacesd did not answer within {ready_timeout:.0f}s: {error}"
+                ) from error
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 5.0)
 
 
 def _bash_escape(s: str) -> str:

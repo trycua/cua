@@ -9,17 +9,13 @@ Usage:
     modal deploy docs/scripts/modal_app.py
 """
 
-import asyncio
-import html
-from html.parser import HTMLParser
+import base64
 import json
 import re
 import sqlite3
 from pathlib import Path
-from typing import Optional
 
 import modal
-from markdown_it import MarkdownIt
 
 # Define the Modal app
 app = modal.App("cua-docs-mcp")
@@ -43,11 +39,24 @@ image = (
     .apt_install("git")
     .pip_install(
         "playwright>=1.40.0",
-        "lancedb>=0.4.0",
-        "sentence-transformers>=2.2.0",
-        "pyarrow>=14.0.1",
+        # Pinned exactly, and kept in step with docs-mcp-server/uv.lock.
+        #
+        # This job writes docs.lance; docs-mcp-server reads it. Both also build
+        # embeddings through lancedb.embeddings.get_registry(). These specs used
+        # to be ">=" on both sides, which looks symmetric but is not: this image
+        # re-resolves on every run while the server's versions froze at whenever
+        # its Docker image was last built. The two drifted apart, the writer
+        # started emitting newer-format Lance manifests, and the server could no
+        # longer open the table -- reporting it as a missing database.
+        #
+        # If you change these, relock docs-mcp-server and rebuild its image in
+        # the same change, so reader and writer move together.
+        "lancedb==0.37.1",
+        "sentence-transformers==5.7.0",
+        "pyarrow==27.0.0",
         "fastapi>=0.100.0",
-        "fastmcp>=2.14.0",
+        # The served app is docs-mcp-server/main.py, so this is its FastMCP range.
+        "fastmcp>=3.2.0,<4",
         "pydantic>=2.0.0",
         "pandas>=2.0.0",
         "markdown-it-py>=3.0.0",
@@ -55,6 +64,9 @@ image = (
         "boto3>=1.34.0",
     )
     .run_commands("playwright install --with-deps chromium")
+    .add_local_file(Path(__file__).parent / "crawl_docs.py", "/root/crawl_docs.py")
+    .add_local_file(Path(__file__).parent / "docs-mcp-server" / "docs_index.py", "/root/docs_index.py")
+    .add_local_file(Path(__file__).parent / "docs-mcp-server" / "main.py", "/root/docs_mcp_server.py")
 )
 
 # Volume mount paths
@@ -66,175 +78,6 @@ DB_PATH = f"{VOLUME_PATH}/docs_db"
 CODE_VOLUME_PATH = "/code_data"
 CODE_REPO_PATH = f"{CODE_VOLUME_PATH}/repo"
 CODE_DB_PATH = f"{CODE_VOLUME_PATH}/code_db"
-
-
-# =============================================================================
-# Helper Functions
-# =============================================================================
-
-
-class HTMLToMarkdown(HTMLParser):
-    """Small dependency-free HTML-to-Markdown converter for crawled docs pages.
-
-    Extraction is scoped to the page's main content container (``<article>``,
-    falling back to ``<main>``) and site chrome (``nav``/``aside``/``footer``) is
-    dropped, so the crawled corpus is the documentation body rather than the
-    navigation tree that repeats identically on every page.
-    """
-
-    block_tags = {
-        "blockquote",
-        "br",
-        "div",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "header",
-        "li",
-        "main",
-        "ol",
-        "p",
-        "pre",
-        "section",
-        "table",
-        "tr",
-        "ul",
-    }
-    # Content of these tags is dropped entirely: non-text assets and the site
-    # chrome (sidebar/nav tree, "on this page" aside, footer) that is identical
-    # on every page and would otherwise dominate the embedded corpus.
-    skip_tags = {"script", "style", "svg", "nav", "aside", "footer"}
-
-    def __init__(self, scope_tag: str | None = None) -> None:
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self.skip_depth = 0
-        self.in_pre = False
-        # When set, only emit text while inside this container; None = emit all.
-        self.scope_tag = scope_tag
-        self.scope_depth = 0
-
-    @property
-    def _capturing(self) -> bool:
-        return self.scope_tag is None or self.scope_depth > 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self.skip_tags:
-            self.skip_depth += 1
-            return
-        if tag == self.scope_tag:
-            self.scope_depth += 1
-        if self.skip_depth or not self._capturing:
-            return
-        if tag in self.block_tags:
-            self.parts.append("\n")
-        if tag == "li":
-            self.parts.append("- ")
-        elif tag == "pre":
-            self.in_pre = True
-            self.parts.append("\n```\n")
-        elif tag == "code" and not self.in_pre:
-            self.parts.append("`")
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in self.skip_tags and self.skip_depth:
-            self.skip_depth -= 1
-            return
-        if self.skip_depth:
-            return
-        if self._capturing:
-            if tag == "pre":
-                self.in_pre = False
-                self.parts.append("\n```\n")
-            elif tag == "code" and not self.in_pre:
-                self.parts.append("`")
-            if tag in self.block_tags:
-                self.parts.append("\n")
-        if tag == self.scope_tag and self.scope_depth:
-            self.scope_depth -= 1
-
-    def handle_data(self, data: str) -> None:
-        if self.skip_depth or not self._capturing:
-            return
-        text = data if self.in_pre else re.sub(r"\s+", " ", data)
-        if text.strip():
-            self.parts.append(text)
-
-    def markdown(self) -> str:
-        text = html.unescape("".join(self.parts))
-        text = re.sub(r"[ \t]+\n", "\n", text)
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        return text.strip()
-
-
-def html_to_markdown(page_html: str) -> str:
-    # Prefer the main content container so the navigation/sidebar chrome that
-    # repeats on every page does not pollute the crawled corpus; fall back to
-    # the whole document when neither container is present.
-    scope_tag = None
-    for tag in ("article", "main"):
-        if re.search(rf"<{tag}[\s>]", page_html, re.IGNORECASE):
-            scope_tag = tag
-            break
-    parser = HTMLToMarkdown(scope_tag)
-    parser.feed(page_html)
-    return parser.markdown()
-
-
-def extract_metadata(page_html: str, title: str) -> dict[str, str]:
-    description = ""
-    match = re.search(
-        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)["\']',
-        page_html,
-        re.IGNORECASE,
-    )
-    if match:
-        description = html.unescape(match.group(1))
-    return {"title": title, "description": description}
-
-
-def clean_markdown(markdown: str) -> str:
-    """Extract plain text content from markdown using markdown-it-py parser"""
-    md_parser = MarkdownIt()
-    tokens = md_parser.parse(markdown)
-
-    text_parts = []
-
-    def extract_text(token_list):
-        for token in token_list:
-            if token.type == "inline" and token.children:
-                for child in token.children:
-                    if child.type == "text":
-                        text_parts.append(child.content)
-                    elif child.type == "code_inline":
-                        text_parts.append(child.content)
-                    elif child.type == "softbreak":
-                        text_parts.append(" ")
-                    elif child.type == "hardbreak":
-                        text_parts.append("\n")
-            elif token.type == "fence" or token.type == "code_block":
-                text_parts.append(token.content)
-                text_parts.append("\n")
-
-            if token.children:
-                extract_text(token.children)
-
-            if token.type in [
-                "heading_close",
-                "paragraph_close",
-                "list_item_close",
-                "blockquote_close",
-            ]:
-                text_parts.append("\n")
-
-    extract_text(tokens)
-    text = "".join(text_parts)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    text = re.sub(r" {2,}", " ", text)
-    return text.strip()
 
 
 # =============================================================================
@@ -251,210 +94,56 @@ def clean_markdown(markdown: str) -> str:
 )
 async def crawl_docs():
     """Crawl CUA documentation and save to volume"""
-    import re
-    import shutil
-    from urllib.parse import urljoin, urlparse
-
-    from playwright.async_api import async_playwright
+    from crawl_docs import CuaDocsCrawler
 
     print("Starting documentation crawl...")
-
-    BASE_URL = "https://cua.ai"
-    DOCS_URL = f"{BASE_URL}/docs"
-    OUTPUT_DIR = Path(CRAWLED_DATA_PATH)
-
-    # Clear existing crawled data to ensure fresh results
-    if OUTPUT_DIR.exists():
-        shutil.rmtree(OUTPUT_DIR)
-        print("Cleared existing crawled data")
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    visited_urls = set()
-    to_visit = set()
-    failed_urls = set()
-    all_data = []
-
-    def normalize_url(url: str) -> str:
-        """Normalize URL to avoid duplicates"""
-        parsed = urlparse(url)
-        path = parsed.path.rstrip("/")
-        if not path:
-            path = ""
-        return f"{parsed.scheme}://{parsed.netloc}{path}"
-
-    def is_valid_url(url: str) -> bool:
-        """Check if URL should be crawled (only /docs pages)"""
-        parsed = urlparse(url)
-        if parsed.netloc and parsed.netloc not in ["cua.ai", "www.cua.ai"]:
-            return False
-        if not parsed.path.startswith("/docs"):
-            return False
-        # Skip non-page resources
-        excluded_extensions = [
-            ".pdf",
-            ".zip",
-            ".png",
-            ".jpg",
-            ".jpeg",
-            ".gif",
-            ".svg",
-            ".ico",
-            ".css",
-            ".js",
-        ]
-        if any(parsed.path.lower().endswith(ext) for ext in excluded_extensions):
-            return False
-        return True
-
-    def extract_links(html: str, base_url: str) -> set[str]:
-        """Extract all valid links from HTML"""
-        links = set()
-        # Find all href attributes
-        href_pattern = r'href=["\']([^"\']+)["\']'
-        matches = re.findall(href_pattern, html)
-
-        for match in matches:
-            full_url = urljoin(base_url, match)
-            normalized = normalize_url(full_url)
-            if is_valid_url(normalized):
-                links.add(normalized)
-
-        return links
-
-    def extract_path_info(url: str) -> dict:
-        """Extract meaningful path information from URL"""
-        parsed = urlparse(url)
-        path = parsed.path.replace("/docs/", "").strip("/")
-        parts = path.split("/") if path else []
-
-        return {
-            "path": path,
-            "category": parts[0] if parts else "root",
-            "subcategory": parts[1] if len(parts) > 1 else None,
-            "page": parts[-1] if parts else "index",
-            "depth": len(parts),
-        }
-
-    def save_page(url: str, data: dict):
-        """Save page data to a JSON file"""
-        parsed = urlparse(url)
-        path = parsed.path.strip("/") or "index"
-        filename = path.replace("/", "_") + ".json"
-
-        filepath = OUTPUT_DIR / filename
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-
-    # Seed URLs
-    seed_urls = [
-        DOCS_URL,
-        f"{DOCS_URL}/cua",
-        f"{DOCS_URL}/cua/guide",
-        f"{DOCS_URL}/cua/guide/get-started",
-        f"{DOCS_URL}/cua/reference",
-        f"{DOCS_URL}/cua/reference/computer-sdk",
-        f"{DOCS_URL}/cuabench",
-        f"{DOCS_URL}/cuabench/guide",
-        f"{DOCS_URL}/cuabench/reference",
-    ]
-
-    for url in seed_urls:
-        normalized = normalize_url(url)
-        if is_valid_url(normalized):
-            to_visit.add(normalized)
-
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True)
-        try:
-            while to_visit:
-                # Get batch of URLs to crawl
-                batch = []
-                MAX_CONCURRENT = 5
-                while to_visit and len(batch) < MAX_CONCURRENT:
-                    url = to_visit.pop()
-                    if url not in visited_urls:
-                        batch.append(url)
-                        visited_urls.add(url)
-
-                if not batch:
-                    break
-
-                # Crawl each URL in batch
-                for url in batch:
-                    page = None
-                    try:
-                        print(f"Crawling: {url}")
-
-                        page = await browser.new_page()
-                        response = await page.goto(
-                            url,
-                            wait_until="networkidle",
-                            timeout=30_000,
-                        )
-
-                        if response is None or not response.ok:
-                            status = response.status if response else "no response"
-                            print(f"Failed to crawl {url}: HTTP {status}")
-                            failed_urls.add(url)
-                            continue
-
-                        page_html = await page.content()
-                        metadata = extract_metadata(page_html, await page.title())
-
-                        # Extract new links from the page
-                        new_links = extract_links(page_html, url)
-                        for link in new_links:
-                            if link not in visited_urls and link not in to_visit:
-                                to_visit.add(link)
-
-                        path_info = extract_path_info(url)
-
-                        page_data = {
-                            "url": url,
-                            "title": metadata["title"],
-                            "description": metadata["description"],
-                            "markdown": html_to_markdown(page_html),
-                            "path_info": path_info,
-                            "links_found": list(new_links),
-                        }
-
-                        # Save individual page
-                        save_page(url, page_data)
-                        all_data.append(page_data)
-
-                        await asyncio.sleep(0.5)
-
-                    except Exception as e:
-                        print(f"Error crawling {url}: {e}")
-                        failed_urls.add(url)
-                    finally:
-                        if page is not None:
-                            await page.close()
-
-                print(f"Progress: {len(visited_urls)} crawled, {len(to_visit)} remaining")
-        finally:
-            await browser.close()
-
-    # Save summary
-    summary = {
-        "total_pages": len(all_data),
-        "failed_urls": list(failed_urls),
-        "all_urls": list(visited_urls),
-    }
-
-    with open(OUTPUT_DIR / "_summary.json", "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-
-    # Save all data in one file too
-    with open(OUTPUT_DIR / "_all_pages.json", "w", encoding="utf-8") as f:
-        json.dump(all_data, f, indent=2, ensure_ascii=False)
+    summary = await CuaDocsCrawler(Path(CRAWLED_DATA_PATH)).crawl_all()
 
     # Commit changes to volume
     docs_volume.commit()
-
-    print(f"Crawl complete! Crawled {len(all_data)} pages")
     return summary
+
+
+def _publish_dir(s3, bucket: str, local_dir, prefix: str) -> int:
+    """Publish local_dir to s3://bucket/prefix, removing anything stale.
+
+    Uploads every file, then deletes keys under the prefix that the current
+    build did not write. Plain upload-only publishing is what broke docs
+    vector search: the indexer rebuilds docs.lance from scratch, but old
+    files were never removed from S3, so manifests from a previous Lance
+    format lingered next to the new ones. Lance then refused to open the
+    table ("Found multiple manifest naming schemes in the same directory:
+    V1 and V2") and the server reported it as a missing database.
+
+    This legacy code-index publisher is not atomic: a consumer can observe
+    partially uploaded files. Docs use immutable generations and a commit marker.
+    """
+    uploaded_keys = set()
+    count = 0
+    for fpath in sorted(local_dir.rglob("*")):
+        if fpath.is_file():
+            key = f"{prefix}{fpath.relative_to(local_dir).as_posix()}"
+            s3.upload_file(str(fpath), bucket, key)
+            uploaded_keys.add(key)
+            count += 1
+
+    stale = []
+    for page in s3.get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=prefix
+    ):
+        for obj in page.get("Contents", []):
+            if obj["Key"] not in uploaded_keys:
+                stale.append({"Key": obj["Key"]})
+
+    for batch_start in range(0, len(stale), 1000):
+        s3.delete_objects(
+            Bucket=bucket,
+            Delete={"Objects": stale[batch_start : batch_start + 1000]},
+        )
+    if stale:
+        print(f"  Removed {len(stale)} stale object(s) under {prefix}")
+
+    return count
 
 
 @app.function(
@@ -464,7 +153,9 @@ async def crawl_docs():
     cpu=1.0,
     memory=2048,
 )
-def sync_to_s3(bucket: str = S3_BUCKET_NAME):
+def sync_to_s3(
+    bucket: str = S3_BUCKET_NAME, publish_docs: bool = True, publish_code: bool = True
+):
     """Sync generated databases from Modal volumes to S3.
 
     Uses Modal OIDC federation to assume an AWS IAM role for write access.
@@ -473,6 +164,8 @@ def sync_to_s3(bucket: str = S3_BUCKET_NAME):
 
     Args:
         bucket: S3 bucket name to upload to
+        publish_docs: Publish the verified docs generation and its pointer.
+        publish_code: Publish the legacy code index independently of docs.
     """
     import os
 
@@ -500,31 +193,28 @@ def sync_to_s3(bucket: str = S3_BUCKET_NAME):
     )
 
     uploaded = 0
+    docs_volume.reload()
+    code_volume.reload()
 
-    # --- docs databases ---
+    # Publish only a complete pair. The consumer must activate current.json last.
+    from docs_index import publish_generation
+
     docs_db_dir = Path(DB_PATH)
-    if docs_db_dir.exists():
-        # SQLite
-        sqlite_path = docs_db_dir / "docs.sqlite"
-        if sqlite_path.exists():
-            key = "docs_db/docs.sqlite"
-            print(f"  Uploading {sqlite_path} -> {key}")
-            s3.upload_file(str(sqlite_path), bucket, key)
-            uploaded += 1
-
-        # LanceDB directory
-        lance_dir = docs_db_dir / "docs.lance"
-        if lance_dir.exists():
-            for fpath in lance_dir.rglob("*"):
-                if fpath.is_file():
-                    key = f"docs_db/docs.lance/{fpath.relative_to(lance_dir)}"
-                    s3.upload_file(str(fpath), bucket, key)
-                    uploaded += 1
-            print("  Uploaded docs LanceDB directory")
+    pointer_path = docs_db_dir / "current.json"
+    if publish_docs:
+        if not pointer_path.exists():
+            raise RuntimeError("No verified docs generation is available to publish")
+        pointer = json.loads(pointer_path.read_text())
+        generation = docs_db_dir / "generations" / pointer["build_id"]
+        manifest = json.loads((generation / "manifest.json").read_text())
+        from docs_index import pointer_for
+        if pointer != pointer_for(manifest):
+            raise ValueError("Docs publication pointer mismatch")
+        uploaded += publish_generation(s3, bucket, generation, manifest)
 
     # --- code databases ---
     code_db_dir = Path(CODE_DB_PATH)
-    if code_db_dir.exists():
+    if publish_code and code_db_dir.exists():
         # Aggregated SQLite
         code_sqlite = code_db_dir / "code_index.sqlite"
         if code_sqlite.exists():
@@ -536,11 +226,9 @@ def sync_to_s3(bucket: str = S3_BUCKET_NAME):
         # Aggregated LanceDB directory
         code_lance = code_db_dir / "code_index.lancedb"
         if code_lance.exists():
-            for fpath in code_lance.rglob("*"):
-                if fpath.is_file():
-                    key = f"code_db/code_index.lancedb/{fpath.relative_to(code_lance)}"
-                    s3.upload_file(str(fpath), bucket, key)
-                    uploaded += 1
+            uploaded += _publish_dir(
+                s3, bucket, code_lance, "code_db/code_index.lancedb/"
+            )
             print("  Uploaded code LanceDB directory")
 
     print(f"S3 sync complete: {uploaded} files uploaded to s3://{bucket}/")
@@ -560,12 +248,11 @@ async def scheduled_crawl():
 
     # Regenerate databases after crawl
     print("Generating databases...")
-    await generate_vector_db.remote.aio()
-    await generate_sqlite_db.remote.aio()
+    await generate_docs_indexes.remote.aio()
 
     # Sync docs databases to S3
     print("Syncing docs databases to S3...")
-    sync_result = sync_to_s3.remote()
+    sync_result = sync_to_s3.remote(publish_code=False)
     print(f"S3 sync result: {sync_result}")
 
     print(f"Scheduled crawl complete: {summary}")
@@ -582,14 +269,14 @@ async def scheduled_crawl():
 #    - SQLite FTS5 Database (docs.sqlite):
 #      * `pages` table: stores URL, title, category, and plain-text content
 #      * `pages_fts` virtual table: FTS5 full-text search index
-#      * Triggers keep FTS index synchronized with pages table
-#      * Built by: generate_sqlite_db()
+#      * FTS is rebuilt once for the immutable generation
+#      * Built by: generate_docs_indexes()
 #
 #    - LanceDB Vector Database (docs.lance/):
 #      * DocsChunk schema: text, vector (384-dim), url, title, category, chunk_index
 #      * Uses sentence-transformers/all-MiniLM-L6-v2 for embeddings
-#      * Chunks documents by paragraph for semantic search
-#      * Built by: generate_vector_db()
+#      * Chunks searchable text into overlapping windows without dropping short pages
+#      * Built by: generate_docs_indexes()
 #
 # 2. CODE INDEX DATABASES (from git tags):
 #    Per-component databases (built in parallel):
@@ -612,8 +299,7 @@ async def scheduled_crawl():
 # Database Build Process:
 # 1. scheduled_crawl() runs daily at 6 AM UTC:
 #    - Calls crawl_docs() to crawl cua.ai/docs
-#    - Calls generate_vector_db() to build LanceDB from crawled markdown
-#    - Calls generate_sqlite_db() to build SQLite FTS from crawled content
+#    - Calls generate_docs_indexes() to build and validate the pair from one snapshot
 #
 # 2. scheduled_code_index() runs daily at 5 AM UTC (before docs):
 #    - Calls generate_code_index_parallel() which:
@@ -631,245 +317,88 @@ async def scheduled_crawl():
 @app.function(
     image=image,
     volumes={VOLUME_PATH: docs_volume},
-    timeout=1800,  # 30 minutes
+    timeout=1800,
     cpu=2.0,
     memory=8192,
 )
-async def generate_vector_db():
-    """Generate LanceDB vector database from crawled data"""
+async def generate_docs_indexes():
+    """Build and validate both docs indexes before committing a generation."""
     import shutil
     import tempfile
+    from docs_index import build_generation, load_corpus, pointer_for, verify_files, write_json
 
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-
-    print("Generating LanceDB vector database...")
-
-    CRAWLED_DIR = Path(CRAWLED_DATA_PATH)
-    DB_DIR = Path(DB_PATH)
-    DB_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Use /tmp for LanceDB operations (Modal volumes don't support atomic rename)
-    TMP_LANCE_DIR = Path(tempfile.mkdtemp(prefix="lancedb_"))
-    print(f"Using temp directory: {TMP_LANCE_DIR}")
-
-    # Initialize embedding model
-    model = get_registry().get("sentence-transformers").create(name="all-MiniLM-L6-v2")
-
-    # Define schema with embedding configuration
-    class DocsChunk(LanceModel):
-        text: str = model.SourceField()
-        vector: Vector(model.ndims()) = model.VectorField()
-        url: str
-        title: str
-        category: str
-        chunk_index: int
-
-    # Load all crawled pages
-    json_files = list(CRAWLED_DIR.glob("*.json"))
-    json_files = [f for f in json_files if not f.name.startswith("_")]
-
-    if not json_files:
-        print("No crawled data found!")
-        return
-
-    all_chunks = []
-
-    for json_file in json_files:
-        with open(json_file, "r", encoding="utf-8") as f:
-            page_data = json.load(f)
-
-        url = page_data.get("url", "")
-        title = page_data.get("title", "")
-        markdown = page_data.get("markdown", "")
-        category = page_data.get("path_info", {}).get("category", "unknown")
-
-        if not markdown:
-            continue
-
-        # Convert markdown to plain text
-        text = clean_markdown(markdown)
-
-        # Simple chunking by paragraphs
-        paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
-
-        for i, para in enumerate(paragraphs):
-            if len(para) < 50:  # Skip very short paragraphs
-                continue
-
-            chunk = {
-                "text": para,
-                "url": url,
-                "title": title,
-                "category": category,
-                "chunk_index": i,
-            }
-            all_chunks.append(chunk)
-
-    if not all_chunks:
-        print("No chunks generated!")
-        return
-
-    # Create LanceDB in temp directory (supports atomic operations)
-    db = lancedb.connect(TMP_LANCE_DIR)
-
-    # Create table with schema - embeddings are generated automatically
-    table = db.create_table(
-        "docs",
-        schema=DocsChunk,
-        mode="overwrite",
-    )
-
-    # Add data in batches for better performance
-    batch_size = 100
-    for i in range(0, len(all_chunks), batch_size):
-        batch = all_chunks[i : i + batch_size]
-        table.add(batch)
-        print(
-            f"Added batch {i // batch_size + 1}/{(len(all_chunks) + batch_size - 1) // batch_size}"
-        )
-
-    # Close the connection before copying
-    del table
-    del db
-
-    # Copy completed database to Modal volume
-    lance_db_dest = DB_DIR / "docs.lance"
-    if lance_db_dest.exists():
-        shutil.rmtree(lance_db_dest)
-        print("Cleared existing vector database on volume")
-
-    # Copy from temp to volume
-    shutil.copytree(TMP_LANCE_DIR / "docs.lance", lance_db_dest)
-    print(f"Copied LanceDB to volume: {lance_db_dest}")
-
-    # Clean up temp directory
-    shutil.rmtree(TMP_LANCE_DIR)
-
-    # Commit changes to volume
+    docs_volume.reload()
+    corpus = load_corpus(Path(CRAWLED_DATA_PATH) / "_corpus.json")
+    staging = Path(tempfile.mkdtemp(prefix="docs-generation-"))
+    path, manifest = build_generation(corpus, staging)
+    root = Path(DB_PATH)
+    destination = root / "generations" / manifest["build_id"]
+    shutil.copytree(path, destination)
+    verify_files(destination, manifest)
+    # Modal commits make the complete generation visible before its pointer.
     docs_volume.commit()
+    write_json(root / "current.json", pointer_for(manifest))
+    docs_volume.commit()
+    return {"build_id": manifest["build_id"], "pages": len(manifest["included_urls"]),
+            "chunks": manifest["chunk_count"], "exclusions": manifest["exclusions"]}
 
-    print(f"Vector database created with {len(all_chunks)} chunks")
-    return {"chunks": len(all_chunks)}
+
+@app.function(image=image, volumes={VOLUME_PATH: docs_volume}, timeout=1800)
+async def generate_vector_db():
+    """Compatibility entry point: rebuild the paired docs indexes."""
+    return await generate_docs_indexes.remote.aio()
 
 
-@app.function(
-    image=image,
-    volumes={VOLUME_PATH: docs_volume},
-    timeout=1800,
-    cpu=2.0,
-    memory=4096,
-)
+@app.function(image=image, volumes={VOLUME_PATH: docs_volume}, timeout=1800)
 async def generate_sqlite_db():
-    """Generate SQLite FTS5 database from crawled data"""
-
-    print("Generating SQLite FTS5 database...")
-
-    CRAWLED_DIR = Path(CRAWLED_DATA_PATH)
-    DB_DIR = Path(DB_PATH)
-    DB_DIR.mkdir(parents=True, exist_ok=True)
-
-    SQLITE_PATH = DB_DIR / "docs.sqlite"
-
-    # Delete existing database to ensure fresh data
-    if SQLITE_PATH.exists():
-        SQLITE_PATH.unlink()
-        print("Cleared existing SQLite database")
-
-    # Create database
-    conn = sqlite3.connect(SQLITE_PATH)
-    cursor = conn.cursor()
-
-    # Create tables
-    cursor.execute("""
-        CREATE TABLE pages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            url TEXT UNIQUE NOT NULL,
-            title TEXT,
-            category TEXT,
-            content TEXT
-        )
-    """)
-
-    cursor.execute("""
-        CREATE VIRTUAL TABLE pages_fts USING fts5(
-            content,
-            url UNINDEXED,
-            title UNINDEXED,
-            category UNINDEXED,
-            content='pages',
-            content_rowid='id'
-        )
-    """)
-
-    # Create FTS triggers BEFORE inserting data
-    # This is critical: since pages_fts uses external content (content='pages'),
-    # the FTS index is only populated via these triggers. If triggers are created
-    # after data insertion, the FTS table will be empty.
-    cursor.execute("""
-        CREATE TRIGGER pages_ai AFTER INSERT ON pages BEGIN
-            INSERT INTO pages_fts(rowid, content, url, title, category)
-            VALUES (new.id, new.content, new.url, new.title, new.category);
-        END;
-    """)
-
-    cursor.execute("""
-        CREATE TRIGGER pages_ad AFTER DELETE ON pages BEGIN
-            DELETE FROM pages_fts WHERE rowid = old.id;
-        END;
-    """)
-
-    cursor.execute("""
-        CREATE TRIGGER pages_au AFTER UPDATE ON pages BEGIN
-            DELETE FROM pages_fts WHERE rowid = old.id;
-            INSERT INTO pages_fts(rowid, content, url, title, category)
-            VALUES (new.id, new.content, new.url, new.title, new.category);
-        END;
-    """)
-
-    conn.commit()
-
-    # Load and insert data (triggers will populate FTS automatically)
-    json_files = list(CRAWLED_DIR.glob("*.json"))
-    json_files = [f for f in json_files if not f.name.startswith("_")]
-
-    inserted = 0
-
-    for json_file in json_files:
-        with open(json_file, "r", encoding="utf-8") as f:
-            page_data = json.load(f)
-
-        url = page_data.get("url", "")
-        title = page_data.get("title", "")
-        markdown = page_data.get("markdown", "")
-        category = page_data.get("path_info", {}).get("category", "unknown")
-
-        if not markdown:
-            continue
-
-        # Convert markdown to plain text
-        text = clean_markdown(markdown)
-
-        cursor.execute(
-            "INSERT OR REPLACE INTO pages (url, title, category, content) VALUES (?, ?, ?, ?)",
-            (url, title, category, text),
-        )
-        inserted += 1
-
-    conn.commit()
-    conn.close()
-
-    # Commit changes to volume
-    docs_volume.commit()
-
-    print(f"SQLite database created with {inserted} pages")
-    return {"pages": inserted}
+    """Compatibility entry point: rebuild the paired docs indexes."""
+    return await generate_docs_indexes.remote.aio()
 
 
 # =============================================================================
 # Code Index Generation Functions
 # =============================================================================
+
+REPO_URL = "https://github.com/trycua/cua.git"
+
+
+def sync_repo(repo_path: Path) -> None:
+    """Clone or update the bare repository without writing the token anywhere.
+
+    A token in the clone URL is stored in the repository's config on the volume,
+    and git failures print it. It goes to git through the environment instead.
+    """
+    import os
+    import subprocess
+
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    token = env.pop("GITHUB_TOKEN", "")
+    if token:
+        credentials = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env.update(
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+            GIT_CONFIG_VALUE_0=f"Authorization: Basic {credentials}",
+        )
+    else:
+        print("Warning: No GITHUB_TOKEN found, using unauthenticated access")
+
+    if repo_path.exists():
+        print("Fetching latest tags...")
+        # Replaces the URL of clones made when it still carried a token.
+        subprocess.run(
+            ["git", "remote", "set-url", "origin", REPO_URL], cwd=repo_path, env=env, check=True
+        )
+        subprocess.run(
+            ["git", "fetch", "--force", "--tags", "origin"], cwd=repo_path, env=env, check=True
+        )
+    else:
+        print("Cloning repository...")
+        repo_path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "clone", "--bare", REPO_URL, str(repo_path)], env=env, check=True
+        )
+
 
 # Source file extensions to index
 SOURCE_EXTENSIONS = {".py", ".ts", ".js", ".tsx"}
@@ -939,17 +468,16 @@ def index_component(component: str, tags: list[str], repo_path: str) -> dict:
     from lancedb.pydantic import LanceModel, Vector
 
     print(f"[{component}] Starting indexing of {len(tags)} tags...")
+    code_volume.reload()
 
     DB_DIR = Path(CODE_DB_PATH)
     DB_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Component-specific database paths
-    SQLITE_PATH = DB_DIR / f"code_index_{component}.sqlite"
-    TMP_LANCE_DIR = Path(tempfile.mkdtemp(prefix=f"code_lancedb_{component}_"))
-
-    # Initialize SQLite for this component
-    if SQLITE_PATH.exists():
-        SQLITE_PATH.unlink()
+    # Build off the volume: a failed run must leave the component's last good
+    # databases in place, not a partial one for the aggregation to publish.
+    TMP_DIR = Path(tempfile.mkdtemp(prefix=f"code_index_{component}_"))
+    SQLITE_PATH = TMP_DIR / "code.sqlite"
+    TMP_LANCE_DIR = TMP_DIR / "code.lancedb"
 
     conn = sqlite3.connect(SQLITE_PATH)
     cursor = conn.cursor()
@@ -1088,12 +616,14 @@ def index_component(component: str, tags: list[str], repo_path: str) -> dict:
     conn.commit()
     conn.close()
 
-    # Copy LanceDB to volume
+    # Copy both databases to the volume
+    shutil.copyfile(SQLITE_PATH, DB_DIR / f"code_index_{component}.sqlite")
     lance_dest = DB_DIR / f"code_index_{component}.lancedb"
     if lance_dest.exists():
         shutil.rmtree(lance_dest)
     shutil.copytree(TMP_LANCE_DIR, lance_dest)
-    shutil.rmtree(TMP_LANCE_DIR)
+    shutil.rmtree(TMP_DIR)
+    code_volume.commit()
 
     # Clean up LanceDB resources
     del lance_table
@@ -1132,30 +662,15 @@ def generate_code_index_parallel(max_concurrent: int = 4) -> dict:
     Returns:
         Aggregated statistics from all component workers
     """
-    import os
     import subprocess
 
     print(f"Starting parallel code indexing (max {max_concurrent} concurrent)...")
 
-    # Build authenticated URL
-    github_token = os.environ.get("GITHUB_TOKEN", "")
-    if github_token:
-        REPO_URL = f"https://{github_token}@github.com/trycua/cua.git"
-        print("Using authenticated GitHub URL")
-    else:
-        REPO_URL = "https://github.com/trycua/cua.git"
-        print("Warning: No GITHUB_TOKEN found")
-
     REPO_PATH = Path(CODE_REPO_PATH)
 
-    # Clone or update repo
-    if REPO_PATH.exists():
-        print("Fetching latest tags...")
-        subprocess.run(["git", "fetch", "--all", "--tags"], cwd=REPO_PATH, check=True)
-    else:
-        print("Cloning repository...")
-        REPO_PATH.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", "--bare", REPO_URL, str(REPO_PATH)], check=True)
+    sync_repo(REPO_PATH)
+    # Workers run in other containers, which see only committed changes.
+    code_volume.commit()
 
     # Get all tags
     result = subprocess.run(
@@ -1180,36 +695,24 @@ def generate_code_index_parallel(max_concurrent: int = 4) -> dict:
     results = []
     failed_components = []
 
-    try:
-        # Use return_exceptions=True to get results even when some workers fail
-        for i, result in enumerate(
-            index_component.starmap(args, order_outputs=False, return_exceptions=True)
-        ):
-            comp_name = args[i][0] if i < len(args) else f"component_{i}"
-            if isinstance(result, Exception):
-                # Handle individual component failures
-                error_msg = str(result)
-                print(f"[{comp_name}] Component indexing failed: {error_msg}")
-                failed_components.append(
-                    {
-                        "component": comp_name,
-                        "error": error_msg,
-                        "files": 0,
-                        "embedded": 0,
-                        "failed_tags": len(args[i][1]) if i < len(args) else 0,
-                    }
-                )
-            else:
-                results.append(result)
-                print(f"[{comp_name}] Component indexing succeeded")
-    except Exception as e:
-        # Handle catastrophic failures (e.g., all workers failed)
-        print(f"Error during parallel indexing: {e}")
-        # Still try to commit any partial results
-        pass
-
-    # Commit all changes to volume (including partial results)
-    code_volume.commit()
+    # Results come back in input order, so each one belongs to its component.
+    outcomes = index_component.starmap(args, return_exceptions=True)
+    for (comp_name, tags, _), result in zip(args, outcomes, strict=True):
+        if isinstance(result, Exception):
+            error_msg = str(result)
+            print(f"[{comp_name}] Component indexing failed: {error_msg}")
+            failed_components.append(
+                {
+                    "component": comp_name,
+                    "error": error_msg,
+                    "files": 0,
+                    "embedded": 0,
+                    "failed_tags": len(tags),
+                }
+            )
+        else:
+            results.append(result)
+            print(f"[{comp_name}] Component indexing succeeded")
 
     # Aggregate results from successful components
     total_files = sum(r["files"] for r in results)
@@ -1270,27 +773,23 @@ def aggregate_code_databases() -> dict:
     from lancedb.pydantic import LanceModel, Vector
 
     print("Aggregating component databases...")
+    code_volume.reload()
 
     DB_DIR = Path(CODE_DB_PATH)
-    if not DB_DIR.exists():
-        print("No database directory found")
-        return {"error": "No database directory"}
 
     # Find all component SQLite databases
     component_dbs = list(DB_DIR.glob("code_index_*.sqlite"))
     if not component_dbs:
-        print("No component databases found to aggregate")
-        return {"error": "No component databases found"}
+        raise RuntimeError("No component databases found to aggregate")
 
     print(f"Found {len(component_dbs)} component databases to aggregate")
 
-    # === Aggregate SQLite databases ===
-    AGGREGATED_SQLITE = DB_DIR / "code_index.sqlite"
-    if AGGREGATED_SQLITE.exists():
-        AGGREGATED_SQLITE.unlink()
-        print("Removed existing aggregated SQLite database")
+    # Build off the volume; the last good unified databases stay until both are done.
+    TMP_DIR = Path(tempfile.mkdtemp(prefix="code_index_agg_"))
 
-    conn = sqlite3.connect(AGGREGATED_SQLITE)
+    # === Aggregate SQLite databases ===
+    TMP_SQLITE = TMP_DIR / "code_index.sqlite"
+    conn = sqlite3.connect(TMP_SQLITE.as_uri(), uri=True)
     cursor = conn.cursor()
 
     # Create main table
@@ -1336,7 +835,7 @@ def aggregate_code_databases() -> dict:
         print(f"  Aggregating {component_name}...")
 
         # Attach component database
-        cursor.execute(f"ATTACH DATABASE 'file:{db_path}?mode=ro' AS comp")
+        cursor.execute("ATTACH DATABASE ? AS comp", (f"{db_path.as_uri()}?mode=ro",))
 
         # Copy data (triggers will populate FTS automatically)
         cursor.execute("""
@@ -1355,7 +854,7 @@ def aggregate_code_databases() -> dict:
     print(f"SQLite aggregation complete: {total_rows} total rows")
 
     # === Aggregate LanceDB databases ===
-    TMP_LANCE_DIR = Path(tempfile.mkdtemp(prefix="code_lancedb_agg_"))
+    TMP_LANCE_DIR = TMP_DIR / "code_index.lancedb"
 
     # Initialize embedding model and schema
     model = get_registry().get("sentence-transformers").create(name="all-MiniLM-L6-v2")
@@ -1379,36 +878,31 @@ def aggregate_code_databases() -> dict:
         component_name = lance_dir.stem.replace("code_index_", "").replace(".lancedb", "")
         print(f"  Aggregating vectors from {component_name}...")
 
-        try:
-            comp_db = lancedb.connect(lance_dir)
-            comp_table = comp_db.open_table("code")
+        # A component that cannot be read fails the run: skipping it would publish
+        # an index that is silently missing it.
+        comp_db = lancedb.connect(lance_dir)
+        comp_table = comp_db.open_table("code")
 
-            # Read all data from component table (excluding vector column for re-embedding)
-            # Actually, we want to preserve the vectors, so read everything
-            data = comp_table.to_pandas()
+        # Preserve the vectors instead of embedding the text again.
+        rows = comp_table.to_arrow()
+        if rows.num_rows:
+            lance_table.add(rows)
+            total_vectors += rows.num_rows
+            print(f"    Added {rows.num_rows} vectors from {component_name}")
 
-            if len(data) > 0:
-                # Convert to list of dicts, preserving vectors
-                records = data.to_dict("records")
-                lance_table.add(records)
-                total_vectors += len(records)
-                print(f"    Added {len(records)} vectors from {component_name}")
-
-            del comp_table
-            del comp_db
-        except Exception as e:
-            print(f"    Error aggregating {component_name}: {e}")
-            continue
+        del comp_table
+        del comp_db
 
     # Close and copy to volume
     del lance_table
     del lance_db
 
+    shutil.copyfile(TMP_SQLITE, DB_DIR / "code_index.sqlite")
     AGGREGATED_LANCE = DB_DIR / "code_index.lancedb"
     if AGGREGATED_LANCE.exists():
         shutil.rmtree(AGGREGATED_LANCE)
     shutil.copytree(TMP_LANCE_DIR, AGGREGATED_LANCE)
-    shutil.rmtree(TMP_LANCE_DIR)
+    shutil.rmtree(TMP_DIR)
 
     # Commit changes to volume
     code_volume.commit()
@@ -1433,7 +927,6 @@ def aggregate_code_databases() -> dict:
 )
 async def generate_code_index():
     """Generate code search index from all git tags"""
-    import os
     import shutil
     import subprocess
     import tempfile
@@ -1444,29 +937,12 @@ async def generate_code_index():
 
     print("Generating code search index...")
 
-    # Build authenticated URL using GitHub token
-    github_token = os.environ.get("GITHUB_TOKEN", "")
-    if github_token:
-        REPO_URL = f"https://{github_token}@github.com/trycua/cua.git"
-        print("Using authenticated GitHub URL")
-    else:
-        REPO_URL = "https://github.com/trycua/cua.git"
-        print("Warning: No GITHUB_TOKEN found, using unauthenticated URL")
-
     REPO_PATH = Path(CODE_REPO_PATH)
     DB_DIR = Path(CODE_DB_PATH)
-    SQLITE_PATH = DB_DIR / "code_index.sqlite"
 
     DB_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Clone or update repo (bare clone for efficiency)
-    if REPO_PATH.exists():
-        print("Fetching latest tags...")
-        subprocess.run(["git", "fetch", "--all", "--tags"], cwd=REPO_PATH, check=True)
-    else:
-        print("Cloning repository...")
-        REPO_PATH.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", "--bare", REPO_URL, str(REPO_PATH)], check=True)
+    sync_repo(REPO_PATH)
 
     # Get all tags
     result = subprocess.run(
@@ -1475,9 +951,9 @@ async def generate_code_index():
     all_tags = [t.strip() for t in result.stdout.strip().split("\n") if t.strip()]
     print(f"Found {len(all_tags)} tags")
 
-    # Initialize SQLite
-    if SQLITE_PATH.exists():
-        SQLITE_PATH.unlink()
+    # Build off the volume; the last good unified databases stay until both are done.
+    TMP_DIR = Path(tempfile.mkdtemp(prefix="code_index_all_"))
+    SQLITE_PATH = TMP_DIR / "code_index.sqlite"
 
     conn = sqlite3.connect(SQLITE_PATH)
     cursor = conn.cursor()
@@ -1516,8 +992,8 @@ async def generate_code_index():
     """)
     conn.commit()
 
-    # Initialize LanceDB in temp directory
-    TMP_LANCE_DIR = Path(tempfile.mkdtemp(prefix="code_lancedb_"))
+    # Initialize LanceDB
+    TMP_LANCE_DIR = TMP_DIR / "code_index.lancedb"
     model = get_registry().get("sentence-transformers").create(name="all-MiniLM-L6-v2")
 
     class CodeFile(LanceModel):
@@ -1618,17 +1094,15 @@ async def generate_code_index():
     conn.commit()
     conn.close()
 
-    # Copy LanceDB to volume
-    try:
-        lance_dest = DB_DIR / "code_index.lancedb"
-        if lance_dest.exists():
-            shutil.rmtree(lance_dest)
-        shutil.copytree(TMP_LANCE_DIR, lance_dest)
-        shutil.rmtree(TMP_LANCE_DIR)
-    finally:
-        # Ensure LanceDB resources are released even if an exception occurs
-        del lance_table
-        del lance_db
+    # Copy both databases to the volume
+    del lance_table
+    del lance_db
+    shutil.copyfile(SQLITE_PATH, DB_DIR / "code_index.sqlite")
+    lance_dest = DB_DIR / "code_index.lancedb"
+    if lance_dest.exists():
+        shutil.rmtree(lance_dest)
+    shutil.copytree(TMP_LANCE_DIR, lance_dest)
+    shutil.rmtree(TMP_DIR)
     code_volume.commit()
 
     print(f"Code index complete: {total_files} files in SQLite, {total_embedded} embedded")
@@ -1643,61 +1117,32 @@ async def generate_code_index():
     timeout=7200,  # 2 hours (includes aggregation time)
 )
 async def scheduled_code_index():
-    """Scheduled daily code index generation (uses parallel processing)"""
-    import modal.exception
+    """Scheduled daily code index generation (uses parallel processing).
 
+    Any failure raises, so the scheduled run is recorded as failed.
+    """
     print("Running scheduled code indexing (parallel)...")
-    try:
-        result = await generate_code_index_parallel.remote.aio()
-        print(f"Code indexing complete: {result}")
+    result = await generate_code_index_parallel.remote.aio()
+    print(f"Code indexing complete: {result}")
 
-        # Log summary of any failed components
-        if result.get("failed_components"):
-            print(
-                f"Warning: {len(result['failed_components'])} component(s) failed during indexing"
-            )
-            for fc in result["failed_components"]:
-                print(f"  - {fc['component']}: {fc['error'][:200]}")
+    # Aggregate component databases into unified DBs for the MCP server
+    print("Aggregating component databases...")
+    result["aggregation"] = aggregate_code_databases.remote()
+    print(f"Aggregation complete: {result['aggregation']}")
 
-        # Aggregate component databases into unified DBs for the MCP server
-        print("Aggregating component databases...")
-        agg_result = aggregate_code_databases.remote()
-        print(f"Aggregation complete: {agg_result}")
-        result["aggregation"] = agg_result
+    # Sync code databases to S3
+    print("Syncing code databases to S3...")
+    result["s3_sync"] = sync_to_s3.remote(publish_docs=False)
+    print(f"S3 sync result: {result['s3_sync']}")
 
-        # Sync code databases to S3
-        print("Syncing code databases to S3...")
-        sync_result = sync_to_s3.remote()
-        print(f"S3 sync result: {sync_result}")
-        result["s3_sync"] = sync_result
-
-        return result
-    except modal.exception.FunctionTimeoutError as e:
-        print(f"Code indexing timed out: {e}")
-        # Return a partial result indicating the timeout
-        return {
-            "total_files": 0,
-            "total_embedded": 0,
-            "total_failed_tags": 0,
-            "components": [],
-            "failed_components": [],
-            "error": f"Function timed out: {str(e)}",
-            "success_count": 0,
-            "failure_count": 0,
-        }
-    except Exception as e:
-        print(f"Code indexing failed with error: {e}")
-        # Return error information instead of crashing
-        return {
-            "total_files": 0,
-            "total_embedded": 0,
-            "total_failed_tags": 0,
-            "components": [],
-            "failed_components": [],
-            "error": str(e),
-            "success_count": 0,
-            "failure_count": 0,
-        }
+    # The components that did index are published; a failed one keeps its last
+    # good databases, and still fails the run.
+    if result["failed_components"]:
+        failures = ", ".join(
+            f"{fc['component']}: {fc['error'][:200]}" for fc in result["failed_components"]
+        )
+        raise RuntimeError(f"Code indexing failed for some components: {failures}")
+    return result
 
 
 # =============================================================================
@@ -1710,372 +1155,30 @@ async def scheduled_code_index():
     volumes={VOLUME_PATH: docs_volume, CODE_VOLUME_PATH: code_volume},
     cpu=1.0,
     memory=2048,
-    keep_warm=1,  # Keep one container warm to avoid cold start latency
+    min_containers=1,  # Keep one container warm to avoid cold start latency
 )
 @modal.concurrent(max_inputs=10)
 @modal.asgi_app(custom_domains=["docs-mcp.cua.ai"])
 def web():
-    """ASGI web endpoint for the MCP server"""
-    import lancedb
-    from fastmcp import FastMCP
-    from lancedb.embeddings import get_registry
-    from starlette.middleware.cors import CORSMiddleware
-
-    # Initialize the MCP server
-    mcp = FastMCP(
-        name="CUA Docs & Code",
-        instructions="""CUA Documentation and Code Server - provides direct read-only query access to Computer Use Agent (CUA) documentation and versioned source code.
-
-=== AVAILABLE TOOLS ===
-
-Documentation:
-- query_docs_db: Execute SQL queries against the documentation SQLite database
-- query_docs_vectors: Execute vector similarity searches against the documentation LanceDB
-
-Code:
-- query_code_db: Execute SQL queries against the code search SQLite database
-- query_code_vectors: Execute vector similarity searches against the code LanceDB
-
-All tools are READ-ONLY. Only SELECT queries are allowed for SQL databases.
-
-=== DOCUMENTATION DATABASE ===
-
-The documentation database contains crawled pages from cua.ai/docs covering:
-- CUA SDK: Python library for building computer-use agents
-- CUA Bench: Benchmarking framework for evaluating computer-use agents
-- Agent Loop: Core execution loop for autonomous agent operation
-- Sandboxes: Docker and cloud VM environments for safe agent execution
-- Computer interfaces: Screen, mouse, keyboard, and bash interaction APIs
-
-=== CODE DATABASE ===
-
-The code database contains versioned source code indexed across all git tags.
-Components include: agent, computer, mcp-server, som, etc.
-
-=== WORKFLOW EXAMPLES ===
-
-1. Find documentation about a topic:
-   - Use query_docs_vectors with a natural language query for semantic search
-   - Use query_docs_db with FTS5 MATCH for keyword search
-
-2. Explore code across versions:
-   - List components: SELECT component, COUNT(DISTINCT version) FROM code_files GROUP BY component
-   - Search code: Use query_code_db with FTS5 on code_files_fts
-   - Get file content: SELECT content FROM code_files WHERE component='agent' AND version='0.7.3' AND file_path='...'
-
-3. Semantic code search:
-   - Use query_code_vectors with natural language queries like "screenshot capture implementation"
-
-IMPORTANT: Always cite sources - URLs for docs, component@version:path for code.""",
-    )
-
-    # Initialize embedding model - load eagerly to avoid cold start on first search
-    print("Initializing embedding model...")
-    model = get_registry().get("sentence-transformers").create(name="all-MiniLM-L6-v2")
-
-    # Eagerly initialize database connections at startup to reduce first-request latency
-    print("Initializing database connections...")
-
-    # Docs LanceDB
-    _docs_lance_db = None
-    _docs_lance_table = None
-    db_path = Path(DB_PATH)
-    if db_path.exists():
-        try:
-            _docs_lance_db = lancedb.connect(db_path)
-            _docs_lance_table = _docs_lance_db.open_table("docs")
-            print(f"  Docs LanceDB loaded from {db_path}")
-        except Exception as e:
-            print(f"  Warning: Could not load docs LanceDB: {e}")
-
-    # Docs SQLite
-    _docs_sqlite_conn = None
-    sqlite_path = Path(DB_PATH) / "docs.sqlite"
-    if sqlite_path.exists():
-        try:
-            _docs_sqlite_conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
-            _docs_sqlite_conn.row_factory = sqlite3.Row
-            print(f"  Docs SQLite loaded from {sqlite_path}")
-        except Exception as e:
-            print(f"  Warning: Could not load docs SQLite: {e}")
-
-    # Code LanceDB
-    _code_lance_db = None
-    _code_lance_table = None
-    code_lance_path = Path(CODE_DB_PATH) / "code_index.lancedb"
-    if code_lance_path.exists():
-        try:
-            _code_lance_db = lancedb.connect(code_lance_path)
-            _code_lance_table = _code_lance_db.open_table("code")
-            print(f"  Code LanceDB loaded from {code_lance_path}")
-        except Exception as e:
-            print(f"  Warning: Could not load code LanceDB: {e}")
-
-    # Code SQLite
-    _code_sqlite_conn = None
-    code_sqlite_path = Path(CODE_DB_PATH) / "code_index.sqlite"
-    if code_sqlite_path.exists():
-        try:
-            _code_sqlite_conn = sqlite3.connect(f"file:{code_sqlite_path}?mode=ro", uri=True)
-            _code_sqlite_conn.row_factory = sqlite3.Row
-            print(f"  Code SQLite loaded from {code_sqlite_path}")
-        except Exception as e:
-            print(f"  Warning: Could not load code SQLite: {e}")
-
-    print("Database initialization complete.")
-
-    def get_lance_table():
-        """Get LanceDB connection for docs (eagerly loaded)"""
-        if _docs_lance_table is None:
-            raise RuntimeError("Database not found. Run crawl and generation functions first.")
-        return _docs_lance_table
-
-    def get_sqlite_conn():
-        """Get read-only SQLite connection for docs (eagerly loaded)"""
-        if _docs_sqlite_conn is None:
-            raise RuntimeError("SQLite database not found.")
-        return _docs_sqlite_conn
-
-    def get_code_lance_table():
-        """Get LanceDB connection for the aggregated code database (eagerly loaded)."""
-        if _code_lance_table is None:
-            raise RuntimeError(
-                "Code LanceDB not found. Run generate_code_index_parallel and aggregate_code_databases first."
-            )
-        return _code_lance_table
-
-    def get_code_sqlite_conn():
-        """Get read-only SQLite connection for the aggregated code database (eagerly loaded)."""
-        if _code_sqlite_conn is None:
-            raise RuntimeError(
-                "Code SQLite database not found. Run generate_code_index_parallel and aggregate_code_databases first."
-            )
-        return _code_sqlite_conn
-
-    # =================== DOCUMENTATION QUERY TOOLS (READ-ONLY) ===================
-
-    @mcp.tool()
-    def query_docs_db(sql: str) -> list[dict]:
-        """
-        Execute a SQL query against the documentation database.
-        The database is READ-ONLY.
-
-        Database Schema:
-
-        Table: pages
-        - id INTEGER PRIMARY KEY AUTOINCREMENT
-        - url TEXT NOT NULL UNIQUE         -- Full URL of the documentation page
-        - title TEXT NOT NULL              -- Page title
-        - category TEXT NOT NULL           -- Category (e.g., 'cua', 'cuabench', 'llms.txt')
-        - content TEXT NOT NULL            -- Plain text content (markdown stripped)
-
-        Virtual Table: pages_fts (FTS5 full-text search)
-        - content TEXT                     -- Full-text indexed content
-        - url TEXT UNINDEXED
-        - title TEXT UNINDEXED
-        - category TEXT UNINDEXED
-
-        Example queries:
-
-        1. List all pages: SELECT url, title, category FROM pages ORDER BY category, title
-
-        2. Full-text search with snippets:
-           SELECT p.url, p.title, snippet(pages_fts, 0, '>>>', '<<<', '...', 64) as snippet
-           FROM pages_fts JOIN pages p ON pages_fts.rowid = p.id
-           WHERE pages_fts MATCH 'agent loop' ORDER BY rank LIMIT 10
-
-        3. Get page content: SELECT url, title, content FROM pages WHERE url LIKE '%quickstart%'
-
-        Args:
-            sql: SQL query to execute
-
-        Returns:
-            List of dictionaries, one per row, with column names as keys
-        """
-        conn = get_sqlite_conn()
-        cursor = conn.cursor()
-        cursor.execute(sql)
-        return [dict(row) for row in cursor.fetchall()]
-
-    @mcp.tool()
-    def query_docs_vectors(
-        query: str,
-        limit: int = 10,
-        where: Optional[str] = None,
-        select: Optional[list[str]] = None,
-    ) -> list[dict]:
-        """
-        Execute a vector similarity search against the documentation LanceDB (read-only).
-
-        Schema:
-        - text TEXT           -- The document chunk text
-        - vector VECTOR       -- Embedding vector (all-MiniLM-L6-v2, 384 dimensions)
-        - url TEXT            -- Source URL
-        - title TEXT          -- Document title
-        - category TEXT       -- Category (e.g., 'cua', 'cuabench')
-        - chunk_index INT     -- Index of chunk within document
-
-        Args:
-            query: Natural language query to embed and search for
-            limit: Maximum number of results (default: 10, max: 100)
-            where: Optional SQL-like filter (e.g., "category = 'cua'")
-            select: Optional list of columns to return (default: all except vector)
-
-        Returns:
-            List of matching documents with similarity scores (_distance field)
-        """
-        limit = min(max(1, limit), 100)
-        table = get_lance_table()
-
-        search = table.search(query).limit(limit)
-
-        if where:
-            search = search.where(where)
-        if select:
-            search = search.select(select)
-
-        results = search.to_list()
-
-        formatted = []
-        for r in results:
-            result = {}
-            for key, value in r.items():
-                if key == "vector":
-                    continue
-                result[key] = value
-            formatted.append(result)
-
-        return formatted
-
-    # =================== CODE QUERY TOOLS (READ-ONLY) ===================
-
-    @mcp.tool()
-    def query_code_db(sql: str) -> list[dict]:
-        """
-        Execute a SQL query against the code search database.
-        The database is READ-ONLY.
-
-        Database Schema:
-
-        Table: code_files
-        - id INTEGER PRIMARY KEY AUTOINCREMENT
-        - component TEXT NOT NULL          -- Component name (e.g., "agent", "computer")
-        - version TEXT NOT NULL            -- Version string (e.g., "0.7.3")
-        - file_path TEXT NOT NULL          -- Path to file
-        - content TEXT NOT NULL            -- Full source code content
-        - language TEXT NOT NULL           -- Programming language
-        - UNIQUE(component, version, file_path)
-
-        Virtual Table: code_files_fts (FTS5 full-text search)
-        - content TEXT                     -- Full-text indexed content
-        - component TEXT UNINDEXED
-        - version TEXT UNINDEXED
-        - file_path TEXT UNINDEXED
-
-        Example queries:
-
-        1. List components: SELECT component, COUNT(DISTINCT version) as version_count
-           FROM code_files GROUP BY component ORDER BY component
-
-        2. List versions: SELECT DISTINCT version FROM code_files
-           WHERE component = 'agent' ORDER BY version DESC
-
-        3. Full-text search:
-           SELECT f.component, f.version, f.file_path,
-                  snippet(code_files_fts, 0, '>>>', '<<<', '...', 64) as snippet
-           FROM code_files_fts JOIN code_files f ON code_files_fts.rowid = f.id
-           WHERE code_files_fts MATCH 'ComputerAgent' ORDER BY rank LIMIT 10
-
-        4. Get file content: SELECT content, language FROM code_files
-           WHERE component = 'agent' AND version = '0.7.3' AND file_path = 'agent/core.py'
-
-        Args:
-            sql: SQL query to execute
-
-        Returns:
-            List of dictionaries, one per row, with column names as keys
-        """
-        conn = get_code_sqlite_conn()
-        cursor = conn.cursor()
-        cursor.execute(sql)
-        return [dict(row) for row in cursor.fetchall()]
-
-    @mcp.tool()
-    def query_code_vectors(
-        query: str,
-        limit: int = 10,
-        where: Optional[str] = None,
-        select: Optional[list[str]] = None,
-        component: Optional[str] = None,
-    ) -> list[dict]:
-        """
-        Execute a vector similarity search against the code LanceDB (read-only).
-
-        Schema:
-        - text TEXT           -- The source code content
-        - vector VECTOR       -- Embedding vector (all-MiniLM-L6-v2, 384 dimensions)
-        - component TEXT      -- Component name (e.g., "agent", "computer")
-        - version TEXT        -- Version string (e.g., "0.7.3")
-        - file_path TEXT      -- Path to file within the component
-        - language TEXT       -- Programming language
-
-        Args:
-            query: Natural language query to embed and search for
-            limit: Maximum number of results (default: 10, max: 100)
-            where: Optional SQL-like filter (e.g., "version = '0.7.3'")
-            select: Optional list of columns to return (default: all except vector)
-            component: Optional component to filter by (if not specified, searches all)
-
-        Returns:
-            List of matching code files with similarity scores (_distance field)
-        """
-        limit = min(max(1, limit), 100)
-        table = get_code_lance_table()
-
-        search = table.search(query).limit(limit)
-
-        # Build where clause, adding component filter if specified
-        where_clauses = []
-        if component:
-            where_clauses.append(f"component = '{component}'")
-        if where:
-            where_clauses.append(where)
-
-        if where_clauses:
-            search = search.where(" AND ".join(where_clauses))
-        if select:
-            search = search.select(select)
-
-        results = search.to_list()
-
-        formatted = []
-        for r in results:
-            result = {}
-            for key, value in r.items():
-                if key == "vector":
-                    continue
-                result[key] = value
-            formatted.append(result)
-
-        return formatted
-
-    # Create SSE app directly - endpoints at /sse (GET) and /messages (POST)
-    from starlette.middleware import Middleware
-
-    mcp_app = mcp.http_app(
-        transport="sse",
-        middleware=[
-            Middleware(
-                CORSMiddleware,
-                allow_origins=["*"],
-                allow_credentials=True,
-                allow_methods=["*"],
-                allow_headers=["*"],
-            )
-        ],
-    )
-
-    return mcp_app
+    """ASGI web endpoint: the hardened docs-mcp-server over this app's volumes."""
+    import os
+    import tempfile
+
+    from docs_index import copy_generation
+
+    # Keep open handles off the Modal volume so reload can see new commits.
+    local_docs = Path(tempfile.mkdtemp(prefix="docs-reader-"))
+    os.environ["DOCS_DB_PATH"] = str(local_docs)
+    os.environ["CODE_DB_PATH"] = CODE_DB_PATH
+    import docs_mcp_server
+
+    def refresh_docs():
+        docs_volume.reload()
+        copy_generation(Path(DB_PATH), local_docs)
+
+    docs_mcp_server.docs_reader.refresh = refresh_docs
+    # Endpoints at /sse (GET) and /messages (POST)
+    return docs_mcp_server.create_app(transport="sse")
 
 
 # =============================================================================
@@ -2106,13 +1209,9 @@ def main(
         summary = crawl_docs.remote()
         print(f"Crawl summary: {summary}")
 
-        print("Generating vector database...")
-        vector_result = generate_vector_db.remote()
-        print(f"Vector DB: {vector_result}")
-
-        print("Generating SQLite database...")
-        sqlite_result = generate_sqlite_db.remote()
-        print(f"SQLite DB: {sqlite_result}")
+        print("Generating paired docs indexes...")
+        result = generate_docs_indexes.remote()
+        print(f"Docs indexes: {result}")
 
     if not skip_code:
         if parallel:
@@ -2123,9 +1222,11 @@ def main(
             code_result = generate_code_index.remote()
         print(f"Code index: {code_result}")
 
-        # Aggregate component databases for the MCP server
-        print("Aggregating code databases...")
-        agg_result = aggregate_code_databases.remote()
-        print(f"Aggregation: {agg_result}")
+        if parallel:
+            # Aggregate component databases for the MCP server. The sequential
+            # build writes the unified databases itself.
+            print("Aggregating code databases...")
+            agg_result = aggregate_code_databases.remote()
+            print(f"Aggregation: {agg_result}")
 
     print("Done! Deploy with: modal deploy docs/scripts/modal_app.py")

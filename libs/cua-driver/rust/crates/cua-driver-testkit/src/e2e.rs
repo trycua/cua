@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Typed contracts and result reporting for desktop E2E cells.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,6 +10,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use cua_driver_contract::ActionEffect;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
@@ -109,7 +113,6 @@ pub enum Scope {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverRoute {
-    CaptureScopeGate,
     AxRead,
     WindowState,
     UiaInvoke,
@@ -136,6 +139,7 @@ pub enum DriverRoute {
     LinuxLibei,
     LinuxWaylandVirtualPointer,
     LinuxCuaCompositorInject,
+    LinuxHyprlandIsolatedInput,
     Cdp,
     Composite,
 }
@@ -153,7 +157,7 @@ pub fn shared_web_route(
         action,
         targeting,
         delivery,
-        nested_inject_from_env(),
+        wayland_input_route(),
     )
 }
 
@@ -163,7 +167,7 @@ fn shared_web_route_for_environment(
     action: &str,
     targeting: Targeting,
     delivery: Delivery,
-    nested_inject: bool,
+    wayland_input: DriverRoute,
 ) -> Result<DriverRoute, String> {
     use DriverRoute as Route;
 
@@ -226,20 +230,14 @@ fn shared_web_route_for_environment(
             Ok(Route::Composite)
         }
 
-        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) if nested_inject =>
-        {
-            Ok(Route::LinuxCuaCompositorInject)
-        }
-        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) => {
-            Ok(Route::LinuxWaylandVirtualPointer)
-        }
+        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) => Ok(wayland_input),
         (Platform::Linux, DisplayServer::X11, Targeting::Px, _) => {
             pointer_or_key_route(Route::LinuxXSendEvent, Route::LinuxXTest)
         }
         (Platform::Linux, DisplayServer::Wayland, Targeting::Ax, "type_text")
-            if nested_inject =>
+            if wayland_input == Route::LinuxCuaCompositorInject =>
         {
-            Ok(Route::LinuxCuaCompositorInject)
+            Ok(wayland_input)
         }
         (
             Platform::Linux,
@@ -264,13 +262,7 @@ fn shared_web_route_for_environment(
             DisplayServer::Wayland,
             Targeting::Ax,
             "right_click" | "double_click" | "press_key" | "hotkey",
-        ) if nested_inject => Ok(Route::LinuxCuaCompositorInject),
-        (
-            Platform::Linux,
-            DisplayServer::Wayland,
-            Targeting::Ax,
-            "right_click" | "double_click" | "press_key" | "hotkey",
-        ) => Ok(Route::LinuxWaylandVirtualPointer),
+        ) => Ok(wayland_input),
         (
             Platform::Linux,
             DisplayServer::X11 | DisplayServer::Wayland,
@@ -300,7 +292,7 @@ pub enum OracleKind {
 #[serde(rename_all = "snake_case")]
 pub enum RefusalCode {
     BackgroundUnavailable,
-    BackgroundOccluded,
+    TargetOccluded,
     BackgroundUipiBlocked,
     BrowserRouteUnavailable,
     BrowserRequiresSetup,
@@ -308,20 +300,20 @@ pub enum RefusalCode {
     BrowserBindingStale,
     BrowserWrongTargetRefused,
     BrowserTabNotFound,
-    BrowserRefStale,
-    BrowserInputTrustUnavailable,
     BrowserConsentRequired,
     BrowserConsentRevoked,
-    BrowserReconnectExhausted,
-    BrowserInputIncomplete,
     BrowserActionUnavailable,
+    WindowMinimized,
+    ElementNotVisible,
+    AppUnresponsive,
+    ForegroundUnavailable,
 }
 
 impl RefusalCode {
     pub fn from_driver_code(code: &str) -> Option<Self> {
         match code {
             "background_unavailable" => Some(Self::BackgroundUnavailable),
-            "background_occluded" => Some(Self::BackgroundOccluded),
+            "target_occluded" => Some(Self::TargetOccluded),
             "background_uipi_blocked" => Some(Self::BackgroundUipiBlocked),
             "browser_route_unavailable" => Some(Self::BrowserRouteUnavailable),
             "browser_requires_setup" => Some(Self::BrowserRequiresSetup),
@@ -329,13 +321,13 @@ impl RefusalCode {
             "browser_binding_stale" => Some(Self::BrowserBindingStale),
             "browser_wrong_target_refused" => Some(Self::BrowserWrongTargetRefused),
             "browser_tab_not_found" => Some(Self::BrowserTabNotFound),
-            "browser_ref_stale" => Some(Self::BrowserRefStale),
-            "browser_input_trust_unavailable" => Some(Self::BrowserInputTrustUnavailable),
             "browser_consent_required" => Some(Self::BrowserConsentRequired),
             "browser_consent_revoked" => Some(Self::BrowserConsentRevoked),
-            "browser_reconnect_exhausted" => Some(Self::BrowserReconnectExhausted),
-            "browser_input_incomplete" => Some(Self::BrowserInputIncomplete),
             "browser_action_unavailable" => Some(Self::BrowserActionUnavailable),
+            "window_minimized" => Some(Self::WindowMinimized),
+            "element_not_visible" => Some(Self::ElementNotVisible),
+            "app_unresponsive" => Some(Self::AppUnresponsive),
+            "foreground_unavailable" => Some(Self::ForegroundUnavailable),
             _ => None,
         }
     }
@@ -418,6 +410,32 @@ fn nested_inject_from_env() -> bool {
     std::env::var_os("CUA_INJECT_SOCKET").is_some()
 }
 
+/// The route of pointer and key events in this Wayland session: the nested
+/// compositor's socket, the desktop portal's libei session on GNOME and KDE, or
+/// the virtual devices of a wlroots compositor.
+pub fn wayland_input_route() -> DriverRoute {
+    wayland_input_route_for(nested_inject_from_env(), &input_backends_from_env())
+}
+
+fn wayland_input_route_for(nested_inject: bool, input_backends: &[String]) -> DriverRoute {
+    if nested_inject {
+        DriverRoute::LinuxCuaCompositorInject
+    } else if input_backends
+        .iter()
+        .any(|backend| backend == "libei-portal")
+    {
+        DriverRoute::LinuxLibei
+    } else {
+        DriverRoute::LinuxWaylandVirtualPointer
+    }
+}
+
+/// Whether the tests run in a Plasma Wayland session.
+pub fn kwin_session() -> bool {
+    DisplayServer::current() == DisplayServer::Wayland
+        && compositor_from_env().as_deref() == Some("kwin")
+}
+
 fn compositor_from_env() -> Option<String> {
     if let Ok(value) = std::env::var("CUA_E2E_COMPOSITOR") {
         if !value.trim().is_empty() {
@@ -437,6 +455,8 @@ fn compositor_from_env() -> Option<String> {
                 .to_ascii_lowercase();
             if desktop.contains("sway") {
                 Some("sway".to_owned())
+            } else if desktop.contains("niri") {
+                Some("niri".to_owned())
             } else if desktop.contains("gnome") {
                 Some("gnome-mutter".to_owned())
             } else if desktop.contains("kde") || desktop.contains("plasma") {
@@ -570,21 +590,60 @@ impl CaseSpec {
             return Err(format!("{}: no external oracle declared", self.cell_id));
         }
         if let ContractExpectation::Refuse { allowed_codes } = &self.expected_behavior {
-            if self.delivery != Delivery::Background {
+            let exact_activation_refusal = self.delivery == Delivery::Foreground
+                && self.scope == Scope::Window
+                && self.driver_route == DriverRoute::WindowState
+                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
+            // A desktop pointer route that cannot carry keyboard modifier
+            // state (native Wayland) must refuse a modified gesture before
+            // dispatch. The fixture under the gesture is the oracle that
+            // nothing reached it.
+            let desktop_modifier_refusal = self.delivery == Delivery::Foreground
+                && self.scope == Scope::Desktop
+                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
+            // A coordinate-routed foreground pointer action whose target cannot
+            // be brought over a covering window must refuse before dispatch.
+            // The covering window's journal proves nothing leaked into it.
+            let covered_target_refusal = self.delivery == Delivery::Foreground
+                && self.scope == Scope::Window
+                && self.driver_route == DriverRoute::WindowsSendInput
+                && allowed_codes == &[RefusalCode::TargetOccluded];
+            // KWin's input gate takes only points the caller verified, so a
+            // foreground pointer gesture addressed by element must refuse
+            // before the focus or the pointer moves.
+            let gated_element_refusal = self.delivery == Delivery::Foreground
+                && self.scope == Scope::Window
+                && self.targeting == Targeting::Ax
+                && self.driver_route == DriverRoute::LinuxLibei
+                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
+            if self.delivery != Delivery::Background
+                && !exact_activation_refusal
+                && !desktop_modifier_refusal
+                && !covered_target_refusal
+                && !gated_element_refusal
+            {
                 return Err(format!(
-                    "{}: only background delivery may declare refusal",
+                    "{}: only background delivery, exact-window activation, a covered foreground target, an element behind an input gate, or a desktop modified-pointer limitation may declare refusal",
                     self.cell_id
                 ));
             }
             if allowed_codes.is_empty() {
                 return Err(format!("{}: refusal has no allowed code", self.cell_id));
             }
-            for required in [
-                OracleKind::Focus,
-                OracleKind::ZOrder,
-                OracleKind::NoLeakedInput,
-            ] {
-                if !self.oracles.contains(&required) {
+            let required_oracles: &[OracleKind] = if covered_target_refusal {
+                &[OracleKind::FixtureState, OracleKind::NoLeakedInput]
+            } else if exact_activation_refusal || desktop_modifier_refusal || gated_element_refusal
+            {
+                &[OracleKind::FixtureState]
+            } else {
+                &[
+                    OracleKind::Focus,
+                    OracleKind::ZOrder,
+                    OracleKind::NoLeakedInput,
+                ]
+            };
+            for required in required_oracles {
+                if !self.oracles.contains(required) {
                     return Err(format!(
                         "{}: refusal is missing {:?} oracle",
                         self.cell_id, required
@@ -829,37 +888,7 @@ pub struct ValidationSummary {
 }
 
 impl ValidationSummary {
-    pub fn markdown(&self, results: &[CaseResult]) -> String {
-        let declarations = results
-            .iter()
-            .map(|result| result.case.clone())
-            .collect::<Vec<_>>();
-        self.markdown_with_declarations(&declarations, results)
-    }
-
-    pub fn markdown_with_declarations(
-        &self,
-        declarations: &[CaseSpec],
-        results: &[CaseResult],
-    ) -> String {
-        self.markdown_with_declarations_and_source(declarations, results, None)
-    }
-
-    pub fn markdown_with_declarations_and_source(
-        &self,
-        declarations: &[CaseSpec],
-        results: &[CaseResult],
-        source_sha: Option<&str>,
-    ) -> String {
-        self.markdown_with_declarations_source_and_environment(
-            declarations,
-            results,
-            source_sha,
-            None,
-        )
-    }
-
-    pub fn markdown_with_declarations_source_and_environment(
+    pub fn markdown(
         &self,
         declarations: &[CaseSpec],
         results: &[CaseResult],
@@ -1120,8 +1149,11 @@ pub fn recording_evidence(recording_dir: Option<&Path>) -> Evidence {
         });
     let artifact_dir = PathBuf::from("recordings").join(relative_dir);
     let path = |name: &str| artifact_dir.join(name).to_string_lossy().replace('\\', "/");
+    let video = read_json_value(&recording_dir.join("trajectory.json")).map_or(true, |manifest| {
+        manifest["behavior_video"]["requested"] != false
+    });
     Evidence {
-        video: Some(path("recording.mp4")),
+        video: video.then(|| path("recording.mp4")),
         trajectory: Some(path("trajectory.json")),
         screenshot: None,
         log: None,
@@ -1176,7 +1208,7 @@ pub fn validate_catalog(
     artifact_root: Option<&Path>,
     require_video: bool,
 ) -> Result<ValidationSummary, Vec<String>> {
-    validate_catalog_with_evidence(
+    validate_catalog_evidence(
         declarations,
         results,
         artifact_root,
@@ -1185,12 +1217,22 @@ pub fn validate_catalog(
     )
 }
 
-pub fn validate_catalog_with_evidence(
+/// Validate every trajectory, including state, screenshots and action truth.
+/// Video is additionally required for every row that requested a clip.
+pub fn validate_trajectory_catalog(
     declarations: &[CaseSpec],
     results: &[CaseResult],
     artifact_root: Option<&Path>,
+) -> Result<ValidationSummary, Vec<String>> {
+    validate_catalog_evidence(declarations, results, artifact_root, true, false)
+}
+
+fn validate_catalog_evidence(
+    declarations: &[CaseSpec],
+    results: &[CaseResult],
+    artifact_root: Option<&Path>,
+    require_trajectory: bool,
     require_video: bool,
-    require_turn_evidence: bool,
 ) -> Result<ValidationSummary, Vec<String>> {
     let mut errors = Vec::new();
     let policy = CatalogPolicy::from_environment(&mut errors);
@@ -1266,7 +1308,10 @@ pub fn validate_catalog_with_evidence(
             }
         }
 
-        if require_video {
+        let check_video = require_video
+            || result.evidence.video.is_some()
+            || cell_id == "window-agent-cursor-first-actions-video";
+        if require_trajectory && check_video {
             let Some(video) = result.evidence.video.as_deref() else {
                 errors.push(format!("missing video evidence: {cell_id}"));
                 continue;
@@ -1284,13 +1329,15 @@ pub fn validate_catalog_with_evidence(
                 }
             }
         }
-        if require_turn_evidence {
+        if require_trajectory {
             match (artifact_root, recording_directory(&result.evidence)) {
                 (Some(root), Some(relative_dir)) => {
                     validate_turn_evidence(
                         &root.join(relative_dir),
                         cell_id,
+                        check_video,
                         case_requires_action_turn(&result.case),
+                        result.observed_behavior,
                         &mut errors,
                     );
                 }
@@ -1362,7 +1409,7 @@ impl CatalogPolicy {
 fn case_requires_action_turn(case: &CaseSpec) -> bool {
     !matches!(
         case.driver_route,
-        DriverRoute::CaptureScopeGate | DriverRoute::AxRead | DriverRoute::WindowState
+        DriverRoute::AxRead | DriverRoute::WindowState
     ) && case.action != "screenshot"
 }
 
@@ -1377,12 +1424,21 @@ fn recording_directory(evidence: &Evidence) -> Option<&Path> {
 fn validate_turn_evidence(
     recording_dir: &Path,
     cell_id: &str,
+    check_video: bool,
     require_turn: bool,
+    observed_behavior: ObservedBehavior,
     errors: &mut Vec<String>,
 ) {
     let trajectory = recording_dir.join("trajectory.json");
+    let mut state_disabled = false;
     match read_json_value(&trajectory) {
         Ok(manifest) => {
+            state_disabled = manifest["accessibility_tree"] == "disabled";
+            if (manifest["behavior_video"]["requested"] != false) != check_video {
+                errors.push(format!(
+                    "trajectory video requirement mismatch for {cell_id}"
+                ));
+            }
             if manifest["behavior_video"]["status"] != "finalized" {
                 errors.push(format!(
                     "behavioral video phase is not finalized for {cell_id}: {}",
@@ -1395,7 +1451,8 @@ fn validate_turn_evidence(
             if !matches!(
                 (started, baseline, finalized),
                 (Some(started), Some(baseline), Some(finalized))
-                    if baseline.saturating_sub(started) >= 250 && finalized >= baseline
+                    if baseline >= started && finalized >= baseline
+                        && (!check_video || baseline - started >= 250)
             ) {
                 errors.push(format!(
                     "behavioral video boundary timestamps are invalid for {cell_id}"
@@ -1441,12 +1498,21 @@ fn validate_turn_evidence(
         return;
     }
 
+    // A read-only case's oracle describes its reads, not the one action it
+    // probes, so only an action case's observation binds its sole turn.
+    let turn_observation = (require_turn && turns.len() == 1).then_some(observed_behavior);
     for turn in turns {
-        validate_one_turn(&turn, cell_id, errors);
+        validate_one_turn(&turn, cell_id, turn_observation, state_disabled, errors);
     }
 }
 
-fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
+fn validate_one_turn(
+    turn: &Path,
+    cell_id: &str,
+    observed_behavior: Option<ObservedBehavior>,
+    state_disabled: bool,
+    errors: &mut Vec<String>,
+) {
     let turn_name = turn
         .file_name()
         .and_then(|name| name.to_str())
@@ -1461,6 +1527,10 @@ fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
             None
         }
     };
+    if let Some(action) = action.as_ref() {
+        validate_action_truthfulness(action, observed_behavior, cell_id, turn_name, errors);
+    }
+
     let manifest_path = turn.join("evidence.json");
     let manifest = match read_json_value(&manifest_path) {
         Ok(manifest) if manifest["schema"] == "cua-turn-evidence/v1" => Some(manifest),
@@ -1484,21 +1554,32 @@ fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
             .and_then(|value| value[phase][kind]["classification"].as_str())
     };
     let tool = action.as_ref().and_then(|value| value["tool"].as_str());
-    let private_existing_profile_prepare = action.as_ref().is_some_and(|value| {
-        value["tool"].as_str() == Some("browser_prepare")
-            && value["arguments"]["strategy"]["kind"].as_str() == Some("existing_profile")
+    let private_turn = action.as_ref().is_some_and(|value| {
+        value["tool"].as_str() == Some("browser_cdp")
+            || (value["tool"].as_str() == Some("browser_prepare")
+                && value["arguments"]["strategy"]["kind"].as_str() == Some("existing_profile"))
     });
     let successful_restore = action.as_ref().is_some_and(|value| {
         value["result_summary"]
             .as_str()
-            .is_some_and(|summary| summary.starts_with("✅ bring_to_front:"))
+            .is_some_and(|summary| summary.starts_with("✅ Brought "))
     });
+    let refused_minimized_action = action.as_ref().is_some_and(|value| {
+        value["result_error"].as_bool() == Some(true)
+            && value["result_summary"]
+                .as_str()
+                .is_some_and(|summary| summary.starts_with("window_minimized:"))
+    });
+    // A call on a pid that has no window errors out and the recorder names the
+    // missing window, so there is no image or tree to require.
+    let errored_without_window = action
+        .as_ref()
+        .is_some_and(|value| value["result_error"].as_bool() == Some(true));
     let restored_state_captured = manifest
         .as_ref()
         .is_some_and(|value| value["after"]["state"]["status"].as_str() == Some("captured"));
     let expected_unavailable_screenshot = |phase: &str| {
-        (private_existing_profile_prepare
-            && classification(phase, "screenshot") == Some("privacy_suppressed"))
+        (private_turn && classification(phase, "screenshot") == Some("privacy_suppressed"))
             || (tool == Some("bring_to_front")
                 && ((phase == "before"
                     && classification(phase, "screenshot") == Some("target_minimized"))
@@ -1506,6 +1587,10 @@ fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
                         && successful_restore
                         && restored_state_captured
                         && classification(phase, "screenshot") == Some("capture_failed"))))
+            || (refused_minimized_action
+                && classification(phase, "screenshot") == Some("target_minimized"))
+            || (errored_without_window
+                && classification(phase, "screenshot") == Some(NO_TARGET_WINDOW))
     };
 
     for (phase, kind) in [("before", "screenshot"), ("after", "screenshot")] {
@@ -1538,13 +1623,42 @@ fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
         );
     }
 
-    let state_expected = !private_existing_profile_prepare
+    let state_expected = !private_turn
         && action
             .as_ref()
             .and_then(|value| value["arguments"]["pid"].as_i64())
             .is_some();
+    // An action refused before dispatch cannot change the application, so
+    // the recorder skips its accessibility walk and says so explicitly.
+    let refused_without_dispatch = action.as_ref().is_some_and(|value| {
+        value["result_error"].as_bool() == Some(true)
+            && (value.get("action_truth").is_none()
+                || value["action_truth"]["effect"].as_str() == Some("refused"))
+    });
+    let state_skipped_for_refusal = |phase: &str| {
+        refused_without_dispatch
+            && manifest.as_ref().is_some_and(|value| {
+                value[phase]["state"]["status"] == "not_applicable"
+                    && value[phase]["state"]["classification"] == "action_refused_before_dispatch"
+            })
+            || (errored_without_window
+                && manifest.as_ref().is_some_and(|value| {
+                    value[phase]["state"]["status"] == "not_applicable"
+                        && value[phase]["state"]["classification"] == NO_TARGET_WINDOW
+                }))
+            // A cell that started recording without the accessibility tree
+            // declares so in its trajectory, and the recorder must agree.
+            || (state_disabled
+                && manifest.as_ref().is_some_and(|value| {
+                    value[phase]["state"]["status"] == "not_applicable"
+                        && value[phase]["state"]["classification"] == STATE_SKIPPED_DISABLED
+                }))
+    };
     if state_expected {
         for phase in ["before", "after"] {
+            if state_skipped_for_refusal(phase) {
+                continue;
+            }
             validate_capture_status(
                 manifest.as_ref(),
                 &[phase, "state"],
@@ -1558,6 +1672,9 @@ fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
             ("after_state.json", "after"),
             ("app_state.json", "after"),
         ] {
+            if state_skipped_for_refusal(phase) {
+                continue;
+            }
             validate_json_file(
                 &turn.join(file),
                 cell_id,
@@ -1568,12 +1685,61 @@ fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
         }
     }
 
-    if action.as_ref().is_some_and(|value| {
-        matches!(
-            value["tool"].as_str(),
-            Some("click" | "double_click" | "right_click")
-        )
-    }) {
+    if manifest
+        .as_ref()
+        .is_some_and(|value| value["click"]["classification"] == "semantic_action_without_point")
+        && !action.as_ref().is_some_and(semantic_action_without_point)
+    {
+        errors.push(format!(
+            "invalid semantic-click classification for {cell_id}/{turn_name}: action does not prove a single semantic dispatch without a point"
+        ));
+    }
+    if action
+        .as_ref()
+        .is_some_and(cua_driver_core::recording::loader::is_recorded_click)
+    {
+        let refused_before_target_resolution = action.as_ref().is_some_and(|value| {
+            value["result_error"].as_bool() == Some(true)
+                && value.get("click_point").is_none()
+                && (value.get("action_truth").is_none()
+                    || value["action_truth"]["effect"] == "refused")
+        });
+        let refused_before_dispatch = action.as_ref().is_some_and(|value| {
+            value["result_error"].as_bool() == Some(true)
+                && value["action_truth"]["effect"].as_str() == Some("refused")
+        });
+        if refused_before_target_resolution || refused_before_dispatch {
+            let click = manifest.as_ref().map(|value| &value["click"]);
+            let expected_classification = if refused_before_target_resolution {
+                "action_refused_before_target_resolution"
+            } else {
+                "action_refused_before_dispatch"
+            };
+            if !click.is_some_and(|value| {
+                value["status"].as_str() == Some("not_applicable")
+                    && value["classification"].as_str() == Some(expected_classification)
+            }) {
+                errors.push(format!(
+                    "invalid refused-click evidence for {cell_id}/{turn_name}: expected not_applicable/{expected_classification}"
+                ));
+            }
+            return;
+        }
+        if action.as_ref().is_some_and(semantic_action_without_point) {
+            if !manifest.as_ref().is_some_and(|value| {
+                value["click"]["status"] == "not_applicable"
+                    && value["click"]["classification"] == "semantic_action_without_point"
+            }) || turn.join("click.png").exists()
+            {
+                errors.push(format!(
+                    "invalid semantic-click evidence for {cell_id}/{turn_name}: expected not_applicable/semantic_action_without_point without click.png"
+                ));
+            }
+            return;
+        }
+        if let (Some(action), Some(manifest)) = (&action, &manifest) {
+            validate_click_source(turn, cell_id, action, manifest, errors);
+        }
         validate_capture_status(
             manifest.as_ref(),
             &["click"],
@@ -1593,6 +1759,199 @@ fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
     }
 }
 
+fn validate_action_truthfulness(
+    action: &Value,
+    observed_behavior: Option<ObservedBehavior>,
+    cell_id: &str,
+    turn_name: &str,
+    errors: &mut Vec<String>,
+) {
+    let Some(truth) = action.get("action_truth") else {
+        return;
+    };
+    let Some(raw_effect) = truth.get("effect").and_then(Value::as_str) else {
+        errors.push(format!(
+            "action truth has no effect for {cell_id}/{turn_name}"
+        ));
+        return;
+    };
+    let Ok(effect) = serde_json::from_value::<ActionEffect>(Value::from(raw_effect)) else {
+        errors.push(format!(
+            "action truth has unknown effect '{raw_effect}' for {cell_id}/{turn_name}"
+        ));
+        return;
+    };
+
+    if effect == ActionEffect::Confirmed
+        && !truth
+            .get("evidence")
+            .and_then(Value::as_array)
+            .is_some_and(|evidence| !evidence.is_empty())
+    {
+        errors.push(format!(
+            "confirmed action truth has no evidence for {cell_id}/{turn_name}"
+        ));
+    }
+
+    // Exhaustive so a new effect variant must decide its oracle contradictions.
+    let contradicts = match effect {
+        ActionEffect::Confirmed | ActionEffect::Partial => matches!(
+            observed_behavior,
+            Some(ObservedBehavior::Refused | ObservedBehavior::NoEffect)
+        ),
+        ActionEffect::Unverifiable => observed_behavior == Some(ObservedBehavior::Refused),
+        ActionEffect::SuspectedNoop => matches!(
+            observed_behavior,
+            Some(ObservedBehavior::Delivered | ObservedBehavior::Refused)
+        ),
+        ActionEffect::Refused => observed_behavior == Some(ObservedBehavior::Delivered),
+    };
+    if contradicts {
+        let observed = match observed_behavior {
+            Some(ObservedBehavior::Delivered) => "delivery",
+            Some(ObservedBehavior::Refused) => "refusal",
+            _ => "no effect",
+        };
+        errors.push(format!(
+            "action-truth contradiction for {cell_id}/{turn_name}: independent oracle observed {observed} but action truth claimed {raw_effect}"
+        ));
+    }
+}
+
+// A tool may scroll an element into view after the original before image.
+// Its actual input point must be grounded in the supplemental pre-input frame.
+fn validate_click_source(
+    turn: &Path,
+    cell_id: &str,
+    action: &Value,
+    manifest: &Value,
+    errors: &mut Vec<String>,
+) {
+    let declared = action.get("click_point_image");
+    if declared.is_none() {
+        if manifest.get("click_source").is_some()
+            || manifest["click"]
+                .get("source_image")
+                .is_some_and(|source| source != "before.png")
+            || turn.join("click_source.png").exists()
+        {
+            errors.push(format!(
+                "undeclared supplemental click source for {cell_id}"
+            ));
+        }
+        return;
+    }
+    if declared.and_then(Value::as_str) != Some("click_source.png")
+        || manifest["click"]["source_image"] != "click_source.png"
+    {
+        errors.push(format!("invalid supplemental click source for {cell_id}"));
+        return;
+    }
+    validate_capture_status(
+        Some(manifest),
+        &["click_source"],
+        cell_id,
+        "click_source.png",
+        errors,
+    );
+    let decode = |name: &str| -> Option<image::DynamicImage> {
+        let mut reader = image::ImageReader::open(turn.join(name)).ok()?;
+        reader.set_format(image::ImageFormat::Png);
+        reader.decode().ok()
+    };
+    let (Some(source), Some(marker)) = (decode("click_source.png"), decode("click.png")) else {
+        errors.push(format!("invalid supplemental click PNG for {cell_id}"));
+        return;
+    };
+    let point = action["click_point"]["x"]
+        .as_f64()
+        .zip(action["click_point"]["y"].as_f64());
+    if source.width() == 0
+        || source.height() == 0
+        || source.width() != marker.width()
+        || source.height() != marker.height()
+        || !point.is_some_and(|(x, y)| {
+            x.is_finite()
+                && y.is_finite()
+                && x >= 0.0
+                && y >= 0.0
+                && x < f64::from(source.width())
+                && y < f64::from(source.height())
+        })
+    {
+        errors.push(format!("invalid supplemental click geometry for {cell_id}"));
+    }
+}
+
+// Semantic activation has no spatial marker only when the retained execution
+// record proves a single accessibility dispatch without escalation or replay.
+fn semantic_action_without_point(action: &Value) -> bool {
+    let args = &action["arguments"];
+    let truth = &action["action_truth"];
+    action["tool"] == "click"
+        && action["result_error"] == false
+        && action.get("click_point").is_none()
+        && action.get("click_point_image").is_none()
+        && (args["element_index"].as_u64().is_some()
+            || args["element_token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty()))
+        && args.get("x").is_none()
+        && args.get("y").is_none()
+        && args.get("raw").is_none_or(|value| value == false)
+        && args.get("button").is_none_or(|value| value == "left")
+        && args
+            .get("count")
+            .is_none_or(|value| value.as_u64() == Some(1))
+        && args
+            .get("click_count")
+            .is_none_or(|value| value.as_u64() == Some(1))
+        && ["modifier", "modifiers"].iter().all(|key| {
+            args.get(*key)
+                .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+        })
+        && matches!(
+            truth["transport"].as_str(),
+            Some(
+                "macos_ax_action"
+                    | "linux_at_spi_action"
+                    | "windows_uia_invoke"
+                    | "windows_uia_toggle"
+                    | "windows_uia_selection"
+                    | "windows_uia_expand_collapse"
+            )
+        )
+        && truth["route"] == "accessibility"
+        && matches!(truth["effect"].as_str(), Some("confirmed" | "unverifiable"))
+        && matches!(
+            truth["actual_delivery"].as_str(),
+            Some("background" | "foreground")
+        )
+        && truth["requested_delivery"] == truth["actual_delivery"]
+        && truth.get("escalation").is_some_and(Value::is_null)
+        && truth["fallbacks"].as_array().is_some_and(Vec::is_empty)
+        && truth
+            .get("delivered_count")
+            .is_some_and(|value| value.is_null() || value.as_u64() == Some(1))
+        && truth["attempts"].as_array().is_some_and(|attempts| {
+            // Legacy single-dispatch results carry transport/delivery above
+            // without a per-attempt journal. Any supplied attempt must match.
+            attempts.len() <= 1
+                && attempts.iter().all(|attempt| {
+                    attempt["transport"] == truth["transport"]
+                        && attempt["delivery"] == truth["actual_delivery"]
+                })
+        })
+}
+
+/// Recorder classification for a pid that has no window (see
+/// `cua_driver_core::recording::TARGET_UNAVAILABLE`).
+const NO_TARGET_WINDOW: &str = cua_driver_core::recording::TARGET_UNAVAILABLE;
+
+/// Recorder classification for state skipped because the recording was
+/// started without the accessibility tree.
+const STATE_SKIPPED_DISABLED: &str = cua_driver_core::recording::STATE_SKIPPED_DISABLED;
+
 fn validate_capture_status(
     manifest: Option<&Value>,
     path: &[&str],
@@ -1610,8 +1969,13 @@ fn validate_capture_status(
     let classification = value["classification"]
         .as_str()
         .unwrap_or("missing_classification");
+    let cause = if classification == NO_TARGET_WINDOW {
+        ": the target pid had no window to capture, but the call did not error"
+    } else {
+        ""
+    };
     errors.push(format!(
-        "required evidence capture failed for {cell_id}: {label} (classified {classification})"
+        "required evidence capture failed for {cell_id}: {label} (classified {classification}){cause}"
     ));
 }
 
@@ -1662,7 +2026,360 @@ fn read_json_value(path: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn semantic_click_fixture() -> Value {
+        serde_json::json!({
+            "tool": "click", "result_error": false,
+            "arguments": {"pid": 1, "window_id": 2, "element_index": 3},
+            "action_truth": {
+                "effect": "unverifiable", "transport": "linux_at_spi_action",
+                "route": "accessibility", "requested_delivery": "background",
+                "actual_delivery": "background", "delivered_count": null,
+                "attempts": [], "fallbacks": [], "escalation": null
+            }
+        })
+    }
+
+    fn action_with_truth(effect: &str, evidence: serde_json::Value) -> Value {
+        serde_json::json!({
+            "tool": "click",
+            "result_error": false,
+            "arguments": {"pid": 1, "window_id": 2},
+            "action_truth": {
+                "effect": effect,
+                "transport": "windows_uia_invoke",
+                "route": "accessibility",
+                "requested_delivery": "background",
+                "actual_delivery": "background",
+                "delivered_count": 1,
+                "attempts": [],
+                "fallbacks": [],
+                "evidence": evidence,
+                "escalation": null
+            }
+        })
+    }
+
+    fn truthfulness_errors(action: &Value, observed: ObservedBehavior) -> Vec<String> {
+        let mut errors = Vec::new();
+        validate_action_truthfulness(action, Some(observed), "cell", "turn-00001", &mut errors);
+        errors
+    }
+
+    #[test]
+    fn action_truthfulness_allows_conservative_unverifiable_delivery() {
+        let action = action_with_truth("unverifiable", serde_json::json!([]));
+        assert!(truthfulness_errors(&action, ObservedBehavior::Delivered).is_empty());
+    }
+
+    #[test]
+    fn action_truthfulness_accepts_confirmed_delivery_with_evidence() {
+        let action = action_with_truth(
+            "confirmed",
+            serde_json::json!([{"kind":"value_readback","detail":"fixture changed"}]),
+        );
+        assert!(truthfulness_errors(&action, ObservedBehavior::Delivered).is_empty());
+    }
+
+    #[test]
+    fn action_truthfulness_rejects_confirmed_without_evidence() {
+        let action = action_with_truth("confirmed", serde_json::json!([]));
+        let errors = truthfulness_errors(&action, ObservedBehavior::Delivered);
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("confirmed action truth has no evidence")));
+    }
+
+    #[test]
+    fn action_truthfulness_rejects_claims_stronger_than_no_effect_oracle() {
+        for effect in ["confirmed", "partial"] {
+            let action = action_with_truth(
+                effect,
+                serde_json::json!([{"kind":"value_readback","detail":"claimed"}]),
+            );
+            let errors = truthfulness_errors(&action, ObservedBehavior::NoEffect);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("action-truth contradiction")),
+                "{effect}: {errors:?}"
+            );
+        }
+
+        for effect in ["unverifiable", "suspected_noop", "refused"] {
+            let action = action_with_truth(effect, serde_json::json!([]));
+            assert!(
+                truthfulness_errors(&action, ObservedBehavior::NoEffect).is_empty(),
+                "{effect}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_truthfulness_rejects_refusal_mismatch() {
+        let refused = action_with_truth("refused", serde_json::json!([]));
+        assert!(truthfulness_errors(&refused, ObservedBehavior::Refused).is_empty());
+
+        for effect in ["confirmed", "partial", "unverifiable", "suspected_noop"] {
+            let evidence = if effect == "confirmed" {
+                serde_json::json!([{"kind":"value_readback","detail":"claimed"}])
+            } else {
+                serde_json::json!([])
+            };
+            let action = action_with_truth(effect, evidence);
+            let errors = truthfulness_errors(&action, ObservedBehavior::Refused);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("action-truth contradiction")),
+                "{effect}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_truthfulness_rejects_delivered_but_refused_or_noop_claim() {
+        for effect in ["refused", "suspected_noop"] {
+            let action = action_with_truth(effect, serde_json::json!([]));
+            let errors = truthfulness_errors(&action, ObservedBehavior::Delivered);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("action-truth contradiction")),
+                "{effect}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_truthfulness_is_backward_compatible_without_internal_truth() {
+        let action = serde_json::json!({"tool":"click","result_error":false,"arguments":{}});
+        assert!(truthfulness_errors(&action, ObservedBehavior::Delivered).is_empty());
+    }
+
+    #[test]
+    fn action_truthfulness_still_checks_internal_claim_without_case_oracle_binding() {
+        let confirmed = action_with_truth("confirmed", serde_json::json!([]));
+        let mut errors = Vec::new();
+        validate_action_truthfulness(&confirmed, None, "cell", "turn-setup", &mut errors);
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("confirmed action truth has no evidence")));
+
+        let refused = action_with_truth("refused", serde_json::json!([]));
+        let mut errors = Vec::new();
+        validate_action_truthfulness(&refused, None, "cell", "turn-setup", &mut errors);
+        assert!(
+            errors.is_empty(),
+            "multi-turn recordings must not guess which turn owns the case-level oracle: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn action_truthfulness_rejects_unknown_or_missing_effect() {
+        let mut action = action_with_truth("future-effect", serde_json::json!([]));
+        let errors = truthfulness_errors(&action, ObservedBehavior::Delivered);
+        assert!(errors.iter().any(|error| error.contains("unknown effect")));
+
+        action["action_truth"]
+            .as_object_mut()
+            .unwrap()
+            .remove("effect");
+        let errors = truthfulness_errors(&action, ObservedBehavior::Delivered);
+        assert!(errors.iter().any(|error| error.contains("has no effect")));
+    }
+
+    #[test]
+    fn semantic_click_without_point_requires_exact_action_truth() {
+        let original = semantic_click_fixture();
+        assert!(semantic_action_without_point(&original));
+        let mut token = original.clone();
+        token["arguments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("element_index");
+        token["arguments"]["element_token"] = serde_json::json!("e:fixture");
+        token["action_truth"]["requested_delivery"] = serde_json::json!("foreground");
+        token["action_truth"]["actual_delivery"] = serde_json::json!("foreground");
+        token["action_truth"]["effect"] = serde_json::json!("confirmed");
+        assert!(semantic_action_without_point(&token));
+        for transport in [
+            "windows_uia_invoke",
+            "windows_uia_toggle",
+            "windows_uia_selection",
+            "windows_uia_expand_collapse",
+        ] {
+            let mut windows = original.clone();
+            windows["action_truth"]["transport"] = serde_json::json!(transport);
+            assert!(semantic_action_without_point(&windows));
+            windows["action_truth"]["attempts"] = serde_json::json!([{
+                "transport":transport, "delivery":"background"
+            }]);
+            assert!(semantic_action_without_point(&windows));
+            windows["action_truth"]["attempts"][0]["transport"] =
+                serde_json::json!("linux_at_spi_action");
+            assert!(!semantic_action_without_point(&windows));
+        }
+        for (pointer, replacements) in [
+            ("/result_error", serde_json::json!([true, null])),
+            ("/tool", serde_json::json!(["double_click", "right_click"])),
+            ("/action_truth", serde_json::json!([null])),
+            (
+                "/action_truth/effect",
+                serde_json::json!(["unknown", "partial", "suspected_noop", "refused"]),
+            ),
+            (
+                "/action_truth/transport",
+                serde_json::json!(["linux_x11_event", "windows_send_input", "unknown"]),
+            ),
+            (
+                "/action_truth/route",
+                serde_json::json!(["unknown", "synthetic_events"]),
+            ),
+            (
+                "/action_truth/actual_delivery",
+                serde_json::json!(["unknown", null]),
+            ),
+            (
+                "/action_truth/requested_delivery",
+                serde_json::json!(["foreground"]),
+            ),
+            ("/action_truth/delivered_count", serde_json::json!([0, 2])),
+            (
+                "/action_truth/escalation",
+                serde_json::json!([{"kind":"retry_with_pixel_target"}]),
+            ),
+            ("/action_truth/fallbacks", serde_json::json!([[{}]])),
+            (
+                "/action_truth/attempts",
+                serde_json::json!([[{}], [{}, {}]]),
+            ),
+            ("/arguments/element_index", serde_json::json!([null, -1])),
+        ] {
+            for replacement in replacements.as_array().unwrap() {
+                let mut action = original.clone();
+                *action.pointer_mut(pointer).unwrap() = replacement.clone();
+                assert!(
+                    !semantic_action_without_point(&action),
+                    "{pointer}: {action}"
+                );
+            }
+        }
+        for (key, value) in [
+            ("x", serde_json::json!(10)),
+            ("y", serde_json::json!(20)),
+            ("raw", serde_json::json!(true)),
+            ("button", serde_json::json!("right")),
+            ("count", serde_json::json!(2)),
+            ("click_count", serde_json::json!(2)),
+            ("modifier", serde_json::json!(["shift"])),
+            ("modifiers", serde_json::json!(["ctrl"])),
+        ] {
+            let mut action = original.clone();
+            action["arguments"][key] = value;
+            assert!(!semantic_action_without_point(&action), "{key}");
+        }
+        let mut point = original.clone();
+        point["click_point"] = serde_json::json!({"x":10,"y":20});
+        assert!(!semantic_action_without_point(&point));
+        let mut supplemental = original.clone();
+        supplemental["click_point_image"] = serde_json::json!("click_source.png");
+        assert!(!semantic_action_without_point(&supplemental));
+        for key in [
+            "actual_delivery",
+            "requested_delivery",
+            "attempts",
+            "fallbacks",
+            "escalation",
+            "delivered_count",
+            "transport",
+            "route",
+            "effect",
+        ] {
+            let mut action = original.clone();
+            action["action_truth"].as_object_mut().unwrap().remove(key);
+            assert!(!semantic_action_without_point(&action), "missing {key}");
+        }
+    }
+
     use tempfile::TempDir;
+
+    fn supplemental_click_fixture() -> (TempDir, Value, Value) {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["click_source.png", "click.png"] {
+            image::RgbImage::new(20, 30)
+                .save(root.path().join(name))
+                .unwrap();
+        }
+        let action = serde_json::json!({
+            "click_point_image":"click_source.png", "click_point":{"x":10,"y":15}
+        });
+        let manifest = serde_json::json!({
+            "click":{"status":"captured","source_image":"click_source.png"},
+            "click_source":{"status":"captured"}
+        });
+        (root, action, manifest)
+    }
+
+    #[test]
+    fn supplemental_click_source_requires_decodable_matching_geometry() {
+        let (root, action, manifest) = supplemental_click_fixture();
+        let mut errors = Vec::new();
+        validate_click_source(root.path(), "fixture", &action, &manifest, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        for point in [
+            serde_json::json!({"x":20,"y":15}),
+            serde_json::json!({"x":10,"y":30}),
+            serde_json::json!({"x":-1,"y":15}),
+            serde_json::json!({"x":10,"y":null}),
+        ] {
+            let mut invalid = action.clone();
+            invalid["click_point"] = point;
+            let mut errors = Vec::new();
+            validate_click_source(root.path(), "fixture", &invalid, &manifest, &mut errors);
+            assert!(!errors.is_empty());
+        }
+        image::RgbImage::new(10, 10)
+            .save(root.path().join("click.png"))
+            .unwrap();
+        let mut errors = Vec::new();
+        validate_click_source(root.path(), "fixture", &action, &manifest, &mut errors);
+        assert!(errors.iter().any(|error| error.contains("geometry")));
+        std::fs::write(root.path().join("click.png"), b"not a png").unwrap();
+        let mut errors = Vec::new();
+        validate_click_source(root.path(), "fixture", &action, &manifest, &mut errors);
+        assert!(errors.iter().any(|error| error.contains("PNG")));
+    }
+
+    #[test]
+    fn supplemental_click_source_rejects_inconsistent_or_failed_metadata() {
+        let (root, action, manifest) = supplemental_click_fixture();
+        for source in [
+            serde_json::json!("../outside.png"),
+            serde_json::json!("before.png"),
+            serde_json::Value::Null,
+        ] {
+            let mut invalid = action.clone();
+            invalid["click_point_image"] = source;
+            let mut errors = Vec::new();
+            validate_click_source(root.path(), "fixture", &invalid, &manifest, &mut errors);
+            assert!(!errors.is_empty());
+        }
+        let mut undeclared = action.clone();
+        undeclared
+            .as_object_mut()
+            .unwrap()
+            .remove("click_point_image");
+        let mut errors = Vec::new();
+        validate_click_source(root.path(), "fixture", &undeclared, &manifest, &mut errors);
+        assert!(!errors.is_empty());
+        let mut failed = manifest.clone();
+        failed["click_source"] =
+            serde_json::json!({"status":"unavailable","classification":"capture_failed"});
+        let mut errors = Vec::new();
+        validate_click_source(root.path(), "fixture", &action, &failed, &mut errors);
+        assert!(!errors.is_empty());
+    }
 
     fn delivered_case(id: &str) -> CaseSpec {
         CaseSpec::delivered(
@@ -1696,6 +2413,179 @@ mod tests {
             DriverRoute::Composite,
             vec![OracleKind::FixtureState],
         )
+    }
+
+    #[test]
+    fn validator_semantic_click_requires_classification_and_retained_evidence() {
+        for (transport, token_target) in [
+            ("linux_at_spi_action", false),
+            ("linux_at_spi_action", true),
+            ("macos_ax_action", false),
+            ("macos_ax_action", true),
+        ] {
+            let (root, case, result, turn) = complete_turn_fixture();
+            let mut action = semantic_click_fixture();
+            action["action_truth"]["transport"] = serde_json::json!(transport);
+            if token_target {
+                action["arguments"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("element_index");
+                action["arguments"]["element_token"] = serde_json::json!("e:fixture");
+            }
+            std::fs::write(turn.join("action.json"), action.to_string()).unwrap();
+            let manifest_path = turn.join("evidence.json");
+            let mut manifest: Value =
+                serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+            manifest["click"] = serde_json::json!({"status":"not_applicable","classification":"semantic_action_without_point"});
+            std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+            assert!(
+                validate_catalog(
+                    std::slice::from_ref(&case),
+                    std::slice::from_ref(&result),
+                    Some(root.path()),
+                    true
+                )
+                .is_err(),
+                "a semantic action cannot retain a spatial marker"
+            );
+            std::fs::remove_file(turn.join("click.png")).unwrap();
+            validate_catalog(
+                std::slice::from_ref(&case),
+                std::slice::from_ref(&result),
+                Some(root.path()),
+                true,
+            )
+            .unwrap();
+            action["click_point"] = serde_json::json!({"x":10,"y":20});
+            std::fs::write(turn.join("action.json"), action.to_string()).unwrap();
+            assert!(
+                validate_catalog(
+                    std::slice::from_ref(&case),
+                    std::slice::from_ref(&result),
+                    Some(root.path()),
+                    true
+                )
+                .is_err(),
+                "resolved points still require markers"
+            );
+            manifest["click"]["status"] = serde_json::json!("captured");
+            std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+            std::fs::write(turn.join("click.png"), b"png").unwrap();
+            assert!(
+                validate_catalog(
+                    std::slice::from_ref(&case),
+                    std::slice::from_ref(&result),
+                    Some(root.path()),
+                    true
+                )
+                .is_err(),
+                "a captured marker cannot legitimize a false semantic classification"
+            );
+            std::fs::remove_file(turn.join("click.png")).unwrap();
+            manifest["click"]["status"] = serde_json::json!("not_applicable");
+            action.as_object_mut().unwrap().remove("click_point");
+            std::fs::write(turn.join("action.json"), action.to_string()).unwrap();
+            manifest["click"]["classification"] = serde_json::json!("capture_failed");
+            std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+            assert!(validate_catalog(
+                std::slice::from_ref(&case),
+                std::slice::from_ref(&result),
+                Some(root.path()),
+                true
+            )
+            .is_err());
+            manifest["click"]["classification"] =
+                serde_json::json!("semantic_action_without_point");
+            std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+            std::fs::remove_file(turn.join("after.png")).unwrap();
+            assert!(
+                validate_catalog(&[case], &[result], Some(root.path()), true).is_err(),
+                "semantic actions still need before/after evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_validator_binds_action_truth_to_independent_observation() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        let action_path = turn.join("action.json");
+        let mut action: Value =
+            serde_json::from_slice(&std::fs::read(&action_path).unwrap()).unwrap();
+
+        action["action_truth"] = serde_json::json!({
+            "effect": "unverifiable",
+            "evidence": []
+        });
+        std::fs::write(&action_path, action.to_string()).unwrap();
+        validate_catalog(
+            std::slice::from_ref(&case),
+            std::slice::from_ref(&result),
+            Some(root.path()),
+            true,
+        )
+        .expect("conservative unverifiable claim must remain compatible with delivered oracle");
+
+        action["action_truth"]["effect"] = serde_json::json!("refused");
+        std::fs::write(&action_path, action.to_string()).unwrap();
+        let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect_err("driver refusal claim must contradict delivered external oracle");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("action-truth contradiction")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn catalog_validator_does_not_bind_a_read_only_case_oracle_to_its_probe_turn() {
+        // A fail-closed read-only case (a stale token, a windowless pid) passes
+        // as delivered when its reads hold, while its one probe is refused.
+        let (root, mut case, _, turn) = complete_turn_fixture();
+        case.driver_route = DriverRoute::AxRead;
+        let evidence = Evidence {
+            video: Some("recordings/cell-pid1-001/recording.mp4".to_owned()),
+            trajectory: Some("recordings/cell-pid1-001/trajectory.json".to_owned()),
+            ..Evidence::default()
+        };
+        let result = CaseResult::evaluate(
+            case.clone(),
+            Observation::delivered(vec![OracleKind::FixtureState], evidence),
+            Duration::from_millis(1),
+        );
+        let action_path = turn.join("action.json");
+        let mut action: Value =
+            serde_json::from_slice(&std::fs::read(&action_path).unwrap()).unwrap();
+        action["result_error"] = serde_json::json!(true);
+        action["action_truth"] = serde_json::json!({"effect": "refused", "evidence": []});
+        std::fs::write(&action_path, action.to_string()).unwrap();
+
+        let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error.contains("action-truth contradiction")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn validator_unknown_dispatched_error_is_not_a_pretarget_refusal() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        let mut action = semantic_click_fixture();
+        action["result_error"] = serde_json::json!(true);
+        action["action_truth"]["actual_delivery"] = serde_json::json!("unknown");
+        std::fs::write(turn.join("action.json"), action.to_string()).unwrap();
+        let manifest_path = turn.join("evidence.json");
+        let mut manifest: Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["click"] = serde_json::json!({"status":"not_applicable","classification":"action_refused_before_target_resolution"});
+        std::fs::write(manifest_path, manifest.to_string()).unwrap();
+        std::fs::remove_file(turn.join("click.png")).unwrap();
+        assert!(validate_catalog(&[case], &[result], Some(root.path()), true).is_err());
     }
 
     fn complete_turn_fixture() -> (TempDir, CaseSpec, CaseResult, PathBuf) {
@@ -1757,6 +2647,26 @@ mod tests {
         (root, case, result, turn)
     }
 
+    // A turn fixture whose case-level oracle observed the given refusal, so a
+    // retained `refused` action truth agrees with it.
+    fn refused_turn_fixture(code: RefusalCode) -> (TempDir, CaseSpec, CaseResult, PathBuf) {
+        let (root, _, delivered, turn) = complete_turn_fixture();
+        let oracles = vec![
+            OracleKind::Focus,
+            OracleKind::ZOrder,
+            OracleKind::NoLeakedInput,
+        ];
+        let mut case = delivered_case("cell").expecting_refusal(vec![code]);
+        case.oracles = oracles.clone();
+        let result = CaseResult::evaluate(
+            case.clone(),
+            Observation::refused(code, oracles, "refused", delivered.evidence),
+            Duration::from_millis(1),
+        );
+        assert_eq!(result.test_status, TestStatus::Pass, "{}", result.message);
+        (root, case, result, turn)
+    }
+
     #[test]
     fn required_delivery_rejects_honest_refusal() {
         let case = delivered_case("required-delivery");
@@ -1813,6 +2723,132 @@ mod tests {
             Some(RefusalCode::BackgroundUnavailable)
         );
         assert_eq!(RefusalCode::from_driver_code("background_timeout"), None);
+    }
+
+    #[test]
+    fn an_unresponsive_app_is_a_refusal_code() {
+        assert_eq!(
+            RefusalCode::from_driver_code("app_unresponsive"),
+            Some(RefusalCode::AppUnresponsive)
+        );
+    }
+
+    #[test]
+    fn a_foreground_element_refusal_is_limited_to_a_gated_pointer() {
+        let gesture = |targeting, route, code| {
+            CaseSpec::delivered(
+                "gated-element-gesture",
+                "electron",
+                "chromium",
+                "right_click",
+                targeting,
+                Delivery::Foreground,
+                Scope::Window,
+                route,
+                vec![OracleKind::FixtureState],
+            )
+            .expecting_refusal(vec![code])
+            .validate()
+        };
+        let refused = RefusalCode::ForegroundUnavailable;
+        gesture(Targeting::Ax, DriverRoute::LinuxLibei, refused)
+            .expect("an element behind KWin's input gate may be declared refused");
+        for (targeting, route, code) in [
+            (Targeting::Px, DriverRoute::LinuxLibei, refused),
+            (
+                Targeting::Ax,
+                DriverRoute::LinuxWaylandVirtualPointer,
+                refused,
+            ),
+            (
+                Targeting::Ax,
+                DriverRoute::LinuxLibei,
+                RefusalCode::BackgroundUnavailable,
+            ),
+        ] {
+            assert!(gesture(targeting, route, code).is_err());
+        }
+    }
+
+    #[test]
+    fn a_covered_foreground_target_is_refused_as_occluded_without_a_leak() {
+        let drag = |route, code, oracles| {
+            CaseSpec::delivered(
+                "covered-drag",
+                "wpf",
+                "wpf",
+                "drag",
+                Targeting::Px,
+                Delivery::Foreground,
+                Scope::Window,
+                route,
+                oracles,
+            )
+            .expecting_refusal(vec![code])
+            .validate()
+        };
+        let input = DriverRoute::WindowsSendInput;
+        let occluded = RefusalCode::TargetOccluded;
+        let proof = || vec![OracleKind::FixtureState, OracleKind::NoLeakedInput];
+        drag(input, occluded, proof()).expect("a covered target may be declared refused");
+        for (route, code, oracles) in [
+            (input, RefusalCode::ForegroundUnavailable, proof()),
+            (DriverRoute::LinuxXTest, occluded, proof()),
+            (input, occluded, vec![OracleKind::FixtureState]),
+        ] {
+            assert!(drag(route, code, oracles).is_err());
+        }
+    }
+
+    #[test]
+    fn desktop_refusal_is_limited_to_the_modified_pointer_limitation() {
+        let desktop_drag = |code| {
+            CaseSpec::delivered(
+                "desktop-modified-drag",
+                "gtk3",
+                "gtk3",
+                "drag",
+                Targeting::Px,
+                Delivery::Foreground,
+                Scope::Desktop,
+                DriverRoute::LinuxWaylandVirtualPointer,
+                vec![OracleKind::FixtureState],
+            )
+            .expecting_refusal(vec![code])
+        };
+        let case = desktop_drag(RefusalCode::ForegroundUnavailable);
+        case.validate()
+            .expect("a desktop modified-pointer limitation may be declared");
+        assert!(desktop_drag(RefusalCode::BackgroundUnavailable)
+            .validate()
+            .is_err());
+        let mut window_scoped = case.clone();
+        window_scoped.scope = Scope::Window;
+        assert!(window_scoped.validate().is_err());
+        let mut without_fixture = case.clone();
+        without_fixture.oracles = vec![OracleKind::Protocol];
+        assert!(without_fixture.validate().is_err());
+
+        let refused = CaseResult::evaluate(
+            case.clone(),
+            Observation::refused(
+                RefusalCode::ForegroundUnavailable,
+                vec![OracleKind::FixtureState],
+                "",
+                Evidence::default(),
+            ),
+            Duration::from_millis(1),
+        );
+        assert_eq!(refused.test_status, TestStatus::Pass);
+        let delivered = CaseResult::evaluate(
+            case,
+            Observation::delivered_with_fixture_state(Vec::new()),
+            Duration::from_millis(1),
+        );
+        assert_eq!(delivered.test_status, TestStatus::Fail);
+        assert!(delivered
+            .message
+            .contains("unexpected delivery requires contract review"));
     }
 
     #[test]
@@ -1890,6 +2926,26 @@ mod tests {
         let (root, case, result, _) = complete_turn_fixture();
         validate_catalog(&[case], &[result], Some(root.path()), true)
             .expect("complete turn evidence should pass strict validation");
+    }
+
+    #[test]
+    fn trajectory_only_still_requires_per_turn_evidence_and_explicit_video_policy() {
+        let (root, case, mut result, turn) = complete_turn_fixture();
+        let dir = turn.parent().unwrap();
+        std::fs::remove_file(dir.join("recording.mp4")).unwrap();
+        result.evidence.video = None;
+        let cases = &[case];
+        let rows = &[result];
+        assert!(super::validate_trajectory_catalog(cases, rows, Some(root.path())).is_err());
+        let file = dir.join("trajectory.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        manifest["behavior_video"]["requested"] = false.into();
+        manifest["behavior_video"]["baseline_ready_at_unix_ms"] = 100.into();
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        super::validate_trajectory_catalog(cases, rows, Some(root.path())).unwrap();
+        assert!(validate_catalog(cases, rows, Some(root.path()), true).is_err());
+        std::fs::remove_file(turn.join("action.json")).unwrap();
+        assert!(super::validate_trajectory_catalog(cases, rows, Some(root.path())).is_err());
     }
 
     #[test]
@@ -2018,22 +3074,6 @@ mod tests {
     }
 
     #[test]
-    fn strict_capture_scope_gate_does_not_invent_an_action_turn() {
-        let case = CaseSpec::delivered(
-            "window-scope-gate",
-            "desktop",
-            "x11",
-            "window_scope_gate",
-            Targeting::Px,
-            Delivery::NotApplicable,
-            Scope::Window,
-            DriverRoute::CaptureScopeGate,
-            vec![OracleKind::Protocol],
-        );
-        assert!(!case_requires_action_turn(&case));
-    }
-
-    #[test]
     fn validator_exposes_missing_legacy_modal_images() {
         let (root, case, result, turn) = complete_turn_fixture();
         std::fs::remove_file(turn.join("screenshot.png")).expect("remove screenshot fixture");
@@ -2047,6 +3087,97 @@ mod tests {
         assert!(errors
             .iter()
             .any(|error| error.contains("turn-00001/click.png")));
+    }
+
+    #[test]
+    fn validator_accepts_state_skipped_only_for_a_refusal_before_dispatch() {
+        let refused_evidence = br#"{
+            "schema":"cua-turn-evidence/v1",
+            "before":{"state":{"status":"not_applicable","classification":"action_refused_before_dispatch"},"screenshot":{"status":"captured"}},
+            "after":{"state":{"status":"not_applicable","classification":"action_refused_before_dispatch"},"screenshot":{"status":"captured"}},
+            "click":{"status":"not_applicable","classification":"action_refused_before_dispatch"}
+        }"#;
+        let (root, case, result, turn) = refused_turn_fixture(RefusalCode::BackgroundUnavailable);
+        std::fs::write(
+            turn.join("action.json"),
+            br#"{
+                "tool":"click",
+                "arguments":{"pid":1,"window_id":2,"x":3,"y":4,"capture_id":"expired"},
+                "click_point":{"x":3,"y":4},
+                "result_error":true,
+                "action_truth":{"effect":"refused","refusal":{"code":"capture_expired"}}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(turn.join("evidence.json"), refused_evidence).unwrap();
+        for file in [
+            "click.png",
+            "before_state.json",
+            "after_state.json",
+            "app_state.json",
+        ] {
+            std::fs::remove_file(turn.join(file)).unwrap();
+        }
+        validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect("a refusal before dispatch needs no application-state walk");
+
+        // A dispatched click must still carry captured state.
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(turn.join("evidence.json"), refused_evidence).unwrap();
+        let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect_err("a dispatched action cannot skip state as refused");
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("turn-00001/before state")));
+    }
+
+    #[test]
+    fn validator_accepts_click_refused_before_target_resolution_without_marker() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(
+            turn.join("action.json"),
+            br#"{
+                "tool":"click",
+                "arguments":{"pid":1,"element_token":"stale-token"},
+                "result_error":true
+            }"#,
+        )
+        .expect("write refused action");
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"captured"},"screenshot":{"status":"captured"}},
+                "after":{"state":{"status":"captured"},"screenshot":{"status":"captured"}},
+                "click":{"status":"not_applicable","classification":"action_refused_before_target_resolution"}
+            }"#,
+        )
+        .expect("write refused evidence");
+        std::fs::remove_file(turn.join("click.png")).expect("remove inapplicable click marker");
+
+        validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect("a pre-target refusal must not invent click evidence");
+    }
+
+    #[test]
+    fn validator_rejects_successful_click_marked_not_applicable() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"captured"},"screenshot":{"status":"captured"}},
+                "after":{"state":{"status":"captured"},"screenshot":{"status":"captured"}},
+                "click":{"status":"not_applicable","classification":"action_refused_before_target_resolution"}
+            }"#,
+        )
+        .expect("write invalid evidence");
+
+        let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect_err("successful clicks still require click evidence");
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("turn-00001/click")));
     }
 
     #[test]
@@ -2072,6 +3203,107 @@ mod tests {
     }
 
     #[test]
+    fn validator_accepts_errored_no_window_turn() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(
+            turn.join("action.json"),
+            br#"{
+                "tool":"get_window_state",
+                "arguments":{"pid":1},
+                "result_error":true,
+                "result_summary":"No windows found for pid 1. Provide window_id."
+            }"#,
+        )
+        .expect("write no-window action");
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"not_applicable","classification":"target_unavailable"},"screenshot":{"status":"unavailable","classification":"target_unavailable"}},
+                "after":{"state":{"status":"not_applicable","classification":"target_unavailable"},"screenshot":{"status":"unavailable","classification":"target_unavailable"}},
+                "click":{"status":"not_applicable","classification":"no_target_pid"}
+            }"#,
+        )
+        .expect("write no-window evidence");
+        for file in [
+            "before.png",
+            "after.png",
+            "screenshot.png",
+            "before_state.json",
+            "after_state.json",
+            "app_state.json",
+        ] {
+            let _ = std::fs::remove_file(turn.join(file));
+        }
+        validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect("an errored call on a windowless pid needs no image or tree");
+    }
+
+    fn disable_turn_state(turn: &Path) {
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"not_applicable","classification":"state_capture_disabled"},"screenshot":{"status":"captured"}},
+                "after":{"state":{"status":"not_applicable","classification":"state_capture_disabled"},"screenshot":{"status":"captured"}},
+                "click":{"status":"captured"}
+            }"#,
+        )
+        .expect("write state-disabled evidence");
+        for file in ["before_state.json", "after_state.json", "app_state.json"] {
+            std::fs::remove_file(turn.join(file)).expect("remove state evidence");
+        }
+    }
+
+    #[test]
+    fn validator_accepts_disabled_state_only_when_the_trajectory_declares_it() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        disable_turn_state(&turn);
+        let errors = validate_catalog(
+            std::slice::from_ref(&case),
+            std::slice::from_ref(&result),
+            Some(root.path()),
+            true,
+        )
+        .expect_err("undeclared disabled state is a missing walk");
+        assert!(errors.iter().any(|error| {
+            error.contains("turn-00001/before state")
+                && error.contains("classified state_capture_disabled")
+        }));
+
+        let trajectory = turn
+            .parent()
+            .expect("recording dir")
+            .join("trajectory.json");
+        let mut manifest = read_json_value(&trajectory).expect("read trajectory");
+        manifest["accessibility_tree"] = Value::String("disabled".to_owned());
+        std::fs::write(&trajectory, serde_json::to_vec(&manifest).expect("encode"))
+            .expect("write trajectory");
+        validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect("a declared tree-less recording needs no state files");
+    }
+
+    #[test]
+    fn validator_rejects_no_window_classification_on_a_successful_call() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"captured"},"screenshot":{"status":"unavailable","classification":"target_unavailable"}},
+                "after":{"state":{"status":"captured"},"screenshot":{"status":"captured"}},
+                "click":{"status":"captured"}
+            }"#,
+        )
+        .expect("write evidence");
+        let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect_err("a successful call still needs its screenshot");
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("had no window to capture")));
+    }
+
+    #[test]
     fn validator_accepts_private_existing_profile_prepare_turn() {
         let (root, case, result, turn) = complete_turn_fixture();
         std::fs::write(
@@ -2079,7 +3311,6 @@ mod tests {
             br#"{
                 "tool":"browser_prepare",
                 "arguments":{
-                    "approval_token":"[redacted]",
                     "pid":1,
                     "window_id":2,
                     "strategy":{"kind":"existing_profile"}
@@ -2108,8 +3339,13 @@ mod tests {
             std::fs::remove_file(turn.join(file)).expect("remove private visual evidence");
         }
 
-        validate_catalog(&[case.clone()], &[result.clone()], Some(root.path()), true)
-            .expect("private existing-profile consent must not persist visual state");
+        validate_catalog(
+            std::slice::from_ref(&case),
+            std::slice::from_ref(&result),
+            Some(root.path()),
+            true,
+        )
+        .expect("private existing-profile consent must not persist visual state");
 
         let mut action: Value = read_json_value(&turn.join("action.json")).expect("read action");
         action["arguments"]["strategy"]["kind"] = Value::String("isolated_new".to_owned());
@@ -2119,10 +3355,53 @@ mod tests {
         )
         .expect("rewrite non-private action");
         let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
-            .expect_err("privacy suppression is limited to existing-profile consent turns");
+            .expect_err("privacy suppression is limited to private browser turns");
         assert!(errors
             .iter()
             .any(|error| error.contains("classified privacy_suppressed")));
+    }
+
+    #[test]
+    fn validator_accepts_private_browser_cdp_turn() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(
+            turn.join("action.json"),
+            br#"{
+                "tool":"browser_cdp",
+                "arguments":{
+                    "method":"Runtime.evaluate"
+                }
+            }"#,
+        )
+        .expect("write private cdp action");
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"not_applicable","classification":"no_target_pid"},"screenshot":{"status":"unavailable","classification":"privacy_suppressed"}},
+                "after":{"state":{"status":"not_applicable","classification":"no_target_pid"},"screenshot":{"status":"unavailable","classification":"privacy_suppressed"}},
+                "click":{"status":"not_applicable","classification":"no_target_pid"}
+            }"#,
+        )
+        .expect("write private cdp evidence");
+        for file in [
+            "before.png",
+            "after.png",
+            "screenshot.png",
+            "before_state.json",
+            "after_state.json",
+            "app_state.json",
+        ] {
+            std::fs::remove_file(turn.join(file)).expect("remove private visual evidence");
+        }
+
+        validate_catalog(
+            std::slice::from_ref(&case),
+            std::slice::from_ref(&result),
+            Some(root.path()),
+            true,
+        )
+        .expect("private browser_cdp turns must not persist visual state");
     }
 
     #[test]
@@ -2153,6 +3432,42 @@ mod tests {
     }
 
     #[test]
+    fn validator_accepts_missing_images_for_typed_minimized_refusal() {
+        let (root, case, result, turn) = refused_turn_fixture(RefusalCode::WindowMinimized);
+        std::fs::write(
+            turn.join("action.json"),
+            br#"{
+                "tool":"click",
+                "arguments":{"pid":1,"window_id":2,"element_index":3},
+                "result_summary":"window_minimized: the window is in the Dock. Nothing was done.",
+                "result_error":true,
+                "click_point":{"x":10,"y":20},
+                "action_truth":{"effect":"refused"}
+            }"#,
+        )
+        .expect("write minimized refusal action");
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"captured"},"screenshot":{"status":"unavailable","classification":"target_minimized"}},
+                "after":{"state":{"status":"captured"},"screenshot":{"status":"unavailable","classification":"target_minimized"}},
+                "click":{"status":"not_applicable","classification":"action_refused_before_dispatch"}
+            }"#,
+        )
+        .expect("write minimized refusal evidence manifest");
+        for file in ["before.png", "after.png", "screenshot.png", "click.png"] {
+            let path = turn.join(file);
+            if path.exists() {
+                std::fs::remove_file(path).expect("remove unavailable image");
+            }
+        }
+
+        validate_catalog(&[case], &[result], Some(root.path()), true)
+            .expect("a typed minimized refusal cannot provide target images");
+    }
+
+    #[test]
     fn validator_accepts_restored_state_when_host_capture_remains_unavailable() {
         let (root, case, result, turn) = complete_turn_fixture();
         std::fs::write(
@@ -2160,7 +3475,7 @@ mod tests {
             r#"{
                 "tool":"bring_to_front",
                 "arguments":{"pid":1,"window_id":2},
-                "result_summary":"✅ bring_to_front: pid 1 hwnd 0x2 is now foreground (was 0x1)."
+                "result_summary":"✅ Brought window 2 of pid 1 to the front."
             }"#
             .as_bytes(),
         )
@@ -2192,7 +3507,7 @@ mod tests {
             br#"{
                 "tool":"bring_to_front",
                 "arguments":{"pid":1,"window_id":2},
-                "result_summary":"bring_to_front: restore request failed"
+                "result_summary":"foreground_unavailable: window 2 of pid 1 did not come to the front."
             }"#,
         )
         .expect("write failed restore action");
@@ -2263,7 +3578,12 @@ mod tests {
         .expect("valid catalog");
         assert_eq!(summary.delivered, 1);
         assert!(summary
-            .markdown_with_declarations(std::slice::from_ref(&case), std::slice::from_ref(&result),)
+            .markdown(
+                std::slice::from_ref(&case),
+                std::slice::from_ref(&result),
+                None,
+                None
+            )
             .contains("1 delivered"));
 
         let value = serde_json::to_value(result).expect("serialize result");
@@ -2345,7 +3665,7 @@ mod tests {
         let declarations = vec![delivered, refused, failed, grouped];
         let summary =
             validate_catalog(&declarations, &results, None, false).expect("valid catalog");
-        let markdown = summary.markdown_with_declarations(&declarations, &results);
+        let markdown = summary.markdown(&declarations, &results, None, None);
 
         assert!(markdown.contains("| electron | click | PASS | - | REFUSED | FAIL | - | - |"));
         assert!(markdown.contains("| tauri | type_text | PASS | - | - | - | - | - |"));
@@ -2367,10 +3687,11 @@ mod tests {
         )
         .expect("valid catalog");
         let sha = "0123456789abcdef0123456789abcdef01234567";
-        let markdown = summary.markdown_with_declarations_and_source(
+        let markdown = summary.markdown(
             std::slice::from_ref(&case),
             std::slice::from_ref(&result),
             Some(sha),
+            None,
         );
 
         assert!(markdown.contains(&format!("**Source SHA:** `{sha}`")));
@@ -2405,7 +3726,7 @@ mod tests {
         let declarations = vec![page, not_applicable];
         let summary =
             validate_catalog(&declarations, &results, None, false).expect("valid catalog");
-        let markdown = summary.markdown_with_declarations(&declarations, &results);
+        let markdown = summary.markdown(&declarations, &results, None, None);
 
         assert!(markdown.contains(
             "| web | evaluate | - | - | - | - | Background: PASS | NotApplicable/Background: PASS |"
@@ -2518,35 +3839,58 @@ mod tests {
     }
 
     #[test]
-    fn nested_wayland_pixel_route_is_distinct_from_stock_wayland() {
-        let stock = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "left_click",
-            Targeting::Px,
-            Delivery::Background,
-            false,
+    fn macos_pixel_drag_routes_preserve_background_and_use_hid_for_foreground() {
+        assert_eq!(
+            shared_web_route(
+                Platform::Macos,
+                DisplayServer::Quartz,
+                "drag",
+                Targeting::Px,
+                Delivery::Background,
+            ),
+            Ok(DriverRoute::MacosCgEventPid)
         );
-        let nested = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "left_click",
-            Targeting::Px,
-            Delivery::Background,
-            true,
+        assert_eq!(
+            shared_web_route(
+                Platform::Macos,
+                DisplayServer::Quartz,
+                "drag",
+                Targeting::Px,
+                Delivery::Foreground,
+            ),
+            Ok(DriverRoute::MacosCgEventHid)
         );
-        assert_eq!(stock, Ok(DriverRoute::LinuxWaylandVirtualPointer));
-        assert_eq!(nested, Ok(DriverRoute::LinuxCuaCompositorInject));
+    }
 
-        let nested_text = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "type_text",
-            Targeting::Ax,
-            Delivery::Background,
-            true,
+    #[test]
+    fn wayland_input_routes_follow_the_session() {
+        let backends = |list: &[&str]| list.iter().map(|b| (*b).to_owned()).collect::<Vec<_>>();
+        let stock = wayland_input_route_for(false, &backends(&["atspi", "wlr-virtual-pointer"]));
+        let portal = wayland_input_route_for(false, &backends(&["atspi", "libei-portal"]));
+        let nested = wayland_input_route_for(true, &backends(&["atspi"]));
+        assert_eq!(stock, DriverRoute::LinuxWaylandVirtualPointer);
+        assert_eq!(portal, DriverRoute::LinuxLibei);
+        assert_eq!(nested, DriverRoute::LinuxCuaCompositorInject);
+
+        let route = |action, targeting, input| {
+            shared_web_route_for_environment(
+                Platform::Linux,
+                DisplayServer::Wayland,
+                action,
+                targeting,
+                Delivery::Background,
+                input,
+            )
+        };
+        for input in [stock, portal, nested] {
+            assert_eq!(route("left_click", Targeting::Px, input), Ok(input));
+            assert_eq!(route("hotkey", Targeting::Ax, input), Ok(input));
+        }
+        assert_eq!(route("type_text", Targeting::Ax, nested), Ok(nested));
+        assert_eq!(
+            route("type_text", Targeting::Ax, portal),
+            Ok(DriverRoute::LinuxAtSpiValue)
         );
-        assert_eq!(nested_text, Ok(DriverRoute::LinuxCuaCompositorInject));
     }
 
     #[test]

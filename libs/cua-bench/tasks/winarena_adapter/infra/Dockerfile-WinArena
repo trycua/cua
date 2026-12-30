@@ -15,13 +15,27 @@ COPY src/win-arena-container/entry.sh /entry.sh
 
 RUN find / -maxdepth 3 -type f -name "*.sh" -exec dos2unix {} \; && chmod +x /*.sh
 
-# Install fuse and azcopy (for downloading storage files from Azure Blob)
-RUN apt-get update && apt-get install -y fuse curl && \
-    curl -L https://aka.ms/downloadazcopy-v10-linux -o /tmp/azcopy.tar.gz && \
-    tar -xzf /tmp/azcopy.tar.gz -C /tmp && \
-    mv /tmp/azcopy_linux_*/azcopy /usr/local/bin/ && \
-    chmod +x /usr/local/bin/azcopy && \
-    rm -rf /tmp/azcopy*
+# Install fuse and azcopy (for downloading storage files from Azure Blob).
+# To upgrade azcopy, set the version and the SHA-256 of its linux_amd64 archive
+# from https://github.com/Azure/azure-storage-azcopy/releases
+ARG AZCOPY_VERSION=10.34.4
+ARG AZCOPY_SHA256=7116b1faf2c2174ff1d4fb663b15f43212828d931b92c5c3e35aa12c047d7a01
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y ca-certificates curl fuse; \
+    curl -fsSL -o /tmp/azcopy.tar.gz "https://github.com/Azure/azure-storage-azcopy/releases/download/v${AZCOPY_VERSION}/azcopy_linux_amd64_${AZCOPY_VERSION}.tar.gz"; \
+    echo "${AZCOPY_SHA256}  /tmp/azcopy.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/azcopy.tar.gz -C /usr/local/bin --strip-components=1 --no-same-owner "azcopy_linux_amd64_${AZCOPY_VERSION}/azcopy"; \
+    chmod 0755 /usr/local/bin/azcopy; \
+    rm /tmp/azcopy.tar.gz
+
+# CUA-1948: the compromised eMudhra intermediates. Ubuntu's ca-certificates >= 20260816ubuntu0.<release>.1 drops the
+# roots they chain to; Debian has not shipped that yet, so disable both roots explicitly (a no-op once they are gone).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && sed -i -E 's#^(mozilla/(emSign_ECC_Root_CA_-_G3|Comodo_AAA_Services_root)\.crt)$#!\1#' /etc/ca-certificates.conf \
+ && update-ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 
 ENV YRES="900"
 ENV XRES="1440"
@@ -30,7 +44,8 @@ ENV CPU_CORES="8"
 ENV VERSION="win11x64-enterprise-eval"
 ENV DISK_SIZE="30G"
 
-# Enable QEMU's JSON-based QEMU Machine Protocol (QMP)
-ENV ARGUMENTS="-qmp tcp:0.0.0.0:7200,server,nowait"
+# QEMU Machine Protocol for VM control. It has no authentication, so it listens
+# on a UNIX socket in a directory that start_vm.sh makes private, never on TCP.
+ENV ARGUMENTS="-qmp unix:/run/cua-qmp/qmp.sock,server=on,wait=off"
 
 ENTRYPOINT ["/bin/bash", "-c"]

@@ -1,34 +1,304 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! AX action dispatch — the preferred click/interaction path for indexed elements.
 
 use crate::ax::bindings::*;
+use crate::events::{AxSignal, AxWait};
+use cua_driver_core::os::{Refusal, RefusalCode};
 
-/// Perform an AX action on a cached element.
-pub fn perform_ax_action(element_ptr: usize, action: &str) -> anyhow::Result<()> {
-    let ax_action = map_action(action);
-    let err = unsafe { perform_action(element_ptr as AXUIElementRef, ax_action) };
+const MAX_SELECTION_ANCESTORS: usize = 8;
 
-    if err == kAXErrorSuccess {
-        Ok(())
-    } else {
-        anyhow::bail!("AXUIElementPerformAction({action}) failed with error {err}")
+fn is_selectable_container_role(role: &str) -> bool {
+    matches!(role, "AXRow" | "AXCell" | "AXListItem" | "AXImage")
+}
+
+/// Select the nearest list-like element at or above `element_ptr` and confirm
+/// the write through `AXSelected` read-back.
+///
+/// Finder and other AppKit collection views commonly expose an item's label as
+/// an actionable child (`AXTextField`) while the selectable object is its
+/// parent `AXRow`. Neither object necessarily advertises `AXPress`, and Finder
+/// can return `kAXErrorCannotComplete` for a press on the row. A pointer click
+/// selects that row, so the AX equivalent is to set the row's `AXSelected`
+/// attribute rather than treating the failed press as terminal.
+///
+/// Finder icon views expose each selectable file directly as an `AXImage` with
+/// an `AXSelected` attribute, so that role is included alongside the standard
+/// row-like containers. The fallback remains bounded and requires a successful
+/// `AXSelected=true` read-back, so an arbitrary failed image/button press cannot
+/// become a claimed success.
+pub fn select_nearest_container(element_ptr: usize) -> Option<String> {
+    unsafe {
+        selectable_containers(element_ptr)
+            .find(|(_, container)| {
+                set_bool_attr_true(**container, "AXSelected") == kAXErrorSuccess
+                    && copy_bool_attr(**container, "AXSelected") == Some(true)
+            })
+            .map(|(role, _)| role)
     }
 }
 
-fn map_action(action: &str) -> &'static str {
-    match action.to_lowercase().as_str() {
+/// The list-like elements at or above `element_ptr` whose selection can be
+/// read, nearest first, with their roles.
+unsafe fn selectable_containers(element_ptr: usize) -> impl Iterator<Item = (String, Ax)> {
+    ancestry(element_ptr as AXUIElementRef, MAX_SELECTION_ANCESTORS).filter_map(|element| {
+        let role = copy_string_attr(*element, "AXRole").unwrap_or_default();
+        (is_selectable_container_role(&role) && copy_bool_attr(*element, "AXSelected").is_some())
+            .then_some((role, element))
+    })
+}
+
+/// A retained selection context for proving the settled result of a modified
+/// pointer click.
+///
+/// Reading only the target's `AXSelected` bit is insufficient for multi-select:
+/// AppKit can expose a transient target transition while it is still resolving
+/// the synthetic gesture, and a modifier-less outcome can replace the prior
+/// selection with the target. Keep the target and every selected sibling alive
+/// across delivery so callers can require both the intended target transition
+/// and preservation of the pre-existing selection.
+pub struct SelectionReadback {
+    role: String,
+    target: Ax,
+    peer_model_observed: bool,
+    previously_selected_peers: Vec<Ax>,
+}
+
+impl SelectionReadback {
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    pub(crate) fn center(&self) -> Option<(f64, f64)> {
+        unsafe { element_screen_center(*self.target) }
+    }
+
+    pub fn observe(&self) -> Option<(bool, bool)> {
+        let target_selected = unsafe { copy_bool_attr(*self.target, "AXSelected") }?;
+        let peers_preserved = self.peer_model_observed
+            && self
+                .previously_selected_peers
+                .iter()
+                .all(|peer| unsafe { copy_bool_attr(**peer, "AXSelected") } == Some(true));
+        Some((target_selected, peers_preserved))
+    }
+}
+
+/// Capture the nearest selectable container and its currently-selected peers.
+/// Returns `None` when the platform does not expose a readable selection model;
+/// callers must then leave the action unverifiable instead of inventing proof.
+pub fn capture_nearest_container_selection(element_ptr: usize) -> Option<SelectionReadback> {
+    unsafe {
+        let (role, target) = selectable_containers(element_ptr).next()?;
+        let mut peers =
+            copy_element_attr(*target, "AXParent").map_or(vec![], |parent| copy_children(*parent));
+        let siblings = peers.len();
+        peers.retain(|peer| *peer != target);
+        let peer_model_observed = peers.len() < siblings;
+        peers.retain(|peer| copy_bool_attr(**peer, "AXSelected") == Some(true));
+        Some(SelectionReadback {
+            role,
+            target,
+            peer_model_observed,
+            previously_selected_peers: peers,
+        })
+    }
+}
+
+fn ensure_ax_enabled_if(
+    enabled: Option<bool>,
+    action: &str,
+    ignores_disabled: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
+    if enabled == Some(false) && !ignores_disabled() {
+        let detail =
+            format!("the target reports AXEnabled=false, so the app would ignore {action}");
+        return Err(Refusal::new(RefusalCode::ElementDisabled, detail).into());
+    }
+    Ok(())
+}
+
+fn ensure_ax_enabled(enabled: Option<bool>, action: &str) -> anyhow::Result<()> {
+    ensure_ax_enabled_if(enabled, action, || false)
+}
+
+const MAX_WEB_ANCESTORS: usize = 40;
+
+fn ignores_disabled_flag_for(
+    role: Option<&str>,
+    actions: Result<&[String], AXError>,
+    in_web_content: bool,
+) -> bool {
+    !in_web_content
+        && role.is_some_and(|role| {
+            crate::ax::actions::is_actionless_link(
+                role,
+                crate::ax::actions::confirmed_empty(actions),
+            )
+        })
+}
+
+/// Whether `start` sits inside web content (`AXWebArea` / document role), so
+/// the native actionless `AXLink` `AXEnabled=false` exemption must not apply.
+///
+/// Walks `AXParent` up to `MAX_WEB_ANCESTORS` steps and returns `false` only
+/// once a native `AXWindow`, `AXSheet`, or `AXApplication` boundary is reached
+/// with no web-content ancestor. Missing parents or roles, cycles, and depth
+/// exhaustion fail closed (`true`) so unreadable ancestry or a deeply nested
+/// web DOM never bypasses `element_disabled`.
+fn has_web_content_ancestor<E: PartialEq>(
+    start: &E,
+    mut parent: impl FnMut(&E) -> Option<E>,
+    mut role: impl FnMut(&E) -> Option<String>,
+) -> bool {
+    let mut visited: Vec<E> = Vec::new();
+    let mut next = parent(start);
+    for _ in 0..MAX_WEB_ANCESTORS {
+        let Some(current) = next else {
+            return true;
+        };
+        if start == &current || visited.contains(&current) {
+            return true;
+        }
+        let Some(current_role) = role(&current) else {
+            return true;
+        };
+        if crate::ax::tree::is_web_content_role(&current_role) {
+            return true;
+        }
+        if matches!(
+            current_role.as_str(),
+            "AXWindow" | "AXSheet" | "AXApplication"
+        ) {
+            return false;
+        }
+        next = parent(&current);
+        visited.push(current);
+    }
+    true
+}
+
+unsafe fn element_in_web_content(element: AXUIElementRef) -> bool {
+    Ax::retain(element).is_none_or(|start| {
+        has_web_content_ancestor(
+            &start,
+            |node| copy_element_attr(**node, "AXParent"),
+            |node| copy_string_attr(**node, "AXRole"),
+        )
+    })
+}
+
+/// Inline SwiftUI `AXLink` nodes advertise no AX actions and report
+/// `AXEnabled=false` even though clicking them opens the link. Only ignore
+/// `AXEnabled=false` when the element is a native (non-web) `AXLink` whose
+/// action list is confirmed empty; links advertising any action, links inside
+/// `AXWebArea`, and unreadable action or ancestry reads fail closed as
+/// disabled.
+unsafe fn link_has_confirmed_no_actions(element: AXUIElementRef) -> bool {
+    let actions = copy_action_names_checked(element);
+    ignores_disabled_flag_for(
+        Some("AXLink"),
+        actions.as_deref().map_err(|&error| error),
+        false,
+    )
+}
+
+unsafe fn element_ignores_disabled_flag(element: AXUIElementRef) -> bool {
+    copy_string_attr(element, "AXRole").as_deref() == Some("AXLink")
+        && link_has_confirmed_no_actions(element)
+        && !element_in_web_content(element)
+}
+
+/// Refuse AX actions that macOS reports as disabled.
+///
+/// This must be checked immediately before dispatch rather than trusting the
+/// cached snapshot value: foreground delivery can make a menu item live after
+/// it was resolved, while backgrounding can disable it in the other direction.
+pub fn ensure_ax_action_enabled(element_ptr: usize, action: &str) -> anyhow::Result<()> {
+    let element = element_ptr as AXUIElementRef;
+    let enabled = unsafe { copy_bool_attr(element, "AXEnabled") };
+    ensure_ax_enabled_if(enabled, action, || unsafe {
+        element_ignores_disabled_flag(element)
+    })
+}
+
+/// How long a read made right after a foreground activation waits for a
+/// control that reports disabled to become enabled.
+const ACTIVATION_ENABLE_SETTLE: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Like [`ensure_ax_action_enabled`], for a read made right after a foreground
+/// activation of `pid`. The window reports focus before the app has handled its
+/// activation, so a control that is enabled only while the app is active can
+/// still read `AXEnabled=false` for a moment. Re-read on the app's activation
+/// and focus notices, and now and then without one, until it reports enabled or the settle window ends, then refuse. A control that stays disabled costs
+/// one settle window before the refusal.
+pub fn ensure_ax_action_enabled_after_activation(
+    pid: i32,
+    element_ptr: usize,
+    action: &str,
+) -> anyhow::Result<()> {
+    let element = element_ptr as AXUIElementRef;
+    let mut role_checked = false;
+    let mut is_link = false;
+    let mut in_web_content: Option<bool> = None;
+    let wait = AxWait::arm(
+        pid,
+        &[
+            AxSignal::Activated,
+            AxSignal::KeyWindow,
+            AxSignal::FocusedElement,
+        ],
+    );
+    wait.until(ACTIVATION_ENABLE_SETTLE, |_| {
+        if unsafe { copy_bool_attr(element, "AXEnabled") } != Some(false) {
+            return Some(());
+        }
+        if !role_checked {
+            role_checked = true;
+            is_link = unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXLink");
+        }
+        (is_link
+            && in_web_content != Some(true)
+            && unsafe { link_has_confirmed_no_actions(element) }
+            && !*in_web_content.get_or_insert_with(|| unsafe { element_in_web_content(element) }))
+        .then_some(())
+    })
+    .map_or_else(|| ensure_ax_enabled(Some(false), action), Ok)
+}
+
+/// The AX action named by a tool's `action` argument. Accepts the short
+/// names (`press`, `show_menu`, ...) and the tree's spelling (`showalternateui`,
+/// `AXShowAlternateUI`). An unknown name is an error: falling back to AXPress
+/// would press a control the caller meant only to reveal.
+pub fn map_action(action: &str) -> anyhow::Result<&'static str> {
+    let key: String = action
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .collect::<String>()
+        .to_lowercase();
+    let key = key.strip_prefix("ax").unwrap_or(&key);
+    Ok(match key {
         "press" | "click" => "AXPress",
-        "show_menu" | "right_click" | "rightclick" => "AXShowMenu",
+        "showmenu" | "rightclick" => "AXShowMenu",
         "pick" => "AXPick",
         "confirm" => "AXConfirm",
         "cancel" => "AXCancel",
         "open" => "AXOpen",
-        _ => "AXPress",
-    }
+        "showalternateui" => "AXShowAlternateUI",
+        "showdefaultui" => "AXShowDefaultUI",
+        _ => anyhow::bail!(
+            "unknown action \"{action}\": use press, show_menu, pick, confirm, cancel, open, \
+             show_alternate_ui or show_default_ui"
+        ),
+    })
 }
 
 /// Set AXFocused=true on an element (for pre-focusing before key press).
 pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
+    crate::events::invalidate_focused_ui_element_epoch();
     let err = unsafe { set_bool_attr_true(element_ptr as AXUIElementRef, "AXFocused") };
+    crate::events::invalidate_focused_ui_element_epoch();
     if err == kAXErrorSuccess {
         Ok(())
     } else {
@@ -38,12 +308,296 @@ pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
     }
 }
 
-/// Set the AXValue of an element (for dropdowns, text fields, etc.).
-pub fn set_ax_value(element_ptr: usize, value: &str) -> anyhow::Result<()> {
-    let err = unsafe { set_string_attr(element_ptr as AXUIElementRef, "AXValue", value) };
-    if err == kAXErrorSuccess {
-        Ok(())
-    } else {
-        anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
+/// Report whether `element_ptr` is the application's currently focused element.
+///
+/// This is a read-only confirmation for the foreground typing rung: an
+/// `AXFocused` write can be accepted by the element and then immediately
+/// clobbered when AppKit installs the window's remembered first responder, so
+/// "the write returned success" is not evidence that focus stuck.
+///
+/// A `false` return is deliberately conservative: an app whose
+/// `AXFocusedUIElement` is unreadable reports not-focused, which at worst costs
+/// one extra re-apply.
+pub fn is_element_focused(pid: i32, element_ptr: usize) -> bool {
+    let focused = focused_element_of_pid(pid);
+    focused.is_some() && focused == unsafe { Ax::retain(element_ptr as AXUIElementRef) }
+}
+
+/// Report whether `element_ptr` holds keyboard focus, by either readback.
+///
+/// The application's `AXFocusedUIElement` is the stronger signal, but for
+/// web content (the Tauri fixture) in a background window it does not name
+/// the DOM control even after the control took focus, so a targeted
+/// background `press_key` was refused although the key would have landed.
+/// Accept the control's own `AXFocused = true` too. A write that AppKit
+/// clobbered reads back `false` either way.
+pub fn element_has_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
+    is_element_focused(pid, element_ptr)
+        || unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXFocused") } == Some(true)
+}
+
+fn focus_unconfirmed() -> Refusal {
+    let detail = "the element did not take the keyboard focus, so click it first";
+    Refusal::new(RefusalCode::OperationFailed, detail).reason("target_focus_unconfirmed")
+}
+
+/// Focus `target` and confirm it holds keyboard focus before `dispatch` runs.
+/// Nothing is dispatched to a target whose focus is not confirmed within
+/// 200 ms; `None` dispatches as is.
+pub fn with_confirmed_key_focus<T>(
+    pid: i32,
+    target: Option<usize>,
+    mut focus: impl FnMut(usize) -> anyhow::Result<()>,
+    mut is_focused: impl FnMut(usize) -> bool,
+    dispatch: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if let Some(target) = target {
+        AxWait::arm(pid, &[AxSignal::FocusedElement])
+            .until(std::time::Duration::from_millis(200), |_| {
+                match focus(target) {
+                    Ok(()) => is_focused(target).then_some(Ok(())),
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .unwrap_or_else(|| Err(focus_unconfirmed().into()))?;
+    }
+    dispatch()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn action_names_accept_the_tree_spelling_and_refuse_unknown_ones() {
+        use super::map_action;
+        assert_eq!(map_action("press").unwrap(), "AXPress");
+        assert_eq!(
+            map_action("show_alternate_ui").unwrap(),
+            "AXShowAlternateUI"
+        );
+        assert_eq!(map_action("showalternateui").unwrap(), "AXShowAlternateUI");
+        assert_eq!(map_action("AXShowDefaultUI").unwrap(), "AXShowDefaultUI");
+        assert_eq!(map_action("right_click").unwrap(), "AXShowMenu");
+        // An unknown name must not fall back to pressing the control.
+        assert!(map_action("hover").is_err());
+    }
+
+    use super::*;
+
+    #[test]
+    fn disabled_elements_are_refused_before_dispatch() {
+        let error = ensure_ax_enabled(Some(false), "AXPick").unwrap_err();
+        let refusal = Refusal::from(error);
+        assert!(refusal.is(RefusalCode::ElementDisabled));
+        assert!(refusal.to_string().contains("AXPick"));
+        // A foreground retry does not enable a disabled control.
+        assert_eq!(refusal.fault().unwrap().escalation, None);
+    }
+
+    #[test]
+    fn enabled_or_unreported_state_is_allowed() {
+        assert!(ensure_ax_enabled_if(Some(true), "AXPress", || {
+            panic!("must not probe when AXEnabled=true")
+        })
+        .is_ok());
+        assert!(ensure_ax_enabled_if(None, "AXPress", || {
+            panic!("must not probe when AXEnabled is absent")
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn only_confirmed_actionless_axlinks_ignore_axenabled_false() {
+        let empty: Vec<String> = vec![];
+        let nameless = vec!["Name:\nTarget:0x0".to_owned(), " ".to_owned()];
+        let press = vec!["AXPress".to_owned()];
+        let menu = vec!["AXShowMenu".to_owned()];
+        let custom = vec!["Name:Open\nTarget:0x0\nSelector:(null)".to_owned()];
+
+        assert!(ignores_disabled_flag_for(Some("AXLink"), Ok(&empty), false));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Ok(&nameless),
+            false
+        ));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorNoValue),
+            false
+        ));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorAttributeUnsupported),
+            false
+        ));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorActionUnsupported),
+            false
+        ));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorNotImplemented),
+            false
+        ));
+        assert!(ensure_ax_enabled_if(Some(false), "AXPress", || true).is_ok());
+
+        // Inside web content (AXWebArea), even confirmed-actionless links stay disabled.
+        assert!(!ignores_disabled_flag_for(Some("AXLink"), Ok(&empty), true));
+        assert!(!ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorNoValue),
+            true
+        ));
+
+        // Links advertising any action still fail as disabled.
+        assert!(!ignores_disabled_flag_for(
+            Some("AXLink"),
+            Ok(&press),
+            false
+        ));
+        assert!(!ignores_disabled_flag_for(Some("AXLink"), Ok(&menu), false));
+        assert!(!ignores_disabled_flag_for(
+            Some("AXLink"),
+            Ok(&custom),
+            false
+        ));
+
+        // Unreadable action reads fail closed so a disabled link is never bypassed.
+        for error in [
+            kAXErrorCannotComplete,
+            kAXErrorInvalidUIElement,
+            kAXErrorFailure,
+            kAXErrorAPIDisabled,
+        ] {
+            assert!(
+                !ignores_disabled_flag_for(Some("AXLink"), Err(error), false),
+                "{error}"
+            );
+        }
+
+        // Other roles and missing roles never ignore AXEnabled=false.
+        assert!(!ignores_disabled_flag_for(
+            Some("AXButton"),
+            Ok(&empty),
+            false
+        ));
+        assert!(!ignores_disabled_flag_for(
+            Some("AXStaticText"),
+            Ok(&empty),
+            false
+        ));
+        assert!(!ignores_disabled_flag_for(None, Ok(&empty), false));
+    }
+
+    #[test]
+    fn web_content_ancestor_walk_detects_web_areas_and_fails_closed() {
+        #[derive(Clone, Copy)]
+        struct Node {
+            parent: Option<usize>,
+            role: Option<&'static str>,
+        }
+        // Native sheet chain: 2(AXLink) -> 1(AXStaticText) -> 0(AXSheet)
+        // Native window chain: 4(AXLink) -> 3(AXWindow)
+        // Web chain: 7(AXLink) -> 6(AXGroup) -> 5(AXWebArea) -> 3(AXWindow)
+        // DocumentWeb chain: 9(AXLink) -> 8(AXDocumentWeb) -> 3(AXWindow)
+        // Missing parent: 11(AXLink) -> 10(AXGroup, parent None)
+        // Missing role: 13(AXLink) -> 12(None role) -> 3(AXWindow)
+        // Cycle: 15(AXLink) -> 14(AXGroup -> 15)
+        let tree = [
+            Node {
+                parent: None,
+                role: Some("AXSheet"),
+            },
+            Node {
+                parent: Some(0),
+                role: Some("AXStaticText"),
+            },
+            Node {
+                parent: Some(1),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: None,
+                role: Some("AXWindow"),
+            },
+            Node {
+                parent: Some(3),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(3),
+                role: Some("AXWebArea"),
+            },
+            Node {
+                parent: Some(5),
+                role: Some("AXGroup"),
+            },
+            Node {
+                parent: Some(6),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(3),
+                role: Some("AXDocumentWeb"),
+            },
+            Node {
+                parent: Some(8),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: None,
+                role: Some("AXGroup"),
+            },
+            Node {
+                parent: Some(10),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(3),
+                role: None,
+            },
+            Node {
+                parent: Some(12),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(15),
+                role: Some("AXGroup"),
+            },
+            Node {
+                parent: Some(14),
+                role: Some("AXLink"),
+            },
+        ];
+        let in_web = |start: usize| {
+            has_web_content_ancestor(
+                &start,
+                |&id| tree[id].parent,
+                |&id| tree[id].role.map(str::to_owned),
+            )
+        };
+        assert!(!in_web(2));
+        assert!(!in_web(4));
+        assert!(in_web(7));
+        assert!(in_web(9));
+        assert!(in_web(11));
+        assert!(in_web(13));
+        assert!(in_web(15));
+        // Exceeding MAX_WEB_ANCESTORS without a window/sheet boundary fails closed.
+        assert!(has_web_content_ancestor(
+            &0usize,
+            |&id| Some(id + 1),
+            |_| Some("AXGroup".to_owned()),
+        ));
+    }
+
+    #[test]
+    fn selection_fallback_is_limited_to_collection_item_roles() {
+        for role in ["AXRow", "AXCell", "AXListItem", "AXImage"] {
+            assert!(is_selectable_container_role(role), "{role}");
+        }
+        for role in ["AXButton", "AXTextField", "AXWindow", "AXOutline"] {
+            assert!(!is_selectable_container_role(role), "{role}");
+        }
     }
 }

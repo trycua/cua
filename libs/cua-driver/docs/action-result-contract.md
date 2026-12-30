@@ -1,0 +1,254 @@
+# Action results
+
+`ActionResult` says what route the driver used and how strongly it can account
+for the action itself. It does not say whether the task's postcondition holds.
+
+The driver reports these facts. The agent harness owns postconditions, visual
+reading, stop/retry decisions, and movement through the action ladder.
+
+## MCP action result
+
+Every successful action returns a closed `structuredContent` object:
+
+```json
+{
+  "effect": "confirmed",
+  "route": "accessibility",
+  "delivery": {"mode": "background"},
+  "evidence": [{"kind": "value_readback", "detail": "value read back as 42"}],
+  "summary": "Set value to 42 on spin button 'Width' (delivery_mode=background, path=x11_atspi)"
+}
+```
+
+`effect` and `route` are required. `summary` repeats the result's text
+content (resolved `window_point` / `screen_point`, the element hit, popups
+that opened and the call that targets them, focus outcome, retargeting) so a
+client that hands the model only `structuredContent` still sees everything a
+raw MCP client reads from `content`. `evidence[].detail` is the readback the
+evidence rests on. A `refused` result adds `error: {code, hint}`.
+
+Only a `confirmed` result's text may open with `✅`. For any other effect
+the dispatch seam replaces a leading `✅` with words that match `effect`:
+`Sent, effect not verified:` (`unverifiable`), `Sent, but probably had no
+effect:` (`suspected_noop`), `Partly done:` (`partial`) or `Refused:`
+(`refused`). A client that reads only the text never sees a success glyph on
+an unconfirmed action.
+
+| Field | Values |
+| --- | --- |
+| `effect` | `confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused` |
+| `route` | `accessibility`, `synthetic_events`, `global_input`, `system_api`, `trusted_input` |
+| `delivery.mode` | `background`, `foreground`, `not_applicable`, `unknown` |
+| `evidence[].kind` | `value_readback`, `window_change` |
+| `evidence[].detail` | optional human readback behind the evidence |
+| `committed` | optional; `committed`, `not_committed`, `unproven` |
+| `summary` | optional; the result text, verbatim |
+| `error.code` / `error.hint` | only with `effect: refused` |
+| `hint` | optional; set by some producers: one short sentence saying what to do next (see [Recovery hints](#recovery-hints)) |
+| `next_call` | optional; set by some producers: `{tool, arguments}`, a call that is safe to run as is (see [Recovery hints](#recovery-hints)) |
+| `escalation.target` | `pixel`, `foreground`, `page`, `session` |
+| `escalation.reason` | `route_unavailable`, `delivery_failed`, `effect_unconfirmed`, `suspected_noop`, `permission_required` |
+
+The action-result tools are:
+
+`click`, `hover`, `scroll`, `drag`, `parallel_mouse_drag`, `type_text`, `press_key`, `set_value`,
+`set_window_frame` and `invoke_menu`.
+
+Application launch, window activation and browser commands have their own
+results. `browser_cdp` returns a CDP result and a navigation counter. Verify
+the expected page state before repeating an action, especially when a
+navigation interrupted the command.
+
+Every tool that advertises a native pointer, keyboard, menu, or window-frame
+capability must be an action-result tool. `protocol_schema_test`
+(`every_native_input_tool_publishes_the_action_result`) checks that against the
+live `tools/list` in the macOS, Windows and Linux CI lanes.
+
+### Modality-ladder audit outcome
+
+The June 2026 modality-ladder audit found desktop tools that reported success
+without confirming the effect. On macOS, Windows and Linux alike, its P0 and
+P1 items now resolve as follows:
+
+| Tool | Outcome |
+| --- | --- |
+| `type_text`, `click`, `drag`, `scroll` (P0) | shipped: action-result tools |
+| `set_value`, `press_key` | shipped: action-result tools |
+| `get_window_state`, `get_desktop_state` | not applicable: read-only |
+| `browser_cdp`, `launch_app` | not applicable: their own typed results, not input rungs |
+
+The fix is the shared dispatch seam (`ToolRegistry::invoke_with_context`), not
+per-tool code. It turns any platform payload into an `ActionResult`, reports
+`unverifiable` when the payload carries no readback or window-change
+evidence, and refuses to publish `confirmed` without it. Escalation moved to
+the harness (see [Escalation belongs to the harness](#escalation-belongs-to-the-harness)).
+
+The contract is deliberately closed. It does not echo selectors, request
+coordinates, scope, targets, platform transport names, diagnostic pointers, or
+the old `verified` boolean as fields; `summary` is prose for the agent, not a
+machine-readable echo of the request.
+
+The invariants are:
+
+- `confirmed` has publishable readback or window-change evidence;
+- `partial` has `delivery.delivered_count`;
+- `refused` has neither delivery nor evidence;
+- `error` appears only on `refused`.
+
+Contract 0.9 adds `committed` separately from delivery and value readback
+(RFC #4009). On macOS, `set_value` retypes native non-secure single-line
+bound fields, selecting the old value in UTF-16 units, then ends editing.
+`committed` means the typed value survived and the control lost keyboard
+focus; a refused gesture or replaced value is `not_committed`, and a value
+that cannot be read back after the gesture is `unproven`. An AX-only
+value echo is at most `unproven`, and a write to web content is always
+`unproven`. Other actions omit the field, except native
+`type_text`, which reports `unproven` because it does not end editing. Secure
+fields keep AX-only writes: a masked or unreadable value gives no safe length
+for a whole-value selection.
+
+Typed writes already use the application's edit model, so they do not run
+the document net-zero edit used after direct AX writes. Neither a committed
+field nor an edited document proves the file was saved.
+
+## Recovery hints
+
+Every refusal has the same shape on every OS and for every tool:
+
+| Field | Values |
+| --- | --- |
+| `code` | what a client can switch on; also at `refusal.code` |
+| `effect` | `refused`: nothing was sent. `none`: it was tried and did not happen. `unknown`: input went out and may have done its work |
+| `status` | `refused`, or `failed` when `effect` is not `refused` |
+| `refusal.message` | the result text: the code, the cause in the words of the OS, and the way on |
+| `reason` | optional: a slug that tells two causes of one code apart |
+| `pid`, `window_id` | optional: what the call was about |
+| `hint` | optional: one sentence saying what to do next |
+| `warning` | optional: something else the caller must know |
+| `escalation` | optional: `{recommended, reason}`; `foreground`, `px`, `page` or `session` |
+| `window_point`, `screen_point` | the pixel a pointer action resolved to |
+
+The codes of native actions are `invalid_arguments`, `window_not_found`,
+`window_pid_mismatch`, `ambiguous_window_target`, `window_minimized`,
+`stale_element_token`, `element_not_visible`, `element_disabled`,
+`target_occluded`, `app_unresponsive`, `background_unavailable`,
+`background_uipi_blocked`, `foreground_unavailable`, `permission_denied`,
+`security_prompt_protected`, `screen_locked`, `display_asleep`, `user_busy`,
+`set_value_unavailable`, `menu_path_unavailable`, `capture_unavailable`,
+`surface_identity_unproven`, `facility_unavailable` and `operation_failed`.
+Branch on the code and on `effect`, never on the text.
+
+Some producers know more than fits in the text and set optional fields:
+
+- `hint` (or `suggestion`): one short sentence saying what to do next.
+- `next_call`: `{"tool": "...", "arguments": {...}}`, a call that moves the task
+  forward and is safe to run as is. A browser refusal carries it as
+  `refusal.detail.next_call`.
+
+For example, a background drag in a covered Chromium window on Windows returns
+(shortened):
+
+```json
+{
+  "effect": "refused",
+  "code": "target_occluded",
+  "window_id": 197022,
+  "escalation": {"recommended": "foreground", "reason": "..."}
+}
+```
+
+Dispatch does not fill in either field, so an absent `hint` or `next_call` means
+only that the producer had nothing to add to the text. In `run_steps`, a failed step's report carries the producer's `hint` and
+`next_call`. In the typed SDK records, `next_call.arguments` is the same JSON
+object as JSON text.
+
+A foreground retry is never a `next_call`. Text that names
+`delivery_mode:"foreground"` is an option for a caller whose user allows the
+window to come forward, not an authorization.
+
+`suspected_noop` is advisory. It means a bounded readable state remained
+unchanged. Verify the expected postcondition before retrying.
+
+## Window target resolution
+
+Window-scoped actions accept a PID without `window_id` only when that process
+has exactly one eligible top-level window. The driver promotes that unique
+match to an exact `(pid, window_id)` target before dispatch. If the PID owns
+multiple eligible windows, the action fails before sending input with
+`code: "ambiguous_window_target"` and `effect: "refused"`; its message names
+each candidate's `window_id` and title. Call `list_windows({pid})`, select the
+intended candidate, and retry with its explicit `window_id`.
+
+A PID with no eligible windows fails with `code: "window_not_found"`.
+Explicit `window_id` targets and `element_token` targets retain their exact
+resolution semantics; the guard does not replace or reinterpret them.
+
+An action that reached an actuator but lacks a trusted readback is
+`unverifiable`, not `confirmed`. Screenshot change, native API acceptance,
+event receipt, and operator observation may remain useful internal diagnostics,
+but they do not independently justify `confirmed`.
+
+## Verification remains separate
+
+After an action, read the window with `get_window_state` (`query` narrows the
+read, `since` returns only the changes) and compare it with the postcondition.
+A missing row in a truncated or empty tree proves nothing and must never be
+promoted to success. The screenshot is uninterpreted evidence: a multimodal
+harness reads it and decides whether to stop, retry, or advance.
+
+## SDK access
+
+Rust, Python, and TypeScript keep the transport-neutral `ToolResult` envelope:
+text, images, structured JSON, error state/code, degraded state, and raw JSON.
+The ambiguous `verified` field is removed.
+
+Successful action calls expose the typed value at `result.action`. In Rust the
+equivalent borrow accessor is `result.action()`.
+
+```python
+result = await driver.type_text(text_input)
+if result.action.effect is ActionEffect.CONFIRMED:
+    state = await driver.get_window_state(window_input)
+    if any(element.value == "Ada" for element in state.elements or []):
+        return "done"
+```
+
+```ts
+const result = await driver.typeText(input)
+if (result.action?.effect === ActionEffect.Confirmed) {
+  const state = await driver.getWindowState(windowInput)
+  if (state.elements?.some((element) => element.value === "Ada")) {
+    return "done"
+  }
+}
+```
+
+## Escalation belongs to the harness
+
+An optional escalation is advice, not an automatic retry:
+
+| Target | Harness action |
+| --- | --- |
+| `pixel` | refresh visual state and choose an exact pixel target |
+| `foreground` | explicitly select foreground delivery when session policy permits |
+| `page` | bind the native window to a supported browser page route |
+| `session` | prepare or explicitly widen the session only when policy permits |
+
+SDK integrators, OpenClaw, Hermes, and other agent hosts can implement different
+policies above this same narrow fact contract without duplicating platform
+actuator details.
+
+## Migration from 0.14
+
+- Replace `result.verified` checks with `result.action.effect` for action facts.
+- Replace imports of the removed `ClickOutput`, `DesktopActionOutput`, and
+  `MoveCursorOutput` types with `ActionResult`.
+- Do not read coordinates, `scope`, `path`, `transport`, or request targets from
+  an action response; retain request context in the caller if it is needed.
+- To hover, use `hover`. Read the OS pointer position with
+  `get_desktop_state` and `metadata_only: "pointer"`.
+- Treat `unverifiable` as unknown action effect, not failure and not success.
+- Treat MCP `isError` as transport/tool failure; inspect a successful
+  `ActionResult` separately.
+- Upgrade daemon and SDK together. A 0.15 SDK intentionally rejects legacy
+  0.14 action payloads instead of guessing at their meaning.

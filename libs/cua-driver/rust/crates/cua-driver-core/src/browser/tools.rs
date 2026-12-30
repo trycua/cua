@@ -1,2799 +1,873 @@
-//! Browser state, preparation, navigation, input, and page-owned dialog tools.
-//!
-//! Schemas, annotations, and exact-or-refused semantics live here; OS
-//! identity comes from the [`BrowserPlatform`] adapter; CDP mechanics
-//! from [`super::engine`]. All structured outputs share the shape
-//! `{"status": "ok" | "refused", ...}`.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
 
-use std::sync::Arc;
+//! `browser_prepare`, `get_browser_state` and `browser_cdp`: one tool type
+//! that parses the arguments, asks the engine and formats its answer.
 
-use async_trait::async_trait;
-use serde_json::{json, Value};
-
-use crate::protocol::{Content, ToolResult};
-use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef, ToolRegistry};
+use super::cdp::{CdpConnection, CdpMethodPolicy, Dialog};
+use super::observe::Observation;
+use super::session::{refuse, BrowserEngine, BrowserRefusalCode as Code};
+use super::session::{Caller, IsolatedProfile, Preparation, Prepared};
+use crate::capture_runtime::CaptureService;
+use crate::protocol::ToolResult;
 use crate::tool_args::ArgsExt;
+use crate::wire::ToolDef;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
 
-use super::approval::MCP_HOST_APPROVAL_ARG;
-use super::download::BrowserDownloadTool;
-use super::engine::{BrowserEngine, BrowserTabScreenshot};
-use super::platform::{
-    BrowserVisualActionKind, PrepareAuthorization, PrepareProfile, PrepareRequest, PrepareStrategy,
-};
-use super::pointer::BrowserPointerTool;
-use super::refusal::{BrowserRefusal, BrowserRefusalCode};
-use super::store::BrowserActionKind;
-use super::types::BindingQuality;
-
-/// Register the complete browser surface against one shared engine. Platform
-/// crates call this from their `register_all` after constructing the
-/// engine with their adapter.
-pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRegistry) {
-    registry.register(Box::new(GetBrowserStateTool::new(engine.clone())));
-    registry.register(Box::new(BrowserPrepareTool::new(engine.clone())));
-    registry.register(Box::new(BrowserNavigateTool::new(engine.clone())));
-    registry.register(Box::new(BrowserClickTool::new(engine.clone())));
-    registry.register(Box::new(BrowserTypeTool::new(engine.clone())));
-    registry.register(Box::new(BrowserDialogTool::new(engine.clone())));
-    registry.register(Box::new(BrowserSetInputFilesTool::new(engine.clone())));
-    registry.register(Box::new(BrowserDownloadTool::new(engine.clone())));
-    registry.register(Box::new(BrowserPointerTool::new(engine.clone())));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    State,
+    Prepare,
+    Cdp,
 }
 
-// ── Shared helpers ───────────────────────────────────────────────────────────
-
-/// The public caller session id, falling back to the daemon's internal mirror.
-fn session_of(args: &Value) -> String {
-    args.opt_str("session")
-        .or_else(|| args.opt_str("_session_id"))
-        .unwrap_or_else(|| "default".into())
+pub(crate) fn definitions() -> [ToolDef; 3] {
+    [Kind::State.def(), Kind::Prepare.def(), Kind::Cdp.def()]
 }
 
-/// Target/ref minting requires an explicit (non-default) session so the
-/// capability namespace has a real owner whose end event cleans it up.
-fn require_explicit_session(args: &Value) -> Result<String, ToolResult> {
-    let sid = session_of(args);
-    if sid.is_empty() || sid == "default" {
-        return Err(ToolResult::error(
-            "Browser targets and page refs are session-scoped capabilities — declare an \
-             explicit session (start_session) and pass its id on this call.",
-        ));
-    }
-    Ok(sid)
+// ── Definitions ─────────────────────────────────────────────────────────
+
+fn string(description: &str) -> Value {
+    json!({"type":"string", "description":description})
 }
 
-fn schema_target_id() -> Value {
-    json!({
-        "type": "string",
-        "description": "Opaque browser target id minted by get_browser_state \
-            (session-scoped; never a CDP id)."
-    })
+fn integer(description: &str) -> Value {
+    json!({"type":"integer", "description":description})
 }
 
-fn schema_tab_id() -> Value {
-    json!({
-        "type": "string",
-        "description": "Opaque tab id from get_browser_state (session-scoped)."
-    })
+fn delivery_mode(description: &str) -> Value {
+    json!({"type":"string", "enum":["background", "foreground"], "default":"background",
+        "description":description})
 }
 
-fn schema_ref() -> Value {
-    json!({
-        "type": "string",
-        "description": "Page element ref in the p<snapshot>:<index> namespace from \
-            get_browser_state. Refs are invalidated by navigation and by newer \
-            snapshots of the same tab."
-    })
+fn session_schema() -> Value {
+    let shared = cua_driver_contract::MULTI_CALL_SESSION_DESCRIPTION;
+    string(&format!(
+        "{shared} Browser targets and tabs belong to the resolved lifecycle session."
+    ))
 }
 
-fn schema_session() -> Value {
-    json!({
-        "type": "string",
-        "description": "Stable caller-declared session id. Browser targets, tabs, and refs are scoped to this session."
-    })
-}
-
-pub(crate) fn browser_resource_ownership(
-    engine: &BrowserEngine,
-    args: &Value,
-) -> ProtectedResourceOwnership {
-    let Some(session) = args
-        .get("session")
-        .and_then(Value::as_str)
-        .filter(|session| !session.is_empty())
-    else {
-        return ProtectedResourceOwnership::UserOwned;
-    };
-    let runtime_session = crate::tool::current_dispatch_authorization_context()
-        .map(|context| context.runtime_session_key(session))
-        .unwrap_or_else(|| session.to_owned());
-    let pid = args.get("pid").and_then(Value::as_i64).or_else(|| {
-        args.get("target_id")
-            .and_then(Value::as_str)
-            .and_then(|target_id| engine.store.get_target(&runtime_session, target_id).ok())
-            .map(|target| target.pid)
-    });
-    if pid.is_some_and(|pid| {
-        engine.is_driver_owned_pid_for_session(&runtime_session, pid)
-            || engine.is_driver_owned_pid_for_session(session, pid)
-    }) {
-        ProtectedResourceOwnership::DriverOwned
-    } else {
-        ProtectedResourceOwnership::UserOwned
-    }
-}
-
-pub(crate) async fn browser_protected_resource_scope(
-    engine: &BrowserEngine,
-    args: &Value,
-    tool_name: &str,
-) -> Result<Option<Value>, String> {
-    let session = args
-        .get("session")
-        .and_then(Value::as_str)
-        .filter(|session| !session.is_empty())
-        .ok_or_else(|| "the browser operation requires an explicit session".to_owned())?;
-    let target_id = args
-        .get("target_id")
-        .and_then(Value::as_str)
-        .filter(|target| !target.is_empty())
-        .ok_or_else(|| "the browser operation requires an exact target_id".to_owned())?;
-    let tab_id = args
-        .get("tab_id")
-        .and_then(Value::as_str)
-        .filter(|tab| !tab.is_empty())
-        .ok_or_else(|| "the browser operation requires an exact tab_id".to_owned())?;
-    let runtime_session = crate::tool::current_dispatch_authorization_context()
-        .map(|context| context.runtime_session_key(session))
-        .unwrap_or_else(|| session.to_owned());
-    let (validated, live_origin) = engine
-        .attest_protected_tab(&runtime_session, target_id, tab_id)
-        .await
-        .map_err(|error| error.message)?;
-    let target = validated.record;
-    let tab = validated.tab;
-    let requested_origin = if tool_name == "browser_navigate" {
-        let requested = args
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "browser_navigate requires a destination URL".to_owned())?;
-        if requested.to_ascii_lowercase().starts_with("about:") {
-            Some("about:".to_owned())
-        } else {
-            let parsed = url::Url::parse(requested)
-                .map_err(|_| "the destination URL is invalid".to_owned())?;
-            Some(parsed.origin().ascii_serialization())
-        }
-    } else {
-        None
-    };
-    let action_class = match tool_name {
-        "get_browser_state" => "page_observation",
-        "browser_navigate" => "navigation",
-        "browser_dialog" => "page_dialog_resolution",
-        _ => "page_input",
-    };
-    let mut resource = json!({
-        "kind": "authenticated_browser_tab",
-        "target_id": target_id,
-        "tab_id": tab_id,
-        "pid": target.pid,
-        "process_fingerprint": target.fingerprint,
-        "binding_generation": target.generation,
-        "cdp_target_id": tab.cdp_target_id,
-        "tab_generation": tab.generation,
-        "live_origin": live_origin,
-        "requested_origin": requested_origin,
-        "action_class": action_class,
-    });
-    if tool_name == "browser_dialog" {
-        resource["dialog_id"] = args.get("dialog_id").cloned().unwrap_or(Value::Null);
-        resource["dialog_action"] = args.get("action").cloned().unwrap_or(Value::Null);
-        resource["delivery_mode"] = Value::String(
-            args.get("delivery_mode")
-                .and_then(Value::as_str)
-                .unwrap_or("background")
-                .to_owned(),
-        );
-        resource["prompt_text_present"] =
-            Value::Bool(args.get("prompt_text").and_then(Value::as_str).is_some());
-    }
-    Ok(Some(resource))
-}
-
-fn semantic_ref_value(listed: &super::engine::SemanticListedRef) -> Value {
-    json!({
-        "ref": listed.external,
-        "role": listed.node.role,
-        "name": listed.node.name,
-        "value": listed.node.value,
-        "states": listed.node.states,
-        "actions": listed.node.actions.iter().map(|action| action.as_str()).collect::<Vec<_>>(),
-        "frame": listed.node.frame.kind.as_str(),
-        "visibility": listed.node.visibility.as_str(),
-    })
-}
-
-fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot) -> ToolResult {
-    if let Some(structured) = result.structured_content.as_mut() {
-        structured["screenshot"] = json!({
-            "source": "cdp_tab",
-            "scope": "viewport",
-            "mime_type": "image/png",
-            "width": screenshot.width,
-            "height": screenshot.height,
-            "coordinate_space": "viewport_css_px",
-            "viewport_css_width": screenshot.viewport_css_width,
-            "viewport_css_height": screenshot.viewport_css_height,
-            "pixel_to_css_scale_x": screenshot.pixel_to_css_scale_x,
-            "pixel_to_css_scale_y": screenshot.pixel_to_css_scale_y,
-            "tab_activation": "not_requested",
-            "window_foregrounding": "not_requested",
-        });
-        structured["screenshot_width"] = json!(screenshot.width);
-        structured["screenshot_height"] = json!(screenshot.height);
-        structured["screenshot_mime_type"] = json!("image/png");
-    }
-    result
-        .content
-        .insert(0, Content::image_png(screenshot.data_base64));
-    result
-}
-
-// ── get_browser_state ────────────────────────────────────────────────────────
-
-pub struct GetBrowserStateTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl GetBrowserStateTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        let def = ToolDef {
-            name: "get_browser_state".into(),
-            description: "Read-only browser inspection. Mode 1 (bind): pass pid + \
-                window_id of a native browser window to classify it, correlate it to \
-                a CDP target (exact-or-refuse), and mint a session-scoped target id \
-                plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. The \
-                dom_refs_v1 compatibility format returns composed DOM refs. \
-                semantic_v2 joins accessibility, DOM, layout, and viewport state; \
-                ranks visible content before retained/offscreen state; and returns a \
-                semantic outline, typed action refs, content refs, scoped reads, and \
-                opaque continuation. Never performs setup — a missing \
-                endpoint is a structured browser_requires_setup refusal pointing at \
-                browser_prepare."
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "pid": { "type": "integer", "description": "Native browser process id (bind mode)." },
-                    "window_id": { "type": "integer", "description": "Native window id owned by pid (bind mode)." },
-                    "target_id": schema_target_id(),
-                    "tab_id": schema_tab_id(),
-                    "session": schema_session(),
-                    "snapshot_format": {
-                        "type": "string",
-                        "enum": ["dom_refs_v1", "semantic_v2"],
-                        "description": "Versioned snapshot contract. dom_refs_v1 remains the compatibility default."
-                    },
-                    "scope_ref": {
-                        "type": "string",
-                        "description": "Current semantic/content ref whose subtree should be observed."
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Read-only semantic match over role, accessible name, and visible text."
-                    },
-                    "continuation": {
-                        "type": "string",
-                        "description": "Opaque continuation minted by an earlier semantic_v2 response."
-                    },
-                    "include_screenshot": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Capture the exact tab viewport as PNG through CDP without selecting the tab or foregrounding its native window. The request refuses if capture cannot be completed."
-                    },
-                },
-                "additionalProperties": true
-            }),
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
+impl Kind {
+    fn def(self) -> ToolDef {
+        let object = |properties: Value, required: &[&str], open: bool| {
+            json!({"type":"object", "properties":properties, "required":required,
+                "additionalProperties":open})
         };
-        Self { def, engine }
+        let (name, description, input_schema) = match self {
+            Self::State => (
+                "get_browser_state",
+                STATE_TEXT,
+                object(
+                    json!({
+                        "pid": integer("Native browser process id."),
+                        "window_id": integer("Native window id owned by pid."),
+                        "tab_id": string("Inspect this tab of the bound window. Defaults to the active tab."),
+                        "include_snapshot":{"type":"boolean","default":false,"description":"Read the indexed Chrome accessibility tree, with viewport CSS bounds and DOM references when available."},
+                        "query":{"type":"string","maxLength":super::MAX_VIEW_QUERY_CHARS,"description":"Filter accessible roles and names by case-insensitive text. Separate alternatives with |. Implies include_snapshot."},
+                        "include_screenshot":{"type":"boolean","default":false,"description":"Capture the visible page via CDP and return a session capture_id and coordinate_space."},
+                        "region":crate::wire::region_schema("Clip the screenshot to a rectangle in viewport CSS pixels. Requires include_screenshot."),
+                        "refresh_target_id": string("Refresh this exact binding and retain ids for tabs still in the same window."),
+                        "session": session_schema(),
+                    }),
+                    &["pid", "window_id"],
+                    false,
+                ),
+            ),
+            Self::Prepare => (
+                "browser_prepare",
+                PREPARE_TEXT,
+                // Some hosts reject anyOf/oneOf/allOf at this level, so the
+                // call itself checks which fields go together.
+                object(
+                    json!({
+                        "pid": integer("Browser process id to prepare. Required except for a driver-owned isolated_new/isolated_named launch with allow_launch=true."),
+                        "window_id": integer("Exact native window approval anchor; required for strategy.kind=existing_profile."),
+                        "allow_launch": {"type":"boolean", "description":"Allow a separate driver-owned isolated Chromium process to be launched (default false)."},
+                        "profile": {
+                            "type": "object",
+                            "description": "Driver-owned isolated Chromium profile to launch with allow_launch=true. mode=isolated_new creates a fresh throwaway profile; mode=isolated_named reuses the named driver-owned profile. Never an existing user profile.",
+                            "properties": {
+                                "mode": {"type":"string", "enum":["isolated_new", "isolated_named"]},
+                                "name": string("Required only for isolated_named; 1-64 path-safe ASCII characters."),
+                            },
+                            "required": ["mode"],
+                            "additionalProperties": false
+                        },
+                        "strategy": {
+                            "type": "object",
+                            "description": "Attach to an already-running browser instead of launching one. Pass an object, {\"kind\":\"existing_profile\"}, not a string. kind=existing_profile attaches to the user's running profile at pid/window_id under the runtime's profile authorization.",
+                            "properties": {"kind": {"type":"string", "enum":["existing_profile"]}},
+                            "required": ["kind"],
+                            "additionalProperties": false
+                        },
+                        "delivery_mode": delivery_mode("Existing-profile attachment only. background (default) refuses with background_unavailable, before any visible effect, where the browser's own prompt would come in front of the user's app. foreground accepts that, for a screen nobody else is using or when the user agreed."),
+                        "session": session_schema(),
+                    }),
+                    &[],
+                    true,
+                ),
+            ),
+            Self::Cdp => (
+                "browser_cdp",
+                CDP_TEXT,
+                object(
+                    json!({
+                        "target_id": string("Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id)."),
+                        "tab_id": string("Opaque tab id from get_browser_state (session-scoped)."),
+                        "method": string("CDP method name (e.g. Page.navigate, Runtime.evaluate)."),
+                        "params": {"type":"object", "description":"Parameters for this tab command.", "additionalProperties":true},
+                        "session": session_schema(),
+                        "delivery_mode": delivery_mode("background (default) refuses trusted input where it would activate the browser window, including Linux Chromium and macOS Chromium configurations whose trusted route cannot stay in the background. foreground accepts that activation, for a browser whose window nobody else is using (for example inside a sandbox)."),
+                    }),
+                    &["target_id", "tab_id", "method"],
+                    false,
+                ),
+            ),
+        };
+        ToolDef {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            read_only: self == Self::State,
+            destructive: self == Self::Prepare,
+            idempotent: self == Self::State,
+            open_world: self != Self::State,
+        }
     }
 }
 
-#[async_trait]
-impl Tool for GetBrowserStateTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
+const STATE_TEXT: &str = "Bind a native browser window by pid and window_id. Returns a session-scoped target_id and tabs with tab_id, title, URL and active state. Use browser_cdp on an exact binding. If setup is required, follow refusal.detail.next_call to browser_prepare and retry.";
 
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
+const PREPARE_TEXT: &str = "Attach the browser tools to a browser. For a page in the user's \
+    running Chromium browser, call it once with pid, window_id, session and strategy \
+    {\"kind\":\"existing_profile\"} when get_browser_state refuses with \
+    browser_consent_required or browser_requires_setup, then call get_browser_state \
+    again and act with browser_cdp. It attaches, or refuses with nothing changed and \
+    says why. The user must have turned remote debugging on in that browser \
+    (chrome://inspect/#remote-debugging), and may have to allow the connection there; \
+    the driver never changes that setting or answers for them. Attaching to a \
+    user's profile also needs the runtime's authorization: --grant existing-profile \
+    or an embedding host in standard mode, a matching manifest in bounded mode. \
+    To launch a separate browser instead, pass allow_launch:true and profile \
+    {\"mode\":\"isolated_new\"}: it uses a fresh driver-owned profile, never the \
+    user's, and ends with the session (see lifecycle in the result). With pid, the \
+    copy uses that process's executable; without it, an installed Chrome, Edge, Brave \
+    or Chromium. An app that already offers a DevTools endpoint is reported as \
+    prepared with no side effects. When a window is already ready and uniquely bound \
+    (and get_browser_state is permitted), the result also includes target_id, \
+    window_id, and tabs so you can call browser_cdp directly without an extra \
+    get_browser_state call.";
+
+const CDP_TEXT: &str = "Send one policy-filtered Chrome DevTools Protocol command to an \
+    exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. \
+    Runtime.evaluate executes JavaScript with the page's privileges.";
+
+// ── Shared arguments ────────────────────────────────────────────────────
+
+pub(super) fn invalid_arguments(tool: &str, detail: &str) -> ToolResult {
+    let code = json!({"code":"invalid_arguments", "tool":tool, "detail":detail});
+    ToolResult::error(format!("{tool}: {detail}")).with_structured(code)
+}
+
+fn foreground(args: &Value) -> Result<bool, ToolResult> {
+    match args["delivery_mode"].as_str() {
+        None => Ok(false),
+        Some(mode) if mode.eq_ignore_ascii_case("background") => Ok(false),
+        Some(mode) if mode.eq_ignore_ascii_case("foreground") => Ok(true),
+        Some(other) => Err(ToolResult::error(format!(
+            "delivery_mode must be \"background\" or \"foreground\", got {other:?}"
+        ))),
+    }
+}
+
+pub(crate) struct BrowserCommand(Caller, Action);
+enum Action {
+    State(i64, u64, Observation),
+    Prepare(Preparation, bool),
+    Cdp(TabTarget, String, Value, bool),
+}
+impl BrowserCommand {
+    pub(crate) fn decode(
+        name: &str,
         args: &Value,
-    ) -> ProtectedResourceOwnership {
-        if adapter_id == "private_observation" {
-            browser_resource_ownership(&self.engine, args)
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, String> {
-        if adapter_id == "private_observation"
-            && args.get("target_id").and_then(Value::as_str).is_some()
-        {
-            browser_protected_resource_scope(&self.engine, args, "get_browser_state").await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        // Snapshot mode: target_id (+ tab_id) — uses existing capabilities.
-        if let Some(target_id) = args.opt_str("target_id") {
-            let session = match require_explicit_session(&args) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            let tab_id = match args.opt_str("tab_id") {
-                Some(t) => t,
-                None => {
-                    return BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserTabRequired,
-                        "snapshot mode requires a tab_id from a prior bind",
-                    )
-                    .to_tool_result()
-                }
-            };
-            let snapshot_format = args
-                .opt_str("snapshot_format")
-                .unwrap_or_else(|| "dom_refs_v1".into());
-            let include_screenshot = match args.get("include_screenshot") {
-                None => false,
-                Some(Value::Bool(include)) => *include,
-                Some(_) => {
-                    return ToolResult::error(
-                        "Field include_screenshot has wrong type: expected boolean",
-                    )
-                }
-            };
-            if snapshot_format != "dom_refs_v1" && snapshot_format != "semantic_v2" {
-                return ToolResult::error(format!(
-                    "snapshot_format must be \"dom_refs_v1\" or \"semantic_v2\", got {snapshot_format:?}"
-                ));
+        session: &str,
+        owner: &str,
+        mode: crate::restrictions::PermissionMode,
+        restrictions: crate::restrictions::Restrictions,
+        host: bool,
+    ) -> Result<Self, ToolResult> {
+        let caller = Caller {
+            session: session.to_owned(),
+            transport: Some(owner.to_owned()),
+            mode,
+            restrictions,
+            approved: false,
+            host,
+        };
+        let action = match name {
+            "get_browser_state" => {
+                let invalid = |detail: &str| invalid_arguments("get_browser_state", detail);
+                let (Some(pid), Some(window_id)) = (args.opt_i64("pid"), args.opt_u64("window_id"))
+                else {
+                    return Err(invalid("pass pid and window_id of a native browser window"));
+                };
+                Action::State(pid, window_id, Observation::decode(args)?)
             }
-            if snapshot_format == "dom_refs_v1"
-                && (args.opt_str("scope_ref").is_some()
-                    || args.opt_str("query").is_some()
-                    || args.opt_str("continuation").is_some())
-            {
-                return ToolResult::error(
-                    "scope_ref, query, and continuation require snapshot_format=\"semantic_v2\"",
+            "browser_prepare" => {
+                let invalid = |detail: &str| invalid_arguments("browser_prepare", detail);
+                let given = |name: &str| args.get(name).filter(|value| !value.is_null());
+                let profile = given("profile").map(|value| serde_json::from_value(value.clone()));
+                let profile: Option<IsolatedProfile> = profile.transpose().map_err(|error| {
+                    invalid(&format!("invalid browser profile request: {error}"))
+                })?;
+                let strategy = given("strategy");
+                if strategy.is_some_and(|strategy| *strategy != json!({"kind":"existing_profile"}))
+                {
+                    return Err(invalid(
+                "invalid browser preparation strategy. Pass an object: \"strategy\": {\"kind\": \
+                 \"existing_profile\"}, with pid and window_id from list_windows.",
+            ));
+                }
+                let allow_launch = args.bool_or("allow_launch", false);
+                let launches = strategy.is_none() && profile.is_some() && allow_launch;
+                let pid = match args.get("pid") {
+                    None if launches => None,
+                    _ if strategy.is_some() => args.opt_i64("pid"),
+                    _ => Some(args.require_i64("pid")?),
+                };
+                let persists = matches!(profile, Some(IsolatedProfile::IsolatedNamed { .. }));
+                let foreground = foreground(args)?;
+                let window_id = args.opt_u64("window_id");
+                let existing =
+                    match (strategy, pid, window_id, &profile) {
+                        (None, ..) => None,
+                        (_, Some(pid), Some(window_id), None) if !allow_launch => {
+                            Some((pid, window_id))
+                        }
+                        _ => return Err(invalid(
+                            "strategy existing_profile needs the pid and window_id of the running \
+                     browser, and no profile or allow_launch",
+                        )),
+                    };
+                let ask = Preparation {
+                    pid,
+                    window_id,
+                    existing,
+                    profile,
+                    allow_launch,
+                    foreground,
+                };
+                Action::Prepare(ask, persists)
+            }
+            _ => {
+                let target = TabTarget::new(
+                    args.require_str("target_id")?,
+                    args.require_str("tab_id")?,
+                    args,
+                );
+                let method = args.require_str("method")?;
+                let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                validate_command(&method, &params).map_err(ToolResult::error)?;
+                let foreground = foreground(args)?;
+                Action::Cdp(target, method, params, foreground)
+            }
+        };
+        Ok(Self(caller, action))
+    }
+    pub(crate) fn existing_profile(&self) -> bool {
+        matches!(&self.1, Action::Prepare(p, _) if p.existing.is_some())
+    }
+    pub(crate) fn tab(&self) -> Option<&TabTarget> {
+        match &self.1 {
+            Action::Cdp(target, ..) => Some(target),
+            _ => None,
+        }
+    }
+    pub(crate) fn approved(&mut self) {
+        self.0.approved = true;
+    }
+}
+impl BrowserEngine {
+    pub(crate) async fn run(
+        &self,
+        BrowserCommand(caller, action): BrowserCommand,
+        captures: &CaptureService,
+    ) -> ToolResult {
+        match action {
+            Action::State(pid, window, observation) => {
+                self.state(caller, pid, window, observation, captures).await
+            }
+            Action::Prepare(ask, persists) => self.prepare_browser(caller, ask, persists).await,
+            Action::Cdp(target, method, params, foreground) => {
+                self.cdp(
+                    caller,
+                    target.target,
+                    target.tab,
+                    &method,
+                    params,
+                    foreground,
+                )
+                .await
+            }
+        }
+        .unwrap_or_else(|r| r)
+    }
+    async fn state(
+        &self,
+        caller: Caller,
+        pid: i64,
+        window_id: u64,
+        observation: Observation,
+        captures: &CaptureService,
+    ) -> Result<ToolResult, ToolResult> {
+        let window = self
+            .bind(
+                &caller,
+                pid,
+                window_id,
+                observation.refresh_target_id.as_deref(),
+            )
+            .await?;
+        let (id, tabs) = (&window.id, &window.tabs);
+        let mut text = format!("bound target {id} (exact) with {} tab(s)", tabs.len());
+        for tab in tabs {
+            let active = json!(tab.active);
+            text += &format!(
+                "\ntab_id={} active={active} title={:?}",
+                tab.tab_id, tab.title
+            );
+        }
+        let mut binding = json!({
+            "status": "ok",
+            "mode": "bind",
+            "target_id": id,
+            "binding_quality": "exact",
+            "binding_route": if window.embedded { "embedded_single_page" } else { "native_cdp_window" },
+            "endpoint_access_class": window.access,
+            "mutation_allowed": true,
+            "native_title": window.title,
+            "tabs": tabs,
+        });
+        let image = observation
+            .read(self, &caller, &window, captures, &mut binding)
+            .await?;
+        if let Some(tab) = binding["tab_id"].as_str() {
+            text.push_str(&format!("\nSelected tab_id={tab}"));
+        }
+        if let Some(snapshot) = binding["snapshot"].as_str() {
+            text.push('\n');
+            text.push_str(snapshot);
+        }
+        if let Some(id) = binding["capture_id"].as_str() {
+            crate::window_state_view::append_capture_id(&mut text, id);
+        }
+        let mut result = ToolResult::text(text).with_structured(binding);
+        result.content.extend(image);
+        Ok(result)
+    }
+
+    async fn prepare_browser(
+        &self,
+        caller: Caller,
+        ask: Preparation,
+        persists: bool,
+    ) -> Result<ToolResult, ToolResult> {
+        let pid = ask.pid;
+        let prepared = self.prepare(&caller, ask).await;
+        let (prepared, window) = prepared.map_err(|refusal| {
+            if refusal.code != Code::BackgroundUnavailable {
+                return ToolResult::from(refusal);
+            }
+            crate::wire::browser_not_prepared(&refusal)
+        })?;
+        let (action, done, bound, next) = match prepared {
+            Prepared::Already => (
+                "already_prepared",
+                "The app's DevTools endpoint is connected",
+                "and bound",
+                "",
+            ),
+            Prepared::Attached => (
+                "attached_existing_profile",
+                "Attached to the running browser",
+                "and bound its window",
+                " Bind its window with get_browser_state.",
+            ),
+            Prepared::Launched { .. } => (
+                "launched_isolated_browser",
+                "Launched a separate browser on a driver-owned profile",
+                "and bound its window",
+                " Find its window with list_windows, then bind it with get_browser_state.",
+            ),
+        };
+        let message = match window {
+            Some(_) => format!("{done} {bound}. Use target_id and tabs with browser_cdp."),
+            None => format!("{done}.{next}"),
+        };
+        let mut result = json!({
+            "status": "ok",
+            "prepared": true,
+            "action": action,
+            "message": message,
+            "prepared_pid": pid,
+            "side_effects": {"launched_browser":false, "created_profile":false},
+        });
+        if let Some(window) = window {
+            result["window_id"] = json!(window.window_id);
+            result["target_id"] = json!(window.id);
+            result["tabs"] = json!(window.tabs);
+        }
+        if let Prepared::Launched {
+            pid,
+            created_profile,
+        } = prepared
+        {
+            result["prepared_pid"] = json!(pid);
+            result["side_effects"] =
+                json!({"launched_browser":true, "created_profile":created_profile});
+            let owner = caller.transport.as_deref().unwrap_or(&caller.session);
+            let ttl = crate::session::DEFAULT_SESSION_IDLE_TTL;
+            let session = crate::session::session_snapshot(&caller.session, owner, ttl);
+            if let Some(session) = session.filter(|session| !session.ending) {
+                result["lifecycle"] = json!({
+                    "owner": "session",
+                    "idle_expires_in_seconds": session.idle_ttl.as_secs(),
+                    "process_ends_with_session": true,
+                    "profile_persists_after_session": persists,
+                });
+            }
+        }
+        Ok(ToolResult::text(format!("browser_prepare: {message}")).with_structured(result))
+    }
+
+    async fn cdp(
+        &self,
+        caller: Caller,
+        target: String,
+        tab: String,
+        method: &str,
+        params: Value,
+        foreground: bool,
+    ) -> Result<ToolResult, ToolResult> {
+        let (window, tab) = self.tab(&caller.session, &target, &tab)?;
+        let input = method.starts_with("Input.") && !window.embedded;
+        let activates = input && self.platform.input_activates();
+        if (activates || method == "Page.bringToFront") && !foreground {
+            let message = format!(
+                "{method} may activate the browser. Foreground delivery requires host approval."
+            );
+            return Err(refuse(Code::BackgroundUnavailable, message).into());
+        }
+        let cdp = &window.cdp;
+        let page = cdp.page(&tab.target).await.map_err(|error| {
+            if cdp.is_closed() {
+                return refuse(
+                    Code::BrowserBindingStale,
+                    "the browser closed; call list_windows for a current browser window",
                 );
             }
-            if snapshot_format == "semantic_v2" {
-                let snapshot = match self
-                    .engine
-                    .snapshot_tab_semantic(
-                        &session,
-                        &target_id,
-                        &tab_id,
-                        args.opt_str("scope_ref").as_deref(),
-                        args.opt_str("query").as_deref(),
-                        args.opt_str("continuation").as_deref(),
-                    )
-                    .await
-                {
-                    Ok(outcome) => {
-                        let refs = outcome
-                            .refs
-                            .iter()
-                            .map(semantic_ref_value)
-                            .collect::<Vec<_>>();
-                        let content_refs = outcome
-                            .content_refs
-                            .iter()
-                            .map(semantic_ref_value)
-                            .collect::<Vec<_>>();
-                        ToolResult::text(format!(
-                            "semantic snapshot p{} of {}: {} action ref(s), {} content ref(s)",
-                            outcome.snapshot_id,
-                            outcome.url,
-                            refs.len(),
-                            content_refs.len()
-                        ))
-                        .with_structured(json!({
-                            "status": "ok",
-                            "mode": "snapshot",
-                            "target_id": target_id,
-                            "tab_id": tab_id,
-                            "snapshot": {
-                                "id": format!("p{}", outcome.snapshot_id),
-                                "format": "semantic_v2",
-                                "complete": outcome.complete,
-                                "scope": outcome.scope,
-                                "selected_nodes": outcome.selected_nodes,
-                                "total_nodes": outcome.total_nodes,
-                                "node_budget": super::semantic::DEFAULT_SEMANTIC_NODE_BUDGET,
-                                "omitted": {
-                                    "css_hidden": outcome.omissions.css_hidden,
-                                    "offscreen": outcome.omissions.offscreen,
-                                    "page_occluded": outcome.omissions.page_occluded,
-                                    "no_layout": outcome.omissions.no_layout,
-                                    "unknown": outcome.omissions.unknown,
-                                    "budget": outcome.omissions.budget,
-                                    "unprovable_frame": outcome.omissions.unprovable_frame,
-                                },
-                                "continuation": outcome.continuation,
-                            },
-                            "page": {
-                                "url": outcome.url,
-                                "title": outcome.title,
-                            },
-                            "outline": outcome.outline,
-                            "refs": refs,
-                            "content_refs": content_refs,
-                            "oopif": {
-                                "status": outcome.oopif.as_str(),
-                                "frames": outcome.oopif.frames(),
-                            },
-                        }))
-                    }
-                    Err(refusal) => return refusal.to_tool_result(),
-                };
-                if include_screenshot {
-                    return match self
-                        .engine
-                        .capture_tab_screenshot(&session, &target_id, &tab_id)
-                        .await
-                    {
-                        Ok(screenshot) => with_tab_screenshot(snapshot, screenshot),
-                        Err(refusal) => refusal.to_tool_result(),
-                    };
-                }
-                return snapshot;
+            let message = format!(
+                "tab {} is no longer open: {error}. Call get_browser_state for current tabs",
+                tab.tab_id
+            );
+            refuse(Code::BrowserTabNotFound, message)
+        })?;
+        let _turn = page.turn.lock().await;
+        self.authorize_origin(&caller.restrictions, cdp, &tab)
+            .await?;
+        let before = page.settled(None).await;
+        let full_tree = method == "Accessibility.getFullAXTree" && params == json!({});
+        let result = match (page.dialog(), method == "Page.handleJavaScriptDialog") {
+            (Some(open), false) => return Err(blocked(&open)),
+            (None, true) => {
+                let message = "Page.handleJavaScriptDialog: no open dialog on this tab";
+                return Err(ToolResult::error(message));
             }
-            let snapshot = match self
-                .engine
-                .snapshot_tab(&session, &target_id, &tab_id)
+            (Some(open), true) => {
+                let result = cdp.call(Some(&page.session), method, params).await;
+                if result.is_ok() {
+                    page.dialog_handled(open.id);
+                }
+                result
+            }
+            (None, false) => cdp
+                .call_until_dialog(&page, method, params)
                 .await
-            {
-                Ok(outcome) => {
-                    let ref_list: Vec<Value> = outcome
-                        .refs
-                        .iter()
-                        .map(|(ext, entry)| {
-                            json!({
-                                "ref": ext,
-                                "node": entry.node_name,
-                                "label": entry.label,
-                                "frame": entry.frame.kind.as_str(),
-                            })
-                        })
-                        .collect();
-                    ToolResult::text(format!(
-                        "snapshot p{} of {}: {} interactive element(s)",
-                        outcome.snapshot_id,
-                        outcome.url,
-                        ref_list.len()
-                    ))
-                    .with_structured(json!({
-                        "status": "ok",
-                        "mode": "snapshot",
-                        "target_id": target_id,
-                        "tab_id": tab_id,
-                        "snapshot_id": format!("p{}", outcome.snapshot_id),
-                        "url": outcome.url,
-                        "refs": ref_list,
-                        "truncated": outcome.truncated,
-                        "oopif": {
-                            "status": outcome.oopif.as_str(),
-                            "frames": outcome.oopif.frames(),
-                        },
-                    }))
-                }
-                Err(refusal) => return refusal.to_tool_result(),
-            };
-            if include_screenshot {
-                return match self
-                    .engine
-                    .capture_tab_screenshot(&session, &target_id, &tab_id)
-                    .await
-                {
-                    Ok(screenshot) => with_tab_screenshot(snapshot, screenshot),
-                    Err(refusal) => refusal.to_tool_result(),
-                };
+                .map_err(|open| blocked(&open))?,
+        };
+        // Evaluated code and input can replace the document as well as
+        // Page.navigate, so the events decide whether one did.
+        let interrupted = result.as_ref().is_err_and(|error| error.document_gone());
+        let after = page.settled(before.filter(|_| interrupted)).await;
+        let mut receipt = json!({"status":"ok", "nav_epoch":after});
+        let result = match result {
+            Ok(result) => result,
+            Err(_) if interrupted && after > before => {
+                receipt["interrupted_by_navigation"] = json!(true);
+                return Ok(ToolResult::text("ok").with_structured(receipt));
             }
-            return snapshot;
-        }
-
-        // Bind mode: pid + window_id.
-        let pid = match args.require_i64("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
+            Err(error) => return Err(ToolResult::error(error.to_string())),
         };
-        let window_id = match args.require_u64("window_id") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let session = match require_explicit_session(&args) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-
-        let transport_session = args.opt_str("_transport_session_id");
-        match self
-            .engine
-            .bind_native(&session, transport_session.as_deref(), pid, window_id)
-            .await
-        {
-            Ok((target_id, record)) => {
-                let tabs: Vec<Value> = record
-                    .tabs
-                    .values()
-                    .map(|t| {
-                        json!({
-                            "tab_id": t.tab_id,
-                            "title": t.title,
-                            "url": t.url,
-                            "active": t.active,
-                        })
-                    })
-                    .collect();
-                let quality = match record.quality {
-                    BindingQuality::Exact => "exact",
-                    BindingQuality::Heuristic => "heuristic",
-                };
-                let binding_route = if record.cdp_window_id.is_some() {
-                    "native_cdp_window"
-                } else {
-                    "embedded_single_page"
-                };
-                ToolResult::text(format!(
-                    "bound target {target_id} ({quality}) with {} tab(s)",
-                    tabs.len()
-                ))
-                .with_structured(json!({
-                    "status": "ok",
-                    "mode": "bind",
-                    "target_id": target_id,
-                    "binding_quality": quality,
-                    "binding_route": binding_route,
-                    "mutation_allowed": record.quality == BindingQuality::Exact,
-                    "native_title": record.native_title,
-                    "tabs": tabs,
-                }))
-            }
-            Err(refusal) => refusal.to_tool_result(),
-        }
-    }
-}
-
-// ── browser_prepare ──────────────────────────────────────────────────────────
-
-pub struct BrowserPrepareTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl BrowserPrepareTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        let def = ToolDef {
-            name: "browser_prepare".into(),
-            description: "Explicitly prepare an owned DevTools endpoint for a browser \
-                pid. Existing endpoints are detected without side effects. Acting setup \
-                for an isolated profile requires host approval or a short-lived setup \
-                token plus allow_launch=true. It launches a separate browser and never \
-                copies, modifies, or terminates the requested user profile. Existing-profile \
-                attachment is explicit and follows the daemon's immutable permission mode: \
-                standard requires a certified protected-consent provider, bounded requires \
-                a launch-approved exact resource manifest plus protected indicator, and \
-                unrestricted requires explicit trusted startup risk acceptance. Ordinary MCP \
-                transport approval never proves profile consent. On proven platforms, an \
-                authorized request also permits one bounded exact-window setup: \
-                open the recognized browser product's fixed remote-debugging page, toggle \
-                its uniquely matched per-instance checkbox, prove the PID-owned loopback \
-                endpoint, and close the temporary tab. Every visible effect is reported; \
-                ambiguity is refused."
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "pid": { "type": "integer", "description": "Browser process id to prepare." },
-                    "window_id": { "type": "integer", "description": "Exact native window approval anchor; required for strategy.kind=existing_profile." },
-                    "approval_token": {
-                        "type": "string",
-                        "description": "Legacy single-use setup token. Existing-profile use is disabled unless a trusted launcher explicitly enables the same-user-writable compatibility path."
-                    },
-                    "allow_launch": {
-                        "type": "boolean",
-                        "description": "Allow a separate driver-owned isolated Chromium process to be launched (default false)."
-                    },
-                    "profile": {
-                        "type": "object",
-                        "properties": {
-                            "mode": { "type": "string", "enum": ["isolated_new", "isolated_named"] },
-                            "name": { "type": "string", "description": "Required only for isolated_named; 1-64 path-safe ASCII characters." }
-                        },
-                        "required": ["mode"],
-                        "additionalProperties": false
-                    },
-                    "strategy": {
-                        "type": "object",
-                        "properties": {
-                            "kind": { "type": "string", "enum": ["existing_profile"] }
-                        },
-                        "required": ["kind"],
-                        "additionalProperties": false
-                    },
-                    "session": schema_session(),
-                },
-                "required": ["pid"],
-                "additionalProperties": true
-            }),
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-        };
-        Self { def, engine }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserPrepareTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let pid = match args.require_i64("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let session = match require_explicit_session(&args) {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-        let profile = match args.get("profile") {
-            None | Some(Value::Null) => None,
-            Some(value) => match serde_json::from_value::<PrepareProfile>(value.clone()) {
-                Ok(profile) => Some(profile),
-                Err(error) => {
-                    return ToolResult::error(format!("invalid browser profile request: {error}"))
-                }
-            },
-        };
-        let strategy = match args.get("strategy") {
-            None | Some(Value::Null) => None,
-            Some(value) => match serde_json::from_value::<PrepareStrategy>(value.clone()) {
-                Ok(strategy) => Some(strategy),
-                Err(error) => {
-                    return ToolResult::error(format!(
-                        "invalid browser preparation strategy: {error}"
-                    ))
-                }
-            },
-        };
-        let approval_token = args.opt_str("approval_token");
-        let authorization = if strategy == Some(PrepareStrategy::ExistingProfile) {
-            approval_token.map(PrepareAuthorization::ApprovalArtifact)
-        } else if args
-            .get(MCP_HOST_APPROVAL_ARG)
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            Some(PrepareAuthorization::McpHost)
-        } else {
-            approval_token.map(PrepareAuthorization::ApprovalArtifact)
-        };
-        let request = PrepareRequest {
-            pid,
-            window_id: args.opt_u64("window_id"),
-            session,
-            transport_session: args.opt_str("_transport_session_id"),
-            authorization,
-            strategy,
-            profile,
-            allow_launch: args.opt_bool("allow_launch").unwrap_or(false),
-        };
-        match self.engine.prepare_browser(request).await {
-            Ok(outcome) => {
-                let prepared = outcome.endpoint.is_some();
-                ToolResult::text(format!(
-                    "browser_prepare: {} — {}",
-                    if prepared {
-                        "endpoint available"
-                    } else {
-                        "no endpoint"
-                    },
-                    outcome.message
-                ))
-                .with_structured(json!({
-                    "status": "ok",
-                    "prepared": prepared,
-                    "action": outcome.action,
-                    "message": outcome.message,
-                    // The ws_url itself stays internal; expose only proof metadata.
-                    "endpoint_ownership": outcome.endpoint.map(|e| e.ownership),
-                    "prepared_pid": outcome.prepared_pid,
-                    "side_effects": outcome.side_effects,
-                    "attachment": outcome.attachment,
-                }))
-            }
-            Err(refusal) => refusal.to_tool_result(),
-        }
-    }
-}
-
-// ── browser_navigate ─────────────────────────────────────────────────────────
-
-pub struct BrowserNavigateTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl BrowserNavigateTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        let def = ToolDef {
-            name: "browser_navigate".into(),
-            description: "Navigate one tab of an exactly-bound browser target to a \
-                new URL (http/https/about only). Refused for heuristic bindings. \
-                Navigation invalidates all p<snapshot>:<index> refs for the tab."
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "target_id": schema_target_id(),
-                    "tab_id": schema_tab_id(),
-                    "url": { "type": "string", "description": "Destination URL (http:, https:, or about:)." },
-                    "session": schema_session(),
-                },
-                "required": ["target_id", "tab_id", "url"],
-                "additionalProperties": true
-            }),
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            open_world: true,
-        };
-        Self { def, engine }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserNavigateTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> ProtectedResourceOwnership {
-        if adapter_id == "browser_bound_input" {
-            browser_resource_ownership(&self.engine, args)
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, String> {
-        if adapter_id == "browser_bound_input" {
-            browser_protected_resource_scope(&self.engine, args, "browser_navigate").await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let (target_id, tab_id, url) = match (
-            args.require_str("target_id"),
-            args.require_str("tab_id"),
-            args.require_str("url"),
-        ) {
-            (Ok(t), Ok(tab), Ok(u)) => (t, tab, u),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
-        };
-        let session = match require_explicit_session(&args) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        let lower = url.to_ascii_lowercase();
-        if !(lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("about:"))
-        {
-            return ToolResult::error(format!(
-                "browser_navigate only accepts http/https/about URLs, got: {url}"
-            ));
-        }
-
-        let _mutation = match self
-            .engine
-            .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
-            .engine
-            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(v) => v,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-
-        match validated
-            .conn
-            .call(
-                Some(&validated.cdp_session),
-                "Page.navigate",
-                json!({ "url": url }),
-            )
-            .await
-        {
-            Ok(result) => {
-                if let Some(err_text) = result.get("errorText").and_then(Value::as_str) {
-                    return ToolResult::error(format!("navigation failed: {err_text}"));
-                }
-                // Refs die with the old document.
-                self.engine
-                    .store
-                    .invalidate_tab_snapshots(&session, &target_id, &tab_id);
-                ToolResult::text(format!("navigated {tab_id} to {url}")).with_structured(json!({
-                    "status": "ok",
-                    "target_id": target_id,
-                    "tab_id": tab_id,
-                    "url": url,
-                    "refs_invalidated": true,
-                }))
-            }
-            Err(e) => ToolResult::error(format!("Page.navigate failed: {e}")),
-        }
-    }
-}
-
-// ── browser_click ────────────────────────────────────────────────────────────
-
-pub struct BrowserClickTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl BrowserClickTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        let def = ToolDef {
-            name: "browser_click".into(),
-            description: "Click a page element (by ref) or viewport coordinates in an \
-                exactly-bound tab. Default route is trusted hardware-like input \
-                (Input.dispatchMouseEvent), and refuses where that route cannot \
-                preserve standalone-browser background posture. \
-                input_route=\"dom_event\" (synthetic \
-                el.click(), ref required) is used only when explicitly requested. \
-                Refused for heuristic bindings."
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "target_id": schema_target_id(),
-                    "tab_id": schema_tab_id(),
-                    "session": schema_session(),
-                    "ref": schema_ref(),
-                    "x": { "type": "number", "description": "Viewport x (CSS px) — alternative to ref." },
-                    "y": { "type": "number", "description": "Viewport y (CSS px) — alternative to ref." },
-                    "input_route": {
-                        "type": "string",
-                        "enum": ["trusted", "dom_event"],
-                        "description": "\"trusted\" (default): Input.dispatchMouseEvent. \
-                            It refuses rather than foregrounding a standalone browser. \
-                            \"dom_event\": synthetic full-background DOM click, only \
-                            when explicitly requested."
-                    },
-                },
-                "required": ["target_id", "tab_id"],
-                "additionalProperties": true
-            }),
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            open_world: true,
-        };
-        Self { def, engine }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserClickTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> ProtectedResourceOwnership {
-        if adapter_id == "browser_bound_input" {
-            browser_resource_ownership(&self.engine, args)
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, String> {
-        if adapter_id == "browser_bound_input" {
-            browser_protected_resource_scope(&self.engine, args, "browser_click").await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let (target_id, tab_id) = match (args.require_str("target_id"), args.require_str("tab_id"))
-        {
-            (Ok(t), Ok(tab)) => (t, tab),
-            (Err(e), _) | (_, Err(e)) => return e,
-        };
-        let session = match require_explicit_session(&args) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        let route = args
-            .opt_str("input_route")
-            .unwrap_or_else(|| "trusted".into());
-        if route != "trusted" && route != "dom_event" {
-            return ToolResult::error(format!(
-                "input_route must be \"trusted\" or \"dom_event\", got {route:?}"
-            ));
-        }
-        let ext_ref = args.opt_str("ref");
-        let coords = match (args.opt_f64("x"), args.opt_f64("y")) {
-            (Some(x), Some(y)) => Some((x, y)),
-            (None, None) => None,
-            _ => return ToolResult::error("pass both x and y, or neither"),
-        };
-        if ext_ref.is_none() && coords.is_none() {
-            return ToolResult::error("browser_click needs a ref or x/y coordinates");
-        }
-        if route == "dom_event" && ext_ref.is_none() {
-            return ToolResult::error("input_route=dom_event requires a ref");
-        }
-
-        // Resolve the ref BEFORE revalidation? No — revalidate first so a
-        // stale binding refuses before we touch the page at all.
-        let _mutation = match self
-            .engine
-            .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
-            .engine
-            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(v) => v,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        if route == "trusted" && validated.record.cdp_window_id.is_some() {
-            if let Some(limitation) = self
-                .engine
-                .platform
-                .standalone_trusted_input_background_limitation()
-            {
-                return BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserInputTrustUnavailable,
-                    format!(
-                        "{limitation}; use input_route=\"dom_event\" with a ref for a synthetic full-background click"
-                    ),
-                )
-                .with_detail(json!({
-                    "requested_route": "trusted",
-                    "limitation": limitation,
-                    "alternative_route": "dom_event",
-                    "alternative_requires_ref": true,
-                    "trusted_delivery_attempted": false,
-                }))
-                .to_tool_result();
-            }
-        }
-
-        // Ref path: re-prove the ref's frame/document identity and get
-        // the session (tab or contained OOPIF child) its node lives in.
-        let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
-            Some(r) => {
-                let entry = match self
-                    .engine
-                    .store
-                    .resolve_ref(&session, &target_id, &tab_id, r)
-                {
-                    Ok(entry) => entry,
-                    Err(refusal) => return refusal.to_tool_result(),
-                };
-                if entry.semantic && !entry.actions.contains(&BrowserActionKind::Click) {
-                    return BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserActionUnavailable,
-                        format!("semantic ref {r} does not declare the click action"),
-                    )
-                    .to_tool_result();
-                }
-                let frame_session = match self
-                    .engine
-                    .frame_session_for_mutation(
-                        &session,
-                        &target_id,
-                        &tab_id,
-                        &validated,
-                        &entry.frame,
-                    )
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(refusal) => return refusal.to_tool_result(),
-                };
-                (
-                    Some(entry.backend_node_id),
-                    Some(entry.frame.kind.as_str()),
-                    frame_session,
-                )
-            }
-            None => (None, None, validated.cdp_session.clone()),
-        };
-
-        let conn = &validated.conn;
-        let cdp = cdp_session.as_str();
-
-        // dom_event route: explicit opt-in only.
-        if route == "dom_event" {
-            let backend = backend_node_id.expect("checked above");
-            let resolved = match conn
-                .call(
-                    Some(cdp),
-                    "DOM.resolveNode",
-                    json!({ "backendNodeId": backend }),
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(_) => {
-                    return BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRefStale,
-                        "the ref's node no longer resolves in the live page",
-                    )
-                    .to_tool_result()
-                }
-            };
-            let object_id = match resolved
-                .get("object")
-                .and_then(|o| o.get("objectId"))
-                .and_then(Value::as_str)
-            {
-                Some(o) => o.to_owned(),
-                None => {
-                    return BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRefStale,
-                        "the ref's node has no live object in the page",
-                    )
-                    .to_tool_result()
-                }
-            };
-            // Cursor feedback is best-effort and visual-only. A missing box
-            // must not turn a valid DOM-event action into a refusal.
-            let _ = conn
-                .call(
-                    Some(cdp),
-                    "DOM.scrollIntoViewIfNeeded",
-                    json!({ "backendNodeId": backend }),
-                )
-                .await;
-            if let Ok(box_model) = conn
-                .call(
-                    Some(cdp),
-                    "DOM.getBoxModel",
-                    json!({ "backendNodeId": backend }),
-                )
-                .await
-            {
-                if let Some((x, y)) = quad_center(&box_model) {
-                    self.engine
-                        .visualize_browser_action(
-                            &session,
-                            &validated,
-                            cdp,
-                            x,
-                            y,
-                            BrowserVisualActionKind::Click,
-                        )
-                        .await;
-                }
-            }
-            return match conn
-                .call(
-                    Some(cdp),
-                    "Runtime.callFunctionOn",
-                    json!({
-                        "objectId": object_id,
-                        "functionDeclaration": "function() { this.click(); }",
-                    }),
-                )
-                .await
-            {
-                Ok(_) => ToolResult::text(format!(
-                    "dispatched DOM click on {} in {tab_id}",
-                    ext_ref.as_deref().unwrap_or("?")
-                ))
-                .with_structured(json!({
-                    "status": "ok",
-                    "route": "dom_event",
-                    "target_id": target_id,
-                    "tab_id": tab_id,
-                    "ref": ext_ref,
-                    "frame": frame_kind,
-                })),
-                Err(e) => ToolResult::error(format!("DOM click failed: {e}")),
-            };
-        }
-
-        // Trusted route: resolve a click point, then Input.dispatchMouseEvent.
-        let (x, y) = match (backend_node_id, coords) {
-            (Some(backend), _) => {
-                // Best effort scroll-into-view; ignore failure (older Chromium).
-                let _ = conn
-                    .call(
-                        Some(cdp),
-                        "DOM.scrollIntoViewIfNeeded",
-                        json!({ "backendNodeId": backend }),
-                    )
-                    .await;
-                let box_model = match conn
-                    .call(
-                        Some(cdp),
-                        "DOM.getBoxModel",
-                        json!({ "backendNodeId": backend }),
-                    )
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRefStale,
-                            "the ref's node has no layout box — it left the DOM or is hidden",
-                        )
-                        .to_tool_result()
-                    }
-                };
-                match quad_center(&box_model) {
-                    Some(pt) => pt,
-                    None => {
-                        return BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRefStale,
-                            "the ref's node returned an unusable layout box",
-                        )
-                        .to_tool_result()
-                    }
-                }
-            }
-            (None, Some(pt)) => pt,
-            (None, None) => unreachable!("validated above"),
-        };
-
-        self.engine
-            .visualize_browser_action(
-                &session,
-                &validated,
-                cdp,
-                x,
-                y,
-                BrowserVisualActionKind::Click,
-            )
-            .await;
-
-        if let Err(error) = conn
-            .call(
-                Some(cdp),
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": true }),
-            )
-            .await
-        {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserInputTrustUnavailable,
-                format!(
-                    "the target tab could not enter CDP focus emulation for trusted input: {error}"
-                ),
-            )
-            .to_tool_result();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-
-        let mut delivery_error = None;
-        for (event_type, click_count) in [("mousePressed", 1), ("mouseReleased", 1)] {
-            if let Err(error) = conn
-                .call(
-                    Some(cdp),
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": event_type,
-                        "x": x,
-                        "y": y,
-                        "button": "left",
-                        "clickCount": click_count,
-                    }),
-                )
-                .await
-            {
-                delivery_error = Some(error);
-                break;
-            }
-        }
-        let cleanup_error = conn
-            .call(
-                Some(cdp),
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": false }),
-            )
-            .await
-            .err();
-        if let Some(error) = delivery_error {
-            // Trusted input is the contract; we never silently fall back to
-            // synthetic events. Focus emulation has already been unwound.
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserInputTrustUnavailable,
-                format!(
-                    "trusted Input route failed ({error}) — re-run with \
-                     input_route=\"dom_event\" to explicitly request a synthetic click"
-                ),
-            )
-            .to_tool_result();
-        }
-        if let Some(error) = cleanup_error {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserInputTrustUnavailable,
-                format!(
-                    "trusted click was acknowledged but CDP focus emulation could not be restored ({error}); delivery is unknown and must not be retried automatically"
-                ),
-            )
-            .with_detail(json!({ "delivery": "unknown", "retryable": false }))
-            .to_tool_result();
-        }
-        ToolResult::text(format!("clicked ({x:.0}, {y:.0}) in {tab_id}")).with_structured(json!({
-            "status": "ok",
-            "route": "trusted",
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": ext_ref,
-            "frame": frame_kind,
-            "x": x,
-            "y": y,
-        }))
-    }
-}
-
-/// Center of the content quad from a `DOM.getBoxModel` result.
-fn quad_center(box_model: &Value) -> Option<(f64, f64)> {
-    let quad = box_model.get("model")?.get("content")?.as_array()?;
-    if quad.len() < 8 {
-        return None;
-    }
-    let nums: Vec<f64> = quad.iter().filter_map(Value::as_f64).collect();
-    if nums.len() < 8 {
-        return None;
-    }
-    let xs = [nums[0], nums[2], nums[4], nums[6]];
-    let ys = [nums[1], nums[3], nums[5], nums[7]];
-    Some((xs.iter().sum::<f64>() / 4.0, ys.iter().sum::<f64>() / 4.0))
-}
-
-// ── browser_type ─────────────────────────────────────────────────────────────
-
-/// Editability check evaluated ON the ref's node (`this`), so focus is
-/// verified against the node's own root — Document or ShadowRoot — and
-/// behaves the same in the main frame, composed shadow DOM,
-/// same-process iframes, and OOPIF child documents.
-const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
-    const root = this.getRootNode(); \
-    const active = ('activeElement' in root) ? root.activeElement : null; \
-    if (active !== this) return false; \
-    if (this.isContentEditable) return true; \
-    if (this.tagName === 'TEXTAREA') return !this.disabled && !this.readOnly; \
-    if (this.tagName !== 'INPUT') return false; \
-    return !this.disabled && !this.readOnly && \
-        !['button','checkbox','color','file','hidden','image','radio','range','reset','submit']\
-        .includes((this.type || 'text').toLowerCase()); \
-}";
-
-const FOCUS_EMULATION_READY_CHECK: &str = "function() { \
-    const root = this.getRootNode(); \
-    const active = ('activeElement' in root) ? root.activeElement : null; \
-    return document.hasFocus() && active === this; \
-}";
-
-pub struct BrowserTypeTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl BrowserTypeTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        let def = ToolDef {
-            name: "browser_type".into(),
-            description: "Type text into an exactly-bound tab via the Input domain. \
-                mode=\"insert_text\" (default) uses Input.insertText; \
-                mode=\"keystrokes\" dispatches per-character key events. Pass a ref \
-                to an editable element from the latest snapshot. A ref is required; \
-                heuristic bindings are refused."
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "target_id": schema_target_id(),
-                    "tab_id": schema_tab_id(),
-                    "session": schema_session(),
-                    "text": { "type": "string", "description": "Text to type." },
-                    "ref": schema_ref(),
-                    "mode": {
-                        "type": "string",
-                        "enum": ["insert_text", "keystrokes"],
-                        "description": "insert_text (default): bulk Input.insertText. \
-                            keystrokes: per-character Input.dispatchKeyEvent."
-                    },
-                },
-                "required": ["target_id", "tab_id", "ref", "text"],
-                "additionalProperties": true
-            }),
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            open_world: true,
-        };
-        Self { def, engine }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserTypeTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> ProtectedResourceOwnership {
-        if adapter_id == "browser_bound_input" {
-            browser_resource_ownership(&self.engine, args)
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, String> {
-        if adapter_id == "browser_bound_input" {
-            browser_protected_resource_scope(&self.engine, args, "browser_type").await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let (target_id, tab_id, text) = match (
-            args.require_str("target_id"),
-            args.require_str("tab_id"),
-            args.require_str("text"),
-        ) {
-            (Ok(t), Ok(tab), Ok(x)) => (t, tab, x),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
-        };
-        let session = match require_explicit_session(&args) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        let mode = args.opt_str("mode").unwrap_or_else(|| "insert_text".into());
-        if mode != "insert_text" && mode != "keystrokes" {
-            return ToolResult::error(format!(
-                "mode must be \"insert_text\" or \"keystrokes\", got {mode:?}"
-            ));
-        }
-
-        let _mutation = match self
-            .engine
-            .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
-            .engine
-            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(v) => v,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-
-        let ext_ref = match args.require_str("ref") {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let entry = match self
-            .engine
-            .store
-            .resolve_ref(&session, &target_id, &tab_id, &ext_ref)
-        {
-            Ok(e) => e,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        if entry.semantic && !entry.actions.contains(&BrowserActionKind::Type) {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                format!("semantic ref {ext_ref} does not declare the type action"),
-            )
-            .to_tool_result();
-        }
-        // Re-prove the ref's frame identity; typing routes to the frame's
-        // own session (tab, or the contained OOPIF child session).
-        let cdp_session = match self
-            .engine
-            .frame_session_for_mutation(&session, &target_id, &tab_id, &validated, &entry.frame)
-            .await
-        {
-            Ok(s) => s,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let conn = &validated.conn;
-        let cdp = cdp_session.as_str();
-
-        if let Err(_e) = conn
-            .call(
-                Some(cdp),
-                "DOM.focus",
-                json!({ "backendNodeId": entry.backend_node_id }),
-            )
-            .await
-        {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRefStale,
-                "the ref's node can no longer be focused — re-snapshot the tab",
-            )
-            .to_tool_result();
-        }
-        // Frame- and shadow-aware editability check: evaluated on the
-        // ref's own node so it works identically for the main document,
-        // shadow roots (getRootNode().activeElement), same-process
-        // iframes, and OOPIF child documents.
-        let object_id = match conn
-            .call(
-                Some(cdp),
-                "DOM.resolveNode",
-                json!({ "backendNodeId": entry.backend_node_id }),
-            )
-            .await
-            .ok()
-            .and_then(|resolved| {
-                resolved
-                    .get("object")
-                    .and_then(|o| o.get("objectId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }) {
-            Some(o) => o,
-            None => {
-                return BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRefStale,
-                    "the ref's node no longer resolves in the live page",
-                )
-                .to_tool_result()
-            }
-        };
-        let editable = conn
-            .call(
-                Some(cdp),
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": EDITABLE_AND_FOCUSED_CHECK,
-                    "returnByValue": true,
-                }),
-            )
-            .await;
-        if !matches!(
-            editable,
-            Ok(ref value) if value["result"]["value"].as_bool() == Some(true)
-        ) {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserInputTrustUnavailable,
-                "the requested ref is not a focused editable element",
-            )
-            .to_tool_result();
-        }
-
-        // Give the recording a visual target before text delivery. Keep this
-        // best-effort: editability/input semantics never depend on the overlay.
-        let _ = conn
-            .call(
-                Some(cdp),
-                "DOM.scrollIntoViewIfNeeded",
-                json!({ "backendNodeId": entry.backend_node_id }),
-            )
-            .await;
-        if let Ok(box_model) = conn
-            .call(
-                Some(cdp),
-                "DOM.getBoxModel",
-                json!({ "backendNodeId": entry.backend_node_id }),
-            )
-            .await
-        {
-            if let Some((x, y)) = quad_center(&box_model) {
-                self.engine
-                    .visualize_browser_action(
-                        &session,
-                        &validated,
-                        cdp,
-                        x,
-                        y,
-                        BrowserVisualActionKind::Type,
-                    )
-                    .await;
-            }
-        }
-
-        let requested_chars = text.chars().count();
-        let (typed, delivered_chars) = if mode == "insert_text" {
-            match conn
-                .call(Some(cdp), "Input.insertText", json!({ "text": text }))
-                .await
-            {
-                Ok(_) => (Ok(()), requested_chars),
-                Err(error) => (Err(error), 0),
-            }
-        } else {
-            if let Err(error) = conn
-                .call(
-                    Some(cdp),
-                    "Emulation.setFocusEmulationEnabled",
-                    json!({ "enabled": true }),
-                )
-                .await
-            {
-                return BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserInputTrustUnavailable,
-                    format!(
-                        "the inactive tab could not enter CDP focus emulation for trusted keystrokes: {error}"
-                    ),
-                )
-                .to_tool_result();
-            }
-            let mut focus_ready = false;
-            let mut focus_error = None;
-            for _ in 0..20 {
-                if let Err(error) = conn
-                    .call(
-                        Some(cdp),
-                        "DOM.focus",
-                        json!({ "backendNodeId": entry.backend_node_id }),
-                    )
-                    .await
-                {
-                    focus_error = Some(error);
-                    break;
-                }
-                let ready = conn
-                    .call(
-                        Some(cdp),
-                        "Runtime.callFunctionOn",
-                        json!({
-                            "objectId": object_id,
-                            "functionDeclaration": FOCUS_EMULATION_READY_CHECK,
-                            "returnByValue": true,
-                        }),
-                    )
-                    .await;
-                if matches!(
-                    ready,
-                    Ok(ref value) if value["result"]["value"].as_bool() == Some(true)
-                ) {
-                    focus_ready = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-            if !focus_ready {
-                let _ = conn
-                    .call(
-                        Some(cdp),
-                        "Emulation.setFocusEmulationEnabled",
-                        json!({ "enabled": false }),
-                    )
-                    .await;
-                return BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserInputTrustUnavailable,
-                    format!(
-                        "the exact editable ref did not become focus-ready under CDP emulation{}",
-                        focus_error
-                            .as_ref()
-                            .map(|error| format!(": {error}"))
-                            .unwrap_or_default()
-                    ),
-                )
-                .to_tool_result();
-            }
-            // Chromium acknowledges focus emulation before every renderer's
-            // trusted-input path is ready. Edge on Linux can otherwise drop
-            // the first one or two characters while still returning success.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if let Err(error) = conn
-                .call(
-                    Some(cdp),
-                    "DOM.focus",
-                    json!({ "backendNodeId": entry.backend_node_id }),
-                )
-                .await
-            {
-                let _ = conn
-                    .call(
-                        Some(cdp),
-                        "Emulation.setFocusEmulationEnabled",
-                        json!({ "enabled": false }),
-                    )
-                    .await;
-                return BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRefStale,
-                    format!("the exact editable ref became stale before trusted typing: {error}"),
-                )
-                .to_tool_result();
-            }
-            let mut result = Ok(());
-            let mut delivered = 0;
-            for ch in text.chars() {
-                let (key, key_text) = if ch == '\n' {
-                    ("Enter".to_string(), "\r".to_string())
-                } else {
-                    (ch.to_string(), ch.to_string())
-                };
-                let down = conn
-                    .call(
-                        Some(cdp),
-                        "Input.dispatchKeyEvent",
-                        json!({ "type": "keyDown", "key": key }),
-                    )
-                    .await;
-                let character = if down.is_ok() {
-                    conn.call(
-                        Some(cdp),
-                        "Input.dispatchKeyEvent",
-                        json!({
-                            "type": "char",
-                            "key": key,
-                            "text": key_text,
-                            "unmodifiedText": key_text,
-                        }),
-                    )
-                    .await
-                } else {
-                    Ok(json!({}))
-                };
-                let up = conn
-                    .call(
-                        Some(cdp),
-                        "Input.dispatchKeyEvent",
-                        json!({ "type": "keyUp", "key": key }),
-                    )
-                    .await;
-                if let Err(e) = down.and(character).and(up) {
-                    result = Err(e);
-                    break;
-                }
-                delivered += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-            }
-            if let Err(error) = conn
-                .call(
-                    Some(cdp),
-                    "Emulation.setFocusEmulationEnabled",
-                    json!({ "enabled": false }),
-                )
-                .await
-            {
-                result = Err(error);
-            }
-            (result, delivered)
-        };
-
-        match typed {
-            Ok(()) => ToolResult::text(format!(
-                "typed {} char(s) into {tab_id}",
-                requested_chars
-            ))
-            .with_structured(json!({
-                "status": "ok",
-                "target_id": target_id,
-                "tab_id": tab_id,
-                "ref": ext_ref,
-                "frame": entry.frame.kind.as_str(),
-                "mode": mode,
-                "chars": requested_chars,
-                "requested_chars": requested_chars,
-                "delivered_chars": delivered_chars,
-            })),
-            Err(e) => BrowserRefusal::new(
-                BrowserRefusalCode::BrowserInputIncomplete,
-                format!(
-                    "trusted Input typing stopped after {delivered_chars} of {requested_chars} character(s): {e}"
-                ),
-            )
-            .with_detail(json!({
-                "requested_chars": requested_chars,
-                "delivered_chars": delivered_chars,
-                "retryable": false,
-            }))
-            .to_tool_result(),
-        }
-    }
-}
-
-// ── browser_dialog ──────────────────────────────────────────────────────────
-
-pub struct BrowserDialogTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl BrowserDialogTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        Self {
-            def: ToolDef {
-                name: "browser_dialog".into(),
-                description: "Inspect or resolve a page-owned JavaScript alert, confirm, prompt, or beforeunload dialog on one exactly-bound tab. This never handles browser permission UI, extension UI, native dialogs, or file pickers. Inspect returns an opaque dialog_id; accept/dismiss require that exact current id. Resolution defaults to background delivery; Linux callers must explicitly request foreground delivery because Chromium's native modal cannot be resolved there without changing foreground posture.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "target_id": schema_target_id(),
-                        "tab_id": schema_tab_id(),
-                        "session": schema_session(),
-                        "action": { "type": "string", "enum": ["inspect", "accept", "dismiss"] },
-                        "dialog_id": { "type": "string", "description": "Opaque current dialog generation returned by action=inspect." },
-                        "prompt_text": { "type": "string", "description": "Sensitive response text, valid only when accepting a prompt dialog." },
-                        "delivery_mode": {
-                            "type": "string",
-                            "enum": ["background", "foreground"],
-                            "default": "background",
-                            "description": "Requested foreground posture for accept/dismiss. Linux Chromium requires foreground; inspect is read-only."
-                        }
-                    },
-                    "required": ["target_id", "tab_id", "action"],
-                    "additionalProperties": true
-                }),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: true,
-            },
-            engine,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for BrowserDialogTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> ProtectedResourceOwnership {
-        if matches!(
-            adapter_id,
-            "private_observation" | "browser_consequential_action"
-        ) {
-            browser_resource_ownership(&self.engine, args)
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, String> {
-        if matches!(
-            adapter_id,
-            "private_observation" | "browser_consequential_action"
-        ) {
-            browser_protected_resource_scope(&self.engine, args, "browser_dialog").await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let (target_id, tab_id, action) = match (
-            args.require_str("target_id"),
-            args.require_str("tab_id"),
-            args.require_str("action"),
-        ) {
-            (Ok(target), Ok(tab), Ok(action)) => (target, tab, action),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => return error,
-        };
-        if !matches!(action.as_str(), "inspect" | "accept" | "dismiss") {
-            return ToolResult::error("action must be inspect, accept, or dismiss");
-        }
-        let delivery_mode = args
-            .opt_str("delivery_mode")
-            .unwrap_or_else(|| "background".into());
-        if !matches!(delivery_mode.as_str(), "background" | "foreground") {
-            return ToolResult::error("delivery_mode must be background or foreground");
-        }
-        let session = match require_explicit_session(&args) {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-        let _mutation = match self
-            .engine
-            .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
-            .engine
-            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(validated) => validated,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        if cfg!(target_os = "linux") && action != "inspect" && delivery_mode == "background" {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserInputTrustUnavailable,
-                "Chromium's native JavaScript modal cannot be resolved on Linux without changing foreground posture; retry with delivery_mode=\"foreground\"",
-            )
-            .with_detail(json!({ "supported_delivery_mode": "foreground" }))
-            .to_tool_result();
-        }
-        let conn = &validated.conn;
-        let cdp_session = validated.cdp_session.as_str();
-        let cdp_target_id = validated.tab.cdp_target_id.as_str();
-        if conn.dialog_state(cdp_target_id).is_none() && !conn.has_dialog_session(cdp_target_id) {
-            // Register before Page.enable so an opening event delivered before
-            // the command reply is still attributed to the exact target.
-            conn.register_dialog_session(cdp_session, cdp_target_id);
-            if let Err(error) = conn.call(Some(cdp_session), "Page.enable", json!({})).await {
-                if conn.dialog_state(cdp_target_id).is_none() {
-                    conn.unregister_dialog_session(cdp_session, cdp_target_id);
-                    return BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserActionUnavailable,
-                        format!("the exact tab does not expose JavaScript dialog events: {error}"),
-                    )
-                    .to_tool_result();
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-
-        let Some(dialog) = conn.dialog_state(cdp_target_id) else {
-            return if action == "inspect" {
-                ToolResult::text(format!(
-                    "no page-owned JavaScript dialog is open in {tab_id}"
-                ))
-                .with_structured(json!({
-                    "status": "ok", "target_id": target_id, "tab_id": tab_id,
-                    "present": false
-                }))
-            } else {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserActionUnavailable,
-                    "no current page-owned JavaScript dialog exists on the exact tab",
-                )
-                .to_tool_result()
-            };
-        };
-        let dialog_id = format!("dialog-{}", dialog.generation);
-        if action == "inspect" {
-            return ToolResult::text(format!("{} dialog is open in {tab_id}", dialog.kind))
-                .with_structured(json!({
-                    "status": "ok", "target_id": target_id, "tab_id": tab_id,
-                    "present": true, "dialog_id": dialog_id, "kind": dialog.kind
-                }));
-        }
-
-        let supplied_id = match args.require_str("dialog_id") {
-            Ok(id) => id,
-            Err(error) => return error,
-        };
-        if supplied_id != dialog_id {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                "the dialog capability is stale or belongs to another dialog",
-            )
-            .to_tool_result();
-        }
-        let prompt_text = args.opt_str("prompt_text");
-        if prompt_text.is_some() && (action != "accept" || dialog.kind != "prompt") {
-            return ToolResult::error("prompt_text is valid only when accepting a prompt dialog");
-        }
-        let mut params = json!({ "accept": action == "accept" });
-        if let Some(text) = prompt_text {
-            params["promptText"] = Value::String(text);
-        }
-        match conn
-            .call(
-                Some(&dialog.session_id),
-                "Page.handleJavaScriptDialog",
-                params,
-            )
-            .await
-        {
-            Ok(_) => {
-                conn.clear_dialog_state(cdp_target_id, dialog.generation);
-                ToolResult::text(format!("{action}ed {} dialog in {tab_id}", dialog.kind))
-                    .with_structured(json!({
-                        "status": "ok", "target_id": target_id, "tab_id": tab_id,
-                        "dialog_id": dialog_id, "kind": dialog.kind, "action": action
-                    }))
-            }
-            Err(error) => BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                format!("the exact JavaScript dialog could not be resolved: {error}"),
-            )
-            .to_tool_result(),
-        }
-    }
-}
-
-// ── browser_set_input_files ─────────────────────────────────────────────────
-
-pub struct BrowserSetInputFilesTool {
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-impl BrowserSetInputFilesTool {
-    pub fn new(engine: Arc<BrowserEngine>) -> Self {
-        Self {
-            def: ToolDef {
-                name: "browser_set_input_files".into(),
-                description: "Assign one or more explicit absolute local files to an exact live <input type=file> ref through CDP. This bypasses native file pickers, rejects symlinks and non-regular files, and never returns local paths.".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "target_id": schema_target_id(),
-                        "tab_id": schema_tab_id(),
-                        "session": schema_session(),
-                        "ref": schema_ref(),
-                        "files": {
-                            "type": "array", "minItems": 1, "maxItems": 32,
-                            "items": { "type": "string", "description": "Absolute path to one local regular file." }
-                        }
-                    },
-                    "required": ["target_id", "tab_id", "ref", "files"],
-                    "additionalProperties": true
-                }),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: true,
-            },
-            engine,
-        }
-    }
-}
-
-fn validated_upload_paths(args: &Value) -> Result<Vec<String>, ToolResult> {
-    let Some(files) = args.get("files").and_then(Value::as_array) else {
-        return Err(ToolResult::error(
-            "files must be a non-empty array of absolute paths",
-        ));
-    };
-    if files.is_empty() || files.len() > 32 {
-        return Err(ToolResult::error(
-            "files must contain between 1 and 32 paths",
-        ));
-    }
-    files
-        .iter()
-        .map(|value| {
-            let raw = value
-                .as_str()
-                .ok_or_else(|| ToolResult::error("every files entry must be a string"))?;
-            let path = std::path::Path::new(raw);
-            if !path.is_absolute() {
-                return Err(ToolResult::error("every upload path must be absolute"));
-            }
-            let metadata = std::fs::symlink_metadata(path)
-                .map_err(|_| ToolResult::error("an approved upload path does not exist"))?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(ToolResult::error(
-                    "upload paths must name regular files directly, not links or directories",
-                ));
-            }
-            std::fs::canonicalize(path)
-                .map(|path| path.to_string_lossy().into_owned())
-                .map_err(|_| ToolResult::error("an upload path could not be canonicalized"))
-        })
-        .collect()
-}
-
-#[async_trait]
-impl Tool for BrowserSetInputFilesTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let (target_id, tab_id, ext_ref) = match (
-            args.require_str("target_id"),
-            args.require_str("tab_id"),
-            args.require_str("ref"),
-        ) {
-            (Ok(target), Ok(tab), Ok(ext_ref)) => (target, tab, ext_ref),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => return error,
-        };
-        let files = match validated_upload_paths(&args) {
-            Ok(files) => files,
-            Err(error) => return error,
-        };
-        let session = match require_explicit_session(&args) {
-            Ok(session) => session,
-            Err(error) => return error,
-        };
-        let _mutation = match self
-            .engine
-            .lock_mutation(&session, &target_id, &tab_id)
-            .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let validated = match self
-            .engine
-            .revalidate_for_mutation(&session, &target_id, Some(&tab_id))
-            .await
-        {
-            Ok(validated) => validated,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let entry = match self
-            .engine
-            .store
-            .resolve_ref(&session, &target_id, &tab_id, &ext_ref)
-        {
-            Ok(entry) => entry,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        if entry.semantic && !entry.actions.contains(&BrowserActionKind::Upload) {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                "the semantic ref is not a file-upload control",
-            )
-            .to_tool_result();
-        }
-        let cdp_session = match self
-            .engine
-            .frame_session_for_mutation(&session, &target_id, &tab_id, &validated, &entry.frame)
-            .await
-        {
-            Ok(session) => session,
-            Err(refusal) => return refusal.to_tool_result(),
-        };
-        let described = match validated
-            .conn
-            .call(
-                Some(&cdp_session),
-                "DOM.describeNode",
-                json!({ "backendNodeId": entry.backend_node_id }),
-            )
-            .await
-        {
-            Ok(node) => node,
-            Err(_) => {
-                return BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRefStale,
-                    "the upload ref no longer resolves in the live page",
-                )
-                .to_tool_result()
-            }
-        };
-        let node = &described["node"];
-        let attributes = node["attributes"].as_array().cloned().unwrap_or_default();
-        let is_file_input = node["nodeName"]
-            .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("input"))
-            && attributes.chunks_exact(2).any(|pair| {
-                pair[0]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("type"))
-                    && pair[1]
-                        .as_str()
-                        .is_some_and(|value| value.eq_ignore_ascii_case("file"))
+        if let Some(message) = failure(method, &result) {
+            let error = ToolResult::error(message);
+            return Err(match parse_error(method, &result["exceptionDetails"]) {
+                Some(code) => error.with_structured(json!({"code":code})),
+                None => error,
             });
-        if !is_file_input {
-            return BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                "the live ref is not an input[type=file] element",
-            )
-            .to_tool_result();
         }
-        match validated
-            .conn
-            .call(
-                Some(&cdp_session),
-                "DOM.setFileInputFiles",
-                json!({ "backendNodeId": entry.backend_node_id, "files": files }),
-            )
-            .await
+        if full_tree && hides_a_frame(&result) {
+            if let Some(viewer) = pdf_viewer_tree(cdp, &page.session).await {
+                receipt["pdf_viewer"] = viewer;
+            }
+        }
+        receipt["result"] = result;
+        Ok(ToolResult::text("ok").with_structured(receipt))
+    }
+}
+
+// ── Tab commands ────────────────────────────────────────────────────────
+
+/// Whether a tab may be sent to `raw`: an absolute web address or about:blank.
+pub fn is_valid_navigation_url(raw: &str) -> bool {
+    let web = |url: url::Url| matches!(url.scheme(), "http" | "https") && url.has_host();
+    let exact = raw == raw.trim() && !raw.chars().any(char::is_control);
+    raw == "about:blank" || exact && raw.contains("://") && url::Url::parse(raw).is_ok_and(web)
+}
+
+fn validate_command(method: &str, params: &Value) -> Result<(), String> {
+    if !CdpMethodPolicy::allows(method) {
+        return Err(format!(
+            "CDP policy blocked {method:?}. Use a supported tab command such as \
+             Page.navigate, Runtime.evaluate, DOM.querySelector or Input.dispatchMouseEvent."
+        ));
+    }
+    if !params.is_object() {
+        return Err(format!("{method} requires a params object"));
+    }
+    let set_to_other_than =
+        |name: &str, value: bool| params.get(name).is_some_and(|given| *given != value);
+    match method {
+        // Chromium would otherwise render arbitrarily large images.
+        "Page.captureScreenshot"
+            if params.get("clip").is_some()
+                || set_to_other_than("captureBeyondViewport", false)
+                || set_to_other_than("fromSurface", true) =>
         {
-            Ok(_) => ToolResult::text(format!("assigned {} file(s) in {tab_id}", files.len()))
-                .with_structured(json!({
-                    "status": "ok", "target_id": target_id, "tab_id": tab_id,
-                    "ref": ext_ref, "frame": entry.frame.kind.as_str(), "file_count": files.len()
-                })),
-            Err(error) => BrowserRefusal::new(
-                BrowserRefusalCode::BrowserActionUnavailable,
-                format!("the browser refused the exact file input assignment: {error}"),
-            )
-            .to_tool_result(),
+            Err("Page.captureScreenshot only supports the visible tab viewport".into())
+        }
+        "Page.reload" if params.get("scriptToEvaluateOnLoad").is_some() => Err(
+            "Page.reload does not admit a script on load. Use Runtime.evaluate separately.".into(),
+        ),
+        "Page.navigate" => {
+            let raw = params["url"]
+                .as_str()
+                .ok_or("Page.navigate requires params.url")?;
+            if is_valid_navigation_url(raw) {
+                Ok(())
+            } else {
+                Err(
+                    "Page.navigate requires an absolute http:// or https:// URL or about:blank"
+                        .into(),
+                )
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Names an evaluation that failed to parse, the only failure that is safe to
+/// send again. A page can throw the same text after acting, but then Chromium
+/// reports a stack.
+fn parse_error(method: &str, details: &Value) -> Option<&'static str> {
+    if method != "Runtime.evaluate" || details.get("stackTrace").is_some() {
+        return None;
+    }
+    match details["exception"]["description"].as_str()? {
+        "SyntaxError: Illegal return statement" => Some("illegal_return"),
+        "SyntaxError: await is only valid in async functions and the top level bodies of modules" => {
+            Some("top_level_await")
+        }
+        _ => None,
+    }
+}
+
+/// A failure Chromium reports inside a successful reply.
+pub(super) fn failure(method: &str, result: &Value) -> Option<String> {
+    if method == "Page.navigate" {
+        if result["isDownload"] == true {
+            return Some("Page.navigate returned a download instead of a page".into());
+        }
+        if let Some(error) = result["errorText"].as_str().filter(|text| !text.is_empty()) {
+            return Some(format!("Page.navigate failed: {error}"));
         }
     }
+    let details = result.get("exceptionDetails")?;
+    let exception = &details["exception"];
+    let reason = [
+        &exception["description"],
+        &exception["value"],
+        &details["text"],
+    ]
+    .iter()
+    .find_map(|text| text.as_str())
+    .and_then(|text| text.lines().next())
+    .unwrap_or("JavaScript exception");
+    let line = details["lineNumber"]
+        .as_u64()
+        .map(|line| format!(" at line {}", line + 1));
+    Some(format!(
+        "{method} threw{}: {}",
+        line.unwrap_or_default(),
+        reason.chars().take(500).collect::<String>()
+    ))
+}
+
+pub(super) fn blocked(dialog: &Dialog) -> ToolResult {
+    let kind = &dialog.kind;
+    let message = format!(
+        "A {kind} dialog is blocking this tab. Use Page.handleJavaScriptDialog with accept:true or \
+         false."
+    );
+    let id = format!("dialog-{}", dialog.id);
+    refuse(Code::BrowserActionUnavailable, message)
+        .with_detail(
+            json!({"dialog":{"present":true, "kind":kind, "dialog_id":id, "resolvable":true}}),
+        )
+        .into()
+}
+
+/// Whether an accessibility tree is a frame around a document it leaves out.
+fn hides_a_frame(tree: &Value) -> bool {
+    let named = |node: &Value| {
+        node["name"]["value"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+    };
+    tree["nodes"].as_array().is_some_and(|nodes| {
+        nodes.iter().any(|node| node["role"]["value"] == "Iframe") && !nodes.iter().any(named)
+    })
+}
+
+/// Chromium's PDF viewer draws in the process of an extension frame. Read its
+/// tree when the tab shows a PDF and that frame is the only one.
+async fn pdf_viewer_tree(conn: &CdpConnection, session: &str) -> Option<Value> {
+    let tree = conn
+        .call(Some(session), "Page.getFrameTree", json!({}))
+        .await
+        .ok()?;
+    if tree["frameTree"]["frame"]["mimeType"] != "application/pdf" {
+        return None;
+    }
+    let auto_attach = |on: bool| {
+        let params = json!({"autoAttach":on, "waitForDebuggerOnStart":false, "flatten":true});
+        conn.call(Some(session), "Target.setAutoAttach", params)
+    };
+    let mut events = conn.subscribe();
+    auto_attach(true).await.ok()?;
+    let mut frames = std::iter::from_fn(|| events.try_recv().ok()).filter(|event| {
+        event.method == "Target.attachedToTarget"
+            && event.session_id.as_deref() == Some(session)
+            && event.params["targetInfo"]["type"] == "iframe"
+    });
+    let viewer = match (frames.next(), frames.next()) {
+        (Some(frame), None)
+            if frame.params["targetInfo"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("chrome-extension://")) =>
+        {
+            let (method, limit) = ("Accessibility.getFullAXTree", Duration::from_millis(750));
+            let viewer = frame.params["sessionId"].as_str();
+            conn.call_with_timeout(viewer, method, json!({}), limit)
+                .await
+                .ok()
+        }
+        _ => None,
+    };
+    // Also detaches the frame's session.
+    let _ = auto_attach(false).await;
+    viewer
+}
+
+/// The identifiers needed to check an authenticated tab. Keep the page
+/// address out of the result, including for a navigation.
+pub(crate) struct TabTarget {
+    target: String,
+    tab: String,
+    destination: Result<Option<String>, &'static str>,
+}
+
+impl TabTarget {
+    fn new(target: String, tab: String, args: &Value) -> Self {
+        // Report navigation errors only after checking the live tab. The
+        // requested address itself never needs to enter the approval scope.
+        let destination = if args["method"] == "Page.navigate" {
+            match args["params"]["url"].as_str() {
+                Some(url) if url.to_ascii_lowercase().starts_with("about:") => {
+                    Ok(Some("about:".into()))
+                }
+                Some(url) => url::Url::parse(url)
+                    .map(|url| Some(url.origin().ascii_serialization()))
+                    .map_err(|_| "the destination URL is invalid"),
+                None => Err("browser navigation requires a destination URL"),
+            }
+        } else {
+            Ok(None)
+        };
+        Self {
+            target,
+            tab,
+            destination,
+        }
+    }
+
+    // Host overrides don't use the native CDP argument validator. Missing
+    // identities are refused by origins() after the resource checks.
+    pub(crate) fn for_host(args: &Value) -> Self {
+        Self::new(
+            args.opt_str("target_id").unwrap_or_default(),
+            args.opt_str("tab_id").unwrap_or_default(),
+            args,
+        )
+    }
+
+    pub(crate) async fn origins(
+        &self,
+        session: &str,
+        engine: &BrowserEngine,
+    ) -> Result<(String, Option<String>), String> {
+        for (name, id) in [("target_id", &self.target), ("tab_id", &self.tab)] {
+            if id.is_empty() {
+                return Err(format!("the browser operation requires {name}"));
+            }
+        }
+        let (window, tab) = engine
+            .tab(session, &self.target, &self.tab)
+            .map_err(|e| e.message)?;
+        let live = engine
+            .live_url(&window.cdp, &tab)
+            .await
+            .map_err(|e| e.message)?;
+        let requested = self.destination.clone()?;
+        Ok((origin_scope(&live)?, requested))
+    }
+}
+
+fn origin_scope(raw: &str) -> Result<String, String> {
+    if raw == "about:blank" {
+        return Ok(raw.to_owned());
+    }
+    let url = url::Url::parse(raw).map_err(|_| "the tab's current address is invalid")?;
+    let origin = url.origin().ascii_serialization();
+    if origin != "null" {
+        return Ok(origin);
+    }
+    // Documents without an origin, such as files, must not share an approval,
+    // and the approver should not see the whole address.
+    Ok(format!("{}:sha256:{:x}", url.scheme(), Sha256::digest(raw)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::platform::{BrowserPlatform, PrepareOutcome, PrepareRequest};
-    use crate::browser::types::{
-        BrowserClassification, BrowserEngineFamily, BrowserProduct, NativeWindowInfo,
-        OwnedEndpoint, ProcessFingerprint,
-    };
 
-    /// Minimal adapter: pid 1 is a CDP-capable browser with no endpoint
-    /// (setup required); pid 2 is not a browser; pid 3 is Safari-like
-    /// (browser, no CDP). Prepare requires consent.
-    struct MockPlatform;
-
-    #[async_trait]
-    impl BrowserPlatform for MockPlatform {
-        async fn classify_browser(
-            &self,
-            pid: i64,
-        ) -> Result<BrowserClassification, BrowserRefusal> {
-            Ok(match pid {
-                1 => BrowserClassification {
-                    is_browser: true,
-                    engine: BrowserEngineFamily::Chromium,
-                    product_kind: BrowserProduct::GoogleChrome,
-                    product: Some("MockChrome".into()),
-                    channel: Some("stable".into()),
-                    supports_cdp: true,
-                },
-                3 => BrowserClassification {
-                    is_browser: true,
-                    engine: BrowserEngineFamily::Webkit,
-                    product_kind: BrowserProduct::Safari,
-                    product: Some("MockSafari".into()),
-                    channel: None,
-                    supports_cdp: false,
-                },
-                4 => BrowserClassification {
-                    is_browser: true,
-                    engine: BrowserEngineFamily::Gecko,
-                    product_kind: BrowserProduct::Firefox,
-                    product: Some("MockFirefox".into()),
-                    channel: None,
-                    supports_cdp: false,
-                },
-                _ => BrowserClassification {
-                    is_browser: false,
-                    engine: BrowserEngineFamily::Unknown,
-                    product_kind: BrowserProduct::Other,
-                    product: None,
-                    channel: None,
-                    supports_cdp: false,
-                },
-            })
+    #[test]
+    fn navigation_takes_only_absolute_web_addresses() {
+        let navigate = |url| validate_command("Page.navigate", &json!({"url":url}));
+        for url in [
+            "https://example.test/",
+            "HTTP://example.test",
+            "about:blank",
+        ] {
+            assert_eq!(navigate(url), Ok(()), "{url}");
         }
-
-        async fn native_window(
-            &self,
-            pid: i64,
-            window_id: u64,
-        ) -> Result<NativeWindowInfo, BrowserRefusal> {
-            assert!(
-                !matches!(pid, 3 | 4),
-                "unsupported browser engines must refuse before native-window probing"
-            );
-            use crate::browser::types::{NativeOwnershipMethod, NativeOwnershipProof, Rect};
-            Ok(NativeWindowInfo {
-                pid,
-                window_id,
-                title: "Mock - Chrome".into(),
-                bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
-                geometry_exact: true,
-                ownership: NativeOwnershipProof {
-                    method: NativeOwnershipMethod::WindowServerOwner,
-                    owner_pid: pid,
-                    detail: None,
-                },
-            })
+        for url in [
+            "javascript:void(0)",
+            "data:,abc",
+            "file:///tmp",
+            "chrome://version",
+            "https://",
+            "//example.test",
+            "about:settings",
+            "",
+        ] {
+            assert!(navigate(url).is_err(), "{url}");
         }
-
-        async fn is_only_exact_native_window(
-            &self,
-            _pid: i64,
-            _window_id: u64,
-        ) -> Result<Option<bool>, BrowserRefusal> {
-            Ok(Some(true))
-        }
-
-        async fn discover_owned_endpoint(
-            &self,
-            _pid: i64,
-        ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-            Ok(None)
-        }
-
-        async fn process_fingerprint(
-            &self,
-            pid: i64,
-        ) -> Result<ProcessFingerprint, BrowserRefusal> {
-            Ok(ProcessFingerprint {
-                pid,
-                start_time: Some(1),
-                executable: None,
-            })
-        }
-
-        async fn prepare_endpoint(
-            &self,
-            _request: PrepareRequest,
-        ) -> Result<PrepareOutcome, BrowserRefusal> {
-            Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRequiresSetup,
-                "mock endpoint needs acting setup",
-            ))
-        }
-    }
-
-    fn engine() -> Arc<BrowserEngine> {
-        BrowserEngine::new(Arc::new(MockPlatform))
-    }
-
-    fn structured(result: &ToolResult) -> &Value {
-        result
-            .structured_content
-            .as_ref()
-            .expect("structured content")
+        assert!(validate_command("Page.navigate", &json!({})).is_err());
     }
 
     #[test]
-    fn tool_annotations_and_schemas() {
-        let e = engine();
-        let state = GetBrowserStateTool::new(e.clone());
-        assert!(
-            state.def().read_only,
-            "get_browser_state must be strictly read-only"
-        );
-        assert!(state.def().idempotent);
-        assert_eq!(
-            state.def().input_schema["properties"]["include_screenshot"]["default"],
-            false
-        );
-
-        let prepare = BrowserPrepareTool::new(e.clone());
-        assert!(prepare.def().destructive);
-        assert!(!prepare.def().idempotent);
-        let prepare_properties = prepare.def().input_schema["properties"]
-            .as_object()
-            .expect("browser_prepare properties");
-        assert!(!prepare_properties.contains_key("consent"));
-        assert!(!prepare_properties.contains_key("allow_restart"));
-        assert!(!prepare_properties.contains_key(MCP_HOST_APPROVAL_ARG));
-
-        let dialog = BrowserDialogTool::new(e.clone());
-        assert_eq!(
-            dialog.def().input_schema["properties"]["delivery_mode"]["default"],
-            "background"
-        );
-
-        for (def, name) in [
+    fn commands_stay_inside_the_tab() {
+        for (method, params, allowed) in [
+            ("Runtime.evaluate", json!({}), true),
+            ("Runtime.evaluate", json!([]), false),
+            ("Network.getCookies", json!({}), false),
+            ("Page.reload", json!({"ignoreCache":true}), true),
+            ("Page.reload", json!({"scriptToEvaluateOnLoad":"1"}), false),
             (
-                BrowserPrepareTool::new(e.clone()).def().clone(),
-                "browser_prepare",
+                "Page.captureScreenshot",
+                json!({"format":"png", "fromSurface":true, "captureBeyondViewport":false}),
+                true,
             ),
             (
-                BrowserNavigateTool::new(e.clone()).def().clone(),
-                "browser_navigate",
+                "Page.captureScreenshot",
+                json!({"fromSurface":false}),
+                false,
             ),
             (
-                BrowserClickTool::new(e.clone()).def().clone(),
-                "browser_click",
+                "Page.captureScreenshot",
+                json!({"captureBeyondViewport":true}),
+                false,
             ),
-            (
-                BrowserTypeTool::new(e.clone()).def().clone(),
-                "browser_type",
-            ),
-            (
-                BrowserDialogTool::new(e.clone()).def().clone(),
-                "browser_dialog",
-            ),
-            (
-                BrowserSetInputFilesTool::new(e.clone()).def().clone(),
-                "browser_set_input_files",
-            ),
-            (
-                BrowserDownloadTool::new(e.clone()).def().clone(),
-                "browser_download",
-            ),
-            (
-                BrowserPointerTool::new(e.clone()).def().clone(),
-                "browser_pointer",
-            ),
+            ("Page.captureScreenshot", json!({"clip":{}}), false),
         ] {
-            assert_eq!(def.name, name);
-            assert!(!def.read_only, "{name} is a mutation");
-            assert!(def.input_schema["properties"].is_object(), "{name} schema");
+            let valid = validate_command(method, &params).is_ok();
+            assert_eq!(valid, allowed, "{method} {params}");
         }
-        // Every browser mutation can affect web or browser state outside the
-        // client, even when the immediate delivery route is local CDP.
-        for def in [
-            BrowserPrepareTool::new(e.clone()).def().clone(),
-            BrowserNavigateTool::new(e.clone()).def().clone(),
-            BrowserClickTool::new(e.clone()).def().clone(),
-            BrowserTypeTool::new(e.clone()).def().clone(),
-            BrowserDialogTool::new(e.clone()).def().clone(),
-            BrowserSetInputFilesTool::new(e.clone()).def().clone(),
-            BrowserDownloadTool::new(e.clone()).def().clone(),
-            BrowserPointerTool::new(e.clone()).def().clone(),
-        ] {
-            assert!(def.open_world, "{} can affect open-world state", def.name);
-        }
-        assert!(BrowserDownloadTool::new(e.clone()).def().destructive);
     }
 
     #[test]
-    fn registration_registers_all_browser_tools() {
-        let e = engine();
-        let mut registry = ToolRegistry::new();
-        register_browser_tools(&e, &mut registry);
-        let names: Vec<&str> = registry.tool_names().collect();
+    fn failures_inside_a_reply_are_reported() {
+        let navigate = |reply| failure("Page.navigate", &reply);
         assert_eq!(
-            names,
-            vec![
-                "get_browser_state",
-                "browser_prepare",
-                "browser_navigate",
-                "browser_click",
-                "browser_type",
-                "browser_dialog",
-                "browser_set_input_files",
-                "browser_download",
-                "browser_pointer"
-            ]
+            navigate(json!({"errorText":"net::ERR_ABORTED"})).unwrap(),
+            "Page.navigate failed: net::ERR_ABORTED"
+        );
+        assert!(navigate(json!({"isDownload":true})).is_some());
+        assert!(navigate(json!({"frameId":"f", "errorText":""})).is_none());
+        let threw = json!({"exceptionDetails":{"text":"Uncaught", "lineNumber":1,
+            "exception":{"description":"TypeError: no match\n at fn()"}}});
+        assert_eq!(
+            failure("Runtime.evaluate", &threw).unwrap(),
+            "Runtime.evaluate threw at line 2: TypeError: no match"
         );
     }
 
     #[test]
-    fn upload_paths_are_absolute_regular_files_and_outputs_need_no_path() {
-        let path = std::env::temp_dir().join(format!("cua-upload-{}.txt", uuid::Uuid::new_v4()));
-        std::fs::write(&path, b"fixture").unwrap();
-        let args = json!({ "files": [path.to_string_lossy()] });
-        let validated = validated_upload_paths(&args).unwrap();
-        assert_eq!(validated.len(), 1);
-        assert!(std::path::Path::new(&validated[0]).is_absolute());
-        assert!(validated_upload_paths(&json!({ "files": ["relative.txt"] })).is_err());
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[tokio::test]
-    async fn bind_requires_an_explicit_session() {
-        let e = engine();
-        let tool = GetBrowserStateTool::new(e);
-        for args in [
-            json!({ "pid": 1, "window_id": 7 }),
-            json!({ "pid": 1, "window_id": 7, "_session_id": "default" }),
-        ] {
-            let result = tool.invoke(args).await;
-            assert_eq!(result.is_error, Some(true));
-        }
-    }
-
-    #[tokio::test]
-    async fn snapshot_rejects_non_boolean_include_screenshot() {
-        let result = GetBrowserStateTool::new(engine())
-            .invoke(json!({
-                "target_id": "bt-fixture",
-                "tab_id": "tab-fixture",
-                "session": "browser-run",
-                "include_screenshot": "yes"
-            }))
-            .await;
-        assert_eq!(result.is_error, Some(true));
-        assert!(matches!(
-            &result.content[0],
-            Content::Text { text, .. } if text.contains("expected boolean")
-        ));
-    }
-
-    #[tokio::test]
-    async fn public_session_field_is_the_primary_capability_namespace() {
-        let tool = GetBrowserStateTool::new(engine());
-        let result = tool
-            .invoke(json!({ "pid": 2, "window_id": 7, "session": "public-run" }))
-            .await;
+    fn only_code_that_never_ran_is_named_a_parse_error() {
+        let illegal = "SyntaxError: Illegal return statement";
+        let mut details = json!({"exception":{"description":illegal}});
         assert_eq!(
-            structured(&result)["refusal"]["code"],
-            "browser_route_unavailable"
+            parse_error("Runtime.evaluate", &details),
+            Some("illegal_return")
         );
-        assert_ne!(
-            result.is_error,
-            Some(true),
-            "public session must pass capability-namespace validation"
-        );
+        assert_eq!(parse_error("Runtime.callFunctionOn", &details), None);
+        details["stackTrace"] = json!({"callFrames":[]});
+        assert_eq!(parse_error("Runtime.evaluate", &details), None);
     }
 
-    #[tokio::test]
-    async fn non_browser_pid_refuses_route_unavailable() {
-        let tool = GetBrowserStateTool::new(engine());
-        let result = tool
-            .invoke(json!({ "pid": 2, "window_id": 7, "_session_id": "run-1" }))
-            .await;
+    #[test]
+    fn an_origin_scope_never_shows_an_address() {
+        let scope = |url| origin_scope(url).unwrap();
         assert_eq!(
-            structured(&result)["refusal"]["code"],
-            "browser_route_unavailable"
+            scope("https://a.test:8443/x?token=1"),
+            "https://a.test:8443"
         );
-    }
-
-    #[tokio::test]
-    async fn cdp_less_browser_refuses_route_unavailable() {
-        let tool = GetBrowserStateTool::new(engine());
-        let result = tool
-            .invoke(json!({ "pid": 3, "window_id": 7, "_session_id": "run-1" }))
-            .await;
-        assert_eq!(
-            structured(&result)["refusal"]["code"],
-            "browser_route_unavailable"
-        );
-        assert_eq!(
-            structured(&result)["refusal"]["detail"]["engine_family"],
-            "webkit"
-        );
-        assert_eq!(
-            structured(&result)["refusal"]["detail"]["product"],
-            "safari"
-        );
-        assert_eq!(
-            structured(&result)["refusal"]["detail"]["limitation"],
-            "no_attachable_runtime_endpoint"
-        );
-    }
-
-    #[tokio::test]
-    async fn firefox_refusal_names_the_required_protocol_without_probing_the_window() {
-        let tool = GetBrowserStateTool::new(engine());
-        let result = tool
-            .invoke(json!({ "pid": 4, "window_id": 7, "_session_id": "run-1" }))
-            .await;
-        let refusal = &structured(&result)["refusal"];
-        assert_eq!(refusal["code"], "browser_route_unavailable");
-        assert_eq!(refusal["detail"]["engine_family"], "gecko");
-        assert_eq!(refusal["detail"]["product"], "firefox");
-        assert_eq!(refusal["detail"]["required_protocol"], "webdriver_bidi");
-        assert_eq!(
-            refusal["detail"]["limitation"],
-            "remote_agent_requires_launch_time_enablement"
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_endpoint_refuses_requires_setup_without_preparing() {
-        let tool = GetBrowserStateTool::new(engine());
-        let result = tool
-            .invoke(json!({ "pid": 1, "window_id": 7, "_session_id": "run-1" }))
-            .await;
-        let s = structured(&result);
-        assert_eq!(s["status"], "refused");
-        assert_eq!(s["refusal"]["code"], "browser_requires_setup");
-    }
-
-    #[tokio::test]
-    async fn prepare_requires_non_forgeable_approval_for_acting_setup() {
-        let tool = BrowserPrepareTool::new(engine());
-        let result = tool
-            .invoke(json!({
-                "pid": 1,
-                "allow_launch": true,
-                "profile": { "mode": "isolated_new" },
-                "session": "run-1"
-            }))
-            .await;
-        assert_eq!(
-            structured(&result)["refusal"]["code"],
-            "browser_consent_required"
-        );
-    }
-
-    #[tokio::test]
-    async fn ordinary_mcp_marker_never_approves_an_existing_profile() {
-        let tool = BrowserPrepareTool::new(engine());
-        let result = tool
-            .invoke(json!({
-                "pid": 1,
-                "window_id": 7,
-                "strategy": { "kind": "existing_profile" },
-                "session": "existing-profile-run",
-                MCP_HOST_APPROVAL_ARG: true
-            }))
-            .await;
-        let structured = structured(&result);
-        assert_eq!(structured["refusal"]["code"], "browser_consent_required");
-        assert!(structured["refusal"]["detail"]["approval_request_id"]
-            .as_str()
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn existing_strategy_conflicts_fail_before_platform_setup() {
-        let tool = BrowserPrepareTool::new(engine());
-        let token = crate::browser::approval::mint_existing_profile_approval(
-            crate::browser::approval::ExistingProfileApprovalScope {
-                pid: 1,
-                window_id: 7,
-                session: "existing-conflict".to_owned(),
-            },
-        )
-        .unwrap();
-        let result = tool
-            .invoke(json!({
-                "pid": 1,
-                "window_id": 7,
-                "strategy": { "kind": "existing_profile" },
-                "profile": { "mode": "isolated_new" },
-                "approval_token": token,
-                "session": "existing-conflict"
-            }))
-            .await;
-        assert_eq!(
-            structured(&result)["refusal"]["code"],
-            "browser_consent_required"
-        );
-    }
-
-    #[tokio::test]
-    async fn mutations_on_unknown_targets_refuse_binding_stale() {
-        let e = engine();
-        for result in [
-            BrowserNavigateTool::new(e.clone())
-                .invoke(json!({
-                    "target_id": "bt999", "tab_id": "tab1",
-                    "url": "https://example.test", "_session_id": "run-1"
-                }))
-                .await,
-            BrowserClickTool::new(e.clone())
-                .invoke(json!({
-                    "target_id": "bt999", "tab_id": "tab1", "ref": "p1:0",
-                    "_session_id": "run-1"
-                }))
-                .await,
-            BrowserTypeTool::new(e)
-                .invoke(json!({
-                    "target_id": "bt999", "tab_id": "tab1", "text": "hi",
-                    "_session_id": "run-1"
-                }))
-                .await,
-        ] {
-            assert_eq!(
-                structured(&result)["refusal"]["code"],
-                "browser_binding_stale",
-                "unknown capability must refuse, not error"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn mutations_reject_bad_url_and_bad_route_before_binding() {
-        let e = engine();
-        let nav = BrowserNavigateTool::new(e.clone())
-            .invoke(json!({
-                "target_id": "bt1", "tab_id": "tab1", "url": "file:///etc/passwd",
-                "_session_id": "run-1"
-            }))
-            .await;
-        assert_eq!(nav.is_error, Some(true));
-
-        let click = BrowserClickTool::new(e)
-            .invoke(json!({
-                "target_id": "bt1", "tab_id": "tab1", "ref": "p1:0",
-                "input_route": "sneaky", "_session_id": "run-1"
-            }))
-            .await;
-        assert_eq!(click.is_error, Some(true));
-    }
-
-    #[tokio::test]
-    async fn heuristic_bindings_refuse_mutation() {
-        use crate::browser::types::{BindingQuality, Rect};
-        use std::collections::HashMap;
-
-        let e = engine();
-        // Seed a heuristic binding directly into the store.
-        let mut tabs = HashMap::new();
-        let tab_id = e.store.mint_tab_id();
-        tabs.insert(
-            tab_id.clone(),
-            crate::browser::store::TabRecord {
-                tab_id: tab_id.clone(),
-                cdp_target_id: "CDPX".into(),
-                title: "Mock".into(),
-                url: "https://example.test".into(),
-                active: Some(true),
-                generation: 0,
-                snapshots: HashMap::new(),
-            },
-        );
-        let target_id = e.store.mint_target(
-            "run-1",
-            crate::browser::store::TargetRecord {
-                target_id: String::new(),
-                pid: 1,
-                window_id: 7,
-                ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
-                endpoint_owner_pid: 1,
-                generation: 0,
-                grant_transport_session: None,
-                fingerprint: ProcessFingerprint {
-                    pid: 1,
-                    start_time: Some(1),
-                    executable: None,
-                },
-                native_title: "Mock - Chrome".into(),
-                native_bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
-                cdp_target_id: "CDPX".into(),
-                cdp_window_id: Some(5),
-                quality: BindingQuality::Heuristic,
-                tabs,
-            },
-        );
-
-        let result = BrowserTypeTool::new(e)
-            .invoke(json!({
-                "target_id": target_id, "tab_id": tab_id, "text": "hi",
-                "_session_id": "run-1"
-            }))
-            .await;
-        assert_eq!(
-            structured(&result)["refusal"]["code"],
-            "browser_wrong_target_refused",
-            "heuristic bindings are read-only"
-        );
-    }
-
-    #[tokio::test]
-    async fn stale_fingerprint_refuses_before_any_cdp_traffic() {
-        use crate::browser::types::{BindingQuality, Rect};
-        use std::collections::HashMap;
-
-        let e = engine();
-        let mut tabs = HashMap::new();
-        let tab_id = e.store.mint_tab_id();
-        tabs.insert(
-            tab_id.clone(),
-            crate::browser::store::TabRecord {
-                tab_id: tab_id.clone(),
-                cdp_target_id: "CDPX".into(),
-                title: "Mock".into(),
-                url: "https://example.test".into(),
-                active: Some(true),
-                generation: 0,
-                snapshots: HashMap::new(),
-            },
-        );
-        // Bound fingerprint has start_time 999; MockPlatform now reports 1.
-        let target_id = e.store.mint_target(
-            "run-1",
-            crate::browser::store::TargetRecord {
-                target_id: String::new(),
-                pid: 1,
-                window_id: 7,
-                ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
-                endpoint_owner_pid: 1,
-                generation: 0,
-                grant_transport_session: None,
-                fingerprint: ProcessFingerprint {
-                    pid: 1,
-                    start_time: Some(999),
-                    executable: None,
-                },
-                native_title: "Mock - Chrome".into(),
-                native_bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
-                cdp_target_id: "CDPX".into(),
-                cdp_window_id: Some(5),
-                quality: BindingQuality::Exact,
-                tabs,
-            },
-        );
-
-        let result = BrowserNavigateTool::new(e)
-            .invoke(json!({
-                "target_id": target_id, "tab_id": tab_id,
-                "url": "https://example.test", "_session_id": "run-1"
-            }))
-            .await;
-        assert_eq!(
-            structured(&result)["refusal"]["code"],
-            "browser_binding_stale"
-        );
-    }
-
-    #[tokio::test]
-    async fn session_end_hook_drops_the_capability_namespace() {
-        use crate::browser::types::{BindingQuality, Rect};
-        use std::collections::HashMap;
-
-        let e = engine();
-        let sid = "browser-store-cleanup-session-771";
-        e.store.mint_target(
-            sid,
-            crate::browser::store::TargetRecord {
-                target_id: String::new(),
-                pid: 1,
-                window_id: 7,
-                ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
-                endpoint_owner_pid: 1,
-                generation: 0,
-                grant_transport_session: None,
-                fingerprint: ProcessFingerprint {
-                    pid: 1,
-                    start_time: Some(1),
-                    executable: None,
-                },
-                native_title: "T".into(),
-                native_bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
-                cdp_target_id: "C".into(),
-                cdp_window_id: Some(1),
-                quality: BindingQuality::Exact,
-                tabs: HashMap::new(),
-            },
-        );
-        assert_eq!(e.store.target_count(sid), 1);
-        crate::session::fire_session_end(sid);
-        assert_eq!(
-            e.store.target_count(sid),
-            0,
-            "session end must clean the store"
-        );
+        assert_eq!(scope("about:blank"), "about:blank");
+        let file = scope("file:///home/me/secret.html");
+        assert!(file.starts_with("file:sha256:") && !file.contains("secret"));
+        assert_ne!(file, scope("file:///home/me/other.html"));
+        assert!(origin_scope("not a url").is_err());
     }
 }

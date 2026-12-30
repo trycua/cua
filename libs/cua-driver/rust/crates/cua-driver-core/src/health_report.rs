@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! `health_report` — single-call end-to-end driver diagnostics.
 //!
 //! The point of this tool is to let downstream consumers ship one stable
@@ -30,10 +33,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use crate::{protocol::ToolResult, wire::ToolDef};
 
 // ── Canonical check names ────────────────────────────────────────────────────
 //
@@ -49,6 +49,9 @@ pub const NAME_TCC_ACCESSIBILITY: &str = "tcc_accessibility";
 pub const NAME_TCC_SCREEN_RECORDING: &str = "tcc_screen_recording";
 pub const NAME_AX_CAPABILITY: &str = "ax_capability";
 pub const NAME_SCREEN_CAPTURE_CAPABILITY: &str = "screen_capture_capability";
+pub const NAME_WINDOWSERVER_CONNECTION: &str = "windowserver_connection";
+pub const NAME_TCC_INPUT_MONITORING: &str = "tcc_input_monitoring";
+pub const NAME_SECURE_EVENT_INPUT: &str = "secure_event_input";
 
 /// Checks whose failure marks the whole report as `failed` (vs
 /// `degraded`). Binary, platform, and the MCP session itself are
@@ -85,6 +88,17 @@ pub enum Overall {
     Failed,
 }
 
+/// Process-local screen-capture warm-up readiness reported by platforms that
+/// pre-warm their capture subsystem at daemon startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureReadiness {
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_ms: Option<u64>,
+}
+
 /// Per-check structured data. Kept as a fixed set of optional fields —
 /// not a free-form map — so the JSON shape is statically known. Adding
 /// new optional fields here is non-breaking under `schema_version="1"`;
@@ -95,7 +109,13 @@ pub struct CheckData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_identifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_bundle_identifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub executable_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_process_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,7 +123,19 @@ pub struct CheckData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_count: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_monitoring: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secure_event_input_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_warmup_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility_scope: Option<String>,
 }
 
 impl CheckData {
@@ -112,11 +144,20 @@ impl CheckData {
     /// serialized as `{}`.
     pub fn is_empty(&self) -> bool {
         self.bundle_identifier.is_none()
+            && self.configured_bundle_identifier.is_none()
             && self.executable_path.is_none()
+            && self.identity_source.is_none()
+            && self.parent_process_id.is_none()
             && self.os_version.is_none()
             && self.architecture.is_none()
             && self.display_count.is_none()
+            && self.input_monitoring.is_none()
+            && self.secure_event_input_enabled.is_none()
             && self.error_detail.is_none()
+            && self.capture_ready.is_none()
+            && self.capture_ready_reason.is_none()
+            && self.capture_warmup_ms.is_none()
+            && self.accessibility_scope.is_none()
     }
 }
 
@@ -184,6 +225,22 @@ impl CheckEntry {
         }
         self
     }
+
+    /// The `binary_version` check. The version is a compiled-in constant, so
+    /// reaching this code already implies the binary built; it always passes.
+    pub fn binary_version() -> Self {
+        Self::pass(
+            NAME_BINARY_VERSION,
+            format!("cua-driver {}", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    /// The `session_active` check. The server is servicing this MCP call, so
+    /// by construction the session is up. The check exists so consumers can
+    /// hard-code a canonical "is the server reachable?" signal.
+    pub fn session_active() -> Self {
+        Self::pass(NAME_SESSION_ACTIVE, "MCP session is active.")
+    }
 }
 
 /// Top-level `health_report` payload.
@@ -198,6 +255,22 @@ pub struct Report {
     pub driver_version: String,
     pub overall: Overall,
     pub checks: Vec<CheckEntry>,
+    /// Build identity of the running process (source revision and the
+    /// sha256 of the executable actually running). Additive under
+    /// `schema_version="1"`; absent from older drivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<crate::build_info::BuildInfo>,
+    /// Whether the startup capture warm-up probe has completed a real capture
+    /// in this process. Additive under `schema_version="1"`; absent on
+    /// platforms that do not pre-warm capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready: Option<bool>,
+    /// Machine-readable reason when `capture_ready` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready_reason: Option<String>,
+    /// Elapsed milliseconds of the startup capture warm-up probe, when run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_warmup_ms: Option<u64>,
 }
 
 // ── Provider trait ───────────────────────────────────────────────────────────
@@ -222,7 +295,22 @@ pub trait HealthCheckProvider: Send + Sync {
     /// Run a single check by name. The dispatcher only forwards names
     /// from `check_names()`; provider authors do not need to handle
     /// unknown names defensively.
+    ///
+    /// Calls MAY OVERLAP: the dispatcher polls every selected check
+    /// concurrently within one task, so a check must not depend on
+    /// another check having run first, and probes that share
+    /// thread-unsafe native state must serialize internally. Overlap
+    /// is concurrency at await points, not parallelism — a provider
+    /// whose check bodies never yield still runs them one at a time,
+    /// and moving a blocking probe onto a worker thread is a per-probe
+    /// decision that requires knowing the native call is thread-safe.
     async fn run_check(&self, name: &str) -> CheckEntry;
+
+    /// Cached startup capture warm-up readiness for this process, if the
+    /// platform pre-warms capture. Must not trigger a live probe.
+    fn capture_readiness(&self) -> Option<CaptureReadiness> {
+        None
+    }
 }
 
 // ── Filter / rollup logic ────────────────────────────────────────────────────
@@ -326,24 +414,26 @@ pub fn text_summary(report: &Report) -> String {
 /// (which checks to run, how to run each one) are supplied by the
 /// `HealthCheckProvider` passed at construction time.
 pub struct HealthReportTool {
+    def: ToolDef,
     provider: Arc<dyn HealthCheckProvider>,
 }
 
 impl HealthReportTool {
     pub fn new(provider: Arc<dyn HealthCheckProvider>) -> Self {
-        Self { provider }
+        Self {
+            def: def(),
+            provider,
+        }
     }
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
+fn def() -> ToolDef {
+    ToolDef {
         name: "health_report".into(),
         // The description is part of the public contract — downstream
         // consumers depend on it spelling out `schema_version="1"` and the per-
         // platform check matrix. A test pins this commitment.
-        description: r#"Single-call end-to-end driver diagnostics. Designed to let downstream consumers ship one stable call instead of stitching together check_permissions, doctor, version, bundle attribution, and platform capability status. On macOS, prompt-capable direct capture is deliberately skipped; use `cua-driver permissions grant` to verify it explicitly. cua-driver owns the health model; consumers stay thin.
+        description: r#"Single-call end-to-end driver diagnostics. Designed to let downstream consumers ship one stable call instead of stitching together check_permissions, doctor, version, bundle attribution, and platform capability status. On macOS, prompt-capable direct capture is deliberately skipped. For standalone CuaDriver, use `cua-driver permissions grant` to verify it explicitly. For an embedded or linked driver, use the host's permission flow for the app or executable macOS attributes this process's permission request to; the standalone command does not verify the host's capture readiness. cua-driver owns the health model; consumers stay thin.
 
 Input — all optional:
   {
@@ -355,7 +445,8 @@ If both are given, `include` wins.
 Canonical check names:
   macOS  : binary_version, platform_supported, session_active,
            bundle_identity, tcc_accessibility, tcc_screen_recording,
-           ax_capability, screen_capture_capability
+           ax_capability, screen_capture_capability, windowserver_connection,
+           tcc_input_monitoring, secure_event_input
   Windows: binary_version, platform_supported, session_active,
            ax_capability (via UIA), screen_capture_capability (via DXGI)
   Linux  : binary_version, platform_supported, session_active,
@@ -408,50 +499,62 @@ Stability: schema_version="1" is the contract. Future breaking changes will be `
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
-#[async_trait]
-impl Tool for HealthReportTool {
-    fn def(&self) -> &ToolDef {
-        def()
+impl HealthReportTool {
+    pub fn def(&self) -> &ToolDef {
+        &self.def
     }
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let include = parse_string_set(args.get("include"));
-        let skip = parse_string_set(args.get("skip"));
-
+    pub async fn invoke(&self, args: Value) -> ToolResult {
+        let report = self.report(HealthQuery::parse(&args)).await;
+        crate::wire::health_result(&report)
+    }
+    pub(crate) async fn report(&self, query: HealthQuery) -> Report {
+        let HealthQuery { include, skip } = query;
         let all = self.provider.check_names();
         let to_run = select_checks(all, &include, &skip);
 
         // Every canonical check appears in the output, even if filtered
         // out — consumers get a complete map of what was considered.
-        let mut checks: Vec<CheckEntry> = Vec::with_capacity(all.len());
-        for name in all {
-            if !to_run.contains(*name) {
-                checks.push(CheckEntry::skip(*name, "Skipped by include/skip filter."));
-                continue;
-            }
-            checks.push(self.provider.run_check(name).await);
-        }
+        //
+        // Checks run concurrently: each is an independent probe, and the
+        // sequential version paid the sum of their latencies (the slowest
+        // probes dominate a full report). `join_all` polls every future
+        // within this one task — no extra threads, no new Send/Sync
+        // requirements on the provider — and returns results in input
+        // order, so the report keeps its canonical check order.
+        //
+        // Scope: this overlaps only the checks that YIELD (async
+        // probes, subprocess waits, spawn_blocking work). A provider
+        // whose run_check bodies are synchronous still runs them back
+        // to back; migrating such probes to worker threads is per-probe
+        // work gated on native thread-safety and is tracked separately.
+        let checks: Vec<CheckEntry> =
+            futures_util::future::join_all(all.iter().map(|name| async {
+                if !to_run.contains(*name) {
+                    CheckEntry::skip(*name, "Skipped by include/skip filter.")
+                } else {
+                    self.provider.run_check(name).await
+                }
+            }))
+            .await;
 
-        let report = Report {
+        let capture_readiness = self.provider.capture_readiness();
+        Report {
             schema_version: "1".to_owned(),
             platform: self.provider.platform().to_owned(),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
             overall: compute_overall(&checks),
             checks,
-        };
-
-        let text = text_summary(&report);
-        let structured = serde_json::to_value(&report)
-            .unwrap_or_else(|_| json!({ "schema_version": "1", "error": "serialize_failed" }));
-
-        // health_report is the consumer's "what's broken?" probe — it
-        // must NEVER itself set isError, regardless of how degraded
-        // the report is, or consumers can't tell apart "tool broken"
-        // from "driver degraded".
-        ToolResult::text(text).with_structured(structured)
+            build: Some(crate::build_info::current()),
+            capture_ready: capture_readiness.as_ref().map(|status| status.ready),
+            capture_ready_reason: capture_readiness
+                .as_ref()
+                .and_then(|status| status.reason.clone()),
+            capture_warmup_ms: capture_readiness.and_then(|status| status.warmup_ms),
+        }
     }
 }
 
@@ -503,13 +606,6 @@ mod tests {
         ]
     }
 
-    fn parse_args(v: Value) -> (BTreeSet<String>, BTreeSet<String>) {
-        (
-            parse_string_set(v.get("include")),
-            parse_string_set(v.get("skip")),
-        )
-    }
-
     // ── select_checks ────────────────────────────────────────────────
 
     #[test]
@@ -542,15 +638,6 @@ mod tests {
         let chosen = select_checks(macos_names(), &BTreeSet::new(), &BTreeSet::new());
         let expected: BTreeSet<String> = macos_names().iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(chosen, expected);
-    }
-
-    #[test]
-    fn skip_removes_named() {
-        let mut skip = BTreeSet::new();
-        skip.insert(NAME_TCC_ACCESSIBILITY.to_owned());
-        let chosen = select_checks(macos_names(), &BTreeSet::new(), &skip);
-        assert!(!chosen.contains(NAME_TCC_ACCESSIBILITY));
-        assert!(chosen.contains(NAME_BINARY_VERSION));
     }
 
     // ── compute_overall ──────────────────────────────────────────────
@@ -653,26 +740,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skip_filter_marks_check_as_skip_end_to_end() {
-        let provider = Arc::new(FixtureProvider {
-            names: macos_names(),
-            platform: "darwin",
-            fail_names: BTreeSet::new(),
-        });
-        let tool = HealthReportTool::new(provider);
-        let result = tool
-            .invoke(json!({ "skip": [NAME_TCC_ACCESSIBILITY] }))
-            .await;
-        let structured = result.structured_content.expect("structured");
-        let checks = structured["checks"].as_array().unwrap();
-        let entry = checks
-            .iter()
-            .find(|c| c["name"] == NAME_TCC_ACCESSIBILITY)
-            .expect("tcc_accessibility appears even when skipped");
-        assert_eq!(entry["status"], "skip");
-    }
-
-    #[tokio::test]
     async fn include_filter_runs_only_named_check() {
         let provider = Arc::new(FixtureProvider {
             names: macos_names(),
@@ -739,10 +806,222 @@ mod tests {
         );
     }
 
-    // Belt-and-suspenders use of `parse_args` — keeps the helper
-    // exercised in case future tests reach for it.
-    #[test]
-    fn parse_args_compiles() {
-        let _ = parse_args(json!({ "include": ["x"], "skip": ["y"] }));
+    // ── Concurrency contract ─────────────────────────────────────────
+
+    // Instrumented provider: every check yields (tokio sleep), overlap
+    // is recorded as an active-counter high-water mark, completion
+    // order is recorded, and an RAII guard does the release bookkeeping
+    // so a CANCELLED check is still counted down (a dropped future
+    // never runs code after its await).
+    struct DelayedProvider {
+        names: &'static [&'static str],
+        delays_ms: &'static [u64],
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        started: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        completed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl DelayedProvider {
+        fn new(names: &'static [&'static str], delays_ms: &'static [u64]) -> Self {
+            Self {
+                names,
+                delays_ms,
+                active: Default::default(),
+                max_active: Default::default(),
+                started: Default::default(),
+                completed: Default::default(),
+            }
+        }
+    }
+
+    struct ActiveGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl HealthCheckProvider for DelayedProvider {
+        fn platform(&self) -> &'static str {
+            "fixture"
+        }
+        fn check_names(&self) -> &'static [&'static str] {
+            self.names
+        }
+        async fn run_check(&self, name: &str) -> CheckEntry {
+            use std::sync::atomic::Ordering;
+            let idx = self.names.iter().position(|n| *n == name).unwrap();
+            self.started.lock().unwrap().push(name.to_owned());
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            let _guard = ActiveGuard(self.active.clone());
+            tokio::time::sleep(std::time::Duration::from_millis(self.delays_ms[idx])).await;
+            self.completed.lock().unwrap().push(name.to_owned());
+            CheckEntry::pass(name, format!("{name} ok"))
+        }
+    }
+
+    /// The dispatcher must actually overlap yielding checks (the old
+    /// sequential loop fails this: its high-water mark is 1), complete
+    /// them in delay order rather than declaration order, and still
+    /// report entries in canonical `check_names()` order.
+    #[tokio::test(start_paused = true)]
+    async fn yielding_checks_overlap_and_report_in_canonical_order() {
+        let provider = DelayedProvider::new(&["slow", "mid", "fast"], &[120, 60, 10]);
+        let max_active = provider.max_active.clone();
+        let completed = provider.completed.clone();
+        let tool = HealthReportTool::new(Arc::new(provider));
+
+        let result = tool.invoke(json!({})).await;
+        let checks = result.structured_content.unwrap()["checks"].clone();
+        let reported: Vec<String> = checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(reported, vec!["slow", "mid", "fast"], "canonical order");
+
+        let done = completed.lock().unwrap().clone();
+        assert_eq!(
+            done,
+            vec!["fast", "mid", "slow"],
+            "completion follows delays"
+        );
+        assert!(
+            max_active.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "checks never overlapped — high-water mark {}",
+            max_active.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    /// A skipped name must never reach the provider, and its Skip entry
+    /// must still hold its canonical position in the report.
+    #[tokio::test]
+    async fn skipped_checks_never_reach_the_provider() {
+        let provider = DelayedProvider::new(&["slow", "mid", "fast"], &[5, 5, 5]);
+        let started = provider.started.clone();
+        let tool = HealthReportTool::new(Arc::new(provider));
+
+        let result = tool.invoke(json!({ "skip": ["mid"] })).await;
+        let checks = result.structured_content.unwrap()["checks"].clone();
+        let entries = checks.as_array().unwrap();
+        assert_eq!(entries[1]["name"], "mid");
+        assert_eq!(entries[1]["status"], "skip");
+        assert!(
+            !started.lock().unwrap().contains(&"mid".to_owned()),
+            "skipped check reached the provider"
+        );
+    }
+
+    /// Cancelling the report mid-flight must drop every started check
+    /// cleanly: the RAII guards release the active counter, nothing
+    /// panics, and only the checks whose delays elapsed completed.
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_releases_started_checks() {
+        let provider = DelayedProvider::new(&["fast", "slow_a", "slow_b"], &[5, 30_000, 30_000]);
+        let active = provider.active.clone();
+        let started = provider.started.clone();
+        let completed = provider.completed.clone();
+        let tool = HealthReportTool::new(Arc::new(provider));
+
+        let out = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            tool.invoke(json!({})),
+        )
+        .await;
+        assert!(out.is_err(), "expected the report to be cancelled");
+        assert_eq!(started.lock().unwrap().len(), 3, "all checks had started");
+        assert_eq!(completed.lock().unwrap().clone(), vec!["fast"]);
+        assert_eq!(
+            active.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cancelled checks did not release the active counter"
+        );
+    }
+
+    #[tokio::test]
+    async fn report_includes_capture_readiness_only_when_provider_supplies_it() {
+        struct ReadinessProvider(CaptureReadiness);
+        #[async_trait]
+        impl HealthCheckProvider for ReadinessProvider {
+            fn platform(&self) -> &'static str {
+                "darwin"
+            }
+            fn check_names(&self) -> &'static [&'static str] {
+                &[NAME_BINARY_VERSION]
+            }
+            async fn run_check(&self, name: &str) -> CheckEntry {
+                CheckEntry::pass(name, "ok")
+            }
+            fn capture_readiness(&self) -> Option<CaptureReadiness> {
+                Some(self.0.clone())
+            }
+        }
+
+        let plain = HealthReportTool::new(Arc::new(FixtureProvider {
+            names: &[NAME_BINARY_VERSION],
+            platform: "linux",
+            fail_names: BTreeSet::new(),
+        }))
+        .invoke(json!({}))
+        .await
+        .structured_content
+        .unwrap();
+        assert!(plain.get("capture_ready").is_none());
+
+        let pending = HealthReportTool::new(Arc::new(ReadinessProvider(CaptureReadiness {
+            ready: false,
+            reason: Some("warming".into()),
+            warmup_ms: None,
+        })))
+        .invoke(json!({}))
+        .await
+        .structured_content
+        .unwrap();
+        assert_eq!(pending["capture_ready"], false);
+        assert_eq!(pending["capture_ready_reason"], "warming");
+        assert!(pending.get("capture_warmup_ms").is_none());
+
+        let ready = HealthReportTool::new(Arc::new(ReadinessProvider(CaptureReadiness {
+            ready: true,
+            reason: None,
+            warmup_ms: Some(95),
+        })))
+        .invoke(json!({}))
+        .await
+        .structured_content
+        .unwrap();
+        assert_eq!(ready["capture_ready"], true);
+        assert!(ready.get("capture_ready_reason").is_none());
+        assert_eq!(ready["capture_warmup_ms"], 95);
+
+        assert!(CheckData::default().is_empty());
+        assert!(!CheckData {
+            capture_ready: Some(false),
+            ..Default::default()
+        }
+        .is_empty());
+        assert!(!CheckData {
+            accessibility_scope: Some("per_app".into()),
+            ..Default::default()
+        }
+        .is_empty());
+    }
+}
+
+#[derive(Default)]
+pub struct HealthQuery {
+    pub include: BTreeSet<String>,
+    pub skip: BTreeSet<String>,
+}
+impl HealthQuery {
+    pub(crate) fn parse(args: &Value) -> Self {
+        Self {
+            include: parse_string_set(args.get("include")),
+            skip: parse_string_set(args.get("skip")),
+        }
     }
 }

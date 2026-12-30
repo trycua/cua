@@ -1,6 +1,37 @@
 name: "E2E: Rust Windows interactive"
 
 on:
+  # Dispatches and CD use their existing desktop matrix. Only the full
+  # release gate also runs the Windows standalone browsers here.
+  workflow_call:
+    inputs:
+      ref:
+        description: "Full 40-character commit SHA to certify"
+        required: true
+        type: string
+      runner:
+        description: "Runner label; release gates use the GitHub-hosted default"
+        required: false
+        type: string
+        default: "windows-latest"
+      lane:
+        description: "Diagnostic lane, or a comma list of lanes (PRs pass native,capture,installer); release gates use all"
+        required: false
+        type: string
+        default: all
+      harness_filter:
+        description: "Comma list of harness hosts for the shared lane (Windows-only PRs pass electron,tauri); empty runs them all"
+        required: false
+        type: string
+        default: ""
+      gate_browsers:
+        description: "Share the hosted release driver with this gate's standalone browsers"
+        type: boolean
+        default: false
+    outputs:
+      windows_browsers:
+        description: "Result of the Windows browser matrix for a full gate"
+        value: ${{ jobs.browser-windows.outputs.windows_browsers }}
   workflow_dispatch:
     inputs:
       ref:
@@ -22,17 +53,45 @@ on:
           - native
           - capture
           - installer
+      harness_filter:
+        description: "Comma list of harness hosts for the shared lane (for example electron); empty runs them all"
+        required: false
+        default: ""
 
 permissions:
   contents: read
   actions: read
 
+env:
+  CUA_E2E_GATE_WINDOWS: ${{ inputs.gate_browsers && '1' || '0' }}
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  # Failed cases are rerun once inside the gate; a pass on the rerun is
+  # reported as flaky, two failures fail. See scripts/ci/lib/e2e-retry-once.sh.
+  CUA_E2E_RETRY_ONCE: "1"
+  CUA_E2E_WARM_FIXTURES: "1"
+  # Preserve structured evidence on every attempt. Encode video on retries
+  # and in tests that check frames, or opt into every clip for diagnostics.
+  CUA_E2E_VIDEO: ${{ vars.CUA_E2E_VIDEO || 'retry' }}
+  # Cua programs and packages run here never send usage telemetry.
+  CUA_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+
+# Identical dispatches queue behind the running certification instead of
+# racing it. In-progress runs are never cancelled.
+concurrency:
+  group: e2e-rust-windows-${{ github.ref }}-${{ inputs.ref }}-${{ inputs.runner }}-${{ inputs.lane }}
+  cancel-in-progress: false
+
 jobs:
   source:
     name: "Resolve exact source"
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
+      desktop: ${{ steps.resolve.outputs.desktop }}
     steps:
       - id: resolve
         name: Validate source SHA
@@ -40,39 +99,97 @@ jobs:
         env:
           REQUESTED_SHA: ${{ inputs.ref }}
           DISPATCH_SHA: ${{ github.sha }}
+          HOST: ${{ inputs.runner }}
+          LANES: ${{ inputs.lane }}
         run: |
           sha="${REQUESTED_SHA:-$DISPATCH_SHA}"
           if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
             echo "ref must be a full 40-character commit SHA" >&2
             exit 2
           fi
-          echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
+          sha="$(printf '%s' "$sha" | tr '[:upper:]' '[:lower:]')"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [[ "$HOST" == windows-latest && "$sha" == "$DISPATCH_SHA" ]]; then
+            case "$LANES" in
+              all|shared) echo "desktop=$LANES" >> "$GITHUB_OUTPUT" ;;
+              native,capture,installer) echo "desktop=queue" >> "$GITHUB_OUTPUT" ;;
+            esac
+          fi
 
   shared:
-    if: inputs.lane == 'all' || inputs.lane == 'shared'
-    name: "Windows / shared Electron + Tauri"
-    needs: source
+    if: >-
+      !failure() && !cancelled() && needs.source.result == 'success' &&
+      ((needs.desktop-driver.result == 'success' && needs.desktop-tests.result == 'success') ||
+       (needs.source.outputs.desktop != 'all' && needs.source.outputs.desktop != 'queue')) &&
+      (inputs.lane == 'all' || contains(format(',{0},', inputs.lane), ',shared,'))
+    name: "Windows / shared ${{ matrix.shard.name }}"
+    needs: [source, desktop-driver, desktop-tests]
     runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # WebView2 has an embedded route in addition to the two shared action hosts.
+        shard: ${{ fromJSON(inputs.harness_filter != '' && '[{"name":"filtered","filter":""}]' || '[{"name":"electron","filter":"electron,webview2"},{"name":"tauri","filter":"tauri"}]') }}
     timeout-minutes: 90
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      CUA_E2E_DESKTOP: ${{ needs.source.outputs.desktop }}
+      CUA_E2E_GATE_DRIVER_PROOF: ${{ needs.desktop-driver.outputs.proof }}
+      CUA_E2E_SHARED_SHARD: ${{ matrix.shard.name }}
+      CUA_E2E_HARNESS_FILTER: ${{ inputs.harness_filter || matrix.shard.filter }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      - name: Download this run's desktop binaries
+        if: env.CUA_E2E_DESKTOP != '' && env.CUA_E2E_DESKTOP != 'shared'
+        uses: ./.github/actions/download-fresh-artifact
+        with:
+          pattern: desktop-windows-${{ needs.source.outputs.sha }}-*
+          path: ${{ runner.temp }}
+          merge-multiple: "true"
+
+      - name: Start diagnostics sampler
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Start
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      # Only the PR shared lane builds the fast driver alongside the tests.
+      - uses: ./.github/actions/rust-cache
+        if: github.event_name == 'pull_request' && env.CUA_E2E_DESKTOP == 'shared'
+        with:
+          shared-key: cua-driver-fast
+          preload: "true"
+      # Full Electron runs consume all Rust binaries. Tauri still builds its fixture.
+      - uses: ./.github/actions/rust-cache
+        if: env.CUA_E2E_DESKTOP != 'all' || matrix.shard.name != 'electron'
+        with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: ${{ matrix.shard.name != 'electron' && github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' && 'npm' || '' }}
+          cache-dependency-path: libs/cua-driver/tests/fixtures/apps/cross-platform/electron/package-lock.json
       - name: Ensure FFmpeg for trajectory video
         shell: pwsh
-        run: |
-          if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg -y --no-progress
-          }
-          ffmpeg -version
-          ffprobe -version
+        run: .\scripts\ci\windows\setup-ffmpeg.ps1
       - name: Run shared Rust behavior matrix
         shell: pwsh
         env:
           CUA_E2E_INTERNAL_LANE: shared
         run: .\scripts\ci\windows\run-rust-e2e.ps1 -RequireGui
+      - name: Stop diagnostics sampler
+        if: always()
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Stop
+      - name: Dump failure diagnostics
+        if: failure()
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Failure
       - name: Collect logs
         if: always()
         shell: pwsh
@@ -81,37 +198,184 @@ jobs:
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
         with:
-          name: rust-windows-shared
+          name: rust-windows-shared-${{ matrix.shard.name }}
           path: artifacts/cua-driver/windows
           if-no-files-found: ignore
           compression-level: 0
           retention-days: 14
 
-  native:
-    if: inputs.lane == 'all' || inputs.lane == 'native'
-    name: "Windows / native WPF + WinUI3 + WebView2"
+  # Keep the driver, desktop tests, browser tests and installer independent.
+  # The browser matrix must not wait for desktop compilation or execution.
+  desktop-driver:
+    if: needs.source.outputs.desktop == 'all' || needs.source.outputs.desktop == 'queue'
+    name: "Windows / build desktop driver"
     needs: source
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 90
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      proof: ${{ steps.driver.outputs.proof }}
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      CUA_E2E_DESKTOP: ${{ needs.source.outputs.desktop }}
+    concurrency:
+      # The first hosted job builds. Keep both consumers queued off-runner.
+      group: >-
+        ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+            && format('windows-fast-driver-{0}-{1}', github.event.pull_request.number, github.sha)
+            || format('desktop-windows-{0}-driver', github.run_id) }}
+      queue: max
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      - uses: ./.github/actions/windows-fast-driver
+        if: github.event_name == 'pull_request'
+        id: windows-driver
+      # The full gate's browser bundle no longer builds the driver. Seed
+      # the release dependencies here, never from a PR or a test-only job.
+      - uses: ./.github/actions/rust-cache
+        if: github.event_name != 'pull_request'
+        with:
+          shared-key: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+          save-if: ${{ inputs.gate_browsers && github.ref == 'refs/heads/main' && needs.source.outputs.sha == github.sha && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+      - name: Compile desktop driver for this run
+        id: driver
+        env:
+          CUA_E2E_PR_DRIVER: ${{ steps.windows-driver.outputs.binary }}
+        run: python scripts/ci/lib/desktop_e2e.py build driver
+      - name: Share desktop driver
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: desktop-windows-${{ needs.source.outputs.sha }}-driver
+          path: ${{ runner.temp }}/desktop-driver.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  desktop-tests:
+    if: needs.source.outputs.desktop == 'all' || needs.source.outputs.desktop == 'queue'
+    name: "Windows / build desktop tests"
+    needs: source
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      CUA_E2E_DESKTOP: ${{ needs.source.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: cua-driver-e2e-shared
+          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' }}
+      - name: Compile desktop tests for this run
+        run: python scripts/ci/lib/desktop_e2e.py build tests
+      - name: Share desktop tests
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: desktop-windows-${{ needs.source.outputs.sha }}-tests
+          path: ${{ runner.temp }}/desktop-tests.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  browser-tests:
+    if: inputs.gate_browsers && needs.source.outputs.desktop == 'all'
+    needs: source
+    uses: ./.github/workflows/e2e-rust-standalone-browser-build.yml
+    with:
+      ref: ${{ needs.source.outputs.sha }}
+      platform: windows
+      driver_from_gate: true
+
+  browser-windows:
+    if: inputs.gate_browsers && needs.desktop-driver.result == 'success' && needs.browser-tests.result == 'success'
+    needs: [source, desktop-driver, browser-tests]
+    uses: ./.github/workflows/e2e-rust-standalone-browsers.yml
+    with:
+      ref: ${{ needs.source.outputs.sha }}
+      gate_platform: windows
+      gate_driver_proof: ${{ needs.desktop-driver.outputs.proof }}
+      gate_browser_proof: ${{ needs.browser-tests.outputs.proof }}
+
+  native:
+    if: >-
+      !failure() && !cancelled() && needs.source.result == 'success' &&
+      ((needs.desktop-driver.result == 'success' && needs.desktop-tests.result == 'success') ||
+       (needs.source.outputs.desktop != 'all' && needs.source.outputs.desktop != 'queue')) &&
+      (inputs.lane == 'all' || contains(format(',{0},', inputs.lane), ',native,'))
+    name: "Windows / native ${{ matrix.shard }}"
+    needs: [source, desktop-driver, desktop-tests]
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep single-runner diagnostics together when there is no shared build.
+        shard: ${{ fromJSON(needs.source.outputs.desktop != '' && '["wpf","webview2-winui3"]' || '["all"]') }}
+    timeout-minutes: 90
+    env:
+      CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      CUA_E2E_DESKTOP: ${{ needs.source.outputs.desktop }}
+      CUA_E2E_GATE_DRIVER_PROOF: ${{ needs.desktop-driver.outputs.proof }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+      - name: Download this run's desktop binaries
+        if: env.CUA_E2E_DESKTOP != '' && env.CUA_E2E_DESKTOP != 'shared'
+        uses: ./.github/actions/download-fresh-artifact
+        with:
+          pattern: desktop-windows-${{ needs.source.outputs.sha }}-*
+          path: ${{ runner.temp }}
+          merge-multiple: "true"
+
+      - name: Start diagnostics sampler
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Start
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      - uses: ./.github/actions/rust-cache
+        if: env.CUA_E2E_DESKTOP == ''
+        with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' && 'npm' || '' }}
+          cache-dependency-path: libs/cua-driver/tests/fixtures/apps/cross-platform/electron/package-lock.json
       - name: Ensure FFmpeg for trajectory video
         shell: pwsh
-        run: |
-          if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg -y --no-progress
-          }
-          ffmpeg -version
-          ffprobe -version
+        run: .\scripts\ci\windows\setup-ffmpeg.ps1
       - name: Run native Rust harnesses
         shell: pwsh
         env:
           CUA_E2E_INTERNAL_LANE: native
+          CUA_E2E_NATIVE_SHARD: ${{ matrix.shard }}
         run: .\scripts\ci\windows\run-rust-e2e.ps1 -RequireGui
+      - name: Stop diagnostics sampler
+        if: always()
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Stop
+      - name: Dump failure diagnostics
+        if: failure()
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Failure
       - name: Collect logs
         if: always()
         shell: pwsh
@@ -120,37 +384,72 @@ jobs:
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
         with:
-          name: rust-windows-native
+          name: rust-windows-native-${{ matrix.shard }}
           path: artifacts/cua-driver/windows
           if-no-files-found: ignore
           compression-level: 0
           retention-days: 14
 
   capture:
-    if: inputs.lane == 'all' || inputs.lane == 'capture'
+    if: >-
+      !failure() && !cancelled() && needs.source.result == 'success' &&
+      ((needs.desktop-driver.result == 'success' && needs.desktop-tests.result == 'success') ||
+       (needs.source.outputs.desktop != 'all' && needs.source.outputs.desktop != 'queue')) &&
+      (inputs.lane == 'all' || contains(format(',{0},', inputs.lane), ',capture,'))
     name: "Windows / capture and desktop scope"
-    needs: source
+    needs: [source, desktop-driver, desktop-tests]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      CUA_E2E_DESKTOP: ${{ needs.source.outputs.desktop }}
+      CUA_E2E_GATE_DRIVER_PROOF: ${{ needs.desktop-driver.outputs.proof }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      - name: Download this run's desktop binaries
+        if: env.CUA_E2E_DESKTOP != '' && env.CUA_E2E_DESKTOP != 'shared'
+        uses: ./.github/actions/download-fresh-artifact
+        with:
+          pattern: desktop-windows-${{ needs.source.outputs.sha }}-*
+          path: ${{ runner.temp }}
+          merge-multiple: "true"
+
+      - name: Start diagnostics sampler
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Start
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      - uses: ./.github/actions/rust-cache
+        if: env.CUA_E2E_DESKTOP == ''
+        with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' && 'npm' || '' }}
+          cache-dependency-path: libs/cua-driver/tests/fixtures/apps/cross-platform/electron/package-lock.json
       - name: Ensure FFmpeg for trajectory video
         shell: pwsh
-        run: |
-          if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg -y --no-progress
-          }
-          ffmpeg -version
-          ffprobe -version
+        run: .\scripts\ci\windows\setup-ffmpeg.ps1
       - name: Run capture and desktop-scope contracts
         shell: pwsh
         env:
           CUA_E2E_INTERNAL_LANE: capture
         run: .\scripts\ci\windows\run-rust-e2e.ps1 -RequireGui
+      - name: Stop diagnostics sampler
+        if: always()
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Stop
+      - name: Dump failure diagnostics
+        if: failure()
+        shell: pwsh
+        run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Failure
       - name: Collect logs
         if: always()
         shell: pwsh
@@ -166,10 +465,14 @@ jobs:
           retention-days: 14
 
   installer:
-    if: inputs.lane == 'all' || inputs.lane == 'installer'
-    name: "Windows / install-local.ps1 smoke"
+    if: inputs.lane == 'all' || contains(format(',{0},', inputs.lane), ',installer,')
+    name: "Windows / installer ${{ matrix.smoke }} smoke"
     needs: source
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        smoke: [regression, update]
     timeout-minutes: 45
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
@@ -177,11 +480,77 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      # The regression probe builds in debug. Only install-local builds
+      # the release binary and UIA helper together.
+      - uses: ./.github/actions/rust-cache
+        if: matrix.smoke == 'regression'
+        with:
+          shared-key: windows-unit
+          save-if: "false"
+      - uses: ./.github/actions/rust-cache
+        if: matrix.smoke == 'update'
+        with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}
+          save-if: "false"
       - name: Verify installer runner is interactive
         shell: pwsh
         run: .\scripts\ci\windows\verify-user-session.ps1
+      - name: Run Windows installer regression contracts
+        if: matrix.smoke == 'regression'
+        shell: pwsh
+        run: .\libs\cua-driver\scripts\tests\install-windows-regression.ps1
+      - name: Verify released install and legacy migration preserve state
+        if: matrix.smoke == 'update'
+        shell: pwsh
+        run: |
+          $savedUserProfile = $env:USERPROFILE
+          $savedLocalAppData = $env:LOCALAPPDATA
+          $testRoot = Join-Path $env:RUNNER_TEMP "cua-driver-release-installer"
+          $env:USERPROFILE = Join-Path $testRoot "profile"
+          $env:LOCALAPPDATA = Join-Path $testRoot "localappdata"
+          $legacyHome = Join-Path $env:USERPROFILE ".cua-driver-rs"
+          $modernHome = Join-Path $env:USERPROFILE ".cua-driver"
+          $installed = Join-Path $env:LOCALAPPDATA "Programs\Cua\cua-driver\bin\cua-driver.exe"
+          try {
+            New-Item -ItemType Directory -Force -Path $legacyHome | Out-Null
+            Set-Content -LiteralPath (Join-Path $legacyHome "version_check.json") -Value "{}"
+            Set-Content -LiteralPath (Join-Path $legacyHome ".telemetry_id") -Value "synthetic-e2e-id"
+
+            $firstOutput = (& .\libs\cua-driver\scripts\install.ps1 -NoPathUpdate *>&1 | Out-String)
+            $firstOutput | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "cua-driver-release-install.txt")
+            if ($firstOutput -match "detected legacy install layout") { throw "cache-only home was treated as legacy" }
+            if (-not (Test-Path -LiteralPath $installed)) { throw "missing installed binary: $installed" }
+            if (-not (Test-Path -LiteralPath (Join-Path $modernHome "packages\current"))) { throw "missing current package junction" }
+            & schtasks.exe /Query /TN "cua-driver-serve" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "install did not register cua-driver-serve" }
+
+            New-Item -ItemType Directory -Force -Path (Join-Path $legacyHome "packages") | Out-Null
+            $secondOutput = (& .\libs\cua-driver\scripts\install.ps1 -NoPathUpdate *>&1 | Out-String)
+            $secondOutput | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "cua-driver-release-reinstall.txt")
+            if ($secondOutput -notmatch "detected legacy install layout") { throw "true legacy marker was not detected" }
+            if (-not (Test-Path -LiteralPath $installed)) { throw "reinstall removed the installed binary" }
+            & schtasks.exe /Query /TN "cua-driver-serve" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "legacy migration did not restore cua-driver-serve" }
+          }
+          finally {
+            & schtasks.exe /End /TN "cua-driver-serve" 2>$null | Out-Null
+            & schtasks.exe /Delete /TN "cua-driver-serve" /F 2>$null | Out-Null
+            $env:USERPROFILE = $savedUserProfile
+            $env:LOCALAPPDATA = $savedLocalAppData
+          }
+      - name: Verify update --apply from the previous release
+        if: matrix.smoke == 'update'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .\libs\cua-driver\scripts\tests\update-apply-windows-e2e.ps1 -EvidenceDir $env:RUNNER_TEMP
       - name: Install into an isolated local namespace
+        if: matrix.smoke == 'update'
         shell: pwsh
         env:
           CUA_DRIVER_SOURCE_SHA: ${{ needs.source.outputs.sha }}
@@ -207,7 +576,7 @@ jobs:
             $connected = $false
             foreach ($attempt in 1..30) {
               if ($daemon.HasExited) { throw "installed daemon exited early with code $($daemon.ExitCode)" }
-              $config = (& $installed --socket $socket call get_config '{}' 2>$null | Out-String).Trim()
+              $config = (& $installed call --socket $socket get_config '{}' 2>$null | Out-String).Trim()
               if ($LASTEXITCODE -eq 0) {
                 $config | Tee-Object -FilePath $configPath
                 $connected = $true
@@ -227,7 +596,7 @@ jobs:
             throw "installed binary did not report the expected source SHA"
           }
       - name: Upload installer evidence
-        if: always()
+        if: always() && matrix.smoke == 'update'
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
         with:
           name: rust-windows-install-local
@@ -236,6 +605,10 @@ jobs:
             ${{ runner.temp }}/cua-driver-local-config.json
             ${{ runner.temp }}/cua-driver-local-daemon.out.log
             ${{ runner.temp }}/cua-driver-local-daemon.err.log
+            ${{ runner.temp }}/cua-driver-release-install.txt
+            ${{ runner.temp }}/cua-driver-release-reinstall.txt
+            ${{ runner.temp }}/cua-driver-update-from-install.txt
+            ${{ runner.temp }}/cua-driver-update-apply.txt
           if-no-files-found: ignore
           retention-days: 14
 
@@ -252,17 +625,22 @@ jobs:
       - name: Download lane results
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
         with:
+          # Release gates share the caller's run; skip its build artifacts.
+          pattern: rust-windows-*
           path: artifacts
       - name: Publish matrix summary
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: |
           summary_path=matrix-summary.md
           {
             echo "# CUA Rust Windows E2E matrix"
             echo
-            echo "The lane jobs above are independent; a failure in one lane does not hide the others."
+            echo "Source commit: \`$SOURCE_SHA\`"
+            echo
+            echo "Hosted desktop shards share a driver and compiled tests in a full run."
             echo
           } > "$summary_path"
           artifacts_json=$(gh api \
@@ -282,6 +660,61 @@ jobs:
             fi
             echo >> "$summary_path"
           done < <(find artifacts -type f -name summary.md -print | sort)
+
+          while IFS= read -r results; do
+            artifact_dir=$(dirname "$results")
+            if [[ -f "$artifact_dir/summary.md" ]]; then
+              continue
+            fi
+            found=1
+            artifact=$(basename "$artifact_dir")
+            artifact_id=$(jq -r --arg name "$artifact" \
+              '.artifacts[] | select(.name == $name) | .id' <<< "$artifacts_json" | head -n 1)
+            if [[ -n "$artifact_id" && "$artifact_id" != "null" ]]; then
+              artifact_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts/$artifact_id"
+              artifact_link="[Download $artifact]($artifact_url)"
+            else
+              artifact_url=""
+              artifact_link="Artifact link unavailable"
+            fi
+
+            {
+              echo "## $artifact"
+              echo
+              echo "The lane did not produce \`summary.md\`. Results recovered from \`results.jsonl\`: $artifact_link."
+            } >> "$summary_path"
+            echo >> "$summary_path"
+            result_count=$(jq -s 'length' "$results")
+            pass_count=$(jq -s '[.[] | select(.test_status == "pass")] | length' "$results")
+            fail_count=$(jq -s '[.[] | select(.test_status == "fail")] | length' "$results")
+            other_count=$((result_count - pass_count - fail_count))
+            echo "Records: $result_count; pass: $pass_count; fail: $fail_count; other: $other_count." >> "$summary_path"
+            if ((result_count == 0)); then
+              echo >> "$summary_path"
+              echo "No behavioral result records were written before the lane stopped." >> "$summary_path"
+            elif ((fail_count + other_count > 0)); then
+              {
+                echo
+                echo "| Non-passing cell | Status | Observed | Message | Evidence |"
+                echo "| --- | --- | --- | --- | --- |"
+              } >> "$summary_path"
+              while IFS=$'\t' read -r cell status observed message evidence; do
+                cell=${cell//|/\\|}
+                status=${status//|/\\|}
+                observed=${observed//|/\\|}
+                message=${message//|/\\|}
+                evidence=${evidence//|/\\|}
+                if [[ -n "$artifact_url" && "$evidence" != "-" ]]; then
+                  evidence="[$evidence]($artifact_url)"
+                fi
+                echo "| $cell | $status | $observed | $message | $evidence |" >> "$summary_path"
+              done < <(jq -r 'select(.test_status != "pass") | [.cell_id // "(missing cell_id)", .test_status // "unknown", .observed_behavior // "unknown", ((.message // "-") | if . == "" then "-" else . end), (.evidence.video // .evidence.trajectory // "-")] | @tsv' "$results")
+            else
+              echo >> "$summary_path"
+              echo "All recovered behavioral records passed; the lane failed before its Markdown report was produced." >> "$summary_path"
+            fi
+            echo >> "$summary_path"
+          done < <(find artifacts -type f -name results.jsonl -print | sort)
           if [[ "$found" == 0 ]]; then
             echo "No lane summary artifact was produced." >> "$summary_path"
           fi
@@ -290,7 +723,7 @@ jobs:
             echo
             echo "## Trajectory videos"
             echo
-            echo "Full-desktop MP4s are retained for 14 days inside each lane artifact."
+            echo "Each lane retains trajectories for 14 days. Retries and video checks also include MP4s."
             echo
             echo "| Lane | Videos | Artifact |"
             echo "| --- | ---: | --- |"
@@ -311,14 +744,21 @@ jobs:
               artifact_link="Not produced in this dispatch"
             fi
             echo "| $lane | $video_count | $artifact_link |" >> "$summary_path"
-          done <<'EOF'
-          Electron + Tauri|rust-windows-shared
-          WPF + WinUI3 + WebView2|rust-windows-native
-          Capture + desktop scope|rust-windows-capture
-          EOF
+          done < <(
+            for dir in artifacts/rust-windows-shared-*; do
+              [[ -d "$dir" ]] || continue
+              echo "Shared ${dir##*-}|${dir##*/}"
+            done
+            for dir in artifacts/rust-windows-native-*; do
+              [[ -d "$dir" ]] || continue
+              echo "Native ${dir##*native-}|${dir##*/}"
+            done
+            echo "Capture + desktop scope|rust-windows-capture"
+          )
           {
             echo
-            echo "Each evidence link opens its owning lane artifact; the row text is the exact \`recordings/<cell-label>-pid<pid>-<sequence>/recording.mp4\` path, with an adjacent \`trajectory.json\`."
+            echo "Each evidence link opens the lane artifact containing the indicated trajectory or video."
+            scripts/ci/summarize-flaky-cases.sh artifacts
           } >> "$summary_path"
           cat "$summary_path" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload matrix summary
@@ -328,3 +768,106 @@ jobs:
           name: rust-windows-matrix-summary
           path: matrix-summary.md
           if-no-files-found: error
+      - name: Require every requested lane
+        if: always()
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.lane }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          if [[ "$REQUESTED" == all ]]; then REQUESTED=shared,native,capture,installer; fi
+          jq -e --arg requested "$REQUESTED" '
+            . as $jobs | (["source"] + ($requested | split(","))) |
+            all(.[]; $jobs[.].result == "success")
+          ' <<< "$RESULTS"
+
+  certify:
+    # success() requires every job this one depends on to have succeeded;
+    # combined with the lane=='all' check this keeps certification fail-closed
+    # against both lane failures and diagnostic-lane dispatches. The runner
+    # policy check below additionally refuses to certify an Azure RDP parity
+    # replay: per scripts/ci/README.md that replay is not itself a source of
+    # behavioral truth, only the GitHub-hosted preflighted-interactive lane is.
+    # Manual dispatches and release-gate calls certify the same matrix.
+    if: success() && inputs.lane == 'all' && github.event_name != 'merge_group' && github.event_name != 'pull_request' && inputs.harness_filter == ''
+    needs: [source, shared, native, capture, installer]
+    name: "Windows / canonical certification"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Determine approved runner policy class
+        id: runner_policy
+        shell: bash
+        env:
+          CUA_E2E_RUNNER_INPUT: ${{ inputs.runner }}
+        run: |
+          set -euo pipefail
+          case "$CUA_E2E_RUNNER_INPUT" in
+            windows-latest|windows-2022|windows-2025)
+              echo "class=github-hosted" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Runner '$CUA_E2E_RUNNER_INPUT' is not on the approved canonical runner policy (github-hosted: windows-latest, windows-2022, windows-2025); an Azure RDP parity replay is not certifiable evidence, refusing to certify." >&2
+              exit 1
+              ;;
+          esac
+      - name: Emit canonical certification record
+        shell: bash
+        env:
+          CUA_E2E_REQUESTED_REF: ${{ inputs.ref }}
+          CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          CUA_E2E_HEAD_SHA: ${{ github.sha }}
+          CUA_E2E_RUNNER_INPUT: ${{ inputs.runner }}
+          CUA_E2E_RUNNER_POLICY_CLASS: ${{ steps.runner_policy.outputs.class }}
+        run: |
+          set -euo pipefail
+          certified_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          jq -n \
+            --arg schema "cua-driver/e2e-certification/v1" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg workflow "$GITHUB_WORKFLOW" \
+            --arg workflow_ref "$GITHUB_WORKFLOW_REF" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg event_name "$GITHUB_EVENT_NAME" \
+            --arg platform "windows" \
+            --arg lane "all" \
+            --argjson canonical true \
+            --arg requested_ref "$CUA_E2E_REQUESTED_REF" \
+            --arg source_sha "$CUA_E2E_SOURCE_SHA" \
+            --arg head_sha "$CUA_E2E_HEAD_SHA" \
+            --arg runner_input "$CUA_E2E_RUNNER_INPUT" \
+            --arg runner_policy_class "$CUA_E2E_RUNNER_POLICY_CLASS" \
+            --arg certified_at "$certified_at" \
+            '{
+              schema: $schema,
+              repository: $repository,
+              workflow: $workflow,
+              workflow_ref: $workflow_ref,
+              run_id: $run_id,
+              run_attempt: $run_attempt,
+              event_name: $event_name,
+              platform: $platform,
+              lane: $lane,
+              canonical: $canonical,
+              requested_ref: $requested_ref,
+              source_sha: $source_sha,
+              head_sha: $head_sha,
+              runner_input: $runner_input,
+              runner_policy_class: $runner_policy_class,
+              required_jobs: {
+                shared: "success",
+                native: "success",
+                capture: "success",
+                installer: "success"
+              },
+              certified_at: $certified_at
+            }' | tee certification.json
+      - name: Upload canonical certification
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: rust-windows-e2e-certification
+          path: certification.json
+          if-no-files-found: error
+          retention-days: 90

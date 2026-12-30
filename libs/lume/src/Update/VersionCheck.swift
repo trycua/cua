@@ -2,6 +2,7 @@ import Foundation
 
 enum LumeVersionCheck {
     static let releaseTagPrefix = "lume-v"
+    static let nightlyReleaseTagPrefix = "nightly-lume-v"
     static let releasesURL = URL(string: "https://api.github.com/repos/trycua/cua/releases?per_page=40")!
     static let defaultInstallScriptURL =
         "https://cua.ai/lume/install.sh"
@@ -9,9 +10,14 @@ enum LumeVersionCheck {
     private static let cacheRefreshSeconds: TimeInterval = 20 * 60 * 60
     private static let updateCheckEnv = "LUME_UPDATE_CHECK"
     private static let installScriptURLEnv = "LUME_INSTALL_SCRIPT_URL"
+    private static var backgroundServicePlistPath: String {
+        "Library/LaunchAgents/\(LumeChannel.current.lumeDaemonLabel).plist"
+    }
 
     struct State: Codable {
         let currentVersion: String
+        let currentChannel: String?
+        let selectedChannel: String?
         let latestVersion: String?
         let updateAvailable: Bool
         let source: String
@@ -23,6 +29,8 @@ enum LumeVersionCheck {
 
         enum CodingKeys: String, CodingKey {
             case currentVersion
+            case currentChannel
+            case selectedChannel
             case latestVersion
             case updateAvailable
             case source
@@ -36,6 +44,8 @@ enum LumeVersionCheck {
         func encode(to encoder: Encoder) throws {
             var container = encoder.container(keyedBy: CodingKeys.self)
             try container.encode(currentVersion, forKey: .currentVersion)
+            try encodeOptional(currentChannel, into: &container, forKey: .currentChannel)
+            try encodeOptional(selectedChannel, into: &container, forKey: .selectedChannel)
             try encodeOptional(latestVersion, into: &container, forKey: .latestVersion)
             try container.encode(updateAvailable, forKey: .updateAvailable)
             try container.encode(source, forKey: .source)
@@ -62,6 +72,7 @@ enum LumeVersionCheck {
     struct Cache: Codable {
         var lastCheckedUnix: TimeInterval?
         var latestVersion: String?
+        var channel: String?
     }
 
     static func checkUpdateState(noCache: Bool = false) async -> State {
@@ -72,11 +83,31 @@ enum LumeVersionCheck {
         let current = Lume.Version.current
         let now = Date()
         let checkedAt = ISO8601DateFormatter().string(from: now)
-        let cached = (try? readCache()) ?? Cache(lastCheckedUnix: nil, latestVersion: nil)
+        let currentChannel = LumeReleaseChannel.current(for: current)
+        let selectedChannel: LumeReleaseChannel
+        do {
+            selectedChannel = try LumeReleaseChannel.selected()
+        } catch {
+            return State(
+                currentVersion: current,
+                currentChannel: currentChannel?.rawValue,
+                selectedChannel: nil,
+                latestVersion: nil,
+                updateAvailable: false,
+                source: "github_releases",
+                checkedAt: checkedAt,
+                cacheHit: false,
+                installCommand: nil,
+                releaseNotesURL: nil,
+                error: error.localizedDescription
+            )
+        }
+        let cached = (try? readCache()) ?? Cache(lastCheckedUnix: nil, latestVersion: nil, channel: nil)
         let cacheFresh =
             cached.lastCheckedUnix
             .map { now.timeIntervalSince1970 - $0 < cacheRefreshSeconds } ?? false
-        let useCache = !noCache && cacheFresh && cached.latestVersion != nil
+        let cacheChannelMatches = (cached.channel ?? "stable") == selectedChannel.rawValue
+        let useCache = !noCache && cacheFresh && cacheChannelMatches && cached.latestVersion != nil
 
         let latest: String?
         let cacheHit: Bool
@@ -88,13 +119,17 @@ enum LumeVersionCheck {
             fetchError = nil
         } else {
             do {
-                let fetched = try await fetchLatestVersion()
+                let fetched = try await fetchLatestVersion(channel: selectedChannel)
                 latest = fetched
                 cacheHit = false
                 fetchError = nil
-                try? writeCache(Cache(lastCheckedUnix: now.timeIntervalSince1970, latestVersion: fetched))
+                try? writeCache(Cache(
+                    lastCheckedUnix: now.timeIntervalSince1970,
+                    latestVersion: fetched,
+                    channel: selectedChannel.rawValue
+                ))
             } catch {
-                if let cachedLatest = cached.latestVersion {
+                if cacheChannelMatches, let cachedLatest = cached.latestVersion {
                     latest = cachedLatest
                     cacheHit = true
                     fetchError = nil
@@ -106,14 +141,24 @@ enum LumeVersionCheck {
             }
         }
 
-        let updateAvailable = latest.map { isNewer($0, than: current) } ?? false
+        let updateAvailable = latest.map {
+            updateIsAvailable(
+                latest: $0,
+                current: current,
+                currentChannel: currentChannel,
+                selectedChannel: selectedChannel
+            )
+        } ?? false
+        let prefix = selectedChannel == .nightly ? nightlyReleaseTagPrefix : releaseTagPrefix
         let releaseNotesURL =
             updateAvailable
-            ? "https://github.com/trycua/cua/releases/tag/\(releaseTagPrefix)\(latest ?? "")"
+            ? "https://github.com/trycua/cua/releases/tag/\(prefix)\(latest ?? "")"
             : nil
 
         return State(
             currentVersion: current,
+            currentChannel: currentChannel?.rawValue,
+            selectedChannel: selectedChannel.rawValue,
             latestVersion: latest,
             updateAvailable: updateAvailable,
             source: "github_releases",
@@ -125,16 +170,29 @@ enum LumeVersionCheck {
         )
     }
 
-    static func updateChecksEnabled() -> Bool {
+    static func updateChecksEnabled(channel: LumeChannel = .current) -> Bool {
+        // lume-local is a source build: there is no release to move it to, and
+        // the update path runs the stable installer, which replaces `lume`.
+        guard channel.supportsSelfUpdate else { return false }
         guard let value = ProcessInfo.processInfo.environment[updateCheckEnv]?.lowercased() else {
             return true
         }
         return !["0", "false", "no", "off"].contains(value)
     }
 
+    /// Why `updateChecksEnabled()` is false.
+    static func updateChecksDisabledReason(channel: LumeChannel = .current) -> String {
+        channel.supportsSelfUpdate
+            ? "Update checks disabled by LUME_UPDATE_CHECK"
+            : "\(channel.lumeBinName) is a source build and has no update feed; "
+                + "rebuild it with libs/lume/scripts/install-local.sh"
+    }
+
     static func disabledState() -> State {
         State(
             currentVersion: Lume.Version.current,
+            currentChannel: LumeReleaseChannel.current(for: Lume.Version.current)?.rawValue,
+            selectedChannel: (try? LumeReleaseChannel.selected())?.rawValue,
             latestVersion: nil,
             updateAvailable: false,
             source: "github_releases",
@@ -142,7 +200,7 @@ enum LumeVersionCheck {
             cacheHit: false,
             installCommand: nil,
             releaseNotesURL: nil,
-            error: "Update checks disabled by LUME_UPDATE_CHECK"
+            error: updateChecksDisabledReason()
         )
     }
 
@@ -161,16 +219,140 @@ enum LumeVersionCheck {
         ProcessInfo.processInfo.environment[installScriptURLEnv] ?? defaultInstallScriptURL
     }
 
-    static func runInstallScript(version: String) throws -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", manualInstallCommand()]
+    /// Downloads the installer, runs it, and returns only once `lume` reports
+    /// `version`. Nothing runs unless the whole script arrived over HTTPS.
+    static func applyUpdate(
+        version: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        scriptURL: String = installScriptURL(),
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+        download: (_ url: String, _ destination: URL) throws -> Void = downloadInstallScript
+    ) throws {
+        let directory = try makePrivateDirectory(in: temporaryDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
 
-        var environment = ProcessInfo.processInfo.environment
+        let script = directory.appendingPathComponent("install.sh")
+        guard FileManager.default.createFile(
+            atPath: script.path, contents: nil, attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try download(scriptURL, script)
+        try validateInstallScript(at: script)
+
+        var environment = environment
         environment["LUME_VERSION"] = version
         environment["LUME_INSTALL_CHANNEL"] = "update_apply"
-        process.environment = environment
+        let homeDirectory = homeDirectory(environment: environment)
 
+        let status = try run(
+            "/bin/bash",
+            installScriptArguments(scriptPath: script.path, homeDirectory: homeDirectory),
+            environment: environment
+        )
+        guard status == 0 else {
+            throw UpdateApplyError.installerFailed(status: status)
+        }
+
+        let installed = installedVersion(
+            at: installedBinary(environment: environment, homeDirectory: homeDirectory),
+            environment: environment
+        )
+        guard installed == version else {
+            throw UpdateApplyError.versionMismatch(expected: version, installed: installed)
+        }
+    }
+
+    static func installScriptArguments(scriptPath: String, homeDirectory: URL) -> [String] {
+        let servicePlist = homeDirectory.appendingPathComponent(backgroundServicePlistPath)
+        let preserveService = FileManager.default.fileExists(atPath: servicePlist.path)
+        return preserveService ? [scriptPath] : [scriptPath, "--no-background-service"]
+    }
+
+    /// curl exits non-zero on HTTP errors and on transfers cut short.
+    static func downloadInstallScript(from url: String, to destination: URL) throws {
+        let status = try run(
+            "/usr/bin/curl",
+            [
+                "--fail", "--silent", "--show-error", "--location",
+                "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                "--retry", "3", "--connect-timeout", "30", "--max-time", "300",
+                "--output", destination.path, "--url", url,
+            ],
+            environment: ProcessInfo.processInfo.environment
+        )
+        guard status == 0 else {
+            throw UpdateApplyError.downloadFailed(url: url, curlStatus: status)
+        }
+    }
+
+    /// Rejects an empty file, a page that is not a shell script (a captive
+    /// portal, say), and a script bash cannot parse to the end.
+    static func validateInstallScript(at script: URL) throws {
+        let data = try Data(contentsOf: script)
+        guard !data.isEmpty else {
+            throw UpdateApplyError.invalidInstaller("the downloaded file is empty")
+        }
+        let firstLine = String(decoding: data.prefix { $0 != UInt8(ascii: "\n") }, as: UTF8.self)
+        guard firstLine.range(
+            of: #"^#!\s*/\S*(/|/env\s+)(ba)?sh(\s|$)"#, options: .regularExpression
+        ) != nil else {
+            throw UpdateApplyError.invalidInstaller("the downloaded file is not a shell script")
+        }
+        guard try run("/bin/bash", ["-n", script.path], environment: [:]) == 0 else {
+            throw UpdateApplyError.invalidInstaller("the downloaded script is incomplete or malformed")
+        }
+    }
+
+    /// Where install.sh puts the `lume` command.
+    static func installedBinary(environment: [String: String], homeDirectory: URL) -> URL {
+        let directory = environment["INSTALL_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? homeDirectory.appendingPathComponent(".local/bin", isDirectory: true)
+        return directory.appendingPathComponent("lume")
+    }
+
+    /// The version `binary --version` prints, or nil if it does not run.
+    static func installedVersion(at binary: URL, environment: [String: String]) -> String? {
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = ["--version"]
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let output = Pipe()
+        process.standardOutput = output
+        guard (try? process.run()) != nil else { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func homeDirectory(environment: [String: String]) -> URL {
+        environment["HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    /// A new directory only this user can enter (mkdtemp creates it 0700).
+    private static func makePrivateDirectory(in parent: URL) throws -> URL {
+        var template = Array(parent.appendingPathComponent("lume-update.XXXXXX").path.utf8CString)
+        guard mkdtemp(&template) != nil else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let path = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private static func run(
+        _ executable: String, _ arguments: [String], environment: [String: String]
+    ) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
@@ -178,6 +360,15 @@ enum LumeVersionCheck {
 
     static func isNewer(_ lhs: String, than rhs: String) -> Bool {
         compare(lhs, rhs) == .orderedDescending
+    }
+
+    static func updateIsAvailable(
+        latest: String,
+        current: String,
+        currentChannel: LumeReleaseChannel?,
+        selectedChannel: LumeReleaseChannel
+    ) -> Bool {
+        currentChannel.map { $0 != selectedChannel } ?? false || isNewer(latest, than: current)
     }
 
     static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
@@ -192,7 +383,7 @@ enum LumeVersionCheck {
         return .orderedSame
     }
 
-    private static func fetchLatestVersion() async throws -> String {
+    private static func fetchLatestVersion(channel: LumeReleaseChannel) async throws -> String {
         var versions: [String] = []
 
         for page in 1...5 {
@@ -220,13 +411,7 @@ enum LumeVersionCheck {
                 throw VersionCheckError.invalidResponse
             }
 
-            versions.append(
-                contentsOf: releases
-                    .compactMap { $0["tag_name"] as? String }
-                    .filter { $0.hasPrefix(releaseTagPrefix) }
-                    .map { String($0.dropFirst(releaseTagPrefix.count)) }
-                    .filter { isPlainSemver($0) }
-            )
+            versions.append(contentsOf: publishedVersions(from: releases, channel: channel))
 
             if releases.count < 100 {
                 break
@@ -242,17 +427,33 @@ enum LumeVersionCheck {
     }
 
     private static func parseVersion(_ version: String) -> [Int] {
-        version
-            .split(separator: "-", maxSplits: 1, omittingEmptySubsequences: true)
-            .first?
-            .split(separator: ".")
-            .map { Int($0) ?? 0 } ?? []
+        LumeReleaseChannel.plainVersion(version)
+            ?? LumeReleaseChannel.nightlyVersion(version)
+            ?? []
     }
 
-    private static func isPlainSemver(_ version: String) -> Bool {
-        let parts = version.split(separator: ".")
-        guard parts.count == 3 else { return false }
-        return parts.allSatisfy { Int($0) != nil }
+    static func publishedStableVersions(from releases: [[String: Any]]) -> [String] {
+        publishedVersions(from: releases, channel: .stable)
+    }
+
+    static func publishedVersions(
+        from releases: [[String: Any]],
+        channel: LumeReleaseChannel
+    ) -> [String] {
+        let prefix = channel == .nightly ? nightlyReleaseTagPrefix : releaseTagPrefix
+        return releases.compactMap { release -> String? in
+            if release["draft"] as? Bool == true { return nil }
+            guard let tag = release["tag_name"] as? String,
+                tag.hasPrefix(prefix)
+            else { return nil }
+            let version = String(tag.dropFirst(prefix.count))
+            switch channel {
+            case .stable:
+                return LumeReleaseChannel.plainVersion(version) != nil ? version : nil
+            case .nightly:
+                return LumeReleaseChannel.nightlyVersion(version) != nil ? version : nil
+            }
+        }
     }
 
     private static func cacheFileURL() -> URL {
@@ -300,5 +501,44 @@ enum VersionCheckError: Error, CustomStringConvertible, LocalizedError {
 
     var errorDescription: String? {
         description
+    }
+}
+
+enum UpdateApplyError: Error, Equatable, CustomStringConvertible, LocalizedError {
+    case downloadFailed(url: String, curlStatus: Int32)
+    case invalidInstaller(String)
+    case installerFailed(status: Int32)
+    case versionMismatch(expected: String, installed: String?)
+
+    var description: String {
+        switch self {
+        case .downloadFailed(let url, let status):
+            return "Could not download the installer from \(url) (curl exit status \(status)). Nothing was installed."
+        case .invalidInstaller(let reason):
+            return "Refusing to run the installer: \(reason). Nothing was installed."
+        case .installerFailed(let status):
+            return "Installer failed with exit status \(status)."
+        case .versionMismatch(let expected, let installed):
+            return "The installer finished, but lume \(expected) is not installed "
+                + "(found \(installed ?? "no working lume"))."
+        }
+    }
+
+    var errorDescription: String? {
+        description
+    }
+
+    var exitStatus: Int32 {
+        if case .installerFailed(let status) = self { return status }
+        return 1
+    }
+
+    /// One of the values the telemetry schema allows.
+    var telemetryFailureClass: String {
+        switch self {
+        case .downloadFailed, .invalidInstaller: return "installer_launch"
+        case .installerFailed: return "installer_exit"
+        case .versionMismatch: return "unknown"
+        }
     }
 }

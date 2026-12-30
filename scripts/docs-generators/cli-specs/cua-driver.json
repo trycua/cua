@@ -1,0 +1,2469 @@
+{
+ "abstract": "Cross-platform computer-use automation driver",
+ "commands": [
+  {
+   "abstract": "Run the stdio MCP server",
+   "after_help": "Examples:\n  # Run the stdio MCP server (what MCP clients launch)\n  cua-driver mcp\n  # Allow window activation and default to JPEG screenshots\n  cua-driver mcp --allow-foreground --image-format jpeg --image-quality 75\n  # Connect to a daemon on an explicit socket\n  cua-driver mcp --socket /tmp/cua-driver.sock",
+   "arguments": [],
+   "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --text-only and embedded hosts serve the full registry.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Own the runtime in this MCP process. On macOS, desktop permissions then attach to the process that launched it",
+     "hidden": false,
+     "name": "direct",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note",
+     "hidden": false,
+     "name": "text-only",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "List the full registry, including the individual browser tools",
+     "hidden": false,
+     "name": "legacy-mcp",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Earlier spelling of the packed surface in a runtime this process owns",
+     "hidden": true,
+     "name": "live",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow explicit app focus, foreground input and screen crops, in a runtime this process owns. Default delivery is background",
+     "hidden": false,
+     "name": "foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background",
+     "hidden": false,
+     "name": "allow-foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1",
+     "hidden": false,
+     "name": "embedded",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Disable the agent cursor overlay for this runtime",
+     "hidden": false,
+     "name": "no-overlay",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "mcp",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Connect to a daemon on this socket or named pipe",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile",
+     "hidden": false,
+     "is_optional": true,
+     "name": "grant",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Serve only the live computer tool, locked to this process. Owns its runtime on every platform",
+     "hidden": false,
+     "is_optional": true,
+     "name": "pid",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Default screenshot format for computer and browser. Overrides image.format for this connection",
+     "hidden": false,
+     "is_optional": true,
+     "name": "image-format",
+     "possible_values": [
+      "png",
+      "jpeg"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Default JPEG quality (1 to 95). Overrides image.quality for this connection",
+     "hidden": false,
+     "is_optional": true,
+     "name": "image-quality",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Host bundle id label echoed in check_permissions output (embedded mode)",
+     "hidden": false,
+     "is_optional": true,
+     "name": "host-bundle-id",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "How long an idle agent cursor stays visible, in milliseconds. 0 never hides it",
+     "hidden": false,
+     "is_optional": true,
+     "name": "idle-hide-ms",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "number"
+    },
+    {
+     "default_value": null,
+     "help": "on moves the agent cursor without gliding; auto and off glide",
+     "hidden": false,
+     "is_optional": true,
+     "name": "cursor-reduced-motion",
+     "possible_values": [
+      "auto",
+      "on",
+      "off"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Earlier spelling of `mcp --pid`",
+   "after_help": "",
+   "arguments": [],
+   "discussion": "",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Own the runtime in this MCP process. On macOS, desktop permissions then attach to the process that launched it",
+     "hidden": false,
+     "name": "direct",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note",
+     "hidden": false,
+     "name": "text-only",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "List the full registry, including the individual browser tools",
+     "hidden": false,
+     "name": "legacy-mcp",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Earlier spelling of the packed surface in a runtime this process owns",
+     "hidden": true,
+     "name": "live",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow explicit app focus, foreground input and screen crops, in a runtime this process owns. Default delivery is background",
+     "hidden": false,
+     "name": "foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background",
+     "hidden": false,
+     "name": "allow-foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1",
+     "hidden": false,
+     "name": "embedded",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Disable the agent cursor overlay for this runtime",
+     "hidden": false,
+     "name": "no-overlay",
+     "short_name": null
+    }
+   ],
+   "hidden": true,
+   "name": "live",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Connect to a daemon on this socket or named pipe",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile",
+     "hidden": false,
+     "is_optional": true,
+     "name": "grant",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Default screenshot format for computer and browser. Overrides image.format for this connection",
+     "hidden": false,
+     "is_optional": true,
+     "name": "image-format",
+     "possible_values": [
+      "png",
+      "jpeg"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Default JPEG quality (1 to 95). Overrides image.quality for this connection",
+     "hidden": false,
+     "is_optional": true,
+     "name": "image-quality",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Host bundle id label echoed in check_permissions output (embedded mode)",
+     "hidden": false,
+     "is_optional": true,
+     "name": "host-bundle-id",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "How long an idle agent cursor stays visible, in milliseconds. 0 never hides it",
+     "hidden": false,
+     "is_optional": true,
+     "name": "idle-hide-ms",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "number"
+    },
+    {
+     "default_value": null,
+     "help": "on moves the agent cursor without gliding; auto and off glide",
+     "hidden": false,
+     "is_optional": true,
+     "name": "cursor-reduced-motion",
+     "possible_values": [
+      "auto",
+      "on",
+      "off"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Serve only the live computer tool, locked to this process. Owns its runtime on every platform",
+     "hidden": false,
+     "is_optional": false,
+     "name": "pid",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Run Cua Driver as a long-running daemon",
+   "after_help": "Examples:\n  # Run the daemon in the foreground\n  cua-driver serve\n  # Start a bounded daemon with a reviewed capability manifest\n  cua-driver serve --permission-mode bounded --capability-manifest manifest.yaml --approve-capability-manifest\n  # Run without the agent cursor overlay\n  cua-driver serve --no-overlay",
+   "arguments": [],
+   "discussion": "The daemon owns per-process state such as accessibility snapshots, recording state, and cursor overlay state.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Select unrestricted mode and acknowledge its risk",
+     "hidden": false,
+     "name": "dangerously-bypass-approvals",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Trusted-launcher confirmation that the exact capability manifest was reviewed",
+     "hidden": false,
+     "name": "approve-capability-manifest",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Skip the macOS first-launch permissions gate",
+     "hidden": false,
+     "name": "no-permissions-gate",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Refuse scripting actions without granted macOS Automation consent",
+     "hidden": false,
+     "name": "no-automation-prompts",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Exit when stdin closes, so the daemon never outlives its embedding host",
+     "hidden": true,
+     "name": "parent-liveness-stdio",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1",
+     "hidden": false,
+     "name": "embedded",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Disable the agent cursor overlay for this runtime",
+     "hidden": false,
+     "name": "no-overlay",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "serve",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Override the pid-file path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "pid-file",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Immutable agent authorization mode: standard (the default), bounded, or unrestricted",
+     "hidden": false,
+     "is_optional": true,
+     "name": "permission-mode",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Narrow-only tool and resource ceiling; required in bounded mode",
+     "hidden": false,
+     "is_optional": true,
+     "name": "capability-manifest",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile",
+     "hidden": false,
+     "is_optional": true,
+     "name": "grant",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Host bundle id label echoed in check_permissions output (embedded mode)",
+     "hidden": false,
+     "is_optional": true,
+     "name": "host-bundle-id",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "How long an idle agent cursor stays visible, in milliseconds. 0 never hides it",
+     "hidden": false,
+     "is_optional": true,
+     "name": "idle-hide-ms",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "number"
+    },
+    {
+     "default_value": null,
+     "help": "on moves the agent cursor without gliding; auto and off glide",
+     "hidden": false,
+     "is_optional": true,
+     "name": "cursor-reduced-motion",
+     "possible_values": [
+      "auto",
+      "on",
+      "off"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Ask the running daemon to exit gracefully",
+   "after_help": "Examples:\n  # Ask the running daemon to exit\n  cua-driver stop",
+   "arguments": [],
+   "discussion": "",
+   "flags": [],
+   "hidden": false,
+   "name": "stop",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Stop only if the daemon's process id is this one",
+     "hidden": false,
+     "is_optional": true,
+     "name": "expected-pid",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Report whether a Cua Driver daemon is running",
+   "after_help": "Examples:\n  # Check whether the daemon is running\n  cua-driver status",
+   "arguments": [],
+   "discussion": "",
+   "flags": [],
+   "hidden": false,
+   "name": "status",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Override the pid-file path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "pid-file",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "List content-free lifecycle summaries for sessions owned by the daemon",
+   "after_help": "Examples:\n  # List live sessions as JSON\n  cua-driver sessions --json",
+   "arguments": [],
+   "discussion": "",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable JSON output",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "sessions",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "List live sessions. The default subcommand",
+     "after_help": "Examples:\n  # List live sessions\n  cua-driver sessions list",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "list",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "List every registered MCP tool with a one-line description",
+   "after_help": "Examples:\n  # List every tool\n  cua-driver list-tools",
+   "arguments": [],
+   "discussion": "",
+   "flags": [],
+   "hidden": false,
+   "name": "list-tools",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Print a tool's full description and JSON input schema",
+   "after_help": "Examples:\n  # Print a tool's description and input schema\n  cua-driver describe click",
+   "arguments": [
+    {
+     "default_value": null,
+     "help": "Name of the MCP tool to describe",
+     "hidden": false,
+     "is_optional": false,
+     "name": "tool-name",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "discussion": "",
+   "flags": [],
+   "hidden": false,
+   "name": "describe",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Invoke an MCP tool through the running daemon",
+   "after_help": "Examples:\n  # Call a tool with no arguments\n  cua-driver call list_apps\n  # Read preferred apps without the full inventory\n  cua-driver call list_apps '{\"defaults_only\":true}'\n  # Click at window coordinates\n  cua-driver call click '{\"pid\":844,\"x\":100,\"y\":200}'\n  # Save the screenshot from a tool response\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png\n  # Print a tool's text output instead of its structured JSON\n  cua-driver call --text list_windows\n  # Read only what changed since an earlier snapshot_id\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'\n  # Return the structured elements instead of the markdown tree\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"tree_format\":\"elements\"}'",
+   "arguments": [
+    {
+     "default_value": null,
+     "help": "Name of the MCP tool to invoke",
+     "hidden": false,
+     "is_optional": false,
+     "name": "tool-name",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "JSON object for the tool input schema. If omitted, stdin is read when piped",
+     "hidden": false,
+     "is_optional": true,
+     "name": "json-args",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "discussion": "Requires a Cua Driver daemon. JSON arguments may be passed as a positional JSON object or through stdin.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Print the result's text content instead of its structured JSON",
+     "hidden": false,
+     "name": "text",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "call",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Write the first image content block from the response to this path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "screenshot-out-file",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Manage live, in-memory runtime grants on a running daemon",
+   "after_help": "Examples:\n  # Show active startup and live grants\n  cua-driver grant",
+   "arguments": [],
+   "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable JSON output",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "grant",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Show active startup and live grants. The default subcommand",
+     "after_help": "Examples:\n  # Show the grants as JSON\n  cua-driver grant status --json",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "status",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Grant attachment to existing logged-in Chromium browser profiles",
+     "after_help": "Examples:\n  # Grant Chrome for 30 minutes\n  cua-driver grant existing-profile --browser chrome --ttl 30m\n  # Grant every Chromium browser until exit or revoke\n  cua-driver grant existing-profile",
+     "arguments": [],
+     "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "existing-profile",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several",
+       "hidden": false,
+       "is_optional": true,
+       "name": "browser",
+       "possible_values": [],
+       "repeatable": true,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until daemon exit or revoke",
+       "hidden": false,
+       "is_optional": true,
+       "name": "ttl",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Immediately revoke an active grant and close the connections it backs",
+     "after_help": "Examples:\n  # Revoke the active existing-profile grant\n  cua-driver grant revoke existing-profile\n  # Revoke Chrome from a scoped grant\n  cua-driver grant revoke existing-profile --browser chrome",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Grant name to revoke (for example existing-profile)",
+       "hidden": false,
+       "is_optional": false,
+       "name": "grant",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "revoke",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Revoke only this Chromium browser from a scoped grant. Repeat for several",
+       "hidden": false,
+       "is_optional": true,
+       "name": "browser",
+       "possible_values": [],
+       "repeatable": true,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Revoke one session, one active grant, or every live authorization scope",
+   "after_help": "Examples:\n  # Stop and revoke one session\n  cua-driver revoke --session 3f9c2a\n  # Immediately revoke the active existing-profile grant\n  cua-driver revoke --grant existing-profile\n  # Stop and revoke every live session and active grant\n  cua-driver revoke --all",
+   "arguments": [],
+   "discussion": "Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Stop and revoke every live session and active grant",
+     "hidden": false,
+     "name": "all",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Emit machine-readable JSON output",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "revoke",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Exact session id to stop and revoke",
+     "hidden": false,
+     "is_optional": true,
+     "name": "session",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Active grant name to revoke (for example existing-profile)",
+     "hidden": false,
+     "is_optional": true,
+     "name": "grant",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several",
+     "hidden": false,
+     "is_optional": true,
+     "name": "browser",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Inspect or request macOS permission grants (macOS only)",
+   "after_help": "Examples:\n  # Report Accessibility and Screen Recording status\n  cua-driver permissions",
+   "arguments": [],
+   "discussion": "Accessibility and Screen Recording are macOS TCC grants. Without a subcommand, reports their status.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable output",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "permissions",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Query this daemon socket or named pipe instead of the default",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Show whether Cua Driver can use your mouse and keyboard and see your screen",
+     "after_help": "Examples:\n  # Report the grants as JSON\n  cua-driver permissions status --json",
+     "arguments": [],
+     "discussion": "Reports Accessibility and Screen Recording, read-only and without prompts. The default subcommand.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "status",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Query this daemon socket or named pipe instead of the default",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Walk through both switches one at a time, then confirm with a test screenshot",
+     "after_help": "Examples:\n  # Request the grants for CuaDriver.app\n  cua-driver permissions grant",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "grant",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Approve the permission prompts through the Mac's Screen Sharing (VNC) server, for a Mac nobody is sitting at",
+     "after_help": "Examples:\n  # Save the screen of $CUA_VNC_SERVER\n  cua-driver permissions vnc shot screen.png",
+     "arguments": [],
+     "discussion": "Only with the owner's authorization; see the macOS permissions reference. Screen Sharing input does not depend on Cua Driver's own permissions, so this works before they are granted, from this Mac or another computer. Run `permissions grant` on the Mac to raise the prompts, approve each one from screenshots, then check with `permissions status`.\n\nCredentials come only from the environment: CUA_VNC_USER and CUA_VNC_PASSWORD for a macOS account, or CUA_VNC_PASSWORD alone for a VNC password. Each click and typed variable is logged to $CUA_VNC_LOG, default ~/.cache/cua-driver/vnc-approvals.log, before it is sent; an unwritable log stops it.\n\nVNC encrypts only the macOS account credentials, not the session: screenshots and typed text cross the network in the clear. Reach a remote Mac through an SSH tunnel or a network you trust.",
+     "flags": [],
+     "hidden": false,
+     "name": "vnc",
+     "options": [
+      {
+       "default_value": null,
+       "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
+       "hidden": false,
+       "is_optional": true,
+       "name": "server",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": [
+      {
+       "abstract": "Save a PNG of the whole screen, readable only by you",
+       "after_help": "Examples:\n  # Save the remote Mac's screen\n  cua-driver permissions vnc shot screen.png --server mac.local",
+       "arguments": [
+        {
+         "default_value": null,
+         "help": "PNG path to write",
+         "hidden": false,
+         "is_optional": false,
+         "name": "out",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "path"
+        }
+       ],
+       "discussion": "",
+       "flags": [],
+       "hidden": false,
+       "name": "shot",
+       "options": [
+        {
+         "default_value": null,
+         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
+         "hidden": false,
+         "is_optional": true,
+         "name": "server",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        }
+       ],
+       "subcommand_optional": false,
+       "subcommands": []
+      },
+      {
+       "abstract": "Click at a pixel of the screenshot and log what the click approves",
+       "after_help": "Examples:\n  # Turn on a switch and log it\n  cua-driver permissions vnc click 640 412 --label \"CuaDriver: Accessibility\"",
+       "arguments": [
+        {
+         "default_value": null,
+         "help": "Pixel column in the screenshot",
+         "hidden": false,
+         "is_optional": false,
+         "name": "x",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "integer"
+        },
+        {
+         "default_value": null,
+         "help": "Pixel row in the screenshot",
+         "hidden": false,
+         "is_optional": false,
+         "name": "y",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "integer"
+        }
+       ],
+       "discussion": "",
+       "flags": [],
+       "hidden": false,
+       "name": "click",
+       "options": [
+        {
+         "default_value": null,
+         "help": "What the click approves, such as 'CuaDriver: Accessibility'",
+         "hidden": false,
+         "is_optional": false,
+         "name": "label",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        },
+        {
+         "default_value": null,
+         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
+         "hidden": false,
+         "is_optional": true,
+         "name": "server",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        }
+       ],
+       "subcommand_optional": false,
+       "subcommands": []
+      },
+      {
+       "abstract": "Type the value of an environment variable, then press Return",
+       "after_help": "Examples:\n  # Type a password the owner gave you\n  cua-driver permissions vnc type-env VM_PASSWORD",
+       "arguments": [
+        {
+         "default_value": null,
+         "help": "Environment variable that holds the text",
+         "hidden": false,
+         "is_optional": false,
+         "name": "name",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        }
+       ],
+       "discussion": "The value is never printed or logged.",
+       "flags": [],
+       "hidden": false,
+       "name": "type-env",
+       "options": [
+        {
+         "default_value": null,
+         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
+         "hidden": false,
+         "is_optional": true,
+         "name": "server",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        }
+       ],
+       "subcommand_optional": false,
+       "subcommands": []
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "abstract": "Control trajectory recording on a running daemon",
+   "after_help": "Examples:\n  # Print the current recording state\n  cua-driver recording",
+   "arguments": [],
+   "discussion": "Recording state lives in the daemon and survives client reconnects. Without a subcommand, prints the current state.",
+   "flags": [],
+   "hidden": false,
+   "name": "recording",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Start trajectory recording to a directory",
+     "after_help": "Examples:\n  # Record turns into a directory\n  cua-driver recording start ~/cua-trajectories/demo1\n  # Also record recording.mp4 for `recording render`\n  cua-driver recording start ~/cua-trajectories/demo1 --video",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Directory to write turn folders into",
+       "hidden": false,
+       "is_optional": false,
+       "name": "output-dir",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Also record the screen to recording.mp4, which `recording render` reads",
+       "hidden": false,
+       "name": "video",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "start",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Stop trajectory recording",
+     "after_help": "Examples:\n  # Stop recording\n  cua-driver recording stop",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "stop",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Print the current recording state. The default subcommand",
+     "after_help": "Examples:\n  # Print the recording state\n  cua-driver recording status",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "status",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Render a recorded trajectory directory to an MP4. Needs no daemon",
+     "after_help": "Examples:\n  # Render a recorded trajectory to MP4\n  cua-driver recording render ~/cua-trajectories/demo1 demo1.mp4",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Trajectory directory containing recorded turn folders",
+       "hidden": false,
+       "is_optional": false,
+       "name": "input-dir",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Output MP4 path",
+       "hidden": false,
+       "is_optional": false,
+       "name": "out-mp4",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Disable cursor/action zoom effects in the rendered video",
+       "hidden": false,
+       "name": "no-zoom",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Play each recorded action and the 1.5 s after it at real speed, and squeeze each idle stretch between actions into 0.6 s labelled with its real length",
+       "hidden": false,
+       "name": "fast-forward",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "render",
+     "options": [
+      {
+       "default_value": "2",
+       "help": "Scale factor for rendered frames",
+       "hidden": false,
+       "is_optional": true,
+       "name": "scale",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "number"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Read or change persistent driver configuration",
+   "after_help": "Examples:\n  # Print the full config\n  cua-driver config",
+   "arguments": [],
+   "discussion": "Without a subcommand, prints the full config.",
+   "flags": [],
+   "hidden": false,
+   "name": "config",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Print the full config. The default subcommand",
+     "after_help": "Examples:\n  # Print the full config\n  cua-driver config show",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "show",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Print one config key",
+     "after_help": "Examples:\n  # Print one key\n  cua-driver config get max_image_dimension",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Config key to read",
+       "hidden": false,
+       "is_optional": false,
+       "name": "key",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "get",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Set one config key",
+     "after_help": "Examples:\n  # Default to JPEG screenshots in new packed MCP sessions\n  cua-driver config set image.format jpeg\n  # Set the default JPEG quality\n  cua-driver config set image.quality 75\n  # Downscale screenshots to at most 1568 px\n  cua-driver config set max_image_dimension 1568\n  # Always show the session name under the agent cursor\n  cua-driver config set cursor.badges verbose\n  # Walk up to 2000 nodes when a read omits max_elements\n  cua-driver config set get_window_state.max_elements 2000",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Config key to write",
+       "hidden": false,
+       "is_optional": false,
+       "name": "key",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Value to store",
+       "hidden": false,
+       "is_optional": false,
+       "name": "value",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron).",
+     "flags": [],
+     "hidden": false,
+     "name": "set",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Reset config to defaults",
+     "after_help": "Examples:\n  # Restore the defaults\n  cua-driver config reset",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "reset",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Inspect or change content-free product telemetry",
+   "after_help": "Examples:\n  # Show the effective telemetry setting\n  cua-driver telemetry status",
+   "arguments": [],
+   "discussion": "Telemetry is on by default. DO_NOT_TRACK=1 and CUA_TELEMETRY=0 also turn it off.",
+   "flags": [],
+   "hidden": false,
+   "name": "telemetry",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": [
+    {
+     "abstract": "Persistently enable telemetry",
+     "after_help": "Examples:\n  # Enable telemetry\n  cua-driver telemetry enable",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "enable",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Persistently disable every telemetry request. Keeps the installation ID",
+     "after_help": "Examples:\n  # Disable every telemetry request\n  cua-driver telemetry disable",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "disable",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Show the effective setting and where it comes from",
+     "after_help": "Examples:\n  # Show the setting as JSON\n  cua-driver telemetry status --json",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit JSON",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "status",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Print a sample of an event. Sends nothing",
+     "after_help": "Examples:\n  # See what the daily summary contains\n  cua-driver telemetry inspect cua_driver_daily_summary",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Event name",
+       "hidden": false,
+       "is_optional": false,
+       "name": "EVENT",
+       "possible_values": [
+        "cua_driver_installation_registered",
+        "cua_driver_release_installed",
+        "cua_driver_daily_summary",
+        "cua_driver_serve",
+        "cua_driver_cli_completed",
+        "cua_driver_mcp_session_started",
+        "cua_driver_mcp_tool_completed",
+        "cua_driver_mcp_startup_completed",
+        "cua_driver_agent_session_started",
+        "cua_driver_agent_session_ended",
+        "cua_driver_permissions_gate_started",
+        "cua_driver_permissions_gate_dismissed",
+        "cua_driver_permissions_gate_completed",
+        "cua_driver_update_checked",
+        "cua_driver_update_apply_started",
+        "cua_driver_update_apply_completed"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "The sample has the properties the event carries, with fixed example values and no installation ID. Most of these are only ever counted in cua_driver_daily_summary.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit JSON. The output is always JSON",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "inspect",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Erase the installation ID and event markers. Keeps the preference",
+     "after_help": "Examples:\n  # Erase the installation ID\n  cua-driver telemetry reset-id",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "reset-id",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Record an installed release. Run by the installers",
+     "after_help": "",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": true,
+     "name": "install-event",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Check for an update and optionally apply it",
+   "after_help": "Examples:\n  # Check and print the install command\n  cua-driver update\n  # Install the latest release\n  cua-driver update --apply",
+   "arguments": [],
+   "discussion": "--apply runs the canonical installer script for this platform, pinned to the version the check found. A Driver that pacman, pip or a host app installed reports how to update it instead.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Download and install the latest release when one is available",
+     "hidden": false,
+     "name": "apply",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Emit the structured update-state payload",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "update",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Check whether a newer cua-driver release is available",
+   "after_help": "Examples:\n  # Check for a newer release\n  cua-driver check-update\n  # Check now, as JSON\n  cua-driver check-update --json --no-cache",
+   "arguments": [],
+   "discussion": "Read-only. Exits non-zero only when the lookup fails and no cached answer can stand in.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit a machine-readable JSON payload",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Skip the 1-hour on-disk cache and look up the latest release again",
+     "hidden": false,
+     "name": "no-cache",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "check-update",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Inspect or change the stable/nightly update channel",
+   "after_help": "Examples:\n  # Show the selected release channel\n  cua-driver channel",
+   "arguments": [],
+   "discussion": "Selection is persistent but never installs by itself; use cua-driver update --apply after changing it. Without a subcommand, shows the channels.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable channel state",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "channel",
+   "options": [],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Show the selected and current release channels. The default subcommand",
+     "after_help": "Examples:\n  # Show the channels as JSON\n  cua-driver channel status --json",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable channel state",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "status",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Save stable or nightly as the update channel",
+     "after_help": "Examples:\n  # Follow nightly builds (then run update --apply)\n  cua-driver channel set nightly",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Release channel",
+       "hidden": false,
+       "is_optional": false,
+       "name": "channel",
+       "possible_values": [
+        "stable",
+        "nightly"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable channel state",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "set",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver",
+   "after_help": "Examples:\n  # Connect every agent found on this computer\n  cua-driver connect\n  # Show what would change for Claude Code\n  cua-driver connect claude --dry-run\n  # Print the result for each agent as JSON\n  cua-driver connect --json\n  # Switch agents that use another Cua Driver to this one\n  cua-driver connect --replace",
+   "arguments": [
+    {
+     "default_value": null,
+     "help": "Connect only these agents (claude, codex, cursor or droid). Default: every agent found",
+     "hidden": false,
+     "is_optional": true,
+     "name": "clients",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "discussion": "Registers one server named cua-driver with each agent found (through the agent's own CLI, or by merging into Cursor's or Droid's mcp.json without touching other entries) and installs the skill pack. For Droid it also rates each action tool medium in ~/.factory/settings.json, so `droid exec --auto medium` runs them. An agent already connected, including under the older Claude Code name cua-computer-use, is left alone, so it is safe to run again. An agent whose cua-driver server launches a different Cua Driver, such as the one inside Cua Spaces, is reported and left as is unless --replace is given. One agent failing does not stop the others; the exit code is non-zero only when an agent was found and none could be connected.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Show what would be connected without changing anything",
+     "hidden": false,
+     "name": "dry-run",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Switch an agent that uses another Cua Driver, such as the one inside Cua Spaces, to this one",
+     "hidden": false,
+     "name": "replace",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Emit machine-readable output",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "connect",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Same as naming the agent. Repeat for several",
+     "hidden": false,
+     "is_optional": true,
+     "name": "client",
+     "possible_values": [],
+     "repeatable": true,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Print the MCP setup for one client and install its skill pack",
+   "after_help": "Examples:\n  # Print a generic mcpServers entry\n  cua-driver mcp-config\n  # Print setup for Codex and install its skill pack\n  cua-driver mcp-config codex\n  # Print setup for Codex only\n  cua-driver mcp-config --client codex --no-skills",
+   "arguments": [
+    {
+     "default_value": null,
+     "help": "Client to print configuration for",
+     "hidden": false,
+     "is_optional": true,
+     "name": "client",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "discussion": "Clients: claude, codex, cursor, antigravity, openclaw, opencode, hermes, pi, prime-agent, qwen, droid, zcode and deepseek-harness. Without one, prints a generic mcpServers entry. A named client also gets the cua-driver skill pack (not qwen, droid or zcode, which have no skills folder), and one line on stderr says where.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Do not install the cua-driver skill pack for the client",
+     "hidden": false,
+     "name": "no-skills",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "mcp-config",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Same as naming the client",
+     "hidden": false,
+     "is_optional": true,
+     "name": "client",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Install, update, inspect, or remove the optional agent skill pack",
+   "after_help": "Examples:\n  # Report skill-pack state\n  cua-driver skills",
+   "arguments": [],
+   "discussion": "Without a subcommand, reports the state of the pack and its links.",
+   "flags": [],
+   "hidden": false,
+   "name": "skills",
+   "options": [],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Fetch the versioned skill pack and link detected agents",
+     "after_help": "Examples:\n  # Install the skill pack and link detected agents\n  cua-driver skills install\n  # Install the latest skill pack from main\n  cua-driver skills install --from main",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Keep platform-specific skill files for every platform",
+       "hidden": false,
+       "name": "all-platforms",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Replace plain copies of the skill pack in agent folders with links, so they receive updates. Each copy is moved to a backup folder first",
+       "hidden": false,
+       "name": "replace-copies",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Re-fetch the skill pack even when a local copy exists",
+       "hidden": false,
+       "name": "force",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "install",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Fetch from the main branch instead of the tagged release",
+       "hidden": false,
+       "is_optional": true,
+       "name": "from",
+       "possible_values": [
+        "main"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Refresh the local skill pack and links",
+     "after_help": "Examples:\n  # Refresh the skill pack and links\n  cua-driver skills update\n  # Also turn old plain copies in agent folders into links\n  cua-driver skills update --replace-copies",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Keep platform-specific skill files for every platform",
+       "hidden": false,
+       "name": "all-platforms",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Replace plain copies of the skill pack in agent folders with links, so they receive updates. Each copy is moved to a backup folder first",
+       "hidden": false,
+       "name": "replace-copies",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "update",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Fetch from the main branch instead of the tagged release",
+       "hidden": false,
+       "is_optional": true,
+       "name": "from",
+       "possible_values": [
+        "main"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Remove agent skill links",
+     "after_help": "Examples:\n  # Remove the links and the local copy\n  cua-driver skills uninstall --all",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Also delete the local skill-pack copy",
+       "hidden": false,
+       "name": "all",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "uninstall",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Report local skill-pack and per-agent link state. The default subcommand",
+     "after_help": "Examples:\n  # Report skill-pack and link state\n  cua-driver skills status",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "status",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Print the local skill-pack path",
+     "after_help": "Examples:\n  # Print the skill-pack path\n  cua-driver skills path",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "path",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Check permissions, the desktop backend, the daemon and screen capture",
+   "after_help": "Examples:\n  # Run the checks\n  cua-driver doctor\n  # Emit the report as JSON\n  cua-driver doctor --json\n  # Make macOS forget extra copies of the app (deletes no files)\n  cua-driver doctor --fix",
+   "arguments": [],
+   "discussion": "Exits non-zero when any check is an error. On macOS it also warns about other copies of CuaDriver.app that macOS can launch instead of the installed one.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit the report as JSON",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted",
+     "hidden": false,
+     "name": "fix",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "doctor",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Alias of `cua-driver doctor`",
+   "after_help": "Examples:\n  # Run the checks\n  cua-driver test\n  # Emit the report as JSON\n  cua-driver test --json",
+   "arguments": [],
+   "discussion": "Runs the same probes with the same exit code. The installers call it as their last step.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit the report as JSON",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted",
+     "hidden": false,
+     "name": "fix",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "test",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Alias of `cua-driver doctor`",
+   "after_help": "Examples:\n  # Print the report to paste into an issue\n  cua-driver diagnose\n  # Emit the report as JSON\n  cua-driver diagnose --json",
+   "arguments": [],
+   "discussion": "Prints the same report.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit the report as JSON",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted",
+     "hidden": false,
+     "name": "fix",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "diagnose",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Manage platform-native daemon autostart",
+   "after_help": "Examples:\n  # Check the autostart entry\n  cua-driver autostart status",
+   "arguments": [],
+   "discussion": "Windows registers a logon Scheduled Task. macOS and Linux print manual-recipe guidance.",
+   "flags": [],
+   "hidden": false,
+   "name": "autostart",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": [
+    {
+     "abstract": "Register the autostart entry",
+     "after_help": "Examples:\n  # Start the daemon at every logon\n  cua-driver autostart enable",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "enable",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Remove the autostart entry",
+     "after_help": "Examples:\n  # Remove the autostart entry\n  cua-driver autostart disable",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "disable",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Print whether autostart is registered and running",
+     "after_help": "Examples:\n  # Check the autostart entry\n  cua-driver autostart status",
+     "arguments": [],
+     "discussion": "Prints not-registered only when Task Scheduler reports that the task does not exist. If the task cannot be inspected, exits non-zero with permission-denied or unknown and the original diagnostic.",
+     "flags": [],
+     "hidden": false,
+     "name": "status",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Start the autostart entry now without logging on again",
+     "after_help": "Examples:\n  # Start the entry now\n  cua-driver autostart kick",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "kick",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Turn exact KWin window capture and activation on or off (Linux)",
+   "after_help": "Examples:\n  # Show whether exact KWin window capture is on\n  cua-driver kwin-capture",
+   "arguments": [],
+   "discussion": "Off by default on every KWin release. The setting is read on every call, so no restart is needed. Only this command changes it; set_config cannot. Without a subcommand, shows the setting.",
+   "flags": [],
+   "hidden": false,
+   "name": "kwin-capture",
+   "options": [],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Show the setting, the desktop entry and the Cua KWin helper. The default subcommand",
+     "after_help": "Examples:\n  # Show the setting\n  cua-driver kwin-capture status",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "status",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks",
+     "after_help": "Examples:\n  # Turn exact KWin window capture on\n  cua-driver kwin-capture on",
+     "arguments": [],
+     "discussion": "Waits up to about five seconds for KWin 6.7 and older to grant it. A screenshot Deny saved in the desktop portal keeps it off unless --override-portal-deny is given. Also loads the Cua KWin helper, when it is installed, and has KWin start it with every session.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Ignore a screenshot Deny saved in the desktop portal",
+       "hidden": false,
+       "name": "override-portal-deny",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "on",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Turn it off, remove the desktop entry and unload the Cua KWin helper",
+     "after_help": "Examples:\n  # Turn exact KWin window capture off\n  cua-driver kwin-capture off",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "off",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Manage the optional cua-perception worker and parse a local PNG with it",
+   "after_help": "Examples:\n  # Install the optional visual parser\n  cua-driver perception install",
+   "arguments": [],
+   "discussion": "parse_visual_regions and perception parse need the worker. The Driver never downloads it by itself.",
+   "flags": [],
+   "hidden": false,
+   "name": "perception",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": [
+    {
+     "abstract": "Download, verify and install the worker bundle",
+     "after_help": "Examples:\n  # Install the release this Driver was built for\n  cua-driver perception install\n  # Install a bundle you built\n  cua-driver perception install --local cua-perception.tar.gz",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "cua-perception release to install. Default: the release this Driver was built for",
+       "hidden": false,
+       "is_optional": true,
+       "name": "version",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "Verifies the publisher signature over the release catalog and the archive's exact size and SHA-256 before unpacking, then swaps the bundle into place. A running Driver uses it from the next parse. The bundle includes AGPL-3.0-only model files; its licenses are in the notices directory.",
+     "flags": [],
+     "hidden": false,
+     "name": "install",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Bundle archive or directory you built, installed without a signature check",
+       "hidden": false,
+       "is_optional": true,
+       "name": "local",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Show the installed version, source and path",
+     "after_help": "Examples:\n  # Report the installed bundle as JSON\n  cua-driver perception status --json",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "status",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Delete the installed bundle",
+     "after_help": "Examples:\n  # Delete the installed bundle\n  cua-driver perception remove",
+     "arguments": [],
+     "discussion": "",
+     "flags": [],
+     "hidden": false,
+     "name": "remove",
+     "options": [],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Parse one local PNG into canonical visual regions",
+     "after_help": "Examples:\n  # Parse a PNG into visual regions\n  cua-driver perception parse --image screen.png --capture capture.json --json",
+     "arguments": [],
+     "discussion": "The capture file supplies source metadata only. The image does not become a Driver capture, and the result is marked ineligible for Driver action authority.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit canonical visual-regions JSON with local-input provenance, the only output format",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "parse",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Local PNG path",
+       "hidden": false,
+       "is_optional": false,
+       "name": "image",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Local capture source metadata JSON path",
+       "hidden": false,
+       "is_optional": false,
+       "name": "capture",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Emit a stable JSON description of the CLI surface",
+   "after_help": "Examples:\n  # Print the CLI surface as JSON\n  cua-driver manifest --pretty",
+   "arguments": [],
+   "discussion": "Consumers can use this instead of hardcoding launch arguments such as the MCP invocation.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Pretty-print JSON",
+     "hidden": false,
+     "name": "pretty",
+     "short_name": "p"
+    }
+   ],
+   "hidden": false,
+   "name": "manifest",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Output machine-readable CLI and MCP documentation JSON",
+   "after_help": "Examples:\n  # Print the CLI documentation JSON\n  cua-driver dump-docs --type cli --pretty",
+   "arguments": [],
+   "discussion": "Used by the docs generator to keep reference pages in sync with the binary.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Pretty-print JSON",
+     "hidden": false,
+     "name": "pretty",
+     "short_name": "p"
+    }
+   ],
+   "hidden": false,
+   "name": "dump-docs",
+   "options": [
+    {
+     "default_value": "all",
+     "help": "Which docs to emit",
+     "hidden": false,
+     "is_optional": true,
+     "name": "type",
+     "possible_values": [
+      "all",
+      "cli",
+      "mcp"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": false,
+   "subcommands": []
+  },
+  {
+   "abstract": "Print the version",
+   "after_help": "Examples:\n  # Print the version\n  cua-driver version",
+   "arguments": [],
+   "discussion": "",
+   "flags": [],
+   "hidden": false,
+   "name": "version",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": []
+  }
+ ],
+ "exit_codes": [
+  {
+   "code": 0,
+   "meaning": "Success."
+  },
+  {
+   "code": 1,
+   "meaning": "Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` exits with the daemon's result code (1 on a tool error)."
+  },
+  {
+   "code": 2,
+   "meaning": "Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`."
+  },
+  {
+   "code": 64,
+   "meaning": "Usage error: an unknown or missing command, option or value, or conflicting options."
+  }
+ ],
+ "name": "cua-driver"
+}

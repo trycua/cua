@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
@@ -12,6 +13,32 @@ from datasets import Dataset, Features
 from datasets import Image as HFImage
 from datasets import Sequence, Value
 from PIL import Image
+
+
+def _jsonable(value: Any) -> Any:
+    """A value JSON has no type for: a numpy scalar as its number, else its repr.
+
+    Task code decides what an evaluation returns, and an event that cannot be
+    recorded must not fail a task that has been graded.
+    """
+    return value.item() if getattr(value, "ndim", None) == 0 else repr(value)
+
+
+def _dump(payload: Dict[str, Any]) -> str:
+    """``payload`` as JSON; an entry JSON cannot hold (a dict with tuple keys, a
+    structure that contains itself) as its repr."""
+    # ASCII escapes: Arrow cannot store half a surrogate pair, which model
+    # output can contain, and one such string would lose the whole trace.
+    try:
+        return json.dumps(payload, default=_jsonable)
+    except (TypeError, ValueError):
+        entries: Dict[str, Any] = {}
+        for key, value in payload.items():
+            try:
+                entries[str(key)] = json.loads(json.dumps(value, default=_jsonable))
+            except (TypeError, ValueError):
+                entries[str(key)] = repr(value)
+        return json.dumps(entries)
 
 
 class Tracing:
@@ -61,7 +88,7 @@ class Tracing:
         # Serialize JSON as string; leave images as PIL for HF to ingest
         row = {
             "event_name": str(event_name),
-            "data_json": json.dumps(payload, ensure_ascii=False),
+            "data_json": _dump(payload),
             "data_images": list(data_images or []),
             "trajectory_id": str(self._trajectory_id),
             "timestamp": datetime.utcnow().isoformat(timespec="milliseconds") + "Z",
@@ -146,7 +173,11 @@ class Tracing:
 
         print(f"Saving tracing dataset to {output_dir} with images in {imgs_dir}")
 
-        imgs_dir_name = imgs_dir.name
+        try:
+            imgs_reference = Path(os.path.relpath(imgs_dir, output_path)).as_posix()
+        except ValueError:
+            # Windows cannot make relative paths between different drives.
+            imgs_reference = imgs_dir.resolve().as_posix()
 
         # Filter rows by event_name if specified
         rows_to_process = self._rows
@@ -180,7 +211,7 @@ class Tracing:
                     img.save(str(img_path), format="PNG")
 
                     # Store relative path
-                    image_paths.append(f"{imgs_dir_name}/{img_filename}")
+                    image_paths.append(f"{imgs_reference}/{img_filename}")
                 elif isinstance(img, (bytes, bytearray)):
                     # Convert bytes to PIL first
                     pil_img = Image.open(BytesIO(img)).convert("RGBA")
@@ -194,7 +225,7 @@ class Tracing:
                     pil_img.save(str(img_path), format="PNG")
 
                     # Store relative path
-                    image_paths.append(f"{imgs_dir_name}/{img_filename}")
+                    image_paths.append(f"{imgs_reference}/{img_filename}")
 
             # Replace data_images with file paths
             modified_row["data_images"] = image_paths

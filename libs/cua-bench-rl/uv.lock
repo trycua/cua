@@ -423,7 +423,7 @@ wheels = [
 
 [[package]]
 name = "cua"
-version = "0.36.20"
+version = "0.36.21"
 source = { editable = "../cua/python" }
 
 [package.metadata]
@@ -436,7 +436,7 @@ provides-extras = ["test", "sandbox", "all"]
 
 [[package]]
 name = "cua-bench"
-version = "0.4.71"
+version = "0.4.72"
 source = { editable = "../cua-bench" }
 dependencies = [
     { name = "aiohttp" },

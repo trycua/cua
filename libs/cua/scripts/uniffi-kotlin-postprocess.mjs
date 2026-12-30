@@ -3,48 +3,16 @@
  *
  * UniFFI makes every record a `data class`, whose built-in `toString()`
  * prints every field: logging the options of a create call would log its
- * token. The records below get a `toString()` of the same shape that masks
- * the fields that hold a secret. The fields themselves keep their values.
+ * token. The records that hold a secret get a `toString()` of the same shape
+ * that masks those fields. The fields themselves keep their values.
  *
- * The same records and fields as the Python binding's
- * (python/src/cua/_redact.py), which scripts/tests/test_uniffi_kotlin_postprocess.py
- * checks. A record or field that is gone fails generation.
+ * The records and fields are those of uniffi-secret-fields.mjs. A record or
+ * field that is gone fails generation.
  */
 
-// Class -> the fields that hold a secret, or a collection whose values may.
-export const SECRET_FIELDS = {
-  "AgentMcpServer": ["env"],
-  "AgentRunMcpServer": ["headers", "env"],
-  "AgentRunOptions": ["env"],
-  "BuildImageConfig": ["env"],
-  "BuildOptions": ["buildArgs"],
-  "BuildStep.Env": ["vars"],
-  "CloudTarget": ["token"],
-  "Container": ["env"],
-  "DeviceEnrollment": ["code"],
-  "DriveStorageUpdate": ["secretAccessKey"],
-  "HttpHeader": ["value"],
-  "HttpResponse": ["headers"],
-  "ImageBuild": ["env"],
-  "McpConfig": ["headers"],
-  "MediaBridge": ["wsUrl", "ticket", "openMediaResponseJson"],
-  "PairingCode": ["code", "url", "installSh", "installPowershell"],
-  "PersistentAgentOptions": ["env"],
-  "PoolCreateOptions": ["env"],
-  "PublicUrl": ["url"],
-  "RegistrySecret.Basic": ["password"],
-  "SandboxCreateOptions": ["token", "env"],
-  "ServiceEndpoint": ["headers"],
-  "SpaceAgentOptions": ["env"],
-  "SpaceCreateOptions": ["env"],
-  "SpaceServiceDef": ["env"],
-  "SpaceStreamTicket": ["wsUrl", "ticket"],
-  "SpacesdCommand": ["env"],
-  "SpacesdHttpHeader": ["value"],
-  "SpacesdHttpRequest": ["headers"],
-  "SpacesdHttpResponse": ["headers"],
-  "ViewerLink": ["url"],
-}
+import { SECRET_FIELDS } from "./uniffi-secret-fields.mjs"
+
+export { SECRET_FIELDS }
 
 const FIELD = /^ *va[lr] `(\w+)`: ([^=\n]+?)(?: = .*?)?,?$/gm
 

@@ -261,6 +261,35 @@ test("the controller drives a host end to end", async () => {
   assert.equal(bad.state.error, "no apps")
 })
 
+test("files chosen for one app are not added to another", async () => {
+  let picked
+  const host = { catalog: async () => catalog, chooseFiles: () => new Promise((resolve) => (picked = resolve)) }
+  const c = new TeleportPickerController(host, { spaceName: "Dev" })
+  await c.load()
+  c.choose("vscode")
+  const choosing = c.chooseFiles()
+  c.dispatch({ type: "back" })
+  c.choose("firefox")
+  picked(["/private/vscode-project"])
+  await choosing
+  assert.equal(c.state.entry.id, "firefox")
+  assert.deepEqual(c.state.files, [])
+})
+
+test("a file chooser that fails is shown, and back returns to the options", async () => {
+  const host = { catalog: async () => catalog, chooseFiles: async () => { throw new Error("no file access") } }
+  const c = new TeleportPickerController(host, { spaceName: "Dev" })
+  await c.load()
+  c.choose("vscode")
+  c.dispatch({ type: "files", files: ["/a"] })
+  await c.chooseFiles()
+  assert.equal(c.state.step, "error")
+  assert.equal(c.state.error, "no file access")
+  c.dispatch({ type: "back" })
+  assert.equal(c.state.step, "options")
+  assert.deepEqual(c.state.files, ["/a"])
+})
+
 test("a catalog that fails late does not hide a running teleport", async () => {
   let failCatalog
   let finish

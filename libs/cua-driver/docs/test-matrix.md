@@ -62,10 +62,11 @@ missing desktop fixtures into silent skips.
 ## Native visibility checks
 
 Run these opt-in tests from the Rust workspace on isolated desktops. The
-fixtures use two processes and three solid colors. Each proof requires real
-pixels in the baseline, no protected color after exclusion, a surviving
-control color, and no sibling color after selecting a single window. Only
-counts and timings are printed.
+fixtures place a backdrop from a second process behind the selected window.
+Each proof checks the baseline colors, removal of protected colors, survival
+of the control color and isolation of the selected window. The X11 and AppKit
+checks also exclude the backdrop's owner and require an opaque black frame.
+Only counts and timings are printed.
 
 On Linux, use private Xvfb, Openbox, a fresh D-Bus session, GTK 3, Python
 GObject and Python D-Bus. The fixture owns the screensaver service only on

@@ -5,11 +5,19 @@ import logging
 import re
 import sys
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict
 
 from ..text import decode_text
 
 logger = logging.getLogger("desktopenv.metric.vscode")
+
+
+def _load_jsonc(path: str) -> Any:
+    """A VS Code configuration file: JSON with comments and trailing commas."""
+    text = Path(path).read_text(encoding="utf-8-sig")
+    string = r'("(?:\\.|[^"\\])*")'
+    text = re.sub(string + r"|//[^\n]*|/\*.*?\*/", lambda m: m[1] or " ", text, flags=re.DOTALL)
+    return json.loads(re.sub(string + r"|,(?=\s*[\]}])", lambda m: m[1] or "", text))
 
 
 def check_json_keybindings(actual: str, expected: str, **options) -> float:
@@ -22,28 +30,15 @@ def check_json_keybindings(actual: str, expected: str, **options) -> float:
         float: the score
     """
 
-    def direct_load_json(fp):
-        try:
-            with open(fp, "r") as f:
-                data = json.load(f)
-            return data
-        except Exception:
-            return None
+    if not actual:
+        return 0.0
 
-    def skip_first_line_load_json(fp):
-        try:
-            with open(fp, "r") as f:
-                f.readline()
-                data = json.load(f)
-            return data
-        except Exception:
-            return None
-
-    for func in [direct_load_json, skip_first_line_load_json]:
-        data = func(actual)
-        if data is not None and isinstance(data, list):
-            break
-    else:
+    try:
+        data = _load_jsonc(actual)
+    except ValueError as e:
+        logger.info("The keybindings file is not JSON: %s", e)
+        return 0.0
+    if not isinstance(data, list):
         return 0.0
     expected = expected["expected"]
     if expected in data:
@@ -65,8 +60,7 @@ def check_json_settings(actual: str, expected: str, **options) -> float:
         return 0.0
 
     try:
-        with open(actual, "r", encoding="utf-8-sig") as f:
-            data = json.load(f)
+        data = _load_jsonc(actual)
     except ValueError as e:
         logger.info("The settings file is not JSON: %s", e)
         return 0.0

@@ -471,6 +471,20 @@ test("waitForPresence folds into the roster and is bounded", async () => {
   await assert.rejects(waitForPresence(session, () => true, 50, 3), /no matching event/)
 })
 
+test("waitForPresence takes a fractional and an unlimited timeout", async () => {
+  for (const timeoutMs of [1_000.5, Infinity]) {
+    const waits = []
+    const session = {
+      nextEvent: async (ms) => {
+        waits.push(ms)
+        return { kind: "keep_alive" }
+      },
+    }
+    assert.equal((await waitForPresence(session, () => true, timeoutMs)).kind, "keep_alive")
+    assert.ok(waits.length === 1 && waits[0] > 0n)
+  }
+})
+
 test("presence colors: stable per id, pinned to the Rust core's values, readable text", async () => {
   assert.deepEqual(["ada", "bo", "koala", "inbox", "sales"].map(presenceColor), ["#bcf60c", "#4363d8", "#46f0f0", "#bcf60c", "#f58231"])
   assert.ok(PRESENCE_PALETTE.includes(presenceColor("ünïcode-bot")))

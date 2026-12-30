@@ -10,8 +10,20 @@ use cua_driver_core::{
 use std::collections::HashMap;
 
 pub(super) fn surfaces(policy: &CaptureFilter) -> anyhow::Result<Vec<CaptureWindow>> {
-    let visible = crate::windows::visible_surfaces(policy.include_window_ids.is_empty())
-        .ok_or_else(|| CaptureFilter::unavailable("Cannot verify the WindowServer inventory"))?;
+    // Include desktop elements whenever their owner could be excluded.
+    let visible = crate::windows::visible_surfaces(
+        policy.include_window_ids.is_empty() || policy.has_exclusions(),
+    )
+    .ok_or_else(|| CaptureFilter::unavailable("Cannot verify the WindowServer inventory"))?;
+    Ok(front_to_back(visible, policy))
+}
+
+/// CGWindowListCopyWindowInfo already returns on-screen windows front first.
+/// Keep that order, including untitled windows and windows on other layers.
+fn front_to_back(
+    visible: Vec<crate::windows::WindowDescription>,
+    policy: &CaptureFilter,
+) -> Vec<CaptureWindow> {
     let mut bundles = HashMap::new();
     let mut windows = Vec::new();
     for window in visible {
@@ -33,11 +45,11 @@ pub(super) fn surfaces(policy: &CaptureFilter) -> anyhow::Result<Vec<CaptureWind
             bounds: Frame::Points([b.x, b.y, b.width, b.height]),
         });
     }
-    Ok(windows)
+    windows
 }
 
-/// Mask before any downsampling or delivery. A changed protected rectangle
-/// cannot be placed in the captured frame with certainty, so discard it.
+/// Mask before any downsampling or delivery. Discard the frame if the
+/// geometry or stacking order needed to place the mask changed.
 pub(super) fn masked(
     id: u32,
     policy: &CaptureFilter,

@@ -245,7 +245,7 @@ export function reduce(s: PickerState, e: PickerEvent): PickerState {
     }
     case "failed": {
       const back: Step =
-        s.step === "planning" ? "options" : s.step === "running" ? "consent" : s.entries ? "pick" : "loading"
+        s.step === "planning" || s.step === "options" ? "options" : s.step === "running" ? "consent" : s.entries ? "pick" : "loading"
       const installPrompt = requiresCuaApp(e.cause) ?? requiresCuaApp(e.message)
       return { ...s, step: "error", error: e.message, installPrompt, errorBack: back }
     }

@@ -21,6 +21,7 @@ import {
   type Transport,
   TransportError,
 } from "./types.js"
+import { timerDelay } from "../timer.js"
 
 /** The `fetch` shape this needs (the global one, or an injected fake). */
 export type FetchFn = (
@@ -115,7 +116,7 @@ export class McpHttpTransport implements Transport {
     const timer =
       options.timeoutSeconds === undefined
         ? undefined
-        : setTimeout(() => controller.abort(), options.timeoutSeconds * 1000)
+        : setTimeout(() => controller.abort(), timerDelay(options.timeoutSeconds * 1000))
     const onAbort = () => controller.abort()
     if (options.signal?.aborted) onAbort()
     else options.signal?.addEventListener("abort", onAbort, { once: true })

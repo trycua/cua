@@ -68,6 +68,7 @@ custom_logger = Logger(logger)
 
 import ctypes  # noqa: E402
 import platform  # noqa: E402
+import re  # noqa: E402
 import shlex  # noqa: E402
 import subprocess  # noqa: E402
 import time  # noqa: E402
@@ -1039,7 +1040,7 @@ def get_window_size():
                 return jsonify({"width": geom.width, "height": geom.height})
         except Xlib.error.XError:  # Ignore windows that give an error
             continue
-    return None
+    return jsonify({"error": f"no window of class {app_class_name}"}), 404
 
 
 @app.route("/desktop_path", methods=["POST"])
@@ -1109,7 +1110,10 @@ def create_file():
         return jsonify({"error": "path required"}), 400
 
     # Absolute path to the file
-    path = Path(data["path"]).resolve()
+    path = Path(data["path"])
+    if path.name == data["path"]:
+        path = Path.home() / "Desktop" / path
+    path = path.resolve()
     print("Resolved path:", path)
 
     if path.is_dir():
@@ -1117,12 +1121,7 @@ def create_file():
 
     content = data.get("content", "")
     try:
-        root_path = path.parent
-        if str(root_path) == "":
-            root_path = get_desktop_path()
-            path = os.path.join(root_path, path.name)
-
-        os.makedirs(root_path, exist_ok=True)
+        os.makedirs(path.parent, exist_ok=True)
         with open(path, "w") as f:
             f.write(content)
         return jsonify({"status": "success", "message": f"{path} created."}), 200
@@ -1357,7 +1356,8 @@ def get_platform():
 
 @app.route("/cursor_position", methods=["GET"])
 def get_cursor_position():
-    return pyautogui.position().x, pyautogui.position().y
+    position = pyautogui.position()
+    return jsonify({"x": position.x, "y": position.y})
 
 
 @app.route("/setup/change_wallpaper", methods=["POST"])
@@ -1543,7 +1543,7 @@ def activate_window():
             return "Window {:} not found (empty results)".format(window_name), 404
         elif strict:
             for wnd in windows:
-                if wnd.title == wnd:
+                if wnd.title == window_name:
                     window = wnd
             if window is None:
                 return "Window {:} not found (strict mode).".format(window_name), 404
@@ -1678,7 +1678,7 @@ def close_window():
             return "Window {:} not found (empty results)".format(window_name), 404
         elif strict:
             for wnd in windows:
-                if wnd.title == wnd:
+                if wnd.title == window_name:
                     window = wnd
             if window is None:
                 return "Window {:} not found (strict mode).".format(window_name), 404
@@ -1779,24 +1779,30 @@ def end_recording():
 def save_state():
     # creates a system snapshot with the name provided
     if "snapshot_name" in request.form:
-        snapshot_name = os.path.expandvars(os.path.expanduser(request.form["file_path"]))
+        snapshot_name = request.form["snapshot_name"]
     else:
         return jsonify({"error": "snapshot_name is required"}), 400
 
     try:
         # Create a snapshot of the system
 
-        command = f'Checkpoint-Computer -Description "{snapshot_name}" -RestorePointType "MODIFY_SETTINGS"'
-        command = shlex.split(command)
+        # PowerShell takes the typographic single quotes for the plain one.
+        description = re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", snapshot_name)
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"Checkpoint-Computer -Description '{description}' -RestorePointType MODIFY_SETTINGS"
+        )
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
 
         result = subprocess.run(
-            command,
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            shell=True,
             text=True,
             timeout=120,
         )
+        if result.returncode != 0:
+            return jsonify({"error": "Could not create snapshot", "output": result.stderr}), 500
         return jsonify(
             {
                 "status": "success",
@@ -1934,6 +1940,8 @@ def are_all_images_tagged():
     tag = data["tag"]
     files = os.listdir(directory)
     image_files = [file for file in files if file.lower().endswith(("jpg", "jpeg", "tiff"))]
+    if not image_files:
+        return jsonify({"status": "error", "message": f"There are no images in {directory}"}), 400
     import fileexplorer_utils
 
     for image_file in image_files:

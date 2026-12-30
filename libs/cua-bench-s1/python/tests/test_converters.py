@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
-from cua_bench_s1.datagen import androidcontrol
+from cua_bench_s1.datagen import androidcontrol, vizdoom_gym
 from cua_bench_s1.datagen.androidcontrol import A11yNode, UnmappedStep, parse_forest
 from cua_bench_s1.datagen.gui360 import convert_episode
 from cua_bench_s1.datagen.vizdoom_gym import _pick_target
@@ -25,6 +26,52 @@ def test_pick_target_is_the_hostile_nearest_the_crosshair_not_the_leftmost():
     ]
     assert _pick_target(labels, None, 160.0) == 175.0
     assert _pick_target([_label("DoomPlayer", 155)], None, 160.0) is None
+
+
+class _FakeDoom:
+    """A game whose episodes last ``length`` frames, each with one target."""
+
+    def __init__(self, length: int) -> None:
+        self.length = length
+
+    def __getattr__(self, name):  # the setters, init, close, ...
+        return lambda *args: None
+
+    def get_available_buttons(self):
+        return [SimpleNamespace(name=name) for name in ("MOVE_LEFT", "MOVE_RIGHT", "ATTACK")]
+
+    def get_screen_width(self):
+        return 320
+
+    def new_episode(self):
+        self.frame = 0
+
+    def is_episode_finished(self):
+        return self.frame >= self.length
+
+    def get_state(self):
+        return SimpleNamespace(
+            labels=[_label("Demon", 155)],
+            screen_buffer=SimpleNamespace(shape=(240, 320, 3)),
+            game_variables=[],
+        )
+
+    def make_action(self, action):
+        self.frame += 1
+
+
+def test_run_episodes_samples_every_episode_up_to_the_frame_limit(monkeypatch, tmp_path):
+    fake = SimpleNamespace(
+        DoomGame=lambda: _FakeDoom(length=10),
+        scenarios_path="scenarios",
+        ScreenFormat=SimpleNamespace(RGB24=0),
+    )
+    monkeypatch.setitem(sys.modules, "vizdoom", fake)
+    monkeypatch.setattr(vizdoom_gym, "_save_png", lambda rgb, path: None)
+    tasks = vizdoom_gym.run_episodes(
+        "basic", n_episodes=3, max_frames_per_episode=2, out_dir=tmp_path
+    )
+    assert [t.provenance["episode_idx"] for t in tasks] == [0, 0, 1, 1, 2, 2]
 
 
 def _episode(path, **overrides):

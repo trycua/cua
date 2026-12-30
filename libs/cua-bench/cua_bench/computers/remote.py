@@ -1295,7 +1295,7 @@ class RemoteDesktopSession:
     async def file_exists(self, path: str) -> bool:
         """Whether ``path`` is an existing file (not a directory), as in 0.2.x.
 
-        On a cua-sandbox session, raises if the sandbox does not answer.
+        Raises if the sandbox or computer-server does not answer.
         """
         await self._ensure_computer()
         return await self.interface.file_exists(path)
@@ -1303,7 +1303,7 @@ class RemoteDesktopSession:
     async def directory_exists(self, path: str) -> bool:
         """Check if a directory exists in the environment.
 
-        On a cua-sandbox session, raises if the sandbox does not answer.
+        Raises if the sandbox or computer-server does not answer.
         """
         await self._ensure_computer()
         return await self.interface.directory_exists(path)

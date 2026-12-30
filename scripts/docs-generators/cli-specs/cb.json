@@ -83,6 +83,17 @@
        "repeatable": false,
        "short_name": "w",
        "takes_value": false
+      },
+      {
+       "aliases": [],
+       "default_value": false,
+       "env": null,
+       "help": "",
+       "hidden": true,
+       "name": "already-detached",
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": false
       }
      ],
      "hidden": false,
@@ -544,6 +555,17 @@
        "name": "wait",
        "repeatable": false,
        "short_name": "w",
+       "takes_value": false
+      },
+      {
+       "aliases": [],
+       "default_value": false,
+       "env": null,
+       "help": "",
+       "hidden": true,
+       "name": "already-detached",
+       "repeatable": false,
+       "short_name": null,
        "takes_value": false
       }
      ],

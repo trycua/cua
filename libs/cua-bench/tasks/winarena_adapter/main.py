@@ -53,7 +53,7 @@ class WAAAdapter(BenchAdapter):
         self.image = os.environ.get(WAA_IMAGE_ENV) or None
 
     def load_tasks(self, split: str) -> list[cb.Task]:
-        difficulty = os.environ.get(WAA_DIFFICULTY_ENV, "normal")
+        difficulty = os.environ.get(WAA_DIFFICULTY_ENV) or "normal"
         return load_waa_tasks(difficulty=difficulty)
 
     async def setup(self, task: cb.Task, session, ep) -> None:

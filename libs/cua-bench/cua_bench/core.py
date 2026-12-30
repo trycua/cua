@@ -1,6 +1,8 @@
 """Core classes and functions for cua-bench."""
 
+import hashlib
 import importlib.util
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,11 +44,24 @@ def make(env_name: str, *, split: str = "train") -> Any:
     if not main_file.exists():
         raise FileNotFoundError(f"main.py not found in `{env_path.resolve().name}`")
 
-    spec = importlib.util.spec_from_file_location("env_module", main_file)
+    # One name per file: tasks loaded side by side must not replace each other.
+    digest = hashlib.sha256(str(main_file.resolve()).encode("utf-8", "surrogatepass")).hexdigest()
+    name = f"cua_bench_env_{digest[:16]}"
+    spec = importlib.util.spec_from_file_location(name, main_file)
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load module from {main_file}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # As an import does: dataclasses, pickle and typing look a class's module up here.
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+        raise
 
     return Environment.make_from_module(module, env_path=env_path, split=split)
 

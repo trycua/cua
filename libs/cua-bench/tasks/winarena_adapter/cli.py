@@ -17,6 +17,7 @@ import argparse
 import ipaddress
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -141,6 +142,18 @@ def check_image_exists(image_name: str) -> bool:
         return bool(result.stdout.strip())
     except Exception:
         return False
+
+
+def container_running(name: str) -> bool:
+    """Whether the container called exactly ``name`` runs.
+
+    Docker's name filter is a regular expression that may match anywhere: plain
+    ``winarena`` would also find ``winarena-setup``.
+    """
+    result = subprocess.run(
+        ["docker", "ps", "-q", "-f", f"name=^{re.escape(name)}$"], capture_output=True, text=True
+    )
+    return bool(result.stdout.strip())
 
 
 def pull_image(image_name: str):
@@ -318,10 +331,7 @@ def cmd_vm_setup(args):
     print()
 
     # Check if container already running
-    check_result = subprocess.run(
-        ["docker", "ps", "-q", "-f", "name=winarena-setup"], capture_output=True, text=True
-    )
-    if check_result.stdout.strip():
+    if container_running("winarena-setup"):
         print("Container 'winarena-setup' is already running.")
         print("Use 'docker stop winarena-setup' to stop it first.")
         return 1
@@ -471,10 +481,7 @@ def cmd_vm_start(args):
     container_name = args.container_name or DEFAULT_CONTAINER_NAME
 
     # Check if container already running
-    check_result = subprocess.run(
-        ["docker", "ps", "-q", "-f", f"name={container_name}"], capture_output=True, text=True
-    )
-    if check_result.stdout.strip():
+    if container_running(container_name):
         print(f"Container '{container_name}' is already running.")
         print(f"  Browser: http://localhost:{args.browser_port}")
         print("  Stop with: python -m tasks.winarena_adapter.cli vm stop")
@@ -541,10 +548,7 @@ def cmd_vm_stop(args):
     container_name = args.container_name or DEFAULT_CONTAINER_NAME
 
     # Check if container is running
-    check_result = subprocess.run(
-        ["docker", "ps", "-q", "-f", f"name={container_name}"], capture_output=True, text=True
-    )
-    if not check_result.stdout.strip():
+    if not container_running(container_name):
         print(f"No running container named '{container_name}' found.")
         return 0
 
@@ -597,12 +601,8 @@ def cmd_vm_status(args):
     print(f"KVM:          {'✓ Available' if kvm_ok else '○ Not available (will run slower)'}")
 
     # Check running container
-    container_name = DEFAULT_CONTAINER_NAME
-    check_result = subprocess.run(
-        ["docker", "ps", "-q", "-f", f"name={container_name}"], capture_output=True, text=True
-    )
-    container_running = bool(check_result.stdout.strip())
-    print(f"Container:    {'✓ Running' if container_running else '○ Not running'}")
+    running = container_running(DEFAULT_CONTAINER_NAME)
+    print(f"Container:    {'✓ Running' if running else '○ Not running'}")
 
     print()
 
@@ -732,19 +732,14 @@ def cmd_task_run(args):
     # Add API keys from environment
     docker_cmd.extend(api_key_args())
 
-    docker_cmd.append(image_name)
-
-    # Entrypoint
+    # Docker's own options end at the image name, and the image's entrypoint
+    # (/bin/bash -c) would only run the first word of a command given after it.
     if args.interactive:
-        docker_cmd.extend(["--entrypoint", "/bin/bash"])
+        docker_cmd.extend(["--entrypoint", "/bin/bash", image_name])
     else:
-        docker_cmd.extend(
-            [
-                "/bin/bash",
-                "-c",
-                f"./entry.sh --prepare-image false --start-client {'false' if args.no_client else 'true'}",
-            ]
-        )
+        docker_cmd.extend(["--entrypoint", "./entry.sh", image_name])
+        docker_cmd.extend(["--prepare-image", "false"])
+        docker_cmd.extend(["--start-client", "false" if args.no_client else "true"])
 
     try:
         subprocess.run(docker_cmd, check=True)

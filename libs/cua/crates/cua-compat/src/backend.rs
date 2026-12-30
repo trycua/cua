@@ -1203,6 +1203,8 @@ pub mod mock {
         /// Checkpoint and volume file deletes fail (a busy or lost host).
         pub checkpoint_delete_fails: std::sync::atomic::AtomicBool,
         pub volume_delete_fails: std::sync::atomic::AtomicBool,
+        /// How many of the next volume writes fail.
+        pub volume_write_failures: std::sync::atomic::AtomicU32,
         /// Every cancelled create, for assertions.
         pub cancelled: Mutex<Vec<String>>,
         /// Every delete, for assertions.
@@ -1350,6 +1352,14 @@ pub mod mock {
         }
 
         async fn volume_write(&self, _who: &Identity, path: &str, data: Vec<u8>) -> Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let failing = |n: u32| n.checked_sub(1);
+            if (self.volume_write_failures)
+                .fetch_update(SeqCst, SeqCst, failing)
+                .is_ok()
+            {
+                return Err(BackendError::Other("the host is busy".into()));
+            }
             self.volume.lock().await.insert(path.to_string(), data);
             Ok(())
         }

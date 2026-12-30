@@ -366,6 +366,7 @@ impl Scoped {
                         root,
                         depth,
                         network: &self.own_network()?,
+                        scope: &self.home_scope()?,
                         submitter: &submitter,
                     },
                 ) {

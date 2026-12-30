@@ -91,6 +91,7 @@ public final class HelperNotch: NotchSurface {
         case .state(let s):
             icons = s.icons
             if s.view != view { view = s.view }
+            forgetGoneSpaces()
             acceptQuery(s.query)
             highlight = s.highlight.flatMap { NotchHighlight.parse($0, firstTile: s.view.tiles.first(where: \.dropTarget)?.id) }
             dragging = s.dragging
@@ -216,6 +217,18 @@ public final class HelperNotch: NotchSurface {
         sentQueries.append(query)
         if sentQueries.count > 64 { sentQueries.removeFirst() }
         emit(.event(.search(query: query)))
+    }
+
+    /// A deleted Space's screenshot goes with it: it must not stay in memory
+    /// or show on a later Space with the same id. Only a view that lists
+    /// every Space tells (closed has no tiles; a search narrows them).
+    private func forgetGoneSpaces() {
+        let searching = !(view.header?.query ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+        guard view.phase == .tiles, view.dropMode || !searching else { return }
+        let listed = Set(view.tiles.map(\.id))
+        if thumbnails.keys.contains(where: { !listed.contains($0) }) {
+            thumbnails = thumbnails.filter { listed.contains($0.key) }
+        }
     }
 
     /// Repeated text is not a new acknowledgement. A closed panel always

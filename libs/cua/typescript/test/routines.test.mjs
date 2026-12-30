@@ -532,3 +532,46 @@ test("a member that cannot be read does not hold back the others' replies", asyn
   await assert.rejects(store.collectReplies(chat.id), /ada is unreachable/)
   assert.equal(chat.messages.at(-1).text, "done")
 })
+
+test("a scheduler interval longer than a timer can hold does not spin", async () => {
+  const store = new RoutineStore(memoryStorage(), new Runner())
+  let ticks = 0
+  store.startScheduler(Infinity, () => {
+    ticks++
+    return t0
+  })
+  await new Promise((r) => setTimeout(r, 60))
+  store.stopScheduler()
+  assert.equal(ticks, 1)
+})
+
+test("a bot removed while a message goes out does not get it", async () => {
+  const told = []
+  let release
+  const store = new GroupChatStore({
+    deliver: async (_text, botID) => {
+      told.push(botID)
+      if (botID === "ada") await new Promise((resolve) => (release = resolve))
+      return { botID, accepted: true, reason: "" }
+    },
+    latestReply: async () => undefined,
+    isWorking: () => false,
+    displayName: (id) => id,
+  })
+  const chat = store.create("Launch", ["ada", "bo", "cy"])
+  const sending = store.send("the new password is in the vault", chat.id)
+  store.remove("bo", chat.id)
+  store.add("di", chat.id)
+  release()
+  const deliveries = await sending
+  assert.deepEqual(told, ["ada", "cy"], "bo left, and di was not there when it was said")
+  assert.deepEqual(deliveries.map((d) => d.botID), ["ada", "cy"])
+
+  // A group deleted meanwhile tells nobody else.
+  told.length = 0
+  const last = store.send("one more thing", chat.id)
+  store.delete(chat.id)
+  release()
+  await last
+  assert.deepEqual(told, ["ada"])
+})

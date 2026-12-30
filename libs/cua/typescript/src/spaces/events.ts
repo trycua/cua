@@ -172,8 +172,13 @@ export class TranscriptAdapter {
     const fresh = this.diff(tail, events, now);
     if (fresh === '') return events;
     this.consumed = tail;
-    for (const event of this.extract(fresh, now)) events.push(event);
+    for (const event of this.extract(tail, tail.length - fresh.length, now)) events.push(event);
     return events;
+  }
+
+  /** A status change the runtime reported, numbered with the derived events. */
+  state(state: AgentStatus, reason: string, now: () => Date = () => new Date()): StateEvent {
+    return { kind: 'state', state, reason, seq: this.seq++, observedAt: now().toISOString(), derived: false };
   }
 
   /** Reset for a new turn that restarts the session (codex `resume` does this). */
@@ -204,15 +209,30 @@ export class TranscriptAdapter {
     return tail;
   }
 
-  private *extract(fresh: string, now: () => Date): Generator<ThreadEvent> {
-    const text = fresh.trim();
-    if (text !== '') yield this.make<TextEvent>({ kind: 'text', text }, now);
+  /** Events of `tail` from `known` on; what comes before was read by an earlier poll. */
+  private *extract(tail: string, known: number, now: () => Date): Generator<ThreadEvent> {
+    const text = tail.slice(known).trim();
+    if (text === '') return;
+    yield this.make<TextEvent>({ kind: 'text', text }, now);
 
-    for (const url of unique(fresh.match(URL_PATTERN) ?? [])) {
-      yield this.make<LinkEvent>({ kind: 'link', url: trimTrailingPunctuation(url) }, now);
+    // A poll can end inside a word: read it again from its start, and report
+    // only what reaches into the new output.
+    let start = known;
+    while (start > 0 && /\S/.test(tail.charAt(start - 1))) start--;
+    const words = tail.slice(start);
+    const reported = known - start;
+    const fresh = (found: Found[]): string[] =>
+      unique(
+        found
+          .map(({ at, value }) => ({ at, value: trimTrailingPunctuation(value) }))
+          .filter(({ at, value }) => at + value.length > reported)
+          .map(({ value }) => value),
+      );
+
+    for (const url of fresh(findUrls(words))) {
+      yield this.make<LinkEvent>({ kind: 'link', url }, now);
     }
-    for (const path of unique(findPaths(fresh))) {
-      const clean = trimTrailingPunctuation(path);
+    for (const clean of fresh(findPaths(words))) {
       if (IMAGE_SUFFIX.test(clean)) {
         yield this.make<ImageEvent>(
           { kind: 'image', mimeType: mimeForPath(clean), path: clean },
@@ -222,8 +242,11 @@ export class TranscriptAdapter {
         yield this.make<FileEvent>({ kind: 'file', path: clean }, now);
       }
     }
-    const approval = detectApproval(fresh);
-    if (approval) {
+    // A prompt can arrive after its menu, or in pieces. One whose line was
+    // already a prompt at the last poll was reported then.
+    const promptStart = tail.trimEnd().lastIndexOf('\n') + 1;
+    const approval = detectApproval(tail);
+    if (approval && !(promptStart < known && detectApproval(tail.slice(0, known)))) {
       yield this.make<ApprovalRequestEvent>(
         { kind: 'approval_request', prompt: approval.prompt, options: approval.options },
         now,
@@ -276,6 +299,16 @@ const PATH_START = /(?<![\w:/])\//;
 const FILE_SUFFIX = /(?<=[\w.@+-])\.[A-Za-z0-9]{1,8}\b/g;
 const IMAGE_SUFFIX = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
 
+/** A match and where it starts. */
+interface Found {
+  at: number;
+  value: string;
+}
+
+function findUrls(text: string): Found[] {
+  return [...text.matchAll(URL_PATTERN)].map((match) => ({ at: match.index, value: match[0] }));
+}
+
 function mimeForPath(path: string): string {
   const suffix = path.toLowerCase().split('.').pop() ?? '';
   if (suffix === 'jpg' || suffix === 'jpeg') return 'image/jpeg';
@@ -290,8 +323,8 @@ function mimeForPath(path: string): string {
  * Absolute POSIX paths only, with a directory and a file extension. A bare
  * `/root` is a directory mention, not a produced artefact, and is not reported.
  */
-function findPaths(text: string): string[] {
-  const out: string[] = [];
+function findPaths(text: string): Found[] {
+  const out: Found[] = [];
   for (const run of text.matchAll(PATH_RUN)) {
     // Judged with the character before it: the slash of `https://host/a.png`
     // or `src/a.png` does not start a path.
@@ -301,7 +334,7 @@ function findPaths(text: string): string[] {
     let end = start;
     for (const suffix of run[0].matchAll(FILE_SUFFIX)) end = suffix.index + suffix[0].length;
     const path = run[0].slice(start, end);
-    if (path.lastIndexOf('/') > 0) out.push(path);
+    if (path.lastIndexOf('/') > 0) out.push({ at: run.index + start, value: path });
   }
   return out;
 }
@@ -319,15 +352,15 @@ function trimTrailingPunctuation(value: string): string {
 /**
  * Spot a terminal prompt that is waiting on a human.
  *
- * Only fires on a prompt at the very end of the fresh output — a question in
+ * Only fires on a prompt at the very end of the output — a question in
  * the middle of the scrollback has already been answered. Recognizes the two
  * common shapes: a `[y/N]`-style suffix and a numbered choice list followed by
  * a prompt line.
  */
 export function detectApproval(
-  fresh: string,
+  output: string,
 ): { prompt: string; options: string[] } | null {
-  const lines = fresh.split(/\r?\n/);
+  const lines = output.split(/\r?\n/);
   let lastIndex = lines.length - 1;
   while (lastIndex >= 0 && (lines[lastIndex] ?? '').trim() === '') lastIndex--;
   if (lastIndex < 0) return null;

@@ -186,6 +186,47 @@ test("a poll without output is not lost output", () => {
   assert.deepEqual(adapter.ingest("one\ntwo\n").map((e) => e.text), ["two"])
 })
 
+/** The events of the last of `tails`, polled one after the other. */
+function lastPoll(...tails) {
+  const adapter = new TranscriptAdapter()
+  let events = []
+  for (const tail of tails) events = adapter.ingest(tail)
+  return events
+}
+
+test("a link or file cut by a poll is reported whole by the next one", () => {
+  const link = lastPoll("see https://exam", "see https://example.com/x\n")
+  assert.deepEqual(link.filter((e) => e.kind === "link").map((e) => e.url), ["https://example.com/x"])
+  assert.deepEqual(link.filter((e) => e.kind === "text").map((e) => e.text), ["ple.com/x"], "text stays the new part")
+  const file = lastPoll("wrote /workspace/re", "wrote /workspace/report.pdf\n")
+  assert.deepEqual(file.filter((e) => e.kind === "file").map((e) => e.path), ["/workspace/report.pdf"])
+  // Also when the window scrolled in between.
+  const scrolled = lastPoll("old\nwrote /workspace/ch", "wrote /workspace/chart.png\n")
+  assert.deepEqual(scrolled.filter((e) => e.kind === "image").map((e) => e.path), ["/workspace/chart.png"])
+})
+
+test("a link or file reported by one poll is not repeated by the next", () => {
+  for (const rest of ["\n", ".\n", " done\n", ")\n"]) {
+    const events = lastPoll("https://example.com/x", `https://example.com/x${rest}`)
+    assert.deepEqual(events.filter((e) => e.kind === "link"), [], JSON.stringify(rest))
+  }
+  assert.deepEqual(lastPoll("/out/a.md", "/out/a.md, ok\n").filter((e) => e.kind === "file"), [])
+  // Printed again, it is new output again.
+  const again = lastPoll("https://example.com/x", "https://example.com/x\nhttps://example.com/x\n")
+  assert.equal(again.filter((e) => e.kind === "link").length, 1)
+})
+
+test("a prompt that arrives in pieces asks for approval once", () => {
+  const approvals = (...tails) => lastPoll(...tails).filter((e) => e.kind === "approval_request")
+  assert.deepEqual(approvals("Continue? [y", "Continue? [y/N]").map((e) => e.prompt), ["Continue?"])
+  assert.deepEqual(approvals("1) allow\n2) deny\n", "1) allow\n2) deny\nChoose:").map((e) => e.options), [["allow", "deny"]])
+  // The same prompt line, still open: reported by the first poll.
+  assert.deepEqual(approvals("Continue? [y/N]", "Continue? [y/N]:"), [])
+  // Asked again after an answer.
+  assert.equal(approvals("Continue? [y/N]", "Continue? [y/N]\nyes\nContinue? [y/N]").length, 1)
+  assert.deepEqual(approvals("Continue? [y/N]", "Continue? [y/N] y\nworking\n"), [])
+})
+
 test("native CuaError variants map to stable codes", () => {
   const native = (tag) => Object.assign(new Error(`${tag}: x`), { tag })
   assert.equal(toSpacesError(native("CapabilityMissing")).code, "capability_missing")
@@ -282,6 +323,27 @@ test("a thread's events stop when the run settles, with a state event per change
   assert.deepEqual(states, ["running", "idle"])
   assert.ok(events.some((e) => e.kind === "file" && e.path === "/root/out/a.md"))
   assert.deepEqual(events.filter((e) => e.kind === "text").map((e) => e.text), ["working", "wrote /root/out/a.md", "done"])
+})
+
+test("event numbers grow over a whole thread, state events included", async () => {
+  const space = scriptedSpace(["running", "idle"], ["one\n", "one\ntwo\n"])
+  const thread = new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
+  const seqs = []
+  // A second watch of the same thread goes on counting.
+  for (let watch = 0; watch < 2; watch++) for await (const e of thread.events({ intervalMs: 1, maxPolls: 5 })) seqs.push(e.seq)
+  assert.ok(seqs.length >= 4)
+  for (let i = 1; i < seqs.length; i++) assert.ok(seqs[i] > seqs[i - 1], `seq ${seqs[i]} follows ${seqs[i - 1]}`)
+})
+
+test("an interval longer than a timer can hold waits instead of polling at once", async () => {
+  for (const intervalMs of [Infinity, 2 ** 31]) {
+    const controller = new AbortController()
+    const space = scriptedSpace(["running"])
+    const thread = new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
+    setTimeout(() => controller.abort(), 60)
+    for await (const _ of thread.events({ intervalMs, signal: controller.signal }));
+    assert.equal(space.calls.filter((c) => c[0] === "status").length, 1, `polls with an interval of ${intervalMs}`)
+  }
 })
 
 test("events() is bounded even when the run never settles", async () => {

@@ -154,6 +154,46 @@ struct HelperNotchTests {
         #expect(!n.receive(.quit))
     }
 
+    /// A deleted Space's screenshot is dropped with it, so a later Space with
+    /// the same id never shows it. A view that does not list every Space
+    /// (closed, or narrowed by a search) drops nothing.
+    @Test func aDeletedSpacesThumbnailIsForgotten() throws {
+        let (n, _) = try notch()
+        let thumbnail = try HostMessage.decode(try Fixtures.lines("host-messages.jsonl")[2])
+        let all = try fixtureState()
+        #expect(n.receive(.state(all)))
+        #expect(n.receive(thumbnail))
+
+        var closed = all
+        closed.view.phase = .closed
+        closed.view.tiles = []
+        closed.view.dropMode = false
+        closed.view.header = nil
+        #expect(n.receive(.state(closed)))
+        #expect(n.thumbnail("local:aurora") != nil)
+
+        var searched = all
+        searched.view.dropMode = false
+        searched.view.header?.query = "build"
+        searched.view.tiles.removeAll { $0.id == "local:aurora" }
+        #expect(n.receive(.state(searched)))
+        #expect(n.thumbnail("local:aurora") != nil)
+
+        var deleted = searched
+        deleted.view.header?.query = ""
+        #expect(n.receive(.state(deleted)))
+        #expect(n.thumbnail("local:aurora") == nil)
+        #expect(n.receive(.state(all)))
+        #expect(n.thumbnail("local:aurora") == nil)
+
+        // While something is dragged the whole list shows, whatever was typed.
+        #expect(n.receive(thumbnail))
+        deleted.view.dropMode = true
+        deleted.view.header?.query = "build"
+        #expect(n.receive(.state(deleted)))
+        #expect(n.thumbnail("local:aurora") == nil)
+    }
+
     /// Input goes to the core as events; clicks become actions.
     @Test func inputBecomesEventsAndActions() throws {
         let (n, sink) = try notch()

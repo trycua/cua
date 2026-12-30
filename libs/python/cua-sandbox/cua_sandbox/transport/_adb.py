@@ -11,7 +11,7 @@ import subprocess
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from cua_sandbox._teardown import run_all
 from cua_sandbox._threads import acquire
@@ -58,7 +58,9 @@ def find_adb(sdk_root: str | None) -> str:
     raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
 
 
-def run_adb(argv: list[str], *, timeout: float, **options: Any) -> subprocess.CompletedProcess:
+def run_adb(
+    argv: list[str], *, timeout: Optional[float], **options: Any
+) -> subprocess.CompletedProcess:
     """Run ``adb`` and return its bytes. Blocks."""
     try:
         return subprocess.run(argv, capture_output=True, timeout=timeout, **options)

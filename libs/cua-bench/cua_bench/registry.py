@@ -62,6 +62,27 @@ _GIT_SAFE_CONFIG = (
     "-c",
     "core.hooksPath=/dev/null",
 )
+#: What ties git to one repository (``git rev-parse --local-env-vars``, without
+#: the ``GIT_CONFIG_PARAMETERS``/``GIT_CONFIG_COUNT`` settings). Git sets these for
+#: its hooks, and they win over the directory git runs in.
+_GIT_REPO_ENV = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
 
 
 def _public_url(url: str) -> str:
@@ -267,7 +288,7 @@ def _git(args: list[str], cwd: Optional[Path] = None) -> str:
             text=True,
             timeout=GIT_TIMEOUT_S,
             env={
-                **os.environ,
+                **{k: v for k, v in os.environ.items() if k not in _GIT_REPO_ENV},
                 "GIT_ALLOW_PROTOCOL": GIT_PROTOCOLS,
                 "GIT_TERMINAL_PROMPT": "0",
             },

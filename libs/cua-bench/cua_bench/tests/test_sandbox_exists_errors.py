@@ -8,6 +8,8 @@ reward of 0 for an episode nobody scored. An unreachable sandbox has to raise.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from cua_bench.computers.remote import RemoteDesktopSession
 
@@ -86,3 +88,47 @@ async def test_other_errors_still_read_as_missing():
     session = _session(_FailingFiles(PermissionError("permission denied")))
     assert await session.file_exists("/root/secret.txt") is False
     assert await session.directory_exists("/root") is False
+
+
+class _Guest:
+    """The two filesystem calls of cua-spacesd that a path check needs."""
+
+    async def stat(self, path: str):
+        kinds = {"/work": "directory", "/work/a.txt": "file"}
+        if path not in kinds:
+            raise FileNotFoundError(path)
+        return SimpleNamespace(kind=kinds[path], size=1)
+
+
+async def test_a_directory_exists_through_the_real_sandbox_client(monkeypatch):
+    """``Files.exists`` is true for files only, so it cannot be asked about a directory."""
+    from cua_sandbox import Sandbox
+    from cua_sandbox.transport import env
+
+    async def guest():
+        return _Guest()
+
+    monkeypatch.setattr(env, "is_not_found", lambda error: isinstance(error, FileNotFoundError))
+    sandbox = Sandbox(env.EnvTransport(env_factory=guest), name="fake")
+    session = RemoteDesktopSession.attach(sandbox, os_type="linux")
+    assert await session.directory_exists("/work") is True
+    assert await session.directory_exists("/work/a.txt") is False
+    assert await session.directory_exists("/missing") is False
+    assert await session.file_exists("/work/a.txt") is True
+    assert await session.file_exists("/work") is False
+    reply = await session.interface._send_command("directory_exists", {"path": "/work"})
+    assert reply == {"success": True, "exists": True}
+
+
+async def test_an_append_never_replaces_a_file_it_could_not_look_at():
+    session = _session()
+    files = session.sandbox.files
+    await files.write_text("/tmp/log.txt", "first\n")
+
+    async def exists(path: str) -> bool:
+        raise RuntimeError("stat failed: too many open files")
+
+    files.exists = exists
+    with pytest.raises(RuntimeError, match="Failed to write file.*too many open files"):
+        await session.interface.write_text("/tmp/log.txt", "second\n", append=True)
+    assert await files.read_text("/tmp/log.txt") == "first\n"

@@ -66,11 +66,13 @@ class ADBTransport(Transport):
             env["ANDROID_SDK_ROOT"] = self._sdk_root
         return env
 
-    def _adb_cmd(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    def _adb_cmd(self, *args: str, timeout: Optional[float] = 15) -> subprocess.CompletedProcess:
         assert self._adb is not None, "Transport not connected"
         return run_adb([self._adb, "-s", self._serial, *args], timeout=timeout, env=self._env())
 
-    async def _adb_cmd_async(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    async def _adb_cmd_async(
+        self, *args: str, timeout: Optional[float] = 15
+    ) -> subprocess.CompletedProcess:
         """Run _adb_cmd in a thread executor so the event loop stays responsive."""
         return await asyncio.to_thread(self._adb_cmd, *args, timeout=timeout)
 

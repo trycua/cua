@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.46.50](https://github.com/trycua/cua/compare/cua-spaces-v0.46.49...cua-spaces-v0.46.50) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-python:** stop `import cua` downloading the CLI, and close CLI and SDK error gaps ([#11403](https://github.com/trycua/cua/issues/11403)) ([6de6d18](https://github.com/trycua/cua/commit/6de6d186c57cb49d90ed5ab139db5259b2916c12))
+* **netgw,vz,bench:** block more metadata endpoints, keep VM identities and make the bench tools safe to run ([#11408](https://github.com/trycua/cua/issues/11408)) ([9ac7ad9](https://github.com/trycua/cua/commit/9ac7ad9dcd2b87e3ed0351e77e55fbead967023e))
+* **spaces-macos:** bundle cua 0.36.22 in Cua Spaces ([#11410](https://github.com/trycua/cua/issues/11410)) ([29ec108](https://github.com/trycua/cua/commit/29ec1086c480faa2c56ad57d3b34c3749d579f50))
+* **spaces:** harden the desktop apps' processes, crash reports, launch entries and bridge arguments ([#11404](https://github.com/trycua/cua/issues/11404)) ([d5c4c91](https://github.com/trycua/cua/commit/d5c4c9107e88b7d07cb87762b6179a61a26fdb2d))
+
 ## [0.46.49](https://github.com/trycua/cua/compare/cua-spaces-v0.46.48...cua-spaces-v0.46.49) (2026-12-30)
 
 

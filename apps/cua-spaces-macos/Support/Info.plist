@@ -21,7 +21,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.46.49</string>
+	<string>0.46.50</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

@@ -54,6 +54,7 @@ use cua_host::provided::{self, ProvidedSpace};
 use cua_host::{DirectHosting, Host, MachineMatch, RelayClient};
 use cua_proto::env::v1 as pb;
 use cua_sandbox_core::placement::{Kind, On, Runtime};
+use cua_snapshot_sync::pull::NamedBy;
 use cua_vmm::network::{EgressVia, NetworkSettings};
 use serde::Deserialize;
 
@@ -1372,7 +1373,11 @@ impl HostSpacesServer {
         })
     }
 
-    /// `PullHostSnapshot`: the owner and editors (a fork needs it here).
+    /// `PullHostSnapshot`: the owner and editors (a fork needs it here). The
+    /// files of an editor's come from other machines only: a fallback is a
+    /// folder of this computer, or a bucket (or any address) asked with this
+    /// computer's cloud credentials. Nor may its forks reach more of this
+    /// computer's network than a Space the editor creates.
     pub async fn snapshot_pull(
         &self,
         caller: &HostCaller,
@@ -1388,6 +1393,16 @@ impl HostSpacesServer {
                     .map_err(|e| Error::invalid(format!("snapshot manifest: {e}")))?,
             )
         };
+        let name = manifest
+            .as_ref()
+            .map_or_else(|| req.name.clone(), |m| m.name.clone());
+        let by = if caller.is_owner() {
+            NamedBy::Owner
+        } else {
+            self.authorize_copy(caller, manifest.as_ref(), req.fallback.as_ref())
+                .map_err(|e| self.refuse(caller, &name, e))?;
+            NamedBy::Another
+        };
         // A copy says itself where and when it was taken: it must never pass
         // for a checkpoint of the same name someone took here before.
         snapshot_takers::retain(&self.host_dir(), |name| {
@@ -1398,6 +1413,7 @@ impl HostSpacesServer {
             .pull_snapshot(
                 manifest,
                 &req.name,
+                by,
                 &req.sources,
                 req.fallback.as_ref(),
                 progress,
@@ -1406,13 +1422,37 @@ impl HostSpacesServer {
         self.audit(
             if r.is_ok() { "snapshot" } else { "failed" },
             caller,
-            &req.name,
+            &name,
             &match &r {
                 Ok(s) => format!("copied checkpoint {} ({})", s.name, s.digest),
                 Err(e) => format!("copy a checkpoint: {e}"),
             },
         );
         r
+    }
+
+    /// Whether `caller` (not the owner) may copy checkpoint `manifest` here,
+    /// with `fallback` to read what no other machine gives.
+    fn authorize_copy(
+        &self,
+        caller: &HostCaller,
+        manifest: Option<&cua_snapshot_sync::Manifest>,
+        fallback: Option<&pb::SnapshotFallback>,
+    ) -> Result<()> {
+        if crate::snapshots::has_fallback(fallback) {
+            return Err(denied(
+                "only this computer's owner can have it read a checkpoint from a folder or a \
+                 bucket; copy it from the machine that has it",
+            ));
+        }
+        for n in manifest
+            .map(crate::snapshots::networks_of)
+            .transpose()?
+            .unwrap_or_default()
+        {
+            authorize_network(caller, Some(&n))?;
+        }
+        Ok(())
     }
 
     /// `PublishHostSnapshot`: the owner only.

@@ -530,6 +530,9 @@ impl Sandboxes {
             name: name.to_string(),
             // The other host may run an earlier Cua.
             template: fork_template(record.template),
+            // Forks over there: none here ever lets go under their names, or
+            // one does that is not theirs.
+            holders: Default::default(),
             ..record
         };
         self.record_new_checkpoint(&path, &rec).await?;

@@ -737,6 +737,7 @@ impl BatchHost for LocalHost {
             .pull_snapshot(
                 manifest_of(&from.manifest)?,
                 source,
+                cua_snapshot_sync::pull::NamedBy::Owner,
                 &from.sources,
                 from.fallback.as_ref(),
                 Some(progress),

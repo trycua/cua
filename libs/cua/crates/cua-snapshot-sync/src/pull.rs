@@ -14,6 +14,11 @@
 //! it was meant to go: over `https`, or over plain `http` to an address of
 //! your own network (which a cloud's metadata service is not, wherever it
 //! answers), and never on to where a redirect points.
+//!
+//! This host makes the request, so whoever names a source reaches what this
+//! host reaches. One that somebody other than its owner names
+//! ([`NamedBy::Another`]) must be another machine, and is asked for nothing
+//! but snapshot files.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -25,7 +30,7 @@ use futures_util::StreamExt as _;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::store::Store;
-use crate::{Error, Manifest, Progress, ProgressFn, Result};
+use crate::{Error, HTTP_BASE, Manifest, Progress, ProgressFn, Result};
 
 /// Files downloading at once.
 pub const PARALLEL_FILES: usize = 4;
@@ -90,12 +95,62 @@ fn is_own_network(ip: IpAddr) -> bool {
     }
 }
 
-/// The addresses of a plain-HTTP host name, all of them on your own network.
-/// The client connects to exactly these: there is no second lookup.
-struct OwnNetworkOnly;
+/// Who named a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedBy {
+    /// This host's owner.
+    Owner,
+    /// Another account the host is shared with.
+    Another,
+}
 
-impl reqwest::dns::Resolve for OwnNetworkOnly {
+/// Whether `ip` is this machine's: loopback, or an address one of its
+/// interfaces has (only those can be bound).
+fn is_this_machine(ip: IpAddr) -> bool {
+    ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// Whether `ip` can only be something near this machine that is no host of
+/// yours: link-local, a cloud's own services, or no single machine at all.
+fn is_no_host(ip: IpAddr) -> bool {
+    is_cloud_metadata(ip)
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || match ip {
+            IpAddr::V4(v4) => {
+                v4.is_link_local()
+                    || v4.is_broadcast()
+                    // Azure's wireserver.
+                    || v4 == Ipv4Addr::new(168, 63, 129, 16)
+            }
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        }
+}
+
+/// Why a source `by` named may not be at `ip`, or `None`.
+fn address_refusal(by: NamedBy, https: bool, ip: IpAddr) -> Option<String> {
+    let real = ip.to_canonical();
+    if !https && !is_own_network(real) {
+        return Some(format!(
+            "plain HTTP is only used on your own network, and {ip} is not on it"
+        ));
+    }
+    if by == NamedBy::Another && (is_no_host(real) || is_this_machine(real)) {
+        return Some(format!("{ip} is not another machine"));
+    }
+    None
+}
+
+/// The addresses of a source's host name, all of them ones it may be at. The
+/// client connects to exactly these: there is no second lookup.
+struct Checked {
+    by: NamedBy,
+    https: bool,
+}
+
+impl reqwest::dns::Resolve for Checked {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let Checked { by, https } = *self;
         Box::pin(async move {
             let host = name.as_str().to_owned();
             let addrs = tokio::task::spawn_blocking(move || {
@@ -103,13 +158,11 @@ impl reqwest::dns::Resolve for OwnNetworkOnly {
                     .map(|a| a.collect::<Vec<SocketAddr>>())
             })
             .await??;
-            if let Some(a) = addrs.iter().find(|a| !is_own_network(a.ip())) {
-                return Err(format!(
-                    "{} is {}, which is not on your own network",
-                    name.as_str(),
-                    a.ip()
-                )
-                .into());
+            if let Some(why) = addrs
+                .iter()
+                .find_map(|a| address_refusal(by, https, a.ip()))
+            {
+                return Err(format!("{}: {why}", name.as_str()).into());
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
@@ -130,30 +183,41 @@ pub struct HttpSource {
     refused: Option<String>,
 }
 
-/// Why no read grant may be sent to `url`, or `None`.
-fn refusal(url: &str) -> Option<String> {
+/// Why no read grant may be sent to `url`, which `by` named, or `None`.
+fn refusal(by: NamedBy, url: &str) -> Option<String> {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return Some("its address is not a URL".into());
     };
-    match (parsed.scheme(), parsed.host_str()) {
-        ("https", Some(_)) => None,
-        ("http", Some(host)) => {
-            let literal = host.trim_start_matches('[').trim_end_matches(']');
-            match literal.parse::<IpAddr>() {
-                Ok(ip) if !is_own_network(ip) => Some(format!(
-                    "plain HTTP is only used on your own network, and {ip} is not on it"
-                )),
-                // A name is checked when it is looked up ([`OwnNetworkOnly`]).
-                _ => None,
-            }
-        }
-        (scheme, _) => Some(format!("{scheme} is not https or http")),
+    let https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        scheme => return Some(format!("{scheme} is not https or http")),
+    };
+    // The file's path goes after it: a query or a fragment would swallow that
+    // and leave a request for anything else.
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Some("its address has a query or a fragment".into());
     }
+    if by == NamedBy::Another && !parsed.path().trim_end_matches('/').ends_with(HTTP_BASE) {
+        return Some(format!("its address does not end in {HTTP_BASE}"));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Some("its address names no host".into());
+    };
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    // A name is checked when it is looked up ([`Checked`]).
+    let ip = literal.parse::<IpAddr>().ok()?;
+    address_refusal(by, https, ip)
 }
 
 impl HttpSource {
-    /// A source at `url` with `grant`.
+    /// A source this host's owner named, at `url` with `grant`.
     pub fn new(url: &str, grant: &str, name: &str) -> Result<HttpSource> {
+        HttpSource::named_by(NamedBy::Owner, url, grant, name)
+    }
+
+    /// A source `by` named, at `url` with `grant`.
+    pub fn named_by(by: NamedBy, url: &str, grant: &str, name: &str) -> Result<HttpSource> {
         let mut client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             // A stalled transfer fails (and the next source is asked)
@@ -161,10 +225,14 @@ impl HttpSource {
             .read_timeout(Duration::from_secs(30))
             // The grant is for this host only.
             .redirect(reqwest::redirect::Policy::none());
-        let refused = refusal(url);
-        if !reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https") {
-            // Straight to the peer: a proxy would read the grant.
-            client = client.no_proxy().dns_resolver(Arc::new(OwnNetworkOnly));
+        let refused = refusal(by, url);
+        let https = reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https");
+        if !https || by == NamedBy::Another {
+            // Straight to the peer: a proxy would read the grant of a plain
+            // request, and look the name up itself, unchecked.
+            client = client
+                .no_proxy()
+                .dns_resolver(Arc::new(Checked { by, https }));
         }
         let client = client
             .build()
@@ -521,6 +589,12 @@ mod tests {
     use super::*;
     use crate::{FileSpec, Manifest};
     use std::path::PathBuf;
+
+    /// Lookups of a plain-HTTP source the owner named.
+    const PLAIN: Checked = Checked {
+        by: NamedBy::Owner,
+        https: false,
+    };
 
     async fn exported(dir: &Path) -> (Store, Manifest, String, Vec<PathBuf>) {
         let src = dir.join("src");
@@ -1327,7 +1401,7 @@ mod tests {
             // Checked when it is looked up.
             "http://studio.local:3211/v1/snapshots",
         ] {
-            assert_eq!(refusal(ok), None, "{ok}");
+            assert_eq!(refusal(NamedBy::Owner, ok), None, "{ok}");
         }
         for bad in [
             "http://203.0.113.7:3211/v1/snapshots",
@@ -1341,7 +1415,7 @@ mod tests {
             "192.168.1.20:3211",
             "",
         ] {
-            assert!(refusal(bad).is_some(), "{bad}");
+            assert!(refusal(NamedBy::Owner, bad).is_some(), "{bad}");
         }
     }
 
@@ -1375,12 +1449,12 @@ mod tests {
         ] {
             let addr: IpAddr = ip.parse().unwrap();
             let url = format!("http://{}/v1/snapshots", SocketAddr::new(addr, 80));
-            if refusal(&url).is_none() {
+            if refusal(NamedBy::Owner, &url).is_none() {
                 allowed.push(url);
             }
             // An address in a name's place resolves to itself.
             let name = ip.parse::<reqwest::dns::Name>().unwrap();
-            if OwnNetworkOnly.resolve(name).await.is_ok() {
+            if PLAIN.resolve(name).await.is_ok() {
                 allowed.push(format!("a name for {ip}"));
             }
         }
@@ -1392,7 +1466,7 @@ mod tests {
             "http://[fd00:0ec2:0:0:0:0:0:254]/v1/snapshots",
             "http://[FD20:CE::254]:80/v1/snapshots",
         ] {
-            if refusal(url).is_none() {
+            if refusal(NamedBy::Owner, url).is_none() {
                 allowed.push(url.into());
             }
         }
@@ -1419,17 +1493,93 @@ mod tests {
     async fn a_plain_http_name_is_used_when_it_is_on_your_own_network() {
         use reqwest::dns::Resolve as _;
         let name = |s: &str| s.parse::<reqwest::dns::Name>().unwrap();
-        let got = OwnNetworkOnly.resolve(name("localhost")).await.unwrap();
+        let got = PLAIN.resolve(name("localhost")).await.unwrap();
         assert!(got.into_iter().all(|a| a.ip().is_loopback()));
         // An address in a name's place resolves to itself: no network needed.
-        let e = OwnNetworkOnly.resolve(name("203.0.113.7")).await;
+        let e = PLAIN.resolve(name("203.0.113.7")).await;
         let e = e.err().unwrap().to_string();
-        assert!(e.contains("not on your own network"), "{e}");
+        assert!(e.contains("only used on your own network"), "{e}");
         // End to end by name.
         let (dir, _served, m, url, grant) = setup().await;
         let b = Store::at(dir.path().join("b"));
         let url = url.replace("127.0.0.1", "localhost");
         let src: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "mac-a").unwrap());
         pull(&b, &m, vec![src], None).await.unwrap();
+    }
+
+    /// What an editor names, this host asks: never itself, what is around it
+    /// or anything but snapshot files.
+    #[tokio::test]
+    async fn a_source_another_account_names_is_another_machines_snapshot_files() {
+        use reqwest::dns::Resolve as _;
+        let refusal = |url: &str| refusal(NamedBy::Another, url);
+        for ok in [
+            "http://192.168.254.253:3211/v1/snapshots",
+            "http://[fd12:3456:789a::1]:3211/v1/snapshots/",
+            "https://203.0.113.7/v1/snapshots",
+            "https://mac.example.com/some/prefix/v1/snapshots",
+            // Checked when it is looked up.
+            "http://studio.local:3211/v1/snapshots",
+        ] {
+            assert_eq!(refusal(ok), None, "{ok}");
+        }
+        let mut allowed = vec![];
+        for host in [
+            "127.0.0.1:3211",
+            "127.1:3211",
+            "2130706433",
+            "[::1]:3211",
+            "[::ffff:127.0.0.1]",
+            "0.0.0.0:3211",
+            "[::]:3211",
+            "169.254.169.254",
+            "[fe80::1]",
+            "[fd00:ec2::254]",
+            "168.63.129.16",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            for scheme in ["http", "https"] {
+                let url = format!("{scheme}://{host}/v1/snapshots");
+                if refusal(&url).is_none() {
+                    allowed.push(url);
+                }
+            }
+        }
+        for url in [
+            "http://192.168.254.253:3211",
+            "http://192.168.254.253:3211/admin/restart",
+            "http://192.168.254.253:3211/admin?x=/v1/snapshots",
+            "https://mac.example.com/admin#/v1/snapshots",
+        ] {
+            if refusal(url).is_none() {
+                allowed.push(url.into());
+            }
+        }
+        for https in [false, true] {
+            let by = NamedBy::Another;
+            let name = "localhost".parse::<reqwest::dns::Name>().unwrap();
+            if (Checked { by, https }).resolve(name).await.is_ok() {
+                allowed.push(format!("a name for this machine ({https})"));
+            }
+        }
+        assert!(allowed.is_empty(), "{allowed:#?}");
+    }
+
+    /// The path of the file is part of what is asked for, whoever named the
+    /// source.
+    #[tokio::test]
+    async fn a_source_cannot_be_an_address_that_swallows_the_file() {
+        let (at, asked) = redirecting(404, String::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        for url in [format!("{at}/admin?x="), format!("{at}/admin#")] {
+            let e = HttpSource::new(&url, "g", "mac-a")
+                .unwrap()
+                .fetch(&"a".repeat(64), 10, &dir.path().join("p"), &|_| {})
+                .await
+                .unwrap_err();
+            assert!(matches!(e, Error::Denied(_)), "{url}: {e}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "it was asked");
     }
 }

@@ -29,6 +29,8 @@ pub mod store;
 
 #[cfg(feature = "fallback")]
 pub mod fallback;
+#[cfg(feature = "fallback")]
+mod folder;
 #[cfg(feature = "pull")]
 pub mod pull;
 #[cfg(feature = "serve")]

@@ -11,7 +11,8 @@ import UniformTypeIdentifiers
 /// read from the drag's own pasteboard (the page sees only their names),
 /// and either list is sent with the app's transfer (`backend.sendFiles`).
 /// An app bundle the page gets back opens Teleport at that app
-/// (`teleport.entryForPath`). Only paths picked or dropped here are sent.
+/// (`teleport.entryForPath`). Only paths picked or dropped here are sent,
+/// here and with a teleport (`checkOffered`).
 extension WebUIBridge {
     func routeFiles(_ method: String, _ args: [String: Any]) async throws -> Any? {
         switch method {
@@ -31,9 +32,7 @@ extension WebUIBridge {
         case "spaces.sendFiles":
             let id = try spaceId(args)
             guard let paths = args["paths"] as? [String], !paths.isEmpty else { throw Failure.badArgs("paths: [string]") }
-            guard paths.allSatisfy(offeredPaths.contains) else {
-                throw Failure(code: "forbidden", message: "only files picked or dropped here are sent")
-            }
+            try checkOffered(paths)
             guard model.spaces.contains(where: { $0.id == id }) else { throw Failure.notFound("no Space \(id)") }
             model.recordFeature("file_send")
             return BridgeValue.encode(try await model.backend.sendFiles(id: id, paths: paths))
@@ -64,6 +63,14 @@ extension WebUIBridge {
         let paths = urls.filter(\.isFileURL).map(\.path)
         offeredPaths.formUnion(paths)
         return paths
+    }
+
+    /// Refuses a path the user did not pick or drop here: the page names the
+    /// files, and a compromised one must not copy a private file into a Space.
+    func checkOffered(_ paths: [String]) throws {
+        guard paths.allSatisfy(offeredPaths.contains) else {
+            throw Failure(code: "forbidden", message: "only files picked or dropped here are sent")
+        }
     }
 
     /// The picker for a Windows disc image (`.iso`).

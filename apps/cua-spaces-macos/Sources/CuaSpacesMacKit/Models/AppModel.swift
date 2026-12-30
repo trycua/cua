@@ -190,6 +190,7 @@ public final class AppModel {
     public let pageDropTargets = SidebarDropTargets()
     public var settings: AppSettings
     let settingsPath: String
+    @ObservationIgnored private var settingsFile: SettingsFile
     /// Settings → About and the updater (none until `AppEnvironment`
     /// starts one).
     public var updates = UpdatesModel(updater: nil)
@@ -223,7 +224,9 @@ public final class AppModel {
         self.keyvault = keyvault
         self.onboarding = onboarding
         self.settingsPath = settingsPath
-        let settings = appSettingsLoad(path: settingsPath)
+        var settingsFile = SettingsFile(path: settingsPath)
+        let settings = settingsFile.load()
+        self.settingsFile = settingsFile
         self.settings = settings
         self.wizard = WizardModel(env: AppWizardEnv(
             defaultLocation: settings.defaultLocation,
@@ -1817,7 +1820,12 @@ public final class AppModel {
     }
 
     public func saveSettings() {
-        try? appSettingsSave(path: settingsPath, settings: settings)
+        let saved = settingsFile.save(settings)
+        guard saved != settings else { return }
+        // The file could not be read at launch and now can: its settings are back.
+        settings = saved
+        keyvault.dismissed = saved.dismissedAccess
+        notch.setPinned(saved.notchPinned)
     }
 
     // MARK: - Tips
@@ -2225,6 +2233,7 @@ public final class AppModel {
     /// the cua home keeps them: what `cua experiments enable` set shows here
     /// the next time Settings is read.
     public func refreshDaemonExperiments() {
+        guard !SettingsFile.unreadable(settingsPath) else { return }
         let kept = appSettingsLoad(path: settingsPath).experiments
         guard kept.ciRunners != settings.experiments.ciRunners
             || kept.tcpShares != settings.experiments.tcpShares

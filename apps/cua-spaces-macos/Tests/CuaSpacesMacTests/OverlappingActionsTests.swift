@@ -39,12 +39,15 @@ private final class HeldTeleport: CuaSpacesFFI.Teleport, @unchecked Sendable {
     private var plans: [CheckedContinuation<TeleportPlan, Error>] = []
     private var running: [CheckedContinuation<Void, Never>] = []
     private var ran: [String] = []
+    private var asked: [[String]] = []
 
     init() { super.init(noHandle: NoHandle()) }
     required init(unsafeFromHandle handle: UInt64) { fatalError("a fake has no handle") }
 
     var planning: Int { lock.withLock { plans.count } }
     var runs: [String] { lock.withLock { ran } }
+    /// The files each plan was asked for with.
+    var files: [[String]] { lock.withLock { asked } }
     /// Makes the `index`th plan asked for (from 0), once.
     func make(_ index: Int, _ json: String) {
         lock.withLock { plans[index] }.resume(returning: TeleportPlan(
@@ -56,7 +59,7 @@ private final class HeldTeleport: CuaSpacesFFI.Teleport, @unchecked Sendable {
     }
 
     override func plan(app: TeleportCatalogEntry, space: CuaSDK.Space, options: TeleportPlanOptions) async throws -> TeleportPlan {
-        try await withCheckedThrowingContinuation { c in lock.withLock { plans.append(c) } }
+        try await withCheckedThrowingContinuation { c in lock.withLock { asked.append(options.files); plans.append(c) } }
     }
     override func run(plan: TeleportPlan, space: CuaSDK.Space, consent: TeleportConsent,
                       listener: TeleportRunListener?) async throws -> TeleportRunReport {
@@ -210,6 +213,29 @@ struct OverlappingActionsTests {
         #expect(await eventually { sdk.runs == ["{\"n\":2}"] })
         sdk.endRuns()
         #expect(message(await run.value) == nil)
+    }
+
+    /// A teleport copies its files into the Space, so it plans only files the
+    /// user picked or dropped here, as `spaces.sendFiles` does.
+    @Test func aPlanTakesOnlyFilesPickedOrDropped() async throws {
+        let (bridge, sdk) = teleport()
+        bridge.pickFiles = { [URL(fileURLWithPath: "/tmp/notes.txt")] }
+        #expect(try await bridge.handle("spaces.chooseFiles", [:]) as? [String] == ["/tmp/notes.txt"])
+        let withFiles = { (paths: [String]) in
+            self.planArgs.merging(["move": "app_with_files", "files": paths]) { _, new in new }
+        }
+        for paths in [["/etc/passwd"], ["/tmp/notes.txt", "/etc/passwd"], ["/tmp/../tmp/notes.txt"]] {
+            let refused = start(bridge, "teleport.plan", withFiles(paths))
+            // Refused before the SDK is asked; a bridge that plans it shows up here.
+            for _ in 0..<40 where sdk.planning == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+            try #require(sdk.planning == 0, "\(paths)")
+            #expect(message(await refused.value) == "only files picked or dropped here are sent")
+        }
+        let plan = start(bridge, "teleport.plan", withFiles(["/tmp/notes.txt"]))
+        try #require(await eventually { sdk.planning == 1 })
+        #expect(sdk.files == [["/tmp/notes.txt"]])
+        sdk.make(0, "{\"n\":1}")
+        #expect(message(await plan.value) == nil)
     }
 
     /// A plan sent again while it runs does not teleport twice.

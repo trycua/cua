@@ -202,7 +202,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
     /// A route asked for before the page listened (the latest wins).
     var pendingRoute: String?
     /// Local paths the user picked or dropped here: the only ones
-    /// `spaces.sendFiles` sends (WebUIBridge+Files.swift).
+    /// `spaces.sendFiles` and `teleport.plan` send (`checkOffered`).
     var offeredPaths: Set<String> = []
     /// "Send file…"'s picker (a test sets its own).
     var pickFiles: @MainActor () -> [URL]? = WebUIBridge.openPanel
@@ -1360,11 +1360,10 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             next.agentMenuSeen = seen
         }
         guard next != model.settings else { return }
-        let pinned = next.notchPinned
         model.settings = next
         model.saveSettings()
         // The notch lists the pinned first at once.
-        model.notch.setPinned(pinned)
+        model.notch.setPinned(model.settings.notchPinned)
     }
 
     // MARK: - Events

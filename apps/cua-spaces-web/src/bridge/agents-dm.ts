@@ -319,12 +319,16 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
     // One pass at a time, the next after the last one's slots end: slower as the
     // account grows (`chatsPollMs`), spread so pages don't ask together, and
     // paused while the page is hidden (it reads at once on coming back).
+    let passing = false;
     const loop = async () => {
+      passing = true;
       if (visible()) await pass();
+      passing = false;
       if (alive) timer = setTimeout(() => void loop(), jittered(chatsPollMs(list.length)));
     };
     const onVisible = () => {
-      if (!visible() || !alive) return;
+      // A pass on its way goes on to the next by itself: another loop beside it would never end.
+      if (!visible() || !alive || passing) return;
       clearTimeout(timer);
       void loop();
     };
@@ -443,9 +447,21 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
       setStatus(read > 0 ? "ready" : answered.size === targets.length ? "error" : "loading");
       if (read === targets.length) setError(null);
     };
+    /** Each Space's `markRead`, for when the page is in view again. */
+    const marks: (() => void)[] = [];
+    const onVisible = () => {
+      for (const mark of marks) mark();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     for (const t of targets) {
+      let cursor = 0;
+      // Reads the last entry again with `markRead`: the daemon moves the reader's cursor to it.
+      const markRead = () => {
+        if (!alive || !visible() || cursor <= 0) return;
+        void data.call("thread.read", { spaceId: t.spaceId, with: t.handle, after: cursor - 1, limit: 1, markRead: true }).catch(() => {});
+      };
+      marks.push(markRead);
       void (async () => {
-        let cursor = 0;
         let backoff = 1_000;
         let read = false;
         while (!read) {
@@ -478,11 +494,12 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
               with: t.handle,
               after: cursor,
               followMs: THREAD_FOLLOW_MAX_MS,
-              markRead: visible(),
+              // Never `markRead` here: the daemon marks when it answers, and the page may have been hidden since it was asked.
             });
             if (!alive) return;
             cursor = Math.max(cursor, page.cursor);
             merge(t.spaceId, page.entries);
+            if (page.entries.length) markRead();
             backoff = 1_000;
             if (!page.entries.length) await sleep(2_000);
           } catch {
@@ -495,6 +512,7 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
     }
     return () => {
       alive = false;
+      document.removeEventListener("visibilitychange", onVisible);
     };
     // `targets` follows `sig`.
     // eslint-disable-next-line react-hooks/exhaustive-deps

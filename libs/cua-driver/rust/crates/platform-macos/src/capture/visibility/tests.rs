@@ -60,7 +60,7 @@ struct Display(u32);
 
 impl Display {
     fn create(name: &str) -> anyhow::Result<Self> {
-        let info = virtual_display::create(900, 660, name).map_err(anyhow::Error::msg)?;
+        let info = virtual_display::create_fixture(900, 660, name).map_err(anyhow::Error::msg)?;
         let id = info.display_id;
         let display = Self(id);
         // The mode can have bounds before the extended display is active.
@@ -170,7 +170,7 @@ fn verify_pixels(
     pid: u32,
     target: u64,
     read: impl Fn(Option<&CaptureFilter>) -> anyhow::Result<RawCapture>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(usize, usize)> {
     let exclude = CaptureFilter {
         exclude_pids: vec![pid],
         ..Default::default()
@@ -190,7 +190,7 @@ fn verify_pixels(
     let [pink, green, blue] = counts(&format!("{backend} included"), read(Some(&isolate))?.image);
     assert!(pink > 4000);
     assert_eq!((green, blue), (0, 0));
-    Ok(())
+    Ok((baseline[0], pink))
 }
 
 /// Exercise the fallback mask with real WindowServer coordinates even on a
@@ -220,7 +220,7 @@ fn native_appkit_masking() -> anyhow::Result<()> {
         }
     }
     let read = || RawCapture::whole(frame.clone());
-    verify_pixels(
+    let (baseline, included) = verify_pixels(
         "AppKit + CGWindowList",
         private.0.id(),
         windows[1],
@@ -229,6 +229,7 @@ fn native_appkit_masking() -> anyhow::Result<()> {
             None => read(),
         },
     )?;
+    assert_eq!(included, baseline, "the backdrop erased target pixels");
     // Prove the background covers the target. Once its owner is excluded,
     // even the selected foreground rectangle must be completely black.
     let policy = CaptureFilter {

@@ -99,7 +99,9 @@ fn free_serial(is_used: impl Fn(u32) -> bool) -> Option<u32> {
     (FIRST_SERIAL..FIRST_SERIAL + MAX_DISPLAYS as u32).find(|&serial| !is_used(serial))
 }
 
-fn online_display_serials() -> Result<Vec<u32>, String> {
+// CGDisplayIsOnline can return -1 for removed IDs, which is truthy in
+// core-graphics. Check the online list for both registration and teardown.
+fn online_display_ids() -> Result<Vec<u32>, String> {
     let mut count = 0;
     let status = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count) };
     if status != 0 {
@@ -115,15 +117,39 @@ fn online_display_serials() -> Result<Vec<u32>, String> {
             "could not enumerate a stable display list ({status})"
         ));
     }
-    Ok(ids[..count as usize]
-        .iter()
-        .map(|&id| CGDisplay::new(id))
+    ids.truncate(count as usize);
+    Ok(ids)
+}
+
+fn online_display_serials() -> Result<Vec<u32>, String> {
+    Ok(online_display_ids()?
+        .into_iter()
+        .map(CGDisplay::new)
         .filter(|d| d.vendor_number() == VENDOR_ID && d.model_number() == PRODUCT_ID)
         .map(|d| d.serial_number())
         .collect())
 }
 
 pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String> {
+    create_with_layout(width, height, name, SavedLayout::extend)
+}
+
+// A visibility fixture can use either side of the primary. Moving an already
+// extended display in libtest (which has no AppKit event loop) can leave
+// CoreGraphics reporting the old layout after the display has been removed.
+#[cfg(test)]
+pub(crate) fn create_fixture(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String> {
+    create_with_layout(width, height, name, |layout, id| {
+        layout.check_extended(id).or_else(|_| layout.extend(id))
+    })
+}
+
+fn create_with_layout(
+    width: u32,
+    height: u32,
+    name: &str,
+    place: impl FnOnce(&SavedLayout, u32) -> Result<DisplayInfo, String>,
+) -> Result<DisplayInfo, String> {
     validate_size(width, height)?;
     let _guard = parking::lock();
     let mut displays = displays();
@@ -151,7 +177,7 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
         rollback.set_display_id(id);
         wait_for_online(id)?;
         ensure_size(&handle, id, width, height)?;
-        let info = layout.extend(id)?;
+        let info = place(&layout, id)?;
         if !has_size(&info, width, height) {
             return Err(format!(
                 "macOS set agent display {id} to {}x{} instead of {width}x{height}",
@@ -519,15 +545,21 @@ impl SavedLayout {
 
     fn extend(&self, id: u32) -> Result<DisplayInfo, String> {
         self.apply(Some(id))?;
+        let actual = self.check_extended(id)?;
+        let (x, y) = extension_origin(self.displays.iter().map(|s| &s.info));
+        if actual.x != f64::from(x) || actual.y != f64::from(y) {
+            return Err("macOS did not preserve an extended agent display layout".into());
+        }
+        Ok(actual)
+    }
+
+    fn check_extended(&self, id: u32) -> Result<DisplayInfo, String> {
         self.check_saved_displays()?;
         let actual = bounds_of(id);
-        let (x, y) = extension_origin(self.displays.iter().map(|s| &s.info));
-        if !CGDisplay::new(id).is_online()
+        if !online_display_ids()?.contains(&id)
             || CGDisplay::new(id).is_in_mirror_set()
             || actual.width <= 0.0
             || actual.height <= 0.0
-            || actual.x != f64::from(x)
-            || actual.y != f64::from(y)
             || self.displays.iter().any(|s| overlaps(&actual, &s.info))
         {
             return Err("macOS did not preserve an extended agent display layout".into());
@@ -642,7 +674,7 @@ fn saved_mode_matches(saved: Option<&CGDisplayMode>, current: Option<&CGDisplayM
 fn wait_for_online(id: u32) -> Result<(), String> {
     AxWait::for_displays()
         .until(DISPLAY_ONLINE_TIMEOUT, |_| {
-            if !CGDisplay::new(id).is_online() {
+            if !online_display_ids().ok()?.contains(&id) {
                 return None;
             }
             let bounds = bounds_of(id);
@@ -673,7 +705,7 @@ fn ensure_size(handle: &Handle, id: u32, width: u32, height: u32) -> Result<(), 
 pub(crate) fn wait_for_offline(id: u32) -> bool {
     AxWait::for_displays()
         .until(DISPLAY_WAIT_TIMEOUT, |_| {
-            (!CGDisplay::new(id).is_online()).then_some(())
+            (!online_display_ids().ok()?.contains(&id)).then_some(())
         })
         .is_some()
 }

@@ -124,7 +124,7 @@ fn an_imported_session_is_for_its_owner_only() {
 fn a_tab_list_cannot_pass_options_to_the_browser() {
     let tabs = br#"["--gpu-launcher=/bin/sh", "https://a.example/", "-P"]"#;
     let chrome = ChromeImporter::new().with_host(Arc::new(FakeHost::new()));
-    let firefox = FirefoxImporter::new();
+    let firefox = FirefoxImporter::new().with_host(Arc::new(FakeHost::new()));
     let importers: [(&dyn ImportProvider, &str); 2] =
         [(&chrome, "tabs.json"), (&firefox, "firefox/tabs.json")];
     for (importer, entry) in importers {

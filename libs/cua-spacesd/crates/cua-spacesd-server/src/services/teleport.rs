@@ -133,8 +133,9 @@ struct Transfer {
     /// What `honor_gitignore` leaves out, read once: the files that say so
     /// are moved too.
     rules: Option<IgnoreRules>,
-    /// Set once the transfer left `transfers`: a request that was waiting for
-    /// it must not touch its staging directory any more.
+    /// Set as the transfer leaves `transfers`, by whoever holds its lock: a
+    /// request that was waiting for it must not touch its staging directory
+    /// any more. One that is not closed is in the map, under its own id.
     closed: bool,
 }
 
@@ -161,8 +162,14 @@ impl Transfer {
             for (index, file) in self.accepted.iter().enumerate() {
                 let rel = Path::new(&file.relative_path);
                 if rel.file_name().is_some_and(|n| n == ".gitignore") && !file.directory {
-                    let contents =
-                        std::fs::read_to_string(self.staged_path(index)).unwrap_or_default();
+                    let staged = self.staged_path(index);
+                    let contents = match std::fs::read(&staged) {
+                        // An empty file has no chunks to stage.
+                        Err(e) if file.size == 0 && e.kind() == std::io::ErrorKind::NotFound => {
+                            Vec::new()
+                        }
+                        read => read.map_err(|e| io_status(&e, &staged))?,
+                    };
                     rules
                         .add_gitignore(rel.parent().unwrap_or(Path::new("")), &contents)
                         .map_err(crate::error::invalid)?;
@@ -404,11 +411,28 @@ impl TeleportServiceImpl {
             if let Some(entry) = entry {
                 let mut transfer = entry.lock().await;
                 if !transfer.closed && transfer.expires <= now {
-                    transfer.closed = true;
+                    self.close_transfer(&id, &mut transfer);
                     let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
-                    self.transfers.lock().expect("transfers").remove(&id);
                 }
             }
+        }
+    }
+
+    /// Ends `transfer`, whose lock the caller holds: its id is free again.
+    fn close_transfer(&self, id: &str, transfer: &mut Transfer) {
+        transfer.closed = true;
+        self.transfers.lock().expect("transfers").remove(id);
+    }
+
+    /// How far transfer `id` is, if it was begun and has not ended.
+    async fn transfer_progress(&self, id: &str) -> Option<BeginReceiveFilesResponse> {
+        loop {
+            let entry = self.transfers.lock().expect("transfers").get(id).cloned()?;
+            let transfer = entry.lock().await;
+            if !transfer.closed {
+                return Some(progress(id, &transfer));
+            }
+            // It ended meanwhile, and another may have taken its id.
         }
     }
 
@@ -836,15 +860,8 @@ impl TeleportService for TeleportServiceImpl {
         if body.transfer_id.is_empty() {
             return Err(crate::error::invalid("transfer_id is required"));
         }
-        let existing = self
-            .transfers
-            .lock()
-            .expect("transfers")
-            .get(&body.transfer_id)
-            .cloned();
-        if let Some(existing) = existing {
-            let transfer = existing.lock().await;
-            return Ok(Response::new(progress(&body.transfer_id, &transfer)));
+        if let Some(existing) = self.transfer_progress(&body.transfer_id).await {
+            return Ok(Response::new(existing));
         }
         let rules =
             IgnoreRules::from_patterns(&body.ignore_patterns).map_err(crate::error::invalid)?;
@@ -889,10 +906,6 @@ impl TeleportService for TeleportServiceImpl {
         let mut builder = tokio::fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
-        builder
-            .create(&staging)
-            .await
-            .map_err(|e| io_status(&e, &staging))?;
         let ttl = duration(body.ttl.as_ref())
             .filter(|d| !d.is_zero())
             .unwrap_or(DEFAULT_TTL)
@@ -915,24 +928,25 @@ impl TeleportService for TeleportServiceImpl {
             closed: false,
         };
         let response = progress(&body.transfer_id, &transfer);
-        let existing = {
-            use std::collections::hash_map::Entry;
-            let mut transfers = self.transfers.lock().expect("transfers");
-            match transfers.entry(body.transfer_id.clone()) {
-                Entry::Occupied(entry) => Some(entry.get().clone()),
-                Entry::Vacant(entry) => {
+        loop {
+            builder
+                .create(&staging)
+                .await
+                .map_err(|e| io_status(&e, &staging))?;
+            {
+                use std::collections::hash_map::Entry;
+                let mut transfers = self.transfers.lock().expect("transfers");
+                if let Entry::Vacant(entry) = transfers.entry(body.transfer_id.clone()) {
                     entry.insert(Arc::new(tokio::sync::Mutex::new(transfer)));
-                    None
+                    return Ok(Response::new(response));
                 }
             }
-        };
-        // The same transfer was begun by another request meanwhile.
-        if let Some(existing) = existing {
+            // The same transfer was begun by another request meanwhile.
             let _ = tokio::fs::remove_dir(&staging).await;
-            let transfer = existing.lock().await;
-            return Ok(Response::new(progress(&body.transfer_id, &transfer)));
+            if let Some(existing) = self.transfer_progress(&body.transfer_id).await {
+                return Ok(Response::new(existing));
+            }
         }
-        Ok(Response::new(response))
     }
 
     async fn receive_files_chunk(
@@ -1060,12 +1074,7 @@ impl TeleportService for TeleportServiceImpl {
         }
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         let destination = transfer.root.display().to_string();
-        transfer.closed = true;
-        drop(transfer);
-        self.transfers
-            .lock()
-            .expect("transfers")
-            .remove(&body.transfer_id);
+        self.close_transfer(&body.transfer_id, &mut transfer);
         Ok(Response::new(CommitReceiveFilesResponse {
             destination,
             files,
@@ -1089,10 +1098,16 @@ impl TeleportService for TeleportServiceImpl {
             .transfers
             .lock()
             .expect("transfers")
-            .remove(&body.transfer_id)
+            .get(&body.transfer_id)
+            .cloned()
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
+        // Still known while this waits: a caller that goes away before its
+        // turn leaves a transfer that can be aborted again, or that expires.
         let mut transfer = entry.lock().await;
-        transfer.closed = true;
+        if transfer.closed {
+            return Err(session_not_found("transfer", &body.transfer_id));
+        }
+        self.close_transfer(&body.transfer_id, &mut transfer);
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         Ok(Response::new(AbortReceiveFilesResponse {}))
     }
@@ -1973,6 +1988,99 @@ mod tests {
             assert_eq!(done.get_ref().skipped.len(), usize::from(skipped));
             assert_eq!(done.get_ref().files.len(), usize::from(!skipped));
         }
+    }
+
+    fn abort() -> Request<AbortReceiveFilesRequest> {
+        Request::new(AbortReceiveFilesRequest {
+            transfer_id: "t".into(),
+        })
+    }
+
+    /// The transfer that has id `t` now.
+    fn current(h: &Harness) -> Arc<tokio::sync::Mutex<Transfer>> {
+        h.service.transfers.lock().unwrap()["t"].clone()
+    }
+
+    #[tokio::test]
+    async fn an_abort_whose_caller_went_away_can_be_repeated() {
+        let h = receiving();
+        let begin = transfer_of("f", b"content");
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        let entry = current(&h);
+        let busy = entry.lock().await;
+        let gone = h.service.abort_receive_files(abort());
+        assert!(tokio::time::timeout(Duration::from_millis(50), gone)
+            .await
+            .is_err());
+        drop(busy);
+        assert_eq!(staging_dirs(&h).len(), 1);
+        h.service.abort_receive_files(abort()).await.unwrap();
+        assert!(staging_dirs(&h).is_empty());
+        let again = h.service.abort_receive_files(abort()).await.unwrap_err();
+        assert_eq!(again.code(), Code::NotFound);
+    }
+
+    /// A commit, an abort and a new begin of one id, waiting in that order.
+    #[tokio::test]
+    async fn a_transfer_that_ends_leaves_the_next_one_of_its_id_alone() {
+        let h = receiving();
+        let begin = || Request::new(transfer_of("f", b"content"));
+        h.service.begin_receive_files(begin()).await.unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"content"))
+            .await
+            .unwrap();
+        let entry = current(&h);
+        let busy = entry.clone().lock_owned().await;
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(busy);
+        };
+        let (committed, _, begun, ()) = tokio::join!(
+            h.service.commit_receive_files(commit()),
+            h.service.abort_receive_files(abort()),
+            h.service.begin_receive_files(begin()),
+            release,
+        );
+        assert_eq!(committed.unwrap().into_inner().files.len(), 1);
+        begun.unwrap();
+        assert!(!Arc::ptr_eq(&entry, &current(&h)), "a transfer of its own");
+        h.service
+            .receive_files_chunk(part(0, b"content"))
+            .await
+            .unwrap();
+        let second = h.service.commit_receive_files(commit()).await.unwrap();
+        assert!(second.into_inner().files[0].path.ends_with("f (1)"));
+        assert!(staging_dirs(&h).is_empty());
+    }
+
+    /// Lines git skips must not end the transfer or switch off the others.
+    #[tokio::test]
+    async fn an_odd_gitignore_still_leaves_out_what_it_names() {
+        let h = receiving();
+        let ignore: &[u8] = b"[z-a]\ncaf\xe9\nsecret.txt\n";
+        let mut begin = transfer_of(".gitignore", ignore);
+        begin
+            .entries
+            .extend(transfer_of("secret.txt", b"key").entries);
+        begin.honor_gitignore = true;
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        for (index, data) in [ignore, b"key"].into_iter().enumerate() {
+            let mut chunk = part(0, data);
+            chunk.get_mut().index = index as u32;
+            h.service.receive_files_chunk(chunk).await.unwrap();
+        }
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        let done = done.into_inner();
+        assert_eq!(done.skipped, ["secret.txt"]);
+        assert_eq!(done.files.len(), 1);
+        assert!(!h.service.downloads().join("secret.txt").exists());
     }
 
     #[cfg(unix)]

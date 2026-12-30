@@ -128,6 +128,34 @@ impl Default for Live {
     }
 }
 
+/// The wait between a service's runs: it doubles from `min` up to `max`.
+struct Backoff {
+    min: Duration,
+    max: Duration,
+    /// The next wait.
+    next: Duration,
+}
+
+impl Backoff {
+    fn new(min: Duration, max: Duration) -> Self {
+        Self {
+            min,
+            max,
+            next: min,
+        }
+    }
+
+    /// The wait after a run that lasted `ran`: `min` again after a stable one.
+    fn after(&mut self, ran: Duration) -> Duration {
+        if ran >= STABLE_AFTER {
+            self.next = self.min;
+        }
+        let wait = self.next;
+        self.next = (wait * 2).min(self.max);
+        wait
+    }
+}
+
 /// The guest's services.
 pub struct ServiceManager {
     processes: Arc<ProcessManager>,
@@ -598,8 +626,13 @@ impl ServiceManager {
             ServiceAction::Unspecified => Err(invalid("action is required")),
             ServiceAction::Stop => {
                 self.halt(&unit).await;
+                {
+                    // It is stopped now, whether or not that can be saved.
+                    let mut live = unit.state.lock().expect("unit");
+                    live.state = ServiceState::Stopped;
+                    live.next_start_at = None;
+                }
                 self.save(&unit.spec, true)?;
-                unit.state.lock().expect("unit").state = ServiceState::Stopped;
                 Ok(self.status_of(&unit))
             }
             ServiceAction::Start | ServiceAction::Restart => {
@@ -694,7 +727,7 @@ impl ServiceManager {
             .filter(|d| !d.is_zero())
             .unwrap_or(DEFAULT_BACKOFF_MAX)
             .clamp(min, LONGEST_BACKOFF);
-        let mut backoff = min;
+        let mut backoff = Backoff::new(min, max);
         let mut first = true;
         loop {
             if unit.stop.is_cancelled() {
@@ -725,7 +758,7 @@ impl ServiceManager {
                         format!("[cua] could not start: {}\n", end.error).as_bytes(),
                     );
                     if !self
-                        .wait_backoff(&unit, policy, &end, &mut backoff, max, Duration::ZERO)
+                        .wait_backoff(&unit, policy, &end, &mut backoff, Duration::ZERO)
                         .await
                     {
                         return;
@@ -785,7 +818,12 @@ impl ServiceManager {
             }
             let Some(end) = end else {
                 // Stopped by a caller: `halt` ends the process.
-                let _ = tokio::time::timeout(Duration::from_secs(20), entry.ended()).await;
+                let ended = tokio::time::timeout(Duration::from_secs(20), entry.ended()).await;
+                if let Ok(end) = ended {
+                    let mut live = unit.state.lock().expect("unit");
+                    live.pid = 0;
+                    live.last_end = Some(end);
+                }
                 let _ = logs.await;
                 return;
             };
@@ -797,7 +835,7 @@ impl ServiceManager {
             }
             self.append_log(&spec, describe_end(&end).as_bytes());
             if !self
-                .wait_backoff(&unit, policy, &end, &mut backoff, max, started.elapsed())
+                .wait_backoff(&unit, policy, &end, &mut backoff, started.elapsed())
                 .await
             {
                 return;
@@ -811,8 +849,7 @@ impl ServiceManager {
         unit: &Unit,
         policy: RestartPolicy,
         end: &ProcessEnd,
-        backoff: &mut Duration,
-        max: Duration,
+        backoff: &mut Backoff,
         ran: Duration,
     ) -> bool {
         let failed = end.exit_code != Some(0) || end.signal != 0 || !end.error.is_empty();
@@ -828,11 +865,7 @@ impl ServiceManager {
             }
             return false;
         }
-        if ran >= STABLE_AFTER {
-            *backoff = DEFAULT_BACKOFF_MIN.min(*backoff);
-        }
-        let wait = *backoff;
-        *backoff = (*backoff * 2).min(max);
+        let wait = backoff.after(ran);
         {
             let mut live = unit.state.lock().expect("unit");
             live.state = ServiceState::Backoff;
@@ -1157,6 +1190,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stable_run_resets_the_backoff_to_the_configured_minimum() {
+        let secs = Duration::from_secs;
+        let mut backoff = Backoff::new(secs(30), secs(100));
+        let waits: Vec<_> = (0..3).map(|_| backoff.after(secs(1))).collect();
+        assert_eq!(waits, [secs(30), secs(60), secs(100)]);
+        assert_eq!(backoff.after(STABLE_AFTER), secs(30));
+        assert_eq!(backoff.after(secs(1)), secs(60));
+    }
+
     fn sleeper(name: &str) -> ServiceSpec {
         shell(name, "sleep 600")
     }
@@ -1228,6 +1271,31 @@ mod tests {
             eventually("a beat", || testing::beats(&beat) > 0).await;
             m.control("web", ServiceAction::Stop).await.unwrap();
             testing::assert_silent(&beat).await;
+        }
+
+        #[tokio::test]
+        async fn a_stopped_service_reports_no_process_and_how_it_ended() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.put(sleeper("web")).await.unwrap();
+            eventually("a run", || live(&m).pid != 0).await;
+            let status = m.control("web", ServiceAction::Stop).await.unwrap();
+            assert_eq!(status.state, ServiceState::Stopped as i32);
+            assert_eq!(status.pid, 0);
+            assert!(status.last_end.is_some());
+        }
+
+        #[tokio::test]
+        async fn a_service_stopped_between_runs_has_no_next_start() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            let mut spec = shell("web", "exit 1");
+            spec.backoff_min = Some(crate::util::proto_duration(Duration::from_secs(600)));
+            m.put(spec).await.unwrap();
+            eventually("a backoff", || live(&m).next_start_at.is_some()).await;
+            let status = m.control("web", ServiceAction::Stop).await.unwrap();
+            assert_eq!(status.state, ServiceState::Stopped as i32);
+            assert_eq!(status.next_start_at, None);
         }
 
         #[tokio::test]

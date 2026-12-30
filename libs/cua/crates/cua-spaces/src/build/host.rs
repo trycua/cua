@@ -198,12 +198,7 @@ impl BuildHost for Spaces {
     }
 
     async fn drop_layer(&self, name: &str) {
-        let sbx = self.sandboxes();
-        if sbx.checkpoint_record(name).is_none() {
-            return;
-        }
-        let _ = sbx.pin_checkpoint(name, false).await;
-        if let Err(e) = sbx.delete_checkpoint(name).await {
+        if let Err(e) = self.delete_layer(name).await {
             tracing::warn!(layer = name, "could not delete a build layer: {e}");
         }
     }
@@ -216,6 +211,18 @@ impl BuildHost for Spaces {
 }
 
 impl Spaces {
+    /// Deletes layer checkpoint `name`, unpinning it first. `false`: there
+    /// is none.
+    async fn delete_layer(&self, name: &str) -> Result<bool> {
+        let sbx = self.sandboxes();
+        if sbx.checkpoint_record(name).is_none() {
+            return Ok(false);
+        }
+        sbx.pin_checkpoint(name, false).await?;
+        sbx.delete_checkpoint(name).await?;
+        Ok(true)
+    }
+
     /// Builds an image from a Dockerfile or steps, in a Space, as pinned
     /// layer checkpoints (see [`crate::build`]). Layers already built are
     /// reused; identical builds in flight on this machine share one run. A
@@ -534,8 +541,10 @@ impl Spaces {
     }
 
     /// Deletes the build `reference` names (a tag, a recipe key or its
-    /// first 12 characters): its tags, its record, and the layer checkpoints
-    /// no other build uses. Returns the checkpoints deleted.
+    /// first 12 characters): the layer checkpoints no other build uses, then
+    /// its tags and its record. Returns the checkpoints deleted. A layer that
+    /// can't be deleted fails the call and the record stays, since only it
+    /// knows the layers; deleting again continues.
     pub async fn delete_build(&self, reference: &str) -> Result<Vec<String>> {
         let home = self.home_dir().to_path_buf();
         let r = reference
@@ -556,10 +565,9 @@ impl Spaces {
         // build removes every tag of it.
         let rec = store::load_record(&home, &key)
             .ok_or_else(|| Error::NotFound(format!("build {reference}")))?;
-        store::remove_tags_of(&home, &key)?;
-        store::remove_record(&home, &key);
         let others: std::collections::HashSet<String> = store::load_records(&home)
             .into_iter()
+            .filter(|o| o.key != rec.key)
             .flat_map(|o| o.layers)
             .collect();
         let mut deleted = Vec::new();
@@ -567,11 +575,12 @@ impl Spaces {
             if others.contains(layer) {
                 continue;
             }
-            if self.sandboxes().checkpoint_record(layer).is_some() {
-                self.drop_layer(layer).await;
+            if self.delete_layer(layer).await? {
                 deleted.push(layer.clone());
             }
         }
+        store::remove_tags_of(&home, &key)?;
+        store::remove_record(&home, &key);
         Ok(deleted)
     }
 }
@@ -720,6 +729,8 @@ mod create_from_build_tests {
         port: u16,
         running: Mutex<BTreeSet<String>>,
         forks: Mutex<Vec<String>>,
+        /// Deleting a checkpoint fails.
+        keeps_checkpoints: std::sync::atomic::AtomicBool,
     }
 
     type RtResult<T> = std::result::Result<T, RuntimeError>;
@@ -756,6 +767,15 @@ mod create_from_build_tests {
             })
         }
         async fn checkpoint(&self, _: &str, _: &str) -> RtResult<()> {
+            Ok(())
+        }
+        async fn delete_checkpoint(&self, _: &str, _: &str) -> RtResult<()> {
+            if self
+                .keeps_checkpoints
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RuntimeError::Other("the engine is busy".into()));
+            }
             Ok(())
         }
         async fn fork(&self, _: &str, new_name: &str) -> RtResult<()> {
@@ -829,6 +849,7 @@ mod create_from_build_tests {
             port: guest.addr.port(),
             running: Mutex::default(),
             forks: Mutex::default(),
+            keeps_checkpoints: Default::default(),
         });
         let spaces = Spaces::builder()
             .home(home.path())
@@ -1076,5 +1097,25 @@ mod create_from_build_tests {
         assert_eq!(*f.rt.forks.lock().unwrap(), ["from-build"]);
         assert!(f.rt.running.lock().unwrap().is_empty(), "left running");
         assert!(f.spaces.sandboxes().get("from-build").await.is_err());
+    }
+
+    /// A build whose layer can't be deleted is not reported as deleted: it
+    /// stays listed, and deleting it again removes the layer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_whose_layer_stays_is_kept_until_it_goes() {
+        let f = fixture("fake").await;
+        let keeps = &f.rt.keeps_checkpoints;
+        keeps.store(true, std::sync::atomic::Ordering::SeqCst);
+        let e = f.spaces.delete_build("app").await.unwrap_err();
+        assert!(e.to_string().contains("the engine is busy"), "{e}");
+        assert_eq!(f.spaces.builds().unwrap().len(), 1);
+        keeps.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(f.spaces.delete_build("app").await.unwrap(), [LAYER]);
+        assert!(f.spaces.sandboxes().checkpoint_record(LAYER).is_none());
+        assert!(f.spaces.builds().unwrap().is_empty());
+        assert!(matches!(
+            f.spaces.delete_build("app").await,
+            Err(Error::NotFound(_))
+        ));
     }
 }

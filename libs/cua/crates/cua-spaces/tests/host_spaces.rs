@@ -57,6 +57,19 @@ struct FakeRuntime {
     own_identity: std::sync::atomic::AtomicBool,
     /// Forks made apart from their source's tree.
     apart: Mutex<Vec<String>>,
+    /// Deletes never finish (an engine that takes longer than the call).
+    delete_hangs: std::sync::atomic::AtomicBool,
+    /// Deletes fail with this.
+    delete_fails: Mutex<Option<String>>,
+    /// Setting an egress policy never finishes.
+    egress_hangs: std::sync::atomic::AtomicBool,
+    /// A start writes something unreadable over this file.
+    spoils: Mutex<Option<std::path::PathBuf>>,
+    /// Instances answer on this port instead.
+    other_port: Mutex<Option<u16>>,
+    /// The host does what it is asked to, but its answers to creates are
+    /// lost on the way.
+    lose_answers: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -129,6 +142,9 @@ impl LocalRuntime for FakeRuntime {
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         }
         self.started.lock().unwrap().push(spec.clone());
+        if let Some(file) = self.spoils.lock().unwrap().take() {
+            std::fs::write(file, "{").unwrap();
+        }
         if !spec.egress.is_empty() {
             self.egress
                 .lock()
@@ -155,6 +171,9 @@ impl LocalRuntime for FakeRuntime {
         name: &str,
         policy: &cua_vmm::egress::EgressPolicy,
     ) -> Result<cua_vmm::egress::Enforcement, RuntimeError> {
+        if self.egress_hangs.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.egress
             .lock()
             .unwrap()
@@ -238,6 +257,12 @@ impl LocalRuntime for FakeRuntime {
         }
     }
     async fn delete(&self, name: &str) -> Result<(), RuntimeError> {
+        if self.delete_hangs.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if let Some(e) = self.delete_fails.lock().unwrap().clone() {
+            return Err(RuntimeError::Other(e));
+        }
         self.deleted.lock().unwrap().push(name.into());
         self.running.lock().unwrap().remove(name);
         Ok(())
@@ -245,7 +270,11 @@ impl LocalRuntime for FakeRuntime {
     async fn endpoints(&self, _name: &str) -> Result<LocalEndpoints, RuntimeError> {
         Ok(LocalEndpoints {
             host: "127.0.0.1".into(),
-            ports: [(3211u16, self.port)].into(),
+            ports: [(
+                3211u16,
+                self.other_port.lock().unwrap().unwrap_or(self.port),
+            )]
+            .into(),
             ..Default::default()
         })
     }
@@ -329,6 +358,12 @@ async fn runtime_fixture(
         check_guest_support: Default::default(),
         own_identity: Default::default(),
         apart: Mutex::default(),
+        delete_hangs: Default::default(),
+        delete_fails: Mutex::default(),
+        egress_hangs: Default::default(),
+        spoils: Mutex::default(),
+        other_port: Mutex::default(),
+        lose_answers: Default::default(),
     });
     let spaces = Spaces::builder()
         .home(&home)
@@ -1633,7 +1668,13 @@ async fn an_offline_machine_set_up_for_spaces_is_listed_by_name() {
 /// so it never says which it applied). The third field: a host whose cua
 /// predates egress policies (it ignores `CreateHostSpaceRequest.egress` and
 /// has no `SetHostSpaceEgress`).
-struct HostSvc(Arc<HostSpacesServer>, bool, bool, Option<tonic::Status>);
+struct HostSvc(
+    Arc<HostSpacesServer>,
+    bool,
+    bool,
+    Option<tonic::Status>,
+    Arc<FakeRuntime>,
+);
 
 #[tonic::async_trait]
 impl pb::host_spaces_service_server::HostSpacesService for HostSvc {
@@ -1670,6 +1711,13 @@ impl pb::host_spaces_service_server::HostSpacesService for HostSvc {
             req.egress = None;
         }
         let r = self.0.create(&ada(), req).await;
+        if self
+            .4
+            .lose_answers
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(tonic::Status::unavailable("connection reset by peer"));
+        }
         r.map(|s| tonic::Response::new(pb::CreateHostSpaceResponse { space: Some(s) }))
             .map_err(|e| to_status(&e))
     }
@@ -1809,6 +1857,7 @@ async fn client_fixture_with_health_error(
         old_host,
         no_egress,
         health_error,
+        f.rt.clone(),
     ));
     let snaps = pb::host_snapshots_service_server::HostSnapshotsServiceServer::new(SnapSvc(
         f.server.clone(),
@@ -4569,4 +4618,294 @@ async fn a_fork_across_accounts_leaves_the_sources_network_and_volumes() {
     assert!(adas.labels.is_empty(), "{:?}", adas.labels);
     assert_eq!((adas.parent, adas.root), (None, None));
     assert_eq!(meta("bobs-copy").root.as_deref(), Some("local:bobs-box"));
+}
+
+fn provided_ids(f: &Fixture) -> Vec<String> {
+    provided::load_provided(&f.host_dir())
+        .unwrap()
+        .into_iter()
+        .map(|s| s.local_space)
+        .collect()
+}
+
+/// Waits until the runtime has no instance `name`.
+async fn wait_deleted(f: &Fixture, name: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while f.rt.running.lock().unwrap().contains_key(name) {
+        assert!(tokio::time::Instant::now() < deadline, "{name} still runs");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A delete cut off half way (its call timed out) leaves the Space provided:
+/// its creator still sees it, it still counts for the limits, and deleting
+/// again finishes it instead of saying there is no such Space.
+#[tokio::test]
+async fn a_delete_cut_off_half_way_is_finished_by_the_next() {
+    let f = fixture(HostProfile::Spare).await;
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    f.rt.delete_hangs
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        f.server.delete(&bob(), "local:bobs-box"),
+    )
+    .await
+    .expect_err("cut off");
+    assert_eq!(f.rt.running.lock().unwrap().get("bobs-box"), Some(&true));
+    assert_eq!(provided_ids(&f), ["local:bobs-box"]);
+
+    f.rt.delete_hangs
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    f.server.delete(&bob(), "local:bobs-box").await.unwrap();
+    assert!(f.rt.running.lock().unwrap().is_empty());
+    assert!(provided_ids(&f).is_empty());
+    let deletes: Vec<_> = f
+        .audit()
+        .into_iter()
+        .filter(|(action, _, _)| action == "delete")
+        .collect();
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert!(deletes[0].1.contains("bob"), "{deletes:?}");
+}
+
+/// A direct Space whose delete failed is still provided, on its port.
+#[tokio::test]
+async fn a_failed_delete_leaves_a_direct_space_reachable() {
+    let f = direct_fixture().await;
+    let local = HostCaller::local();
+    let space = f
+        .server
+        .create(
+            &local,
+            pb::CreateHostSpaceRequest {
+                image: "linux".into(),
+                direct: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    *f.rt.delete_fails.lock().unwrap() = Some("the engine is busy".into());
+    let e = f
+        .server
+        .delete(&local, &space.local_space)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("the engine is busy"), "{e}");
+    assert_eq!(provided_ids(&f), [space.local_space.as_str()]);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    cua_spacesd_client::SpacesdClient::connect(
+        cua_spacesd_client::ConnectOptions::parse(&format!(
+            "http://127.0.0.1:{}",
+            space.direct_port
+        ))
+        .unwrap()
+        .token(space.direct_token.clone()),
+    )
+    .await
+    .expect("still forwarded");
+}
+
+/// The port of a direct Space closes when the host's owner deletes the Space
+/// on the host itself, so a later Space of its name is not on the network.
+#[tokio::test]
+async fn a_local_delete_closes_the_forwarded_port() {
+    let f = direct_fixture().await;
+    let space = f
+        .server
+        .create(
+            &HostCaller::local(),
+            pb::CreateHostSpaceRequest {
+                image: "linux".into(),
+                direct: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.spaces.delete(&space.local_space).await.unwrap();
+    assert!(provided_ids(&f).is_empty());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::net::TcpStream::connect(("127.0.0.1", space.direct_port as u16))
+        .await
+        .is_ok()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "still open");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A Space the host cannot record is not left running: nobody could list or
+/// delete it, and it would count for no limit.
+#[tokio::test]
+async fn a_create_that_cannot_be_recorded_leaves_no_space() {
+    let f = fixture(HostProfile::Spare).await;
+    let file = provided::provided_path(&f.host_dir());
+    *f.rt.spoils.lock().unwrap() = Some(file.clone());
+    f.server
+        .create(&bob(), routed("bobs-box"))
+        .await
+        .unwrap_err();
+    assert_eq!(f.rt.started.lock().unwrap().len(), 1, "it was made");
+    assert!(f.rt.running.lock().unwrap().is_empty(), "left running");
+    std::fs::remove_file(file).unwrap();
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+}
+
+/// A create whose caller goes away once the Space is made, but before the
+/// host records it, is undone like one that goes away earlier.
+#[tokio::test]
+async fn a_create_whose_caller_goes_away_before_it_is_recorded_leaves_no_space() {
+    let f = fixture(HostProfile::Spare).await;
+    let attach = f.register("bob-token", "space-bob00031").await;
+    let who = bob();
+    let create = f.server.create(
+        &who,
+        pb::CreateHostSpaceRequest {
+            image: "linux".into(),
+            name: "bobs-box".into(),
+            attach: Some(attach),
+            ..Default::default()
+        },
+    );
+    // Made: the local create is over, and the Space joins the relay next.
+    let made = async {
+        while f
+            .spaces
+            .registry()
+            .meta("local:bobs-box")
+            .is_none_or(|m| m.created_at_unix == 0)
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = made => {}
+        r = create => panic!("not cut off: {r:?}"),
+    }
+    assert!(provided_ids(&f).is_empty(), "not recorded yet");
+    wait_deleted(&f, "bobs-box").await;
+}
+
+fn fork_of_bobs_box(name: &str) -> pb::CreateHostSpaceRequest {
+    pb::CreateHostSpaceRequest {
+        fork_source: "local:bobs-box".into(),
+        ..routed(name)
+    }
+}
+
+/// The same for a fork, while its egress policy is applied.
+#[tokio::test]
+async fn a_fork_whose_caller_goes_away_before_its_egress_policy_leaves_no_space() {
+    let f = fixture(HostProfile::Spare).await;
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    f.rt.egress_hangs
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let closed = pb::CreateHostSpaceRequest {
+        egress: Some(pb::HostEgressPolicy {
+            deny: vec!["0.0.0.0/0".into()],
+            ..Default::default()
+        }),
+        ..fork_of_bobs_box("copy")
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        f.server.create(&bob(), closed),
+    )
+    .await
+    .expect_err("cut off");
+    wait_deleted(&f, "copy").await;
+    assert_eq!(f.rt.running.lock().unwrap().get("bobs-box"), Some(&true));
+    assert_eq!(provided_ids(&f), ["local:bobs-box"]);
+}
+
+/// And while the fork boots.
+#[tokio::test]
+async fn a_fork_whose_caller_goes_away_while_it_boots_leaves_no_space() {
+    let f = fixture(HostProfile::Spare).await;
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    // A guest that takes connections and answers only once the caller left.
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *f.rt.other_port.lock().unwrap() = Some(slow.local_addr().unwrap().port());
+    let (answer, answers) = tokio::sync::watch::channel(false);
+    let guest = f.rt.port;
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = slow.accept().await {
+            let mut answers = answers.clone();
+            tokio::spawn(async move {
+                answers.wait_for(|on| *on).await.unwrap();
+                let mut to = tokio::net::TcpStream::connect(("127.0.0.1", guest))
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+            });
+        }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        f.server.create(&bob(), fork_of_bobs_box("copy")),
+    )
+    .await
+    .expect_err("cut off");
+    assert!(f.rt.running.lock().unwrap().contains_key("copy"));
+    answer.send(true).unwrap();
+    wait_deleted(&f, "copy").await;
+    assert_eq!(f.rt.running.lock().unwrap().get("bobs-box"), Some(&true));
+    assert_eq!(provided_ids(&f), ["local:bobs-box"]);
+}
+
+/// A create whose answer is lost on the way may have finished on the host:
+/// the client has the host remove the Space before it takes its relay entry,
+/// the only handle on it, away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_whose_answer_is_lost_leaves_no_space_on_the_host() {
+    let f = fixture(HostProfile::Spare).await;
+    let (_host, spaces, _other) = client_fixture(&f).await;
+    f.rt.lose_answers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = spaces
+        .create(on_host("Mac mini (spare)"))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("connection reset"), "{e}");
+    assert_eq!(f.rt.started.lock().unwrap().len(), 1, "the host made it");
+    assert!(f.rt.running.lock().unwrap().is_empty(), "left running");
+    assert!(provided_ids(&f).is_empty());
+    assert!(provided_machines(&f).await.is_empty(), "no ghost Space");
+
+    // The host cannot remove it now: it stays listed, to be deleted later.
+    *f.rt.delete_fails.lock().unwrap() = Some("the engine is busy".into());
+    spaces
+        .create(on_host("Mac mini (spare)"))
+        .await
+        .unwrap_err();
+    let left = provided_machines(&f).await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    *f.rt.delete_fails.lock().unwrap() = None;
+    spaces.delete(&format!("relay:{}", left[0])).await.unwrap();
+    assert!(f.rt.running.lock().unwrap().is_empty());
+    assert!(provided_machines(&f).await.is_empty());
+}
+
+/// A Space its host already deleted (the answer to an earlier delete was
+/// lost) can be deleted here too, instead of being refused for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_its_direct_host_no_longer_has_is_deleted_here() {
+    let f = fixture(HostProfile::Spare).await;
+    let (host, spaces, _other) = client_fixture(&f).await;
+    let id = "direct:127.0.0.1:41001";
+    let registry = spaces.registry();
+    registry
+        .upsert_direct_host("Mac mini (spare)", &format!("relay:{host}"))
+        .unwrap();
+    registry
+        .update_direct_hosts(|hosts| {
+            hosts[0].spaces.insert(id.into(), "local:gone".into());
+        })
+        .unwrap();
+    let message = spaces.delete(id).await.unwrap();
+    assert!(message.contains("no longer has local:gone"), "{message}");
+    assert!(registry.direct_host_of(id).unwrap().is_none());
 }

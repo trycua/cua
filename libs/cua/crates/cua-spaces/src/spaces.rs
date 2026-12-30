@@ -508,6 +508,7 @@ impl SpacesBuilder {
                 probe_timeout: self.probe_timeout.unwrap_or(DEFAULT_PROBE_TIMEOUT),
                 download_dir,
                 connections: tokio::sync::Mutex::new(HashMap::new()),
+                forwards: Default::default(),
                 connected_sessions: Default::default(),
                 connected_local_endpoints: Default::default(),
                 connecting: Default::default(),
@@ -772,6 +773,8 @@ pub(crate) struct Inner {
     probe_timeout: Duration,
     pub(crate) download_dir: PathBuf,
     connections: tokio::sync::Mutex<HashMap<String, Connection>>,
+    /// The ports open to the Spaces this machine provides directly.
+    pub(crate) forwards: crate::host_spaces::Forwards,
     /// The relay session (online, connected at) of the computer behind each
     /// cached connection when it was made: a computer that reconnected since
     /// (its cua-spacesd restarted) is dialed again ([`session_changed`]).
@@ -4103,6 +4106,27 @@ impl Spaces {
         crosses_accounts: bool,
         apart: bool,
     ) -> Result<SpaceInfo> {
+        let (spaces, source) = (self.clone(), source.to_string());
+        let fork = Box::pin(async move {
+            spaces
+                .fork_to_end(&source, name, crosses_accounts, apart)
+                .await
+        });
+        ForkForCaller {
+            spaces: self.clone(),
+            fork: Some(fork),
+        }
+        .await
+    }
+
+    /// [`Spaces::fork_local_for`]'s fork, which must not be dropped half way.
+    async fn fork_to_end(
+        &self,
+        source: &str,
+        name: Option<String>,
+        crosses_accounts: bool,
+        apart: bool,
+    ) -> Result<SpaceInfo> {
         // A local Space's id (`local:<name>`) names its sandbox.
         let source = match SpaceId::parse(source) {
             Ok(SpaceId::Local { name }) => name,
@@ -5040,6 +5064,48 @@ impl Drop for UndoOnDrop {
                 let message = spaces.undo(&journal.snapshot()).await;
                 journal.close();
                 tracing::info!(message, "a dropped create was undone");
+            });
+        }
+    }
+}
+
+/// A fork whose caller may go away before it returns. Dropped half way, an
+/// engine could keep a copy that nothing recorded yet, so the fork is finished
+/// in the background instead and the Space it made is deleted.
+struct ForkForCaller {
+    spaces: Spaces,
+    /// `None` once it returned.
+    fork: Option<futures_util::future::BoxFuture<'static, Result<SpaceInfo>>>,
+}
+
+impl std::future::Future for ForkForCaller {
+    type Output = Result<SpaceInfo>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let fork = self.fork.as_mut().expect("polled after it returned");
+        let done = std::task::ready!(fork.as_mut().poll(cx));
+        self.fork = None;
+        std::task::Poll::Ready(done)
+    }
+}
+
+impl Drop for ForkForCaller {
+    fn drop(&mut self) {
+        let Some(fork) = self.fork.take() else {
+            return;
+        };
+        let spaces = self.spaces.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                // A fork that fails cleans up after itself.
+                if let Ok(info) = fork.await {
+                    crate::host_spaces::Unkept::new(&spaces, &info.id)
+                        .discard()
+                        .await;
+                }
             });
         }
     }

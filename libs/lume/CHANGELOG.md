@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.24](https://github.com/trycua/cua/compare/lume-v0.11.23...lume-v0.11.24) (2026-12-30)
+
+
+### Bug Fixes
+
+* **lume,lumier:** count every running VM and stop silent setup failures ([#11454](https://github.com/trycua/cua/issues/11454)) ([743fa8f](https://github.com/trycua/cua/commit/743fa8f02eeec07946ec116c2063d78b32edf8bc))
+
 ## [0.11.23](https://github.com/trycua/cua/compare/lume-v0.11.22...lume-v0.11.23) (2026-12-30)
 
 

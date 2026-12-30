@@ -763,6 +763,21 @@ fi
         self.assertEqual(
             expected["packedTools"], ["apps", "browser", "computer"]
         )
+        for platform, snapshot in (
+            ("darwin", "macos"),
+            ("linux", "linux"),
+            ("win32", "windows"),
+        ):
+            with self.subTest(platform=platform):
+                registry = json.loads(
+                    self.read(
+                        f"scripts/docs-generators/cli-specs/cua-driver-mcp-{snapshot}.json"
+                    )
+                )
+                self.assertCountEqual(
+                    expected["baseTools"] + expected["platformTools"][platform],
+                    [tool["name"] for tool in registry["tools"]],
+                )
 
     def test_installer_compatibility_runs_current_installers_on_releases(
         self,

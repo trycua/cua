@@ -466,9 +466,11 @@ async fn run(
 ) -> std::io::Result<Local> {
     let mut command = tokio::process::Command::new(program);
     if scrub {
-        for var in cua_spacesd_server::process::spawn::SCRUBBED_ENV {
+        for var in cua_spacesd_server::secrets::ENV_VARS {
             command.env_remove(var);
         }
+    } else {
+        command.envs(cua_spacesd_server::secrets::held());
     }
     command
         .args(args)
@@ -702,12 +704,7 @@ mod tests {
     #[tokio::test]
     async fn probes_do_not_inherit_the_token() {
         // No other test in this crate reads these variables.
-        let vars = [
-            "CUA_ENV_TOKEN",
-            "CUA_SPACESD_TOKEN",
-            "CUA_GUESTD_TOKEN",
-            "CUA_RELAY_TOKEN",
-        ];
+        let vars = cua_spacesd_server::secrets::ENV_VARS;
         let script: String = vars
             .iter()
             .map(|v| format!("echo ${{{v}-unset}};"))
@@ -718,11 +715,15 @@ mod tests {
         }
         let probe = run_local("sh", &echo, &[], Duration::from_secs(5)).await;
         let kept = run_local_keeping_token("sh", &echo, Duration::from_secs(5)).await;
-        for var in vars {
-            std::env::remove_var(var);
-        }
+        // As in the daemon, which holds them outside its environment.
+        cua_spacesd_server::secrets::take();
+        let kept_by_daemon = run_local_keeping_token("sh", &echo, Duration::from_secs(5)).await;
         assert_eq!(probe.unwrap().stdout, "unset\n".repeat(vars.len()));
         assert_eq!(kept.unwrap().stdout, "probe-token\n".repeat(vars.len()));
+        assert_eq!(
+            kept_by_daemon.unwrap().stdout,
+            "probe-token\n".repeat(vars.len())
+        );
     }
 
     #[cfg(unix)]

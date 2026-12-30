@@ -46,7 +46,7 @@ pub use cua_teleport_bundle::keychain::{KeychainItem, KEYCHAIN_ENTRY};
 
 use crate::host::HostEffects;
 #[cfg(target_os = "macos")]
-use crate::host::{EffectKind, HostCommand, HostOutput};
+use crate::host::{secrets, EffectKind, HostCommand, HostOutput};
 use crate::ledger::ImportRecord;
 
 /// Upper bound on any one `security` invocation. Every call here is local and
@@ -574,7 +574,7 @@ fn keychain_passwords(host: &dyn HostEffects) -> Vec<String> {
             out.push(p);
         }
     };
-    if let Ok(p) = std::env::var("CUA_ENV_LOGIN_KEYCHAIN_PW") {
+    if let Some(p) = secrets::get(secrets::LOGIN_KEYCHAIN_PW) {
         push(p);
     }
     let mut files = vec![std::path::PathBuf::from("/etc/cua/keychain-password")];

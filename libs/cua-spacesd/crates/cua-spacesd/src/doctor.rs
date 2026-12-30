@@ -134,9 +134,8 @@ fn local_token(explicit: Option<&PathBuf>) -> Option<String> {
     if let Some(path) = explicit {
         return read_token(path);
     }
-    if let Some(token) = std::env::var("CUA_ENV_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty())
+    if let Some(token) =
+        cua_spacesd_server::secrets::get("CUA_ENV_TOKEN").filter(|t| !t.trim().is_empty())
     {
         return Some(token.trim().to_owned());
     }

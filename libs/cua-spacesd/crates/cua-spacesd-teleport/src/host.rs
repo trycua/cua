@@ -47,16 +47,70 @@ pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(60);
 /// read, so the child never blocks on a full pipe, and dropped.
 pub const MAX_CAPTURED_BYTES: usize = 1024 * 1024;
 
-/// Secrets of spacesd that no program it starts may inherit. An app launched
-/// with the Space's token in its environment hands that token to every page
+/// The secrets spacesd is given in its environment. No program it starts may
+/// inherit them: an app launched with the Space's token hands it to every page
 /// helper, extension and terminal it starts.
-pub const SCRUBBED_ENV: &[&str] = &[
-    "CUA_ENV_TOKEN",
-    "CUA_SPACESD_TOKEN",
-    "CUA_GUESTD_TOKEN",
-    "CUA_RELAY_TOKEN",
-    "CUA_ENV_LOGIN_KEYCHAIN_PW",
-];
+///
+/// The daemon calls [`take`](secrets::take) before it starts a thread or a
+/// child, so nothing it runs, in this workspace or in a library, has to
+/// remember to remove them.
+pub mod secrets {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, PoisonError};
+
+    /// Every variable that carries a secret, in each spelling spacesd accepts
+    /// (`CUA_SPACESD_*` and `CUA_GUESTD_*` stand for `CUA_ENV_*`).
+    pub const ENV_VARS: [&str; 7] = [
+        "CUA_ENV_TOKEN",
+        "CUA_SPACESD_TOKEN",
+        "CUA_GUESTD_TOKEN",
+        "CUA_RELAY_TOKEN",
+        LOGIN_KEYCHAIN_PW,
+        "CUA_SPACESD_LOGIN_KEYCHAIN_PW",
+        "CUA_GUESTD_LOGIN_KEYCHAIN_PW",
+    ];
+
+    /// The login keychain's password.
+    pub const LOGIN_KEYCHAIN_PW: &str = "CUA_ENV_LOGIN_KEYCHAIN_PW";
+
+    static HELD: Mutex<BTreeMap<&'static str, OsString>> = Mutex::new(BTreeMap::new());
+
+    /// Moves the secrets out of this process's environment; [`get`] still
+    /// answers with them. Call it while the process has one thread.
+    pub fn take() {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        for name in ENV_VARS {
+            if let Some(value) = std::env::var_os(name) {
+                held.insert(name, value);
+                std::env::remove_var(name);
+            }
+        }
+    }
+
+    /// The secret `name`: the one held, else the environment's (a program
+    /// that never called [`take`]). `None` when unset or not text.
+    pub fn get(name: &str) -> Option<String> {
+        let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.get(name) {
+            Some(value) => value.clone().into_string().ok(),
+            None => std::env::var(name).ok(),
+        }
+    }
+
+    /// Replaces the held secret `name`, for the next [`held`].
+    pub fn set(name: &'static str, value: &str) {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name, value.into());
+    }
+
+    /// The held secrets, only for the environment of spacesd's own program: a
+    /// restart, or a run that resolves the same configuration.
+    pub fn held() -> BTreeMap<&'static str, OsString> {
+        HELD.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
 
 /// What a host effect does, so a fake can assert on intent rather than on a
 /// command line, and so a denial can say what was refused.
@@ -393,7 +447,7 @@ mod real {
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
-    use super::{HostCommand, HostOutput, DEFAULT_RUN_TIMEOUT, MAX_CAPTURED_BYTES, SCRUBBED_ENV};
+    use super::{secrets, HostCommand, HostOutput, DEFAULT_RUN_TIMEOUT, MAX_CAPTURED_BYTES};
 
     /// How long the output of a child that has exited may still arrive. Only a
     /// process it left behind, holding its pipes, takes any time at all.
@@ -402,7 +456,7 @@ mod real {
     fn command(spec: &HostCommand) -> Command {
         let mut command = Command::new(&spec.program);
         command.args(&spec.args);
-        for name in SCRUBBED_ENV {
+        for name in secrets::ENV_VARS {
             command.env_remove(name);
         }
         for (key, value) in &spec.env {

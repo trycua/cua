@@ -10,14 +10,21 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn run_policy(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+    // A fresh telemetry home has no pending summary. Even with telemetry
+    // enabled, offline checks must leave it untouched on every exit path.
+    let telemetry = home.join("telemetry");
+    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
         .args(args)
         .stdin(Stdio::null())
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .env_remove("DO_NOT_TRACK")
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "1")
+        .env("CUA_DRIVER_TELEMETRY_HOME", &telemetry)
         .env("CUA_DRIVER_RS_HOME", home)
         .env("HOME", home)
         .output()
-        .expect("run cua-driver policy")
+        .expect("run cua-driver policy");
+    assert!(!telemetry.exists(), "policy wrote telemetry for {args:?}");
+    output
 }
 
 fn write(dir: &Path, name: &str, contents: &str) -> String {

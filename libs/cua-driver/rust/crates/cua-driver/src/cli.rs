@@ -203,7 +203,8 @@ pub fn run() -> Option<Command> {
         Some(command) => command,
     };
     crate::broken_pipe::install();
-    if !matches!(command, Cmd::Telemetry { .. }) {
+    // Offline policy checks must never trigger a pending telemetry upload.
+    if !matches!(command, Cmd::Telemetry { .. } | Cmd::Policy { .. }) {
         *FINITE.lock().unwrap_or_else(|p| p.into_inner()) = Some(name);
     }
     run_finite(command);

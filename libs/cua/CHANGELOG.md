@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.23](https://github.com/trycua/cua/compare/cua-sdk-v0.36.22...cua-sdk-v0.36.23) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-python:** stop `import cua` downloading the CLI, and close CLI and SDK error gaps ([#11403](https://github.com/trycua/cua/issues/11403)) ([6de6d18](https://github.com/trycua/cua/commit/6de6d186c57cb49d90ed5ab139db5259b2916c12))
+* **netgw,vz,bench:** block more metadata endpoints, keep VM identities and make the bench tools safe to run ([#11408](https://github.com/trycua/cua/issues/11408)) ([9ac7ad9](https://github.com/trycua/cua/commit/9ac7ad9dcd2b87e3ed0351e77e55fbead967023e))
+
 ## [0.36.22](https://github.com/trycua/cua/compare/cua-sdk-v0.36.21...cua-sdk-v0.36.22) (2026-12-30)
 
 

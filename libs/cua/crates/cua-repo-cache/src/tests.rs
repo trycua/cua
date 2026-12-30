@@ -1189,6 +1189,60 @@ async fn clones_of_a_private_repository_at_once_ask_its_host_once() {
     assert_eq!(asked.load(Ordering::SeqCst), once);
 }
 
+/// Every record of a use waits for the disk: a Space that logs a thousand
+/// does not hold the daemon up for each.
+#[tokio::test]
+async fn a_long_guest_log_records_the_use_of_a_mirror_once() {
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 1, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    let before = store::TOUCHES.get();
+    c.ingest_guest_log(&format!("1700000000 hit_lease {} 0\n", repo.key).repeat(1000));
+    assert_eq!(store::TOUCHES.get() - before, 1);
+    // Each still counts.
+    assert_eq!(crate::stats::week(&root).hits, 1000);
+}
+
+/// A host says "not found" for a repository that is gone or turned private:
+/// what a Space cloned before is not served to the others any more.
+#[tokio::test]
+async fn a_mirror_of_a_repository_that_is_gone_is_dropped() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_t, src, root) = dirs();
+    source(&src, "a", 2, 16);
+    git(&src, &["clone", "-q", "--bare", "a", "bare.git"]);
+    let bare = src.join("bare.git");
+    git(&bare, &["repack", "-a", "-d", "-q"]);
+    git(&bare, &["update-server-info"]);
+    let gone = Arc::new(AtomicBool::new(false));
+    let now_gone = gone.clone();
+    let host = http_server(move |path| {
+        let path = path.split('?').next().unwrap_or("");
+        let file = path
+            .strip_prefix("/o/r/")
+            .filter(|_| !now_gone.load(Ordering::SeqCst))
+            .and_then(|p| std::fs::read(bare.join(p)).ok());
+        file.map_or((404, None, vec![]), |body| (200, None, body))
+    });
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy = crate::Policy {
+        allow: "http",
+        check_host: false,
+        ..crate::STRICT
+    };
+    let mut repo = repo_url(Path::new("/o/r"));
+    repo.url = format!("http://{host}/o/r");
+    let out = c.ensure(&repo).await;
+    assert!(matches!(out, Outcome::Filled { .. }), "{out:?}");
+    gone.store(true, Ordering::SeqCst);
+    std::fs::write(store::side(&root, &repo.key, "fresh"), "1\n").unwrap();
+    assert_eq!(c.ensure(&repo).await, Outcome::Skipped(Reason::Private));
+    assert!(c.entries().is_empty(), "still served");
+    assert!(!store::mirror_dir(&root, &repo.key).exists());
+}
+
 #[tokio::test]
 async fn a_download_leaves_the_disk_its_free_space() {
     let (_t, src, root) = dirs();

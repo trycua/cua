@@ -333,8 +333,16 @@ pub fn stamp_fresh(root: &Path, key: &str, confirmed_ms: u64) -> std::io::Result
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread called [`touch`].
+    pub static TOUCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Records that `key` was used now.
 pub fn touch(root: &Path, key: &str) {
+    #[cfg(test)]
+    TOUCHES.set(TOUCHES.get() + 1);
     if let Some(mut e) = entry(root, key) {
         e.used_ms = now_ms();
         let _ = write_atomic(

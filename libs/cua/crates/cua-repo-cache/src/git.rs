@@ -27,6 +27,8 @@ pub enum GitError {
     TimedOut,
     /// It printed more than anything the cache asks for (and was stopped).
     TooMuchOutput,
+    /// It took more memory than it may (and was stopped).
+    TooMuchMemory,
     /// It could not be started.
     Spawn(String),
 }
@@ -63,6 +65,15 @@ const NO_PROGRAMS: [&str; 14] = [
     "filter.lfs.required=false",
     "diff.external=",
 ];
+
+/// The most memory git takes for one thing: a few hundred bytes from a remote
+/// can say to unpack to more than this machine has.
+const ALLOC_MAX: u64 = 1 << 30;
+
+/// The most memory a git run may hold with everything it started
+/// ([`past_memory`]): many things below [`ALLOC_MAX`] add up. Enough to index
+/// a repository of tens of millions of objects.
+pub const MEMORY_MAX: u64 = 4 << 30;
 
 /// A `git` command that cannot use anything of the user's: a home with
 /// nothing in it (so no `~/.netrc`, no credential helper, no config), no
@@ -108,6 +119,7 @@ pub fn command(bin: &Path, home: &Path, allow: &str) -> Command {
         .env("GIT_DEFAULT_REF_FORMAT", "files")
         .env("GIT_ALLOW_PROTOCOL", allow.replace(',', ":"))
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ALLOC_LIMIT", ALLOC_MAX.to_string())
         .args([
             "-c",
             "protocol.allow=never",
@@ -197,6 +209,11 @@ impl Running {
         (self.0.stdout.take(), self.0.stderr.take())
     }
 
+    /// The process group, for [`past_memory`].
+    pub fn group(&self) -> Option<u32> {
+        self.0.id()
+    }
+
     pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         self.0.wait().await
     }
@@ -226,13 +243,98 @@ impl Drop for Running {
     }
 }
 
+/// How often [`past_memory`] looks.
+const MEMORY_POLL: Duration = Duration::from_millis(200);
+
+/// Returns once the processes of `group` ([`Running::group`]) hold more than
+/// `max` bytes of memory. What a remote sends decides how much git takes, and
+/// git has no limit for all of it.
+pub async fn past_memory(group: Option<u32>, max: u64) {
+    let Some(group) = group else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(MEMORY_POLL).await;
+        // Off the runtime: on Linux this reads a file of every process.
+        let held = tokio::task::spawn_blocking(move || memory_of(group)).await;
+        if held.is_ok_and(|held| held > max) {
+            return;
+        }
+    }
+}
+
+/// The memory of `group` that is its own: not the packs it maps, which the
+/// system can drop at any time.
+#[cfg(target_os = "macos")]
+fn memory_of(group: u32) -> u64 {
+    let Ok(group) = libc::pid_t::try_from(group) else {
+        return 0;
+    };
+    let mut pids = [0 as libc::pid_t; 256];
+    // SAFETY: it writes at most the given size into `pids`.
+    let n = unsafe {
+        libc::proc_listpgrppids(
+            group,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as libc::c_int,
+        )
+    };
+    let n = usize::try_from(n).unwrap_or(0).min(pids.len());
+    pids[..n]
+        .iter()
+        .map(|pid| {
+            // SAFETY: plain data, which the call fills in as the version says.
+            let mut u: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+            let r =
+                unsafe { libc::proc_pid_rusage(*pid, libc::RUSAGE_INFO_V2, (&raw mut u).cast()) };
+            if r == 0 { u.ri_phys_footprint } else { 0 }
+        })
+        .sum()
+}
+
+#[cfg(target_os = "linux")]
+fn memory_of(group: u32) -> u64 {
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    let group = group.to_string();
+    procs
+        .flatten()
+        .filter(|p| p.file_name().as_encoded_bytes()[0].is_ascii_digit())
+        .filter_map(|p| {
+            // `pid (name) state parent group …`; a name may hold anything.
+            let stat = std::fs::read(p.path().join("stat")).ok()?;
+            let stat = String::from_utf8_lossy(&stat);
+            let of = stat.rsplit_once(')')?.1.split_whitespace().nth(2)?;
+            if of != group {
+                return None;
+            }
+            let status = std::fs::read(p.path().join("status")).ok()?;
+            let status = String::from_utf8_lossy(&status);
+            let kib = status.lines().find_map(|l| l.strip_prefix("RssAnon:"))?;
+            kib.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .sum::<u64>()
+        * 1024
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn memory_of(_group: u32) -> u64 {
+    0
+}
+
 /// The most a git run may print (what a remote lists comes from the
 /// remote). Of its messages the first part is kept.
 const STDOUT_MAX: u64 = 64 << 20;
 const STDERR_MAX: u64 = 64 << 10;
 
-/// Runs `cmd` to the end within `limit`.
-pub async fn run(mut cmd: Command, limit: Duration) -> Result<Run, GitError> {
+/// Runs `cmd` to the end within `limit` and [`MEMORY_MAX`].
+pub async fn run(cmd: Command, limit: Duration) -> Result<Run, GitError> {
+    run_within(cmd, limit, MEMORY_MAX).await
+}
+
+/// Runs `cmd` to the end within `limit` and `memory` bytes.
+pub async fn run_within(mut cmd: Command, limit: Duration, memory: u64) -> Result<Run, GitError> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut git = Running::spawn(&mut cmd).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -244,6 +346,7 @@ pub async fn run(mut cmd: Command, limit: Duration) -> Result<Run, GitError> {
     let (Some(out), Some(mut err)) = git.output() else {
         return Err(GitError::Spawn("no output pipes".into()));
     };
+    let too_big = past_memory(git.group(), memory);
     let failed = |e: std::io::Error| GitError::Spawn(e.to_string());
     let printed = async {
         let mut text = Vec::new();
@@ -279,9 +382,10 @@ pub async fn run(mut cmd: Command, limit: Duration) -> Result<Run, GitError> {
         })
     };
     // Leaving early drops `git`, which stops it.
-    tokio::time::timeout(limit, done)
-        .await
-        .unwrap_or(Err(GitError::TimedOut))
+    tokio::select! {
+        r = tokio::time::timeout(limit, done) => r.unwrap_or(Err(GitError::TimedOut)),
+        () = too_big => Err(GitError::TooMuchMemory),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -336,5 +440,50 @@ pub(crate) mod tests {
         c.args(["-c", "head -c 1000000 /dev/zero >&2; echo done"]);
         let r = run(c, Duration::from_secs(60)).await.unwrap();
         assert!(r.ok && r.stdout == "done\n" && r.stderr.len() <= 64 << 10);
+    }
+
+    /// Takes up to 3 GB of memory in a process of its own.
+    pub(crate) fn hog() -> Command {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "head -c 3000000000 /dev/zero | tail -n 1 >/dev/null"])
+            .kill_on_drop(true);
+        c
+    }
+
+    #[tokio::test]
+    async fn a_git_that_takes_too_much_memory_is_stopped() {
+        let r = run_within(hog(), Duration::from_secs(30), 64 << 20).await;
+        assert!(matches!(r, Err(GitError::TooMuchMemory)), "{r:?}");
+    }
+
+    /// 194 bytes that say to unpack to 1.3 GiB: a blob of 64 KiB, and one
+    /// made of 22000 copies of it.
+    #[tokio::test]
+    async fn a_small_pack_that_unpacks_to_too_much_is_refused() {
+        const PACK: &str = concat!(
+            "5041434b0000000200000002b0802078daedc101010000008090feafee080a00",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000006a00",
+            "0f0001f8df0ac97c12f9b0a24bfc19c74a2b265a97c92413777578daedc13101",
+            "00200cc0b087f9ae232c206d263893d4a9772700000000000000000000000000",
+            "0000000000000000be5881f7fdef10606fceef2a1be437c710fdb23b51ee7a0d",
+            "bcd7"
+        );
+        let t = tempfile::tempdir().unwrap();
+        let pack = t.path().join("bomb");
+        std::fs::write(&pack, hex::decode(PACK).unwrap()).unwrap();
+        let git = || command(&binary().unwrap(), t.path(), "https");
+        let mirror = t.path().join("m.git");
+        let mut init = git();
+        init.args(["init", "-q", "--bare"]).arg(&mirror);
+        assert!(run(init, Duration::from_secs(30)).await.unwrap().ok);
+        let mut index = git();
+        index
+            .arg("--git-dir")
+            .arg(&mirror)
+            .args(["index-pack", "--stdin"])
+            .stdin(std::fs::File::open(&pack).unwrap());
+        let r = run(index, Duration::from_secs(60)).await.unwrap();
+        assert!(!r.ok && r.stderr.contains("over limit"), "{r:?}");
     }
 }

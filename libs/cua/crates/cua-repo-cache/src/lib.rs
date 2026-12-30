@@ -466,15 +466,20 @@ impl RepoCache {
 
     /// Takes what a Space's helper logged (see
     /// [`shim::take_log_command`]): counts the hits, with what each saved,
-    /// and the mirrors it could not use.
+    /// and the mirrors it could not use. A mirror's use is written down once
+    /// for the whole log: that waits for the disk, and a Space can log a
+    /// thousand uses at once.
     pub fn ingest_guest_log(&self, text: &str) {
+        let mut touched = std::collections::HashSet::new();
         for l in shim::parse_log(text) {
             match l.kind {
                 shim::LogKind::HitLease | shim::LogKind::HitChecked => {
                     let Some(e) = store::entry(&self.root, &l.key) else {
                         continue;
                     };
-                    store::touch(&self.root, &l.key);
+                    if touched.insert(l.key.clone()) {
+                        store::touch(&self.root, &l.key);
+                    }
                     let saved = (e.fill_secs - f64::from(l.secs)).max(0.0);
                     stats::hit(&self.root, saved, e.bytes);
                     cua_telemetry::global().repo_cache(

@@ -64,6 +64,15 @@ describe("who a message goes to", () => {
     expect(r.next.last).toBe("hermes");
   });
 
+  it("tasks only the agent you named when its @ follows punctuation, never the pinned one too", () => {
+    const state = { ...EMPTY_ADDRESS, pinned: ["claude"], last: "claude" };
+    for (const text of ["**@hermes** take this one", "next,@hermes please"]) {
+      const r = resolveAddressing(base({ state, text }));
+      expect(r.text).toBe(text);
+      expect(r.addressee).toEqual({ handles: ["hermes"], source: "typed" });
+    }
+  });
+
   it("ends the pin when you @ a person, and adds nothing", () => {
     const state = { ...EMPTY_ADDRESS, pinned: ["claude"], last: "claude" };
     const r = resolveAddressing(base({ state, text: "@grace can you look?" }));

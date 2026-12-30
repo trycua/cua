@@ -10,6 +10,7 @@
 
 import { Linking, View } from "react-native";
 
+import { startsMention } from "../../data/thread/mentions";
 import { useTheme } from "../../theme/theme";
 import { Text } from "../../ui/Text";
 
@@ -51,7 +52,7 @@ export function parseBlocks(src: string): Block[] {
 
 // A label holds no "[" and a link is matched here only up to its address: from each "[" the search would otherwise run on
 // to the end of the message, and one long message of them would freeze the thread for everyone in the Space.
-const INLINE = /(\*\*[^*\n]+\*\*)|(`[^`\n]+`)|\[([^[\]\n]+)\]\((https:\/\/)|(@[a-z0-9._-]+)/gi;
+const INLINE = /(\*\*[^*\n]+\*\*)|(`[^`\n]+`)|\[([^[\]\n]+)\]\((https:\/\/)|(@[A-Za-z0-9][A-Za-z0-9._-]*)/gi;
 
 export function parseInline(s: string): Inline[] {
   const out: Inline[] = [];
@@ -79,12 +80,19 @@ export function parseInline(s: string): Inline[] {
       out.push({ t: "link", v: m[3], href: s.slice(end - m[4]!.length, stop) });
       end = stop + 1;
       tokens.lastIndex = end;
+    } else if (m[5] !== undefined) {
+      // An "@" inside a word is an address, not a mention: it stays text.
+      if (!startsMention(s, m.index)) continue;
+      text(m.index);
+      const name = m[5].replace(/[.-]+$/, "");
+      out.push({ t: "mention", v: name });
+      end = m.index + name.length;
+      tokens.lastIndex = end;
     } else {
       text(m.index);
       const tok = m[0];
       if (m[1]) out.push({ t: "bold", v: tok.slice(2, -2) });
-      else if (m[2]) out.push({ t: "code", v: tok.slice(1, -1) });
-      else out.push({ t: "mention", v: tok });
+      else out.push({ t: "code", v: tok.slice(1, -1) });
     }
     last = end;
   }

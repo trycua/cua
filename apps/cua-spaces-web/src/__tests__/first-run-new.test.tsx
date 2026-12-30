@@ -316,13 +316,15 @@ describe("screen 4, Ready", () => {
     expect(text()).not.toContain("Pick up where you left off");
   });
 
-  it("reports Copy, Continue in Cua and Done, and nothing else", () => {
+  it("reports Copy, Continue in Cua and Done, and nothing else", async () => {
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator) as Navigator, { clipboard: { writeText: async () => {} } }));
     const v = readyView({ os: "macos", agent: "claude-code", computers: ["this"] });
     const onCopied = vi.fn();
     const onDone = vi.fn();
     render(<ReadyScreen view={v} agent="claude-code" onDone={onDone} onCopied={onCopied} />);
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
-    expect(onCopied).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onCopied).toHaveBeenCalledTimes(1));
+    vi.unstubAllGlobals();
     fireEvent.click(screen.getByRole("button", { name: v.done }));
     expect(onDone).toHaveBeenCalledTimes(1);
   });

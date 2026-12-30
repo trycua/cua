@@ -13,6 +13,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { CheckIcon, ChevronDownIcon, CircleAlertIcon, CopyIcon, LoaderCircleIcon } from "lucide-react";
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
+import { useCopy } from "@/hooks/use-copy";
 import { folderLabel, isNeedsProof, useMachines, useSession, useSettings, type SignInPhase } from "@/bridge";
 import { BridgeContext } from "@/bridge/BridgeProvider";
 import { useAppPermissions } from "@/bridge/app-permissions";
@@ -715,13 +716,8 @@ export function ReadyScreen({
   onCopied?: () => void;
   place?: string;
 }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    onCopied?.();
-    void navigator.clipboard?.writeText(view.command).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
+  const { copied, copy: write } = useCopy(1500);
+  const copy = () => void write(view.command).then((ok) => ok && onCopied?.());
   return (
     <div data-new-run="ready">
       <Title>{view.title}</Title>

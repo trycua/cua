@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +11,9 @@ import { SharingSettings } from "@/components/links/sharing-settings";
 import { NetworkSheet } from "@/components/network/network-sheet";
 import { BlockedNotice, ExitDownNotice, NetworkRow, SecurityRows } from "@/components/network/space-security";
 import { openNetworkSheet } from "@/components/network/use-network";
+import { createNetworkStore } from "../network";
+import { CLIPBOARD_TEXT } from "@/components/network/presets";
+import { ToastProvider } from "@/components/ui/toast";
 import { noCore } from "./testCore";
 
 afterEach(cleanup);
@@ -61,6 +64,65 @@ describe("Secure Spaces (always on)", () => {
     act(() => row.click());
     await waitFor(() => expect(document.querySelector("[data-network-sheet]")).not.toBeNull());
     act(() => openNetworkSheet(""));
+  });
+
+  /** The Clipboard row on a host that keeps the setting; `save` answers the change. */
+  async function clipboardRow(save: (was: { clipboard: string }) => Promise<null>) {
+    const demo = createDemoAdapter({ latencyMs: 0 });
+    const state = { clipboard: "viewing" };
+    const adapter = {
+      mode: demo.mode,
+      subscribe: demo.subscribe,
+      call: async (op: string, args: never) => {
+        if (op === "network.get")
+          return { preset: "internet", summary: "", enforcement: "enforced", point: "", noticePending: false, volume: "own", clipboard: state.clipboard };
+        if (op === "network.log") return [];
+        if (op === "spaces.setAccess") return save(state);
+        return demo.call(op as never, args);
+      },
+    } as unknown as DataAdapter;
+    inApp(
+      { ...adapter, network: createNetworkStore(adapter) },
+      <ToastProvider>
+        <SecurityRows spaceId="local:dev" />
+      </ToastProvider>,
+    );
+    const row = () => document.querySelector<HTMLElement>('[data-security-fact="Clipboard"]')!;
+    await waitFor(() => expect(row()?.textContent).toContain(CLIPBOARD_TEXT.viewing));
+    const trigger = row().querySelector<HTMLElement>('[role="combobox"]')!;
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const option = await screen.findByRole("option", { name: CLIPBOARD_TEXT.off });
+    fireEvent.pointerMove(option, { pointerType: "mouse" });
+    fireEvent.mouseMove(option);
+    fireEvent.keyDown(option, { key: "Enter" });
+    fireEvent.keyUp(option, { key: "Enter" });
+    return row;
+  }
+
+  it("goes back to what holds and says so when the host refuses a Clipboard change", async () => {
+    const row = await clipboardRow(async () => {
+      throw new Error("Only the owner can change this.");
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Only the owner can change this."));
+    await waitFor(() => expect(row().textContent).toContain(CLIPBOARD_TEXT.viewing));
+    expect(row().textContent).not.toContain(CLIPBOARD_TEXT.off);
+  });
+
+  it("shows a Clipboard change at once and keeps what the host saved", async () => {
+    let saved!: () => void;
+    const row = await clipboardRow(
+      (state) =>
+        new Promise((r) => {
+          saved = () => ((state.clipboard = "off"), r(null));
+        }),
+    );
+    await waitFor(() => expect(row().textContent).toContain(CLIPBOARD_TEXT.off));
+    await act(async () => {
+      saved();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(row().textContent).toContain(CLIPBOARD_TEXT.off);
   });
 
   it("shows the blocked connection's notice and the exit-down line", async () => {

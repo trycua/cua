@@ -17,6 +17,7 @@
  */
 
 import { accountStore, useStorageAccount } from "../lib/account-storage";
+import { mentionedHandles } from "../lib/mentions";
 import { useHiddenSpaceIds } from "../lib/prepare/store";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -542,7 +543,7 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
       // Sending is posting: an @mention of the agent is its task in that Space.
       // It names the Space's handle (`@claude`), never the host's key for the member (`claude-8`).
       const at = t.member.handle ?? t.handle;
-      const body = new RegExp(`(^|\\s)@${at}\\b`, "i").test(text) ? text.trim() : `@${at} ${text.trim()}`;
+      const body = mentionedHandles(text).includes(at.toLowerCase()) ? text.trim() : `@${at} ${text.trim()}`;
       const entry = await data.call("thread.post", { spaceId, text: body });
       if (entry) merge(spaceId, [entry]);
       setReadSeq((r) => ({ ...r, [spaceId]: null }));

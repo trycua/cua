@@ -273,15 +273,23 @@ export function createNetworkStore(adapter: DataAdapter, now: () => number = Dat
     answerVolume: () => {},
     clipboardOffer: () => null,
     answerClipboard: () => {},
-    setAccess(spaceId, access) {
-      void adapter
-        .call("spaces.setAccess", {
+    async setAccess(spaceId, access) {
+      try {
+        await adapter.call("spaces.setAccess", {
           spaceId,
           ...(access.clipboard ? { clipboard: access.clipboard } : {}),
           ...(access.volume ? { volume: access.volume === "off" ? "off" : "own" } : {}),
-        })
-        .catch(failed)
-        .finally(() => void reads.fresh(spaceId));
+        });
+        // Saved: it holds even if the read below fails.
+        const e = entry(spaceId);
+        if (e.security) e.security = { ...e.security, ...access };
+        changed();
+      } catch (err) {
+        failed(err);
+        throw err;
+      } finally {
+        await reads.fresh(spaceId);
+      }
     },
     ackNotice(spaceId) {
       const e = entry(spaceId);

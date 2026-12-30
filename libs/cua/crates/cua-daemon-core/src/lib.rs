@@ -304,7 +304,8 @@ impl Error {
     /// its details), in headers a peer may refuse above 16 KiB: an engine's
     /// several-KiB error (a failed container start names every mount) broke
     /// the connection, which a client reported as "the daemon stopped". It is
-    /// cut at [`MAX_STATUS_MESSAGE`] characters here, and logged whole.
+    /// cut here ([`cap_message`]), as are the lists beside it
+    /// ([`cap_list`]), and logged whole.
     pub fn to_status(&self) -> tonic::Status {
         use tonic::Code;
         let full = self.message();
@@ -332,11 +333,11 @@ impl Error {
         };
         let mut metadata = std::collections::HashMap::new();
         if let Error::AmbiguousSandbox { candidates, .. } = self {
-            metadata.insert("candidates".to_string(), candidates.join(","));
+            metadata.insert("candidates".to_string(), cap_list(candidates));
         }
         if let Error::InvalidPlacement { axis, valid, .. } = self {
             metadata.insert("axis".to_string(), axis.clone());
-            metadata.insert("valid".to_string(), valid.join(","));
+            metadata.insert("valid".to_string(), cap_list(valid));
         }
         let info = DaemonErrorInfo {
             reason: self.reason() as i32,
@@ -825,18 +826,58 @@ impl InstanceLock {
 /// The longest error message a status carries, in characters.
 pub const MAX_STATUS_MESSAGE: usize = 2000;
 
-/// `message`, cut to [`MAX_STATUS_MESSAGE`] characters with what was dropped
-/// said, or as it is when short enough.
+/// The most header bytes an error message takes up in a status, all three
+/// copies as they are encoded. With [`MAX_STATUS_LIST`] it leaves room for the
+/// other headers below the 16 KiB a peer accepts.
+const MAX_STATUS_MESSAGE_WIRE: usize = 11 * 1024;
+
+/// The longest list (names, accepted values) a status carries, in bytes.
+const MAX_STATUS_LIST: usize = 1024;
+
+/// Header bytes `c` takes up in a status, in thirds of a byte: once
+/// percent-encoded in `grpc-message` and twice in base64 in the details.
+/// Characters outside ASCII take several times what a letter does.
+fn status_thirds(c: char) -> usize {
+    let bytes = c.len_utf8();
+    let plain =
+        c.is_ascii_graphic() && !matches!(c, '"' | '#' | '%' | '<' | '>' | '`' | '?' | '{' | '}');
+    let percent_encoded = if plain { 1 } else { 3 * bytes };
+    3 * percent_encoded + 2 * 4 * bytes
+}
+
+/// `message`, cut to [`MAX_STATUS_MESSAGE`] characters and
+/// [`MAX_STATUS_MESSAGE_WIRE`] header bytes with what was dropped said, or as
+/// it is when short enough.
 fn cap_message(message: &str) -> String {
-    let n = message.chars().count();
-    if n <= MAX_STATUS_MESSAGE {
+    let mut thirds = 0;
+    let cut = message.char_indices().enumerate().find(|(n, (_, c))| {
+        thirds += status_thirds(*c);
+        *n == MAX_STATUS_MESSAGE || thirds > 3 * MAX_STATUS_MESSAGE_WIRE
+    });
+    let Some((_, (end, _))) = cut else {
         return message.to_string();
-    }
-    let head: String = message.chars().take(MAX_STATUS_MESSAGE).collect();
+    };
+    let (head, rest) = message.split_at(end);
     format!(
         "{head}... ({} more characters; the daemon's log has the whole message)",
-        n - MAX_STATUS_MESSAGE
+        rest.chars().count()
     )
+}
+
+/// `items` joined by commas: the first ones that fit in [`MAX_STATUS_LIST`],
+/// each whole.
+fn cap_list(items: &[String]) -> String {
+    let mut out = String::new();
+    for item in items {
+        if out.len() + 1 + item.len() > MAX_STATUS_LIST {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(item);
+    }
+    out
 }
 
 /// What every caller shows when no daemon listens: [`Error::DaemonNotRunning`].
@@ -1273,11 +1314,47 @@ mod tests {
         let short = Error::Runtime("disk full".into()).to_status();
         assert_eq!(short.message(), "disk full");
         assert_eq!(
-            cap_message("é".repeat(MAX_STATUS_MESSAGE).as_str())
-                .chars()
-                .count(),
+            cap_message("x".repeat(MAX_STATUS_MESSAGE).as_str()).len(),
             MAX_STATUS_MESSAGE
         );
+    }
+
+    /// Text that is not plain ASCII grows when a status is encoded (up to
+    /// ninefold), and a long list of names travels beside the message: the
+    /// headers stay under the 16 KiB a peer accepts whatever is in them.
+    #[test]
+    fn an_error_fits_in_the_headers_of_a_status_whatever_it_says() {
+        let names: Vec<String> = (0..2000).map(|i| format!("local:box-{i}")).collect();
+        for text in ["é", "箱", "🦀", "%", "\n", " ", "x"] {
+            for e in [
+                Error::Runtime(text.repeat(5000)),
+                Error::Runtime(text.repeat(MAX_STATUS_MESSAGE)),
+                Error::AmbiguousSandbox {
+                    message: text.repeat(5000),
+                    candidates: names.clone(),
+                },
+                Error::InvalidPlacement {
+                    message: text.repeat(5000),
+                    axis: "runtime".into(),
+                    valid: names.clone(),
+                },
+            ] {
+                let status = e.to_status();
+                let mut headers = http::HeaderMap::new();
+                status.add_header(&mut headers).unwrap();
+                // As HTTP/2 counts them: 32 bytes more for each.
+                let size: usize = headers
+                    .iter()
+                    .map(|(k, v)| k.as_str().len() + v.len() + 32)
+                    .sum();
+                assert!(size < 15 * 1024, "{text:?}: {size} bytes");
+                let back = Error::from_status(&status);
+                assert_eq!(back.reason(), e.reason());
+                assert!(back.message().starts_with(&text.repeat(400)), "{back}");
+                // Names are left out, never cut in half.
+                assert!(back.candidates().iter().all(|c| names.contains(c)));
+            }
+        }
     }
 
     use super::*;

@@ -3306,10 +3306,13 @@ async fn a_refused_computer_token_falls_back_to_the_owner_on_remove() {
     // The owner finishes it.
     let tokens = StaticToken("acct".into());
     let left = host
-        .finish_removals(Some(&RemovalAccount {
-            tokens: &tokens,
-            device_session: None,
-        }))
+        .finish_removals(Some((
+            &relay.url,
+            &RemovalAccount {
+                tokens: &tokens,
+                device_session: None,
+            },
+        )))
         .await;
     assert!(left.is_empty(), "{left:?}");
     assert!(relay.machine(&id).is_none());
@@ -3787,6 +3790,51 @@ async fn moving_to_another_relay_leaves_the_first_and_keeps_its_tokens_from_it()
     );
     assert!(b.machine(&id).is_some());
     assert!(host.pending_removals().is_empty());
+}
+
+/// Turning access off with the account signed in sends that account's token
+/// to the relay this computer is on, never to one it left earlier that still
+/// has a removal waiting and refuses the computer's own token.
+#[tokio::test]
+async fn removing_never_shows_the_account_to_a_relay_the_computer_left() {
+    let (a, b) = (FakeRelay::start().await, FakeRelay::start().await);
+    a.add_account("acct-a", "user-1", None);
+    b.add_account("acct-b", "user-1", None);
+    // Relay A would act on relay B's token, so a leak shows as a deletion.
+    a.add_account("acct-b", "user-1", None);
+    let f = fixture();
+    let host = f.host();
+    let id = host
+        .setup(f.relay_opts(&a.url), &StaticToken("acct-a".into()))
+        .await
+        .unwrap()
+        .machine_id
+        .unwrap();
+    // Missed by the move, and by the status that ends the setup.
+    a.fail_deletes(&[503, 503]);
+    host.setup(f.relay_opts(&b.url), &StaticToken("acct-b".into()))
+        .await
+        .unwrap();
+    let waiting = vec![(a.url.clone(), id.clone())];
+    assert_eq!(host.pending_removals(), waiting);
+
+    a.fail_deletes(&[401]);
+    let tokens = StaticToken("acct-b".into());
+    host.remove_with_account(&RemovalAccount {
+        tokens: &tokens,
+        device_session: None,
+    })
+    .await
+    .unwrap();
+    assert!(b.machine(&id).is_none(), "still listed on relay B");
+    assert!(
+        a.machine(&id).is_some(),
+        "relay A was sent the account token for relay B"
+    );
+    // Still remembered, and finished with the computer's own token.
+    assert_eq!(host.pending_removals(), waiting);
+    assert!(host.finish_removals(None).await.is_empty());
+    assert!(a.machine(&id).is_none());
 }
 
 /// A move whose later steps fail is finished by the next setup, with no

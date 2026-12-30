@@ -385,7 +385,15 @@ impl Clouds {
                 Err(e) => return Err(e),
             }
         }
-        let after: Vec<Resource> = self.hosts.records().unwrap_or_default();
+        // A record that cannot be read says nothing about its host: only one
+        // seen gone loses its relay machine.
+        let after = match self.hosts.records() {
+            Ok(after) => after,
+            Err(e) => {
+                tracing::warn!("host records not read after the sweep, relay entries kept: {e}");
+                return Ok(rows);
+            }
+        };
         for r in hosts_before
             .iter()
             .filter(|r| !after.iter().any(|x| x.same(r)))

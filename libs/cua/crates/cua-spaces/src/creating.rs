@@ -160,6 +160,17 @@ pub(crate) struct Journal {
     pub generated: bool,
 }
 
+impl Journal {
+    /// Whether local Space `id` was there before this create, which then only
+    /// connected to it: it is not the create's to delete or to redefine.
+    pub fn found(&self, id: &str) -> bool {
+        self.made.iter().any(|m| {
+            matches!(m, Made::LocalSandbox { name, fresh: false, .. }
+                if id.strip_prefix("local:") == Some(name.as_str()))
+        })
+    }
+}
+
 impl std::fmt::Debug for Journal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Journal")

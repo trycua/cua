@@ -653,6 +653,43 @@ async fn rm_and_relay_unregister_leave_no_stale_relay_record() {
     assert!(!ada.relay_unregister("local:ghost").await.unwrap_or(false));
 }
 
+/// Taking access away needs the record of which relay machine a Space has.
+/// When it can't be read, the answer is an error, not "nobody has access".
+#[tokio::test]
+async fn an_unreadable_share_record_is_not_reported_as_unshared() {
+    let (relay, ada, _bob, homes) = two_accounts().await;
+    let env = MockServer::start(MockAuth::default()).await;
+    let info = ada.add(&env.url(), None, Some("bot".into())).await.unwrap();
+    let machine = "space-00000000000000cc";
+    register(&relay, machine, false).await;
+    let file = homes[0].path().join("shared-spaces.json");
+    std::fs::write(
+        &file,
+        format!("{{\"{}\": {{\"machine\": \"{machine}", info.id),
+    )
+    .unwrap();
+
+    for (what, e) in [
+        ("shares", ada.space_shares(&info.id).await.err()),
+        ("unshare", ada.unshare_space(&info.id, None).await.err()),
+        (
+            "unshare from team",
+            ada.unshare_from_team(&info.id, "team").await.err(),
+        ),
+        ("unregister", ada.relay_unregister(&info.id).await.err()),
+        (
+            "unregister a Space that is gone",
+            ada.relay_unregister("local:ghost").await.err(),
+        ),
+    ] {
+        let e = e.unwrap_or_else(|| panic!("{what}: reported as done"));
+        assert!(e.to_string().contains("shared-spaces.json"), "{what}: {e}");
+    }
+    let message = ada.delete(&info.id).await.unwrap();
+    assert!(message.contains("may still be on the relay"), "{message}");
+    assert!(relay.machine(machine).is_some());
+}
+
 /// An attachment recorded before instance ids may be of a Space that was
 /// deleted since: its machine, and whoever that was shared with, never passes
 /// to the Space that has the name now.

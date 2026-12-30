@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.51](https://github.com/trycua/cua/compare/cua-spaces-v0.46.50...cua-spaces-v0.46.51) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-sdk:** keep teleport consent, transcripts and previews with what they belong to ([#11405](https://github.com/trycua/cua/issues/11405)) ([a8e9029](https://github.com/trycua/cua/commit/a8e9029ffdf9214ce6210b82457f097ddc6164f0))
+* **cua-snapshot-sync:** never ask a cloud metadata service for snapshot files ([#11413](https://github.com/trycua/cua/issues/11413)) ([bd0b64e](https://github.com/trycua/cua/commit/bd0b64ee9e34ccdf97f194d6c51a323d53655320))
+* **cua-vmm,cua-byoc:** block every cloud's metadata endpoints from one list ([#11414](https://github.com/trycua/cua/issues/11414)) ([f3d32d8](https://github.com/trycua/cua/commit/f3d32d8f9114e356d5411b2e64bdcb3cad8774c3))
+
 ## [0.46.50](https://github.com/trycua/cua/compare/cua-spaces-v0.46.49...cua-spaces-v0.46.50) (2026-12-30)
 
 

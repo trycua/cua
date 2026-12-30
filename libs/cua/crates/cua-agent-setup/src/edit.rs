@@ -185,7 +185,15 @@ fn write(
         Format::Toml => {
             let mut doc = parse_toml(file, text)?;
             let t = toml_container_mut(file, &mut doc, path)?;
-            t.insert(name, entry_to_toml(entry));
+            let mut new = entry_to_toml(entry);
+            if let (Some(old), Some(new)) =
+                (t.get(name).and_then(|i| i.as_table()), new.as_table_mut())
+            {
+                // Its place, and the comments around its header.
+                *new.decor_mut() = old.decor().clone();
+                new.set_position(old.position());
+            }
+            t.insert(name, new);
             doc.to_string()
         }
         Format::Yaml => {
@@ -236,12 +244,14 @@ pub fn remove(
         }
         Format::Toml => {
             let mut doc = parse_toml(file, text)?;
-            if toml_container_ref(file, &doc, path)?.is_none() {
+            if toml_container_ref(file, &doc, path)?.is_none_or(|t| !t.contains_key(name)) {
                 return Ok(None);
             }
+            let above = toml_comments_above(&doc, path, name);
             let t = toml_container_mut(file, &mut doc, path)?;
-            if t.remove(name).is_none() {
-                return Ok(None);
+            t.remove(name);
+            if let Some(above) = above {
+                toml_put_back(file, &mut doc, path, above)?;
             }
             Ok(Some(doc.to_string()))
         }
@@ -790,6 +800,102 @@ fn toml_container_mut<'a>(
     Ok(t)
 }
 
+/// The comments above an entry, and what comes after it in the file.
+struct Above {
+    text: String,
+    /// The next key of the same table, when the entry is a line of it.
+    next_key: Option<String>,
+    /// The table the entry is, or is a line of.
+    position: Option<isize>,
+}
+
+/// The comments above entry `name`. toml_edit keeps them with the entry, but
+/// they are the person's: often a neighbour they switched off.
+fn toml_comments_above(doc: &toml_edit::DocumentMut, path: &[&str], name: &str) -> Option<Above> {
+    let container = path.iter().try_fold(doc.as_table(), |t, seg| {
+        t.get(seg).and_then(|i| i.as_table())
+    })?;
+    let (key, item) = container.get_key_value(name)?;
+    let (decor, next_key, position) = match item.as_table() {
+        Some(t) => (t.decor(), None, t.position()),
+        None => {
+            let next = container
+                .iter()
+                .skip_while(|(k, _)| *k != name)
+                .skip(1)
+                .find(|(_, i)| i.is_value())
+                .map(|(k, _)| k.to_string());
+            (key.leaf_decor(), next, container.position())
+        }
+    };
+    let text = decor.prefix()?.as_str()?;
+    text.contains('#').then(|| Above {
+        text: text.to_string(),
+        next_key,
+        position,
+    })
+}
+
+/// Puts `above` back over what follows the removed entry, or at the end of
+/// the file.
+fn toml_put_back(
+    file: &Path,
+    doc: &mut toml_edit::DocumentMut,
+    path: &[&str],
+    above: Above,
+) -> Result<()> {
+    fn put(text: &str, decor: &mut toml_edit::Decor) {
+        let old = decor.prefix().and_then(|p| p.as_str()).unwrap_or_default();
+        // One blank line between them, not two.
+        let old = match text.ends_with("\n\n") {
+            true => old.strip_prefix('\n').unwrap_or(old),
+            false => old,
+        };
+        let joined = format!("{text}{old}");
+        decor.set_prefix(joined);
+    }
+    /// Every table written with a header of its own.
+    fn each(t: &mut toml_edit::Table, f: &mut dyn FnMut(&mut toml_edit::Table)) {
+        for (_, item) in t.iter_mut() {
+            let nested: Vec<&mut toml_edit::Table> = match item {
+                toml_edit::Item::Table(t) => vec![t],
+                toml_edit::Item::ArrayOfTables(a) => a.iter_mut().collect(),
+                _ => continue,
+            };
+            for t in nested {
+                if !t.is_implicit() && !t.is_dotted() {
+                    f(t);
+                }
+                each(t, f);
+            }
+        }
+    }
+    if let Some(next) = &above.next_key {
+        if let Some(mut key) = toml_container_mut(file, doc, path)?.key_mut(next) {
+            put(&above.text, key.leaf_decor_mut());
+        }
+        return Ok(());
+    }
+    let mut next: Option<isize> = None;
+    each(doc.as_table_mut(), &mut |t| {
+        if let Some(p) = t.position().filter(|p| Some(*p) > above.position) {
+            next = Some(next.map_or(p, |n| n.min(p)));
+        }
+    });
+    if next.is_some() {
+        each(doc.as_table_mut(), &mut |t| {
+            if t.position() == next {
+                put(&above.text, t.decor_mut());
+            }
+        });
+    } else {
+        let trailing = doc.trailing().as_str().unwrap_or_default();
+        let joined = format!("{}{trailing}", above.text);
+        doc.set_trailing(joined);
+    }
+    Ok(())
+}
+
 /// Fields become a `[table]`; nested objects become inline tables
 /// (`env = { K = "v" }`, the style Codex documents).
 fn entry_to_toml(entry: &Entry) -> toml_edit::Item {
@@ -1087,6 +1193,62 @@ model = "x"
             .unwrap()
             .unwrap();
         assert_eq!(removed, text);
+    }
+
+    /// A comment above our entry is the person's: often a neighbour they
+    /// switched off.
+    #[test]
+    fn toml_edits_keep_the_comments_above_the_entry() {
+        let note = "# [mcp_servers.off]\n# command = \"off\"\n\n";
+        let cua = "[mcp_servers.cua] # ours\ncommand = \"cua\"\n";
+        let next = "\n# fast\n[profiles.fast]\nmodel = \"x\"\n";
+        let last = "\n[mcp_servers.other]\ncommand = \"o\"\n";
+        let path = &["mcp_servers"];
+        let v = f(&[("command", json!("new"))]);
+
+        let text = format!("model = \"m\"\n\n{note}{cua}{next}{last}");
+        assert_eq!(
+            upsert(Format::Toml, p(), &text, path, "cua", &v).unwrap(),
+            text.replace("\"cua\"", "\"new\""),
+            "only the entry's own lines change"
+        );
+        let removed = |text: &str| {
+            remove(Format::Toml, p(), text, path, "cua")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            removed(&text),
+            format!("model = \"m\"\n\n{note}{}{last}", &next[1..])
+        );
+        // The last table: they end the file.
+        assert_eq!(
+            removed(&format!("model = \"m\"\n\n{note}{cua}")),
+            format!("model = \"m\"\n\n{note}")
+        );
+        // The same entry as a line of `[mcp_servers]`.
+        let line = "[mcp_servers]\n# off = {}\ncua = { command = \"cua\" }\n";
+        assert_eq!(
+            removed(&format!("{line}b = {{}}\n")),
+            "[mcp_servers]\n# off = {}\nb = {}\n"
+        );
+        assert_eq!(
+            removed(&format!("{line}{next}")),
+            format!("[mcp_servers]\n# off = {{}}\n{next}")
+        );
+    }
+
+    #[test]
+    fn jsonc_and_yaml_edits_keep_the_comments_above_the_entry() {
+        let v = f(&[("command", json!("new"))]);
+        let jsonc = "{\n  \"s\": {\n    // \"off\": {},\n    \"cua\": {\"command\": \"cua\"},\n    \"b\": {}\n  }\n}\n";
+        let yaml = "s:\n  # off: {}\n  cua:\n    command: cua\n  b:\n    command: b\n";
+        for (format, text) in [(Format::Json, jsonc), (Format::Yaml, yaml)] {
+            let out = upsert(format, p(), text, &["s"], "cua", &v).unwrap();
+            assert!(out.contains("off"), "{out}");
+            let out = remove(format, p(), text, &["s"], "cua").unwrap().unwrap();
+            assert!(out.contains("off"), "{out}");
+        }
     }
 
     #[test]

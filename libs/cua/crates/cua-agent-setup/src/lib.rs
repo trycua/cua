@@ -1801,32 +1801,23 @@ impl AgentSetup {
         // meanwhile must not come back.
         let mut state = StateTx::begin(&self.state_path)?;
         let mut out = Vec::new();
-        let mut by_dir: BTreeMap<PathBuf, (Vec<String>, Vec<String>)> = BTreeMap::new();
-        for (dest, r) in &state.skills {
-            if let Some(dir) = dest.parent() {
-                let e = by_dir.entry(dir.to_path_buf()).or_default();
-                e.0.extend(r.agents.iter().cloned());
-                e.1.push(r.skill.clone());
-            }
-        }
-        for (_dir, (agents, names)) in by_dir {
-            let mut agents = agents;
-            agents.sort();
-            agents.dedup();
-            let known: Vec<String> = agents
+        // Each copy where it is: an agent installed for today could be served
+        // from another folder, and its old copy would never be refreshed.
+        let bundled = self.bundled_skills();
+        for (dest, r) in state.skills.clone() {
+            let known: Vec<String> = r
+                .agents
                 .into_iter()
                 .filter(|a| registry::find(a).is_some())
                 .collect();
-            let bundled = self.bundled_skills();
-            let names: Vec<String> = names
-                .into_iter()
-                .filter(|n| bundled.iter().any(|s| &s.name == n))
-                .collect();
-            if known.is_empty() || names.is_empty() {
+            let Some(skill) = bundled.iter().find(|s| s.name == r.skill) else {
                 continue;
+            };
+            if !known.is_empty() {
+                out.push(self.install_one(&mut state, skill, &dest, &known, false));
             }
-            out.extend(self.install_skills_in(&mut state, &known, &names, false)?);
         }
+        state.save()?;
         if let Some(server) = server {
             let agents: Vec<String> = state
                 .records(&server.name)

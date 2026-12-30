@@ -42,9 +42,9 @@ pub(crate) use effect::with_foreground;
 pub use effect::{wait_for_effect, AfterRelease, FeedSignal, Signal};
 pub use extra::*;
 pub use native::{
-    AppList, AppNames, DesktopDetail, Display, Distorted, ImageLimits, LaunchBy, Monitor, Monitors,
-    OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, WindowDetail,
-    WindowInput, WindowInventory, WindowRecord, WindowScope,
+    AppList, AppNames, DesktopDetail, Display, DisplayFrame, Distorted, ImageLimits, LaunchBy,
+    Monitor, Monitors, OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated,
+    WindowDetail, WindowInput, WindowInventory, WindowRecord, WindowScope,
 };
 pub use outcome::{notes, Changes, DeliveryOutcome, Did, ElementName, Place};
 pub use permissions::*;
@@ -150,9 +150,9 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn image_limits(&self, _session: Option<&str>) -> ImageLimits {
         ImageLimits::default()
     }
-    /// Capture the primary display. `cap` lets the OS scale the image down as
+    /// Capture the selected monitor or the default desktop. `cap` lets the OS scale the image down as
     /// it takes it.
-    fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal>;
+    fn capture_display(&self, display_id: Option<&str>, cap: u32) -> Result<RawDesktop, Refusal>;
     fn display(&self) -> Result<Display, Refusal>;
     /// `None` when nothing in the session says where the pointer is.
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;
@@ -194,8 +194,8 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     }
     /// Where images that actions may name are kept, if this session has it.
     fn captures(&self) -> Option<&CaptureService>;
-    /// The live action frame in window pixels or primary desktop units.
-    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal>;
+    /// The live action frame of an exact window in native pixels.
+    fn window_action_size(&self, window: WindowTarget) -> Result<(u32, u32), Refusal>;
     /// Whether an image may leave the driver now: the screen can lock after
     /// it was taken.
     fn admit_capture(&self) -> anyhow::Result<()> {

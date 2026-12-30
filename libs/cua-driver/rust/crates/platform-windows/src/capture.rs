@@ -56,8 +56,8 @@ use windows::Win32::Graphics::Gdi::{GetWindowDC, ReleaseDC};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, GetWindowThreadProcessId, CURSORINFO,
-    CURSOR_SHOWING, DI_NORMAL, ICONINFO, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    CURSOR_SHOWING, DI_NORMAL, ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2u32);
 
@@ -1245,47 +1245,67 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     ))
 }
 
-/// Native primary display pixels.
+/// The legacy recording and test entry point uses the same geometry as a tool call.
 pub fn screenshot_display_image() -> Result<RgbaFrame> {
-    unsafe {
-        // Under Per-Monitor V2 DPI awareness, GetSystemMetrics returns
-        // PHYSICAL pixels — the same unit BitBlt captures in. Scaling by
-        // DPI/96 would allocate an oversized bitmap with black margins
-        // (issue #1879).
-        let w = GetSystemMetrics(SM_CXSCREEN);
-        let h = GetSystemMetrics(SM_CYSCREEN);
-        if w <= 0 || h <= 0 {
-            bail!("Could not get screen metrics");
-        }
-        // Fullscreen flip-model Direct3D content is scanned out without
-        // passing through DWM's redirection surface, so the GDI BitBlt below
-        // can return a stale desktop image. When the foreground window covers
-        // the primary monitor, prefer the real display image via DXGI Desktop
-        // Duplication. Any other desktop is composed by DWM and goes straight
-        // to BitBlt, so it does not wait on duplication for a presented frame.
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
-        let primary_rect = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        let mut foreground_rect = RECT::default();
-        let fullscreen_foreground = GetWindowRect(GetForegroundWindow(), &mut foreground_rect)
-            .is_ok()
-            && crate::dxgi_duplication::rect_covers(foreground_rect, primary_rect);
-        if let Some(captured) = fullscreen_foreground
-            .then(|| crate::dxgi_duplication::capture_output_covered_by(primary_rect).ok())
-            .flatten()
-        {
-            if captured.width as i32 == w && captured.height as i32 == h {
-                return RgbaFrame::from_bgra(captured.bgra, captured.width, captured.height);
+    screenshot_monitor(crate::os::screen::display()?.frame(None)?)
+}
+
+fn monitor_rect(
+    bounds: cua_driver_core::os::DisplayFrame,
+) -> Result<windows::Win32::Foundation::RECT> {
+    let (left, top) = bounds.origin;
+    let (w, h) = bounds.screen;
+    anyhow::ensure!(w > 0 && h > 0, "empty display rectangle");
+    Ok(windows::Win32::Foundation::RECT {
+        left,
+        top,
+        right: i32::try_from(i64::from(left) + i64::from(w))?,
+        bottom: i32::try_from(i64::from(top) + i64::from(h))?,
+    })
+}
+
+/// The desktop DC and DXGI both use physical virtual-desktop coordinates.
+/// A fullscreen flip-model surface can bypass DWM, so prefer duplication
+/// there and avoid waiting for it on an ordinary composited desktop.
+pub(crate) fn screenshot_monitor(bounds: cua_driver_core::os::DisplayFrame) -> Result<RgbaFrame> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+
+    let rect = monitor_rect(bounds)?;
+    let (w, h) = bounds.screen;
+    let mut foreground = RECT::default();
+    if unsafe { GetWindowRect(GetForegroundWindow(), &mut foreground) }.is_ok()
+        && crate::dxgi_duplication::rect_covers(foreground, rect)
+    {
+        if let Ok(captured) = crate::dxgi_duplication::capture_output_covered_by(rect) {
+            if captured.desktop_rect == rect && (captured.width, captured.height) == (w, h) {
+                return RgbaFrame::from_bgra(captured.bgra, w, h);
             }
         }
-        let pixels = blit_screen((0, 0, w, h), SRCCOPY, false)?;
-        RgbaFrame::from_bgra(pixels, w as u32, h as u32)
     }
+    let source = (rect.left, rect.top, i32::try_from(w)?, i32::try_from(h)?);
+    let pixels = unsafe { blit_screen(source, SRCCOPY, false)? };
+    RgbaFrame::from_bgra(pixels, w, h)
+}
+
+#[test]
+fn monitor_rect_preserves_signed_edges_and_physical_size() {
+    use cua_driver_core::os::DisplayFrame;
+    let frame = DisplayFrame {
+        origin: (-1920, -1200),
+        screen: (1920, 1200),
+        scale: 1.5,
+    };
+    let rect = monitor_rect(frame).unwrap();
+    assert_eq!(
+        (rect.left, rect.top, rect.right, rect.bottom),
+        (-1920, -1200, 0, 0)
+    );
+    assert!(monitor_rect(DisplayFrame {
+        origin: (i32::MAX, 0),
+        ..frame
+    })
+    .is_err());
 }
 
 /// One frame of desktop video: every monitor, with layered windows and the
@@ -1377,18 +1397,6 @@ unsafe fn draw_pointer(dc: HDC, x: i32, y: i32) {
     // GetIconInfo hands over copies of both bitmaps.
     let _ = DeleteObject(icon.hbmMask.into());
     let _ = DeleteObject(icon.hbmColor.into());
-}
-
-/// Capture the primary display for the agent as raw RGBA pixels, with the
-/// Driver's own cursor overlay kept out of the pixels, and report how that went.
-pub(crate) fn screenshot_display_image_excluding_overlay() -> Result<(
-    RgbaFrame,
-    cursor_overlay::capture_exclusion::AgentOverlayCapture,
-)> {
-    use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
-    capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
-        Ok((screenshot_display_image()?, ResidualCheck::Clean))
-    })
 }
 
 #[cfg(test)]

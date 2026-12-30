@@ -113,7 +113,7 @@ Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither
 | <span id="click--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
 | <span id="click--hold"></span>`hold` | `"down" \| "up"` |  | Press or release one unmodified button on a background window across calls. Match the window and button on release. Session cleanup releases remaining holds. |
 | <span id="click--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="click--target"></span>`target` | `object` |  | Exact window (kind "window", with pid and window_id) or desktop (kind "desktop", with display_id). "primary" is the portable desktop target. |
+| <span id="click--target"></span>`target` | `object` |  | Exact window (kind "window", with pid and window_id) or desktop (kind "desktop", with display_id). Use the same display_id as get_desktop_state, defaulting to "primary". |
 | <span id="click--target-display_id"></span>`target.display_id` | `string` |  |  |
 | <span id="click--target-kind"></span>`target.kind` | `"window" \| "desktop"` |  |  |
 | <span id="click--target-pid"></span>`target.pid` | `integer` |  | Minimum: 0. |
@@ -207,7 +207,7 @@ delay_ms=0 batches up to 16 UTF-16 units. A positive delay paces keys for autoco
 | <span id="type_text--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="type_text--literal"></span>`literal` | `boolean` |  | Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped. |
 | <span id="type_text--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="type_text--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the primary desktop (`kind="desktop"`, `display_id="primary"`). |
+| <span id="type_text--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the desktop (`kind="desktop"`, with the display_id used for the screenshot). |
 | <span id="type_text--target-display_id"></span>`target.display_id` | `string` |  |  |
 | <span id="type_text--target-kind"></span>`target.kind` | `"window" \| "desktop"` |  |  |
 | <span id="type_text--target-pid"></span>`target.pid` | `integer` |  | Minimum: 0. |
@@ -302,7 +302,7 @@ With element_token, foreground focuses the control first. Background posts to th
 | <span id="press_key--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="press_key--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
 | <span id="press_key--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="press_key--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the primary desktop (`kind="desktop"`, `display_id="primary"`). |
+| <span id="press_key--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the desktop (`kind="desktop"`, with the display_id used for the screenshot). |
 | <span id="press_key--target-display_id"></span>`target.display_id` | `string` |  |  |
 | <span id="press_key--target-kind"></span>`target.kind` | `"window" \| "desktop"` |  |  |
 | <span id="press_key--target-pid"></span>`target.pid` | `integer` |  | Minimum: 0. |

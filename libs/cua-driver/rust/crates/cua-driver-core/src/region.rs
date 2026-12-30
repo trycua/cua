@@ -4,7 +4,7 @@
 //! Coordinates of a delivered image in its full action frame.
 use crate::{
     image_utils::RgbaFrame,
-    os::{Refusal, RefusalCode},
+    os::{DisplayFrame, Refusal, RefusalCode},
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +76,26 @@ impl Region {
         }
     }
 
+    /// One transform for the latest image and for an explicitly named capture.
+    /// Crops stay local to the display until this final translation.
+    pub fn transform(
+        self,
+        origin: (i32, i32),
+        size: (f64, f64),
+    ) -> Result<
+        crate::capture_runtime::ScreenshotToActionTransform,
+        crate::capture_runtime::CaptureStoreError,
+    > {
+        crate::capture_runtime::ScreenshotToActionTransform::new(
+            self.width / size.0,
+            0.,
+            0.,
+            self.height / size.1,
+            self.x + f64::from(origin.0),
+            self.y + f64::from(origin.1),
+        )
+    }
+
     /// Map a child rectangle in an image of size `grid` to this rectangle.
     pub fn subregion(self, child: Self, grid: (f64, f64)) -> Result<Self, Refusal> {
         let r = child.check(grid)?;
@@ -131,6 +151,26 @@ impl Crop {
             (extent.width, extent.height),
         )?;
         Ok((pixels, area))
+    }
+}
+
+impl DisplayFrame {
+    /// Extract an output from a root or compositor capture. Keep the original
+    /// sample density so region reads are still cropped before any resizing.
+    pub fn crop_output(self, image: RgbaFrame, output: Self) -> Result<RgbaFrame, Refusal> {
+        image.density(self.screen)?;
+        if output.origin == self.origin && output.screen == self.screen {
+            return Ok(image);
+        }
+        let crop = Crop {
+            native: Some(self.screen),
+            region: Region {
+                x: f64::from(output.origin.0) - f64::from(self.origin.0),
+                y: f64::from(output.origin.1) - f64::from(self.origin.1),
+                ..Region::full(output.screen)
+            },
+        };
+        Ok(crop.apply(image, self.screen)?.0)
     }
 }
 

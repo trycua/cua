@@ -708,9 +708,8 @@ export enum ActionTarget_Tags {
 /**
  * Exact capture/input target selected independently for each action.
  *
- * `display_id="primary"` is the portable desktop target in this release.
- * Platforms that cannot address another display reject it explicitly rather
- * than silently changing coordinate spaces.
+ * Use `primary` for the default desktop or a monitor name returned by
+ * `get_desktop_state(metadata_only="display")`.
  */
 export const ActionTarget = (() => {
 
@@ -790,9 +789,8 @@ inner: {displayId: string }): Desktop_ {
 /**
  * Exact capture/input target selected independently for each action.
  *
- * `display_id="primary"` is the portable desktop target in this release.
- * Platforms that cannot address another display reject it explicitly rather
- * than silently changing coordinate spaces.
+ * Use `primary` for the default desktop or a monitor name returned by
+ * `get_desktop_state(metadata_only="display")`.
  */
 export type ActionTarget = InstanceType<
     typeof ActionTarget['Window' | 'Desktop']
@@ -1524,7 +1522,7 @@ export type DragInput = {
     toY: number,
     /**
      * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-     * primary desktop (`kind="desktop"`, `display_id="primary"`).
+     * desktop (`kind="desktop"`, with the display_id used for the screenshot).
      */
     target?: ActionTarget,
     /**
@@ -1944,7 +1942,12 @@ export type GetDesktopStateInput = {
      * Return pixels for display only: no `capture_id`, and the frame that
      * desktop-scope x/y refer to stays the previous capture's.
      */
-    displayOnly?: boolean
+    displayOnly?: boolean,
+    /**
+     * Monitor name from metadata_only="display". Omit or use "primary"
+     * for the default desktop. Use the same display_id on desktop actions.
+     */
+    displayId?: string
 }
 
 /**
@@ -1956,7 +1959,8 @@ export const GetDesktopStateInput = (() => {
         metadataOnly: undefined,
         screenshotFormat: undefined,
         screenshotQuality: undefined,
-        displayOnly: undefined
+        displayOnly: undefined,
+        displayId: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<GetDesktopStateInput, ReturnType<typeof defaults>>(defaults);
@@ -1979,7 +1983,8 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
                 metadataOnly: FfiConverterOptionalTypeDesktopMetadata.read(from),
                 screenshotFormat: FfiConverterOptionalString.read(from),
                 screenshotQuality: FfiConverterOptionalUInt32.read(from),
-                displayOnly: FfiConverterOptionalBoolean.read(from)
+                displayOnly: FfiConverterOptionalBoolean.read(from),
+                displayId: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -1990,6 +1995,7 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
             FfiConverterOptionalString.write(value.screenshotFormat, into);
             FfiConverterOptionalUInt32.write(value.screenshotQuality, into);
             FfiConverterOptionalBoolean.write(value.displayOnly, into);
+            FfiConverterOptionalString.write(value.displayId, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterOptionalString.allocationSize(value.session) +
@@ -1998,7 +2004,8 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
              FfiConverterOptionalTypeDesktopMetadata.allocationSize(value.metadataOnly) +
              FfiConverterOptionalString.allocationSize(value.screenshotFormat) +
              FfiConverterOptionalUInt32.allocationSize(value.screenshotQuality) +
-             FfiConverterOptionalBoolean.allocationSize(value.displayOnly);
+             FfiConverterOptionalBoolean.allocationSize(value.displayOnly) +
+             FfiConverterOptionalString.allocationSize(value.displayId);
 
         }
     };
@@ -2183,7 +2190,7 @@ export type HoverInput = {
     y: number,
     /**
      * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-     * primary desktop (`kind="desktop"`, `display_id="primary"`).
+     * desktop (`kind="desktop"`, with the display_id used for the screenshot).
      */
     target?: ActionTarget,
     /**
@@ -3907,7 +3914,7 @@ export type PressKeyInput = {
     key: string,
     /**
      * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-     * primary desktop (`kind="desktop"`, `display_id="primary"`).
+     * desktop (`kind="desktop"`, with the display_id used for the screenshot).
      */
     target?: ActionTarget,
     /**
@@ -4032,7 +4039,7 @@ export type ScrollInput = {
     direction: ScrollDirection,
     /**
      * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-     * primary desktop (`kind="desktop"`, `display_id="primary"`).
+     * desktop (`kind="desktop"`, with the display_id used for the screenshot).
      */
     target?: ActionTarget,
     /**
@@ -4497,7 +4504,7 @@ export type TypeTextInput = {
     text: string,
     /**
      * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-     * primary desktop (`kind="desktop"`, `display_id="primary"`).
+     * desktop (`kind="desktop"`, with the display_id used for the screenshot).
      */
     target?: ActionTarget,
     /**

@@ -58,6 +58,7 @@ pub struct CoordinateSpace {
 pub(crate) struct Frame {
     pub size: (f64, f64),
     pub native: (u32, u32),
+    pub origin: (i32, i32),
     pub region: Option<Region>,
 }
 impl Frame {
@@ -74,7 +75,7 @@ impl Frame {
                 None | Some(Value::Null) => delivered,
                 other => positive_f64(other)?,
             };
-            let native = if desktop && data["platform"] != "windows" {
+            let native = if desktop {
                 positive_f64(data.get(format!("screen_{axis}"))).unwrap_or(original)
             } else {
                 original
@@ -88,6 +89,12 @@ impl Frame {
         Some(Self {
             size: (width, height),
             native: (w, h),
+            origin: if desktop {
+                let axis = |key: &str| data["frame_origin"][key].as_i64().unwrap_or(0) as i32;
+                (axis("x"), axis("y"))
+            } else {
+                (0, 0)
+            },
             region,
         })
     }
@@ -95,7 +102,7 @@ impl Frame {
 
 #[derive(Default)]
 struct SessionFrames {
-    desktop: Option<Frame>,
+    desktops: HashMap<String, Frame>,
     windows: HashMap<(i64, u64), RecordedWindowFrame>,
     next_seq: u64,
 }
@@ -148,7 +155,8 @@ impl SessionFrames {
     }
     fn image(&self, args: &Value, desktop: bool) -> Option<Frame> {
         if desktop {
-            return self.desktop;
+            let id = args["display_id"].as_str().unwrap_or("primary");
+            return self.desktops.get(id).copied();
         }
         let (pid, window) = (args["pid"].as_i64(), args["window_id"].as_u64());
         if let Some(key) = pid.zip(window) {
@@ -191,7 +199,15 @@ impl Frames {
                 }
             }
             "get_desktop_state" if args.get("metadata_only").is_none() => {
-                frames.desktop = result.and_then(|data| Frame::read(data, true));
+                let id = result
+                    .and_then(|data| data["display"].as_str())
+                    .or_else(|| args["display_id"].as_str())
+                    .unwrap_or("primary");
+                if let Some(frame) = result.and_then(|data| Frame::read(data, true)) {
+                    frames.desktops.insert(id.to_owned(), frame);
+                } else {
+                    frames.desktops.remove(id);
+                }
             }
             _ => {}
         }
@@ -204,7 +220,7 @@ impl Frames {
         &self,
         tool: &str,
         args: &mut Value,
-        id: &str,
+        live: Option<crate::os::DisplayFrame>,
         captures: &CaptureService,
         call: &mut Call,
     ) -> Result<(), ToolResult> {
@@ -225,7 +241,7 @@ impl Frames {
                     .ok_or_else(|| invalid_arguments(tool, "capture_id must be a string"))?;
                 // Unknown, expired and cross-session ids are refused at
                 // admission with the same error as an unscaled action.
-                if let Some(frame) = named_frame(captures, Some(id), capture, None) {
+                if let Some(frame) = named_frame(captures, call.session(), capture, |_| true) {
                     map_args(
                         tool,
                         args,
@@ -240,7 +256,31 @@ impl Frames {
             }
             return Ok(());
         }
-        let Some(frame) = self.frame(args, call.desktop_frame) else {
+        let mut frame = self.frame(args, call.desktop_frame);
+        if let Some(live) = live {
+            if let Some(previous) = frame {
+                if previous.origin != live.origin || previous.native != live.screen {
+                    return Err(crate::os::Refusal::capture(
+                        &crate::capture_runtime::CaptureActionError::NativeActionFrameMismatch
+                            .into(),
+                    )
+                    .into());
+                }
+            } else if source.is_none() {
+                // Legacy callers may use full-resolution coordinates before a
+                // read. Only the backing pixel grid depends on display scale.
+                frame = Some(Frame {
+                    size: (
+                        f64::from(live.screen.0) * live.scale,
+                        f64::from(live.screen.1) * live.scale,
+                    ),
+                    native: live.screen,
+                    origin: live.origin,
+                    region: None,
+                });
+            }
+        }
+        let Some(frame) = frame else {
             if source.is_none() {
                 return Ok(());
             }
@@ -271,25 +311,28 @@ pub(crate) fn named_frame(
     service: &CaptureService,
     session: Option<&str>,
     id: &str,
-    target: Option<&CaptureTarget>,
+    matches: impl FnOnce(&CaptureTarget) -> bool,
 ) -> Option<Frame> {
     let binding = service.session_binding(session).ok()?;
     let image = service
         .read_for_perception(id.parse().ok()?, &binding)
         .ok()?;
-    if target.is_some_and(|expected| expected != image.target()) {
+    if !matches(image.target()) {
         return None;
     }
     let dims = image.encoded_dimensions();
     let size = (f64::from(dims.width()), f64::from(dims.height()));
     let transform = image.screenshot_to_action();
+    let origin = image.target().origin();
+    let local = |x, y| {
+        let (x, y) = transform.apply(x, y);
+        (x - f64::from(origin.0), y - f64::from(origin.1))
+    };
     Some(Frame {
         size,
         native: image.native_size(),
-        region: Some(Region::projected(
-            transform.apply(0., 0.),
-            transform.apply(size.0, size.1),
-        )),
+        origin,
+        region: Some(Region::projected(local(0., 0.), local(size.0, size.1))),
     })
 }
 fn map_args(
@@ -310,25 +353,33 @@ fn map_args(
             height: frame.size.1,
         }
     };
-    let bound = frame.region.is_some() || args.get("capture_id").is_some();
+    let origin = if native { frame.origin } else { (0, 0) };
+    let transform = dest
+        .transform(origin, (width, height))
+        .map_err(|_| invalid_arguments(tool, "invalid screenshot geometry"))?;
+    let local = frame.region.is_some()
+        || args["display_id"]
+            .as_str()
+            .is_some_and(|name| name != "primary");
+    let bound = local || args.get("capture_id").is_some();
     let map = |x: f64, y: f64| -> Result<_, ToolResult> {
-        let axis = |point: f64, side: f64, start: f64, span: f64| {
-            let n = point.mul_add(span / side, start);
-            if !n.is_finite() || frame.region.is_some() && !(0.0..side).contains(&point) {
+        let (nx, ny) = transform.apply(x, y);
+        let axis = |point: f64, n: f64, side: f64, end: f64| {
+            if !n.is_finite() || local && !(0.0..side).contains(&point) {
                 return Err(invalid_arguments(
                     tool,
                     "point lies outside the screenshot region",
                 ));
             }
-            Ok(if bound && point >= 0. && point < side {
-                n.min((start + span).next_down())
+            Ok(if bound && (0.0..side).contains(&point) {
+                n.min(end.next_down())
             } else {
                 n
             })
         };
         Ok((
-            axis(x, width, dest.x, dest.width)?,
-            axis(y, height, dest.y, dest.height)?,
+            axis(x, nx, width, f64::from(origin.0) + dest.x + dest.width)?,
+            axis(y, ny, height, f64::from(origin.1) + dest.y + dest.height)?,
         ))
     };
     for (a, b) in [("x", "y"), ("from_x", "from_y"), ("to_x", "to_y")] {
@@ -487,7 +538,7 @@ mod tests {
         let map = |ring: &Frames| {
             let mut args = point.clone();
             let mut call = Call::parse(&args);
-            ring.map("click", &mut args, "test", &service, &mut call)?;
+            ring.map("click", &mut args, None, &service, &mut call)?;
             Ok::<_, ToolResult>(args)
         };
         let mapped = map(&frames).unwrap();
@@ -508,7 +559,7 @@ mod tests {
         let map = |mut args: Value| {
             let mut call = Call::parse(&args);
             frames
-                .map("drag", &mut args, "test", &captures, &mut call)
+                .map("drag", &mut args, None, &captures, &mut call)
                 .unwrap();
             (args, call.pixels)
         };
@@ -534,6 +585,53 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_raw_desktop_point_uses_the_selected_backing_grid_only_on_point_based_systems() {
+        use crate::engine::observe::window::tests::Fake;
+        use crate::os::{Display, Monitor};
+        use crate::wire::Operation;
+        async fn raw<const OS: char>() -> Value {
+            let os = Fake::<OS>::default();
+            let monitor = |name: &str, primary, origin| Monitor {
+                name: name.into(),
+                primary,
+                powered: true,
+                scale: 2.,
+                size: Some((1024, 768)),
+                frame_origin: Some(origin),
+            };
+            *os.0.displays.lock().unwrap() = Display::from_primary(
+                "points",
+                vec![
+                    monitor("main", true, (0, 0)),
+                    monitor("other", false, (-1024, -768)),
+                ],
+            )
+            .unwrap();
+            let frames = Frames::default();
+            let mut args = json!({"scope":"desktop","display_id":"other","x":80,"y":40});
+            let mut call = Call::parse(&args);
+            let live = call
+                .desktop_input_frame(&os, Operation::Click, None)
+                .await
+                .unwrap();
+            frames
+                .map(
+                    "click",
+                    &mut args,
+                    live,
+                    &CaptureService::default(),
+                    &mut call,
+                )
+                .unwrap();
+            assert_eq!(call.pixels, Pixels::Native);
+            json!([args["x"], args["y"]])
+        }
+        assert_eq!(raw::<'m'>().await, json!([-984., -748.]));
+        assert_eq!(raw::<'w'>().await, json!([-944., -728.]));
+        assert_eq!(raw::<'l'>().await, json!([-944., -728.]));
+    }
+
     #[test]
     fn native_pixels_never_inherit_the_screenshot_scale() {
         let frames = Frames::default();
@@ -547,12 +645,12 @@ mod tests {
         call.pixels = crate::command::Pixels::Native;
         let service = CaptureService::default();
         frames
-            .map("click", &mut args, "test", &service, &mut call)
+            .map("click", &mut args, None, &service, &mut call)
             .unwrap();
         assert_eq!(args["x"], 5);
         call.pixels = crate::command::Pixels::Screenshot;
         frames
-            .map("click", &mut args, "test", &service, &mut call)
+            .map("click", &mut args, None, &service, &mut call)
             .unwrap();
         assert_eq!(args["x"].as_f64(), Some(10.));
         assert_eq!(args["y"].as_f64(), Some(22.));
@@ -573,7 +671,7 @@ mod tests {
         });
         let mut call = Call::parse(&drag);
         frames
-            .map("drag", &mut drag, "test", &captures, &mut call)
+            .map("drag", &mut drag, None, &captures, &mut call)
             .unwrap();
         assert_eq!(
             drag["path"],

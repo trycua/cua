@@ -333,7 +333,7 @@ pub(crate) fn display(display: Display) -> ToolResult {
         }
         _ => true,
     };
-    // macOS captures and acts on its main display, with the others beside it.
+    // The default desktop can be one physical display or an entire session.
     let spans_all = monitors.outputs.iter().all(inside);
     let (mut text, within) = if spans_all {
         let text = format!(
@@ -342,7 +342,7 @@ pub(crate) fn display(display: Display) -> ToolResult {
         (text, " in the desktop frame")
     } else {
         let text = format!(
-            "✅ Main display: {w}x{h} {unit} @ {scale}x (desktop capture covers the main display \
+            "✅ Main display: {w}x{h} {unit} @ {scale}x (default capture covers the main display \
              only).\n"
         );
         (text, "")
@@ -364,10 +364,13 @@ pub(crate) fn display(display: Display) -> ToolResult {
         .map(|m| {
             json!({
                 "name": m.name,
+                "display_id": m.name,
+                "primary": m.primary,
                 "width": m.size.map(|size| size.0),
                 "height": m.size.map(|size| size.1),
                 "scale": m.scale,
                 "powered": m.powered,
+                "frame_origin": m.frame_origin.map(|(x,y)| json!({"x":x,"y":y})),
                 "frame_x": m.frame_origin.map(|at| at.0),
                 "frame_y": m.frame_origin.map(|at| at.1),
             })
@@ -516,6 +519,7 @@ mod tests {
         );
         let monitor = |name: &str, frame_origin: Option<(i32, i32)>| Monitor {
             name: name.into(),
+            primary: false,
             size: Some((1920, 1080)),
             scale: 1.0,
             powered: frame_origin.is_some(),
@@ -541,6 +545,7 @@ mod tests {
         let text = |at: (i32, i32)| {
             let monitor = |name: &str, size, scale, at| Monitor {
                 name: name.into(),
+                primary: false,
                 size: Some(size),
                 scale,
                 powered: true,
@@ -567,7 +572,7 @@ mod tests {
             assert_eq!(
                 text((x, y)),
                 format!(
-                    "✅ Main display: 1728x1117 points @ 2x (desktop capture covers the main \
+                    "✅ Main display: 1728x1117 points @ 2x (default capture covers the main \
                      display only).\n\
                      display-1 1728x1117 on, at (0,0)\n\
                      display-7 1000x1000 on, at ({x},{y})"

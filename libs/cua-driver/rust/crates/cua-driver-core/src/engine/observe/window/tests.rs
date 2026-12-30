@@ -41,6 +41,7 @@ type CaptureRecordingHook = Arc<dyn Fn(&ShotRecorder) -> ShotRead + Send + Sync>
 
 pub(crate) struct Desktop {
     pub generation: std::sync::atomic::AtomicU64,
+    pub displays: Mutex<Display>,
     locked: bool,
     verified: bool,
     /// What captures give in turn. The last one repeats.
@@ -64,6 +65,13 @@ impl Default for Desktop {
     fn default() -> Self {
         Self {
             generation: Default::default(),
+            displays: Mutex::new(Display {
+                width: 8,
+                height: 4,
+                unit: "points",
+                scale: 1.,
+                monitors: None,
+            }),
             locked: false,
             verified: true,
             shots: vec![|| Ok(image())],
@@ -240,7 +248,7 @@ impl<const OS: char> Os for Fake<OS> {
             desktop: 0,
         }
     }
-    fn action_size(&self, _: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+    fn window_action_size(&self, _: WindowTarget) -> Result<(u32, u32), Refusal> {
         Ok((8, 4))
     }
     fn captures(&self) -> Option<&CaptureService> {
@@ -359,20 +367,27 @@ impl<const OS: char> Os for Fake<OS> {
     fn set_frame(&self, _: &Self::Window, _: Rect) -> Result<FrameReadback, Refusal> {
         unimplemented!()
     }
-    fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
+    fn capture_display(&self, display_id: Option<&str>, _: u32) -> Result<RawDesktop, Refusal> {
+        let frame = self.display()?.frame(display_id)?;
         Ok(RawDesktop {
+            display_id: display_id.unwrap_or("primary").into(),
+            origin: frame.origin,
             capture: image().pixels,
-            screen: (8, 4),
-            scale: Some(1.),
+            screen: frame.screen,
+            scale: Some(frame.scale),
             overlay: AgentOverlayCapture::not_present(),
             detail: DesktopDetail::Display,
         })
     }
     fn display(&self) -> Result<Display, Refusal> {
-        unimplemented!()
+        Ok(self.0.displays.lock().unwrap().clone())
     }
     fn pointer(&self) -> Result<Option<Pointer>, Refusal> {
-        unimplemented!()
+        Ok(Some(Pointer {
+            x: 10,
+            y: 2,
+            source: PointerSource::Os,
+        }))
     }
     async fn cursor(&self, _: CursorCommand) -> Result<CursorAnswer, Refusal> {
         unimplemented!()

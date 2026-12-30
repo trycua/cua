@@ -50,11 +50,6 @@ pub(crate) fn overlay_window_ids() -> Vec<u32> {
     window_ids().clone()
 }
 
-/// The main display's overlay window, for that display's capture filter.
-pub(crate) fn overlay_window_id() -> Option<u32> {
-    window_ids().first().copied()
-}
-
 /// Accept cursor commands. Drawing begins with [`run_on_main_thread`].
 pub fn init(config: cursor_overlay::CursorConfig) {
     OVERLAY.init(config);
@@ -257,15 +252,15 @@ unsafe fn observe_desktop() {
 
 /// Every display the overlay needs a window on, the main one first.
 fn displays() -> Vec<Display> {
-    crate::os::screen::desktop_displays()
+    crate::capture::displays::desktop()
         .into_iter()
-        .map(|(bounds, scale)| Display {
-            x: bounds.x,
-            y: bounds.y,
-            width: bounds.width,
-            height: bounds.height,
-            scale,
-            pixels_per_unit: scale,
+        .map(|display| Display {
+            x: display.frame.x,
+            y: display.frame.y,
+            width: display.frame.width,
+            height: display.frame.height,
+            scale: display.backing_scale(),
+            pixels_per_unit: display.backing_scale(),
         })
         .collect()
 }

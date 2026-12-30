@@ -3139,6 +3139,7 @@ mod tests {
             CuaDriver::connect_with_client_kind(Some(socket), SdkClientKind::Python).unwrap();
         let result = driver
             .get_desktop_state(GetDesktopStateInput {
+                display_id: Some("DP-1".into()),
                 metadata_only: None,
                 session: Some("run-1".into()),
                 screenshot_out_file: None,
@@ -3154,7 +3155,10 @@ mod tests {
         let request = server.join().unwrap();
         assert_eq!(request["method"], "call");
         assert_eq!(request["name"], "get_desktop_state");
-        assert_eq!(request["args"], serde_json::json!({"session": "run-1"}));
+        assert_eq!(
+            request["args"],
+            serde_json::json!({"session": "run-1","display_id":"DP-1"})
+        );
         assert_eq!(request["observation_origin"], "direct");
         assert_eq!(request["client_kind"], "python_sdk");
     }

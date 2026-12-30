@@ -28,7 +28,8 @@ pub(crate) fn desktop_image(observation: DesktopObservation) -> ToolResult {
     let frame_scale = image.region.map_or(f64::from(sw), |r| r.width) / f64::from(w.max(1));
     let mut data = json!({
         "platform": platform,
-        "display": "primary",
+        "display": image.display_id,
+        "frame_origin": {"x":image.origin.0,"y":image.origin.1},
         "screenshot_width": w,
         "screenshot_height": h,
         "screen_width": sw,

@@ -19,7 +19,7 @@ pub(crate) mod observe;
 pub(crate) mod permissions;
 mod process;
 mod report;
-mod screen;
+pub(crate) mod screen;
 mod scroll;
 pub(crate) mod target;
 mod text;
@@ -189,23 +189,20 @@ impl Os for Native {
     fn captures(&self) -> Option<&CaptureService> {
         self.state.captures.as_deref()
     }
-    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
-        let image = if let Some(target) = window {
-            let hwnd = target.window.0;
-            if crate::win32::window_owner_pid(hwnd) != Some(target.pid.0) {
-                return Err(Refusal::failed("The captured window changed owners."));
-            }
-            crate::capture::screenshot_window_image_with_source(hwnd)?.0
-        } else {
-            crate::capture::screenshot_display_image()?
-        };
-        Ok(image.dimensions()?)
+    fn window_action_size(&self, target: WindowTarget) -> Result<(u32, u32), Refusal> {
+        let hwnd = target.window.0;
+        if crate::win32::window_owner_pid(hwnd) != Some(target.pid.0) {
+            return Err(Refusal::failed("The captured window changed owners."));
+        }
+        Ok(crate::capture::screenshot_window_image_with_source(hwnd)?
+            .0
+            .dimensions()?)
     }
-    fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
-        Ok(screen::capture_display()?)
+    fn capture_display(&self, display_id: Option<&str>, _cap: u32) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id)
     }
     fn display(&self) -> Result<Display, Refusal> {
-        Ok(screen::display())
+        screen::display()
     }
     fn pointer(&self) -> Result<Option<Pointer>, Refusal> {
         screen::pointer()

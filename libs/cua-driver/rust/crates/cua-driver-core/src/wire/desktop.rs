@@ -282,19 +282,19 @@ impl Operation {
             },
             Desktop => match platform {
                 Linux => "Capture the full display in the desktop action coordinate frame. Use the returned PNG directly \
-                    as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. \
+                    for desktop actions with the same display_id. Omit it for the default desktop. \
                     No AT-SPI walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
                     metadata_only \"display\" or \"pointer\".",
                 Windows => "Capture the full display in true screen pixels, full size unless `max_image_dimension` caps it. \
-                    Use its PNG as the coordinate source for actions whose target is \
-                    {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size. Vision-only: no UIA \
+                    Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. \
+                    Returns the true screen size. Vision-only: no UIA \
                     tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
                     metadata_only \"display\" or \"pointer\".",
                 Macos => "Capture the full display. The long edge is capped at `max_image_dimension` (the configured \
                     default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned \
                     image map back to the screen through the session's desktop capture scale or its `capture_id`. \
-                    Use its PNG as the coordinate source for actions whose target is \
-                    {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale \
+                    Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. \
+                    Returns the true screen size and backing scale \
                     factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass \
                     metadata_only \"display\" or \"pointer\".",
             },
@@ -976,6 +976,7 @@ impl Operation {
                 "screenshot_quality": screenshot_quality_schema(),
             }),
             Desktop => json!({
+                "display_id": super::selector_schema(self.name(), "display_id").expect("desktop selector"),
                 "session": schema::session_schema(),
                 "screenshot_out_file": {"type": "string", "description": "Write the screenshot (PNG, or \
                     JPEG with screenshot_format:\"jpeg\") here instead of base64."},
@@ -1339,6 +1340,13 @@ fn desktop_schema_matches_the_typed_contract_fields() {
         let live = Desktop.definition(platform);
         let accepted = fields(&live.input_schema);
         assert_eq!(accepted, fields(&contract), "{platform:?}");
+        assert_eq!(
+            live.input_schema["properties"]["display_id"],
+            contract["properties"]["display_id"]
+        );
+        assert!(!live.input_schema["required"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|v| v == "display_id")));
         assert!(!accepted.contains("pid") && !accepted.contains("window_id"));
         assert!(live.read_only && !live.destructive && !live.idempotent && !live.open_world);
     }

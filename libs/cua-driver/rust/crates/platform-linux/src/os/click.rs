@@ -189,7 +189,6 @@ impl Native {
 
     async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let (press, call) = (Press::of(&input.action), &input.call);
-        let (x, y) = input.point.unwrap_or_default();
         let wayland = is_wayland();
         if press.modified() {
             if wayland {
@@ -197,15 +196,9 @@ impl Native {
             }
             reach::admit_desktop_keys().await?;
         }
-        let space = desktop_input_space().await?;
-        let point = match call.capture_id.as_deref() {
-            Some(_) => input.admit_pixels(self, false, &[]).await?.point(),
-            None => (x, y),
-        };
-        let at = rounded(point);
-        // The overlay draws in layout coordinates, like the input below.
-        let (x, y) = space.to_layout(at.0, at.1);
-        let (x, y) = (f64::from(x), f64::from(y));
+        let space = desktop_input_space(&input.call).await?;
+        let at = call.desktop_pixel(input.desktop_point(self).await?, f64::round);
+        let (x, y) = (f64::from(at.0), f64::from(at.1));
         let id = cursor::key(call);
         cursor::reveal(&self.state, &id, x, y, false);
         let sent = spawn_blocking_bounded("desktop click", foreground_budget(0), move |req| {

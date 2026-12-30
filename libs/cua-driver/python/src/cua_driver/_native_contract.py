@@ -1826,9 +1826,8 @@ class ActionTarget:
     """
     Exact capture/input target selected independently for each action.
 
-    `display_id="primary"` is the portable desktop target in this release.
-    Platforms that cannot address another display reject it explicitly rather
-    than silently changing coordinate spaces.
+    Use `primary` for the default desktop or a monitor name returned by
+    `get_desktop_state(metadata_only="display")`.
 """
     def __init__(self):
         raise RuntimeError("ActionTarget cannot be instantiated directly")
@@ -3155,7 +3154,7 @@ class _UniffiFfiConverterOptionalTypeDesktopMetadata(_UniffiConverterRustBuffer)
 
 @dataclass
 class GetDesktopStateInput:
-    def __init__(self, *, session:typing.Optional[str], screenshot_out_file:typing.Optional[str], max_image_dimension:typing.Optional[int] = _DEFAULT, metadata_only:typing.Optional[DesktopMetadata] = _DEFAULT, screenshot_format:typing.Optional[str] = _DEFAULT, screenshot_quality:typing.Optional[int] = _DEFAULT, display_only:typing.Optional[bool] = _DEFAULT):
+    def __init__(self, *, session:typing.Optional[str], screenshot_out_file:typing.Optional[str], max_image_dimension:typing.Optional[int] = _DEFAULT, metadata_only:typing.Optional[DesktopMetadata] = _DEFAULT, screenshot_format:typing.Optional[str] = _DEFAULT, screenshot_quality:typing.Optional[int] = _DEFAULT, display_only:typing.Optional[bool] = _DEFAULT, display_id:typing.Optional[str] = _DEFAULT):
         self.session = session
         self.screenshot_out_file = screenshot_out_file
         if max_image_dimension is _DEFAULT:
@@ -3178,12 +3177,16 @@ class GetDesktopStateInput:
             self.display_only = None
         else:
             self.display_only = display_only
+        if display_id is _DEFAULT:
+            self.display_id = None
+        else:
+            self.display_id = display_id
 
 
 
 
     def __str__(self):
-        return "GetDesktopStateInput(session={}, screenshot_out_file={}, max_image_dimension={}, metadata_only={}, screenshot_format={}, screenshot_quality={}, display_only={})".format(self.session, self.screenshot_out_file, self.max_image_dimension, self.metadata_only, self.screenshot_format, self.screenshot_quality, self.display_only)
+        return "GetDesktopStateInput(session={}, screenshot_out_file={}, max_image_dimension={}, metadata_only={}, screenshot_format={}, screenshot_quality={}, display_only={}, display_id={})".format(self.session, self.screenshot_out_file, self.max_image_dimension, self.metadata_only, self.screenshot_format, self.screenshot_quality, self.display_only, self.display_id)
     def __eq__(self, other):
         if self.session != other.session:
             return False
@@ -3199,6 +3202,8 @@ class GetDesktopStateInput:
             return False
         if self.display_only != other.display_only:
             return False
+        if self.display_id != other.display_id:
+            return False
         return True
 
 class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
@@ -3212,6 +3217,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
             screenshot_format=_UniffiFfiConverterOptionalString.read(buf),
             screenshot_quality=_UniffiFfiConverterOptionalUInt32.read(buf),
             display_only=_UniffiFfiConverterOptionalBoolean.read(buf),
+            display_id=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -3223,6 +3229,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.screenshot_format)
         _UniffiFfiConverterOptionalUInt32.check_lower(value.screenshot_quality)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.display_only)
+        _UniffiFfiConverterOptionalString.check_lower(value.display_id)
 
     @staticmethod
     def write(value, buf):
@@ -3233,6 +3240,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.screenshot_format, buf)
         _UniffiFfiConverterOptionalUInt32.write(value.screenshot_quality, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.display_only, buf)
+        _UniffiFfiConverterOptionalString.write(value.display_id, buf)
 
 @dataclass
 class GetSessionInput:

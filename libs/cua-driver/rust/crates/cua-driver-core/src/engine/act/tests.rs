@@ -1460,6 +1460,323 @@ async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
     }
 }
 
+fn monitor_desktop() -> (TestOs, Arc<crate::Driver<TestOs>>) {
+    let desk = TestOs::default();
+    let output = |name: &str, origin: Option<_>, size, scale| Monitor {
+        name: name.into(),
+        primary: name == "built-in",
+        size: Some(size),
+        scale,
+        powered: origin.is_some(),
+        frame_origin: origin,
+    };
+    *desk.0.displays.lock().unwrap() = Display::from_primary(
+        "points",
+        vec![
+            output("left", Some((-8, 0)), (8, 4), 1.),
+            output("built-in", Some((0, 0)), (4, 2), 2.),
+            output("above", Some((0, -4)), (8, 4), 1.),
+            output("asleep", None, (8, 4), 1.),
+        ],
+    )
+    .unwrap();
+    let driver = with_tools(
+        &desk,
+        &[
+            Operation::Desktop,
+            Operation::Click,
+            Operation::Drag,
+            Operation::Hover,
+            Operation::Scroll,
+        ],
+    );
+    (desk, driver)
+}
+
+async fn desktop_image(
+    session: &crate::Session<TestOs>,
+    read: serde_json::Value,
+) -> serde_json::Value {
+    let r = call(session, "get_desktop_state", read).await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    r.structured_content.unwrap()
+}
+
+#[test]
+fn a_named_capture_rechecks_the_monitor_geometry_before_publishing() {
+    let (desk, _driver) = monitor_desktop();
+    let display = desk.display().unwrap();
+    let left = display.frame(Some("left")).unwrap();
+    assert!(left.check_current(left).is_ok());
+    for changed in [
+        DisplayFrame {
+            origin: (-4, -4),
+            ..left
+        },
+        DisplayFrame {
+            screen: (4, 4),
+            ..left
+        },
+        DisplayFrame { scale: 2., ..left },
+    ] {
+        assert!(left.check_current(changed).is_err());
+    }
+}
+
+#[tokio::test]
+async fn desktop_reads_bind_the_latest_image_per_session_and_display() {
+    let (desk, driver) = monitor_desktop();
+    let a = driver.session(Default::default());
+    let b = driver.session(Default::default());
+    let main = desktop_image(&a, json!({})).await;
+    assert_eq!(main["display"], "primary");
+    assert_eq!(main["screen_width"], 4);
+    let left = desktop_image(&a, json!({"display_id":"left", "max_image_dimension":4})).await;
+    assert_eq!(left["display"], "left");
+    assert_eq!(left["frame_origin"], json!({"x":-8,"y":0}));
+    assert_eq!(left["screenshot_width"], 4);
+    desktop_image(&a, json!({"display_id":"above", "max_image_dimension":2})).await;
+    desktop_image(&b, json!({"display_id":"left"})).await;
+    let all = desktop_image(&a, json!({"metadata_only":"display"})).await;
+    assert_eq!(all["monitors"][0]["primary"], true);
+    assert_eq!(all["monitors"][1]["display_id"], "left");
+    assert_eq!(all["monitors"][1]["frame_origin"], left["frame_origin"]);
+    let one = desktop_image(&a, json!({"metadata_only":"display","display_id":"left"})).await;
+    assert_eq!(one["frame_origin"], left["frame_origin"]);
+    assert_eq!(one["monitors"].as_array().unwrap().len(), 1);
+    for (session, display, expected) in [
+        (&a, None, (0.5, 0.25)),
+        (&a, Some("primary"), (0.5, 0.25)),
+        (&a, Some("left"), (-6., 1.)),
+        (&a, Some("above"), (4., -2.)),
+        (&b, Some("left"), (-7., 0.5)),
+    ] {
+        let mut request = json!({"x":1, "y":0.5});
+        if let Some(id) = display {
+            request["target"] = json!({"kind":"desktop", "display_id":id});
+        } else {
+            request["scope"] = json!("desktop");
+        }
+        let r = call(session, "click", request).await;
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        assert_eq!(
+            desk.0.acts.aimed.lock().unwrap().pop(),
+            Some(expected),
+            "{display:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn desktop_actions_apply_the_selected_origin_once_including_drag_waypoints() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    for (display, start, trail) in [
+        ("left", (-6., 1.), "drag behind [(-4.0, 2.0), (-2.0, 0.0)]"),
+        ("above", (2., -3.), "drag behind [(4.0, -2.0), (6.0, -4.0)]"),
+        ("primary", (1., 0.5), "drag behind [(2.0, 1.0), (3.0, 0.0)]"),
+    ] {
+        for (tool, mut args) in [
+            ("click", json!({"x":1,"y":0.5})),
+            ("hover", json!({"x":1,"y":0.5})),
+            ("scroll", json!({"x":1,"y":0.5,"direction":"down"})),
+            ("drag", json!({"steps":2,"path":[[1,0.5],[2,1],[3,0]]})),
+        ] {
+            let img = desktop_image(
+                &session,
+                json!({"display_id":display,"max_image_dimension":2}),
+            )
+            .await;
+            args["target"] = json!({"kind":"desktop","display_id":display});
+            args["coordinate_space"] = json!({"width":4,"height":2});
+            for explicit in [false, true] {
+                if explicit {
+                    args["capture_id"] = img["capture_id"].clone();
+                }
+                let r = call(&session, tool, args.clone()).await;
+                assert_ne!(r.is_error, Some(true), "{args:?} {r:?}");
+                assert_eq!(
+                    desk.0.acts.aimed.lock().unwrap().pop(),
+                    Some(start),
+                    "{tool} {args:?}"
+                );
+                if tool == "drag" {
+                    assert_eq!(steps(&desk).last().unwrap(), trail);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_displays_and_cross_display_capture_ids_refuse_before_input() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    let mut click = json!({"target":{"kind":"desktop","display_id":"left"},"x":1,"y":1});
+    for id in ["", "missing", "asleep"] {
+        let read = call(&session, "get_desktop_state", json!({"display_id":id})).await;
+        assert_eq!(read.is_error, Some(true), "{read:?}");
+        click["target"]["display_id"] = json!(id);
+        let act = call(&session, "click", click.clone()).await;
+        assert_eq!(act.is_error, Some(true), "{act:?}");
+        assert!(act.structured_content.is_some(), "{act:?}");
+    }
+    let image = desktop_image(&session, json!({"display_id":"left"})).await;
+    click["capture_id"] = image["capture_id"].clone();
+    for id in ["primary", "above"] {
+        click["target"]["display_id"] = json!(id);
+        let r = call(&session, "click", click.clone()).await;
+        assert_eq!(r.is_error, Some(true), "{r:?}");
+        assert_eq!(
+            r.structured_content.unwrap()["code"],
+            "capture_target_mismatch"
+        );
+    }
+    click["target"]["display_id"] = json!("left");
+    assert!(steps(&desk).is_empty());
+    let r = call(&session, "click", click.clone()).await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((-7., 1.)));
+    assert_eq!(
+        call(&session, "click", click.clone()).await.is_error,
+        Some(true)
+    );
+    let image = desktop_image(&session, json!({"display_id":"left"})).await;
+    for new_origin in [Some((-8, -1)), None] {
+        {
+            let mut d = desk.0.displays.lock().unwrap();
+            let monitors = &mut d.monitors.as_mut().unwrap().outputs;
+            if let Some(origin) = new_origin {
+                monitors[1].frame_origin = Some(origin);
+            } else {
+                monitors.remove(1);
+            }
+        }
+        click["capture_id"] = image["capture_id"].clone();
+        for explicit in [true, false] {
+            if !explicit {
+                click.as_object_mut().unwrap().remove("capture_id");
+            }
+            let r = call(&session, "click", click.clone()).await;
+            assert_eq!(r.is_error, Some(true), "{r:?}");
+        }
+        assert!(desk.0.acts.aimed.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_named_action_cannot_cross_an_output_boundary() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    let target = json!({"kind":"desktop","display_id":"left"});
+    let img = desktop_image(
+        &session,
+        json!({"display_id":"left","max_image_dimension":4}),
+    )
+    .await;
+    for mut args in [
+        json!({"target":target,"x":4,"y":1}),
+        json!({"target":target,"x":-1,"y":1}),
+        json!({"target":target,"x":1,"y":2}),
+        json!({"target":target,"path":[[0,0],[4,1],[2,1]],"steps":2}),
+    ] {
+        let tool = if args.get("path").is_some() {
+            "drag"
+        } else {
+            "click"
+        };
+        for explicit in [false, true] {
+            if explicit {
+                args["capture_id"] = img["capture_id"].clone();
+            }
+            let r = call(&session, tool, args.clone()).await;
+            assert_eq!(r.is_error, Some(true), "{r:?}");
+        }
+    }
+    assert!(steps(&desk).is_empty());
+    // None of the failed attempts may consume the capture.
+    let ok = call(
+        &session,
+        "click",
+        json!({"target":target,"x":3,"y":1,"capture_id":img["capture_id"]}),
+    )
+    .await;
+    assert_ne!(ok.is_error, Some(true), "{ok:?}");
+    assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((-2., 2.)));
+}
+
+#[tokio::test]
+async fn composite_and_named_output_land_at_the_same_global_point() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    {
+        let mut report = desk.0.displays.lock().unwrap();
+        report.width = 16;
+        report.height = 8;
+        let monitors = report.monitors.as_mut().unwrap();
+        monitors.origin = (-8, -4);
+        monitors.outputs[0].frame_origin = Some((8, 4));
+        monitors.outputs[1].frame_origin = Some((0, 4));
+        monitors.outputs[2].frame_origin = Some((8, 0));
+    }
+    let whole = desktop_image(&session, json!({})).await;
+    let above = desktop_image(&session, json!({"display_id":"above"})).await;
+    let pointer = desktop_image(&session, json!({"metadata_only":"pointer"})).await;
+    let local = desktop_image(
+        &session,
+        json!({"metadata_only":"pointer","display_id":"above"}),
+    )
+    .await;
+    assert_eq!(pointer, json!({"x":10,"y":2}));
+    assert_eq!(local, json!({"x":2,"y":2}));
+    assert_eq!(whole["frame_origin"], json!({"x":-8,"y":-4}));
+    assert_eq!(above["frame_origin"], json!({"x":0,"y":-4}));
+    for (image, x, y) in [(&whole, 5, 1), (&above, 2, 2)] {
+        let mut args =
+            json!({"target":{"kind":"desktop","display_id":image["display"]},"x":x,"y":y});
+        for explicit in [false, true] {
+            if explicit {
+                args["capture_id"] = image["capture_id"].clone();
+            }
+            let result = call(&session, "hover", args.clone()).await;
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+            assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((2., -2.)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn crops_of_a_negative_origin_capture_stay_local_until_input() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    let left = desktop_image(
+        &session,
+        json!({"display_id":"left","max_image_dimension":4}),
+    )
+    .await;
+    let mut crop = json!({"display_id":"above","capture_id":left["capture_id"],
+        "region":{"x":1,"y":0,"width":2,"height":2}});
+    assert_eq!(
+        call(&session, "get_desktop_state", crop.clone())
+            .await
+            .is_error,
+        Some(true)
+    );
+    crop["display_id"] = json!("left");
+    let region = desktop_image(&session, crop).await;
+    assert_eq!(region["screenshot_region"]["x"], 2.);
+    assert_eq!(region["screenshot_width"], 4);
+    let r = call(
+        &session,
+        "hover",
+        json!({"target":{"kind":"desktop","display_id":"left"},
+        "x":1,"y":2,"capture_id":region["capture_id"]}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((-5., 2.)));
+}
+
 #[tokio::test]
 async fn nested_regions_compose_and_invalid_regions_never_publish() {
     let session = with_tools(&TestOs::default(), &[Operation::Window, Operation::Click])

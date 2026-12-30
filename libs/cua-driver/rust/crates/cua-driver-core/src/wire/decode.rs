@@ -292,6 +292,7 @@ impl Call {
             delivery: DeliveryMode::from_args(args),
             desktop_scope,
             desktop_frame: desktop_scope || args["coordinate_frame"] == "desktop",
+            display_id: text("display_id"),
             capture_id: text("capture_id"),
         }
     }
@@ -497,19 +498,24 @@ fn crop(
     }
     let desktop = op == Operation::Desktop;
     let basis = if let Some(id) = args.get("capture_id") {
-        let target = if desktop {
-            CaptureTarget::PrimaryDesktop
+        let window = if desktop {
+            None
         } else {
-            CaptureTarget::Window {
+            Some(CaptureTarget::Window {
                 pid: args.require_u32("pid")?,
                 window_id: args.require_u64("window_id")?,
-            }
+            })
         };
         named_frame(
             captures.ok_or_else(invalid)?,
             call.session(),
             id.as_str().ok_or_else(invalid)?,
-            Some(&target),
+            |target| match target {
+                CaptureTarget::Desktop { display_id, .. } => {
+                    desktop && display_id == call.display_id()
+                }
+                _ => window.as_ref() == Some(target),
+            },
         )
     } else if source.is_some() {
         frames.frame(args, desktop)

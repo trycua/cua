@@ -154,19 +154,19 @@ impl Native {
     }
 
     async fn scroll_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
-        let (x, y) = input.point.unwrap_or_default();
-        let at = (x.round() as i32, y.round() as i32);
+        let at = input
+            .call
+            .desktop_pixel(input.point.unwrap_or_default(), f64::round);
         let Scroll {
             direction,
             by,
             amount,
         } = input.action;
         let ticks = wheel_ticks(amount, by, page_detents());
-        let space = desktop_input_space().await?;
+        let space = desktop_input_space(&input.call).await?;
         if input.call.named_cursor().is_some() {
             let id = cursor::key(&input.call);
-            let (x, y) = space.to_layout(at.0, at.1);
-            cursor::reveal(&self.state, &id, f64::from(x), f64::from(y), false);
+            cursor::reveal(&self.state, &id, f64::from(at.0), f64::from(at.1), false);
         }
         let budget = foreground_budget(ticks as usize);
         let sent = spawn_blocking_bounded("desktop scroll", budget, move |req| {

@@ -151,7 +151,7 @@ fn contract<I: ToolInput, O: ToolOutput>(
 fn get_desktop_state() -> ToolContract {
     contract::<GetDesktopStateInput, DesktopObservation>(
         "get_desktop_state",
-        "Read display geometry or pointer position with metadata_only, or capture the complete primary display for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
+        "Read display geometry or pointer position with metadata_only, or capture the default desktop or a named monitor for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
         &["screen.capture", "screen.dimensions", "screen.cursor.position"],
         ToolAnnotations {
             read_only: true,

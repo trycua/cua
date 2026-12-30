@@ -296,35 +296,38 @@ fn held_blank(shot: &anyhow::Result<Shot>) -> bool {
     shot.as_ref().is_ok_and(|shot| is_transparent(&shot.frame))
 }
 
-/// Capture the main display, without the overlay window `leave_out`.
+/// Capture the selected display, excluding all of the overlay windows.
 ///
 /// `SCScreenshotManager.captureImage(in:)` would need no list, but macOS
 /// keeps the image of every call alive for the life of the process.
 pub(super) fn display(
-    leave_out: Option<u32>,
+    id: core_graphics::display::CGDirectDisplayID,
+    leave_out: &[u32],
     cap: u32,
     gave_up: &AtomicBool,
 ) -> anyhow::Result<Shot> {
-    on_list(false, gave_up, |content| {
-        let Some(display) = display_of(content, displays::main_id()) else {
+    on_list(!leave_out.is_empty(), gave_up, |content| {
+        let Some(display) = display_of(content, id) else {
             return Ok(None);
         };
-        let overlay = match leave_out {
-            None => None,
-            Some(id) => {
-                let own = describe_window(id)
-                    .is_some_and(|window| u32::try_from(window.pid) == Ok(std::process::id()));
-                anyhow::ensure!(own, "overlay window {id} is not owned by this process");
-                let mut windows = content.windows().into_iter();
-                match windows.find(|window| window.window_id() == id) {
-                    None => return Ok(None),
-                    overlay => overlay,
-                }
+        let mut overlays = Vec::new();
+        if !leave_out.is_empty() {
+            let windows = content.windows();
+            for &id in leave_out {
+                let Some(window) = windows.iter().find(|w| w.window_id() == id) else {
+                    return Ok(None);
+                };
+                let owner = window.owning_application().map(|app| app.process_id());
+                anyhow::ensure!(
+                    owner == Some(std::process::id() as i32),
+                    "overlay window {id} is not owned by this process"
+                );
+                overlays.push(window.clone());
             }
-        };
+        }
         let mut filter = SCContentFilter::create()
             .with_display(&display)
-            .with_excluding_windows(&overlay.iter().collect::<Vec<_>>())
+            .with_excluding_windows(&overlays.iter().collect::<Vec<_>>())
             .build();
         // As `screencapture` does.
         filter.set_include_menu_bar(true);

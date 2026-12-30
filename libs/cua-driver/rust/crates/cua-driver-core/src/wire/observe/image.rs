@@ -85,24 +85,14 @@ pub(crate) fn desktop_output<B: Os>(
     observation_only: bool,
 ) -> Result<DesktopObservation, Refusal> {
     let region = prepared.0.region;
+    let target = CaptureTarget::desktop(&prepared.0.display_id, prepared.0.origin);
     desktop_response(
         B::PLATFORM,
-        os.capabilities().desktop_pixels_of_capture,
         prepared,
         file,
         observation_only,
         || os.admit_capture().map_err(Refusal::from),
-        |png, encoded, native| {
-            register(
-                os,
-                session,
-                CaptureTarget::PrimaryDesktop,
-                png,
-                encoded,
-                native,
-                region,
-            )
-        },
+        |png, encoded, native| register(os, session, target, png, encoded, native, region),
     )
 }
 
@@ -111,7 +101,6 @@ pub(crate) fn desktop_output<B: Os>(
 /// observation-only read skips it.
 pub(crate) fn desktop_response(
     platform: Platform,
-    pixels_of_capture: bool,
     (image, frame): (DesktopImage, RgbaFrame),
     file: Option<String>,
     observation_only: bool,
@@ -132,13 +121,8 @@ pub(crate) fn desktop_response(
             (Some(shown), png)
         }
     };
-    let native = if pixels_of_capture {
-        image.original
-    } else {
-        image.screen
-    };
     let capture_id = png
-        .map(|bytes| publish(bytes, image.size, native))
+        .map(|bytes| publish(bytes, image.size, image.screen))
         .transpose()?
         .flatten();
     Ok(DesktopObservation {

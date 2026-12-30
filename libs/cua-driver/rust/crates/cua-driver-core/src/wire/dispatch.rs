@@ -190,13 +190,17 @@ impl<B: Os> Session<B> {
         );
         // A desktop point can disambiguate the target window. Map it before
         // hit-testing. Window points need the resolved id to select a frame.
-        let map = |args: &mut Value, call: &mut Call| {
-            self.snapshots
-                .frames
-                .map(name, args, self.id(), &self.snapshots.captures, call)
-        };
+        let frames = &self.snapshots.frames;
+        let captures = &self.snapshots.captures;
         if call.desktop_frame {
-            map(&mut args, &mut call)?;
+            let live = match operation {
+                Some(op) => {
+                    call.desktop_input_frame(&self.os, op, frames.frame(&args, true))
+                        .await?
+                }
+                None => None,
+            };
+            frames.map(name, &mut args, live, captures, &mut call)?;
         }
         use crate::wire::Operation::*;
         let candidate = match (operation, B::TARGETS) {
@@ -218,7 +222,7 @@ impl<B: Os> Session<B> {
             _ => None,
         };
         if !call.desktop_frame {
-            map(&mut args, &mut call)?;
+            frames.map(name, &mut args, None, captures, &mut call)?;
         }
         let decode = || {
             let body = if let Some(op) = operation {

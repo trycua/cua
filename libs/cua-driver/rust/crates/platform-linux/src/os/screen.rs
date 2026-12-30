@@ -1,34 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{capture::DisplayCoverage, routes::Backend};
+mod x11;
+
+use crate::{capture::DisplayCoverage, routes::Backend, wayland};
 use cua_driver_core::os::{
-    DesktopDetail, Display, Distorted, Monitors, RawCapture, RawDesktop, Refusal,
+    DesktopDetail, Display, DisplayFrame, Distorted, Monitors, RawCapture, RawDesktop, Refusal,
 };
 use cursor_overlay::capture_exclusion::{
     capture_excluding_overlays, AgentOverlayCapture, ResidualCheck,
 };
 
-/// The size of the X11 root window. WSLg and a headless Xwayland answer with
-/// an empty root until an output is attached, which no caller can use (#2005).
-pub(crate) fn x11_screen_size() -> anyhow::Result<(u32, u32)> {
-    use x11rb::connection::Connection;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, screen) = RustConnection::connect(None)
-        .map_err(|e| anyhow::anyhow!("{e}{}", crate::no_display_hint()))?;
-    let root = &conn.setup().roots[screen];
-    let size = (root.width_in_pixels.into(), root.height_in_pixels.into());
-    if size.0 == 0 || size.1 == 0 {
-        anyhow::bail!(
-            "X11 connected but reports a 0x0 root screen — no usable display geometry.{}",
-            crate::no_display_hint()
-        );
-    }
-    Ok(size)
-}
-
 pub(crate) fn display() -> Result<Display, Refusal> {
-    if let Some((frame, outputs)) = crate::wayland::screen_report()? {
+    if let Some((frame, outputs)) = wayland::screen_report()? {
         return Ok(Display {
             width: frame.width.into(),
             height: frame.height.into(),
@@ -40,74 +24,116 @@ pub(crate) fn display() -> Result<Display, Refusal> {
             }),
         });
     }
-    let (width, height) = x11_screen_size()?;
-    Ok(Display {
-        width: width.into(),
-        height: height.into(),
-        unit: "points",
-        // X11 has no scale per monitor.
-        scale: 1.0,
-        monitors: None,
-    })
+    Ok(x11::display(!wayland::is_wayland())?)
 }
 
-pub(crate) fn capture_display() -> Result<RawDesktop, Refusal> {
-    capture().map_err(|error| Refusal::failed(error.to_string()))
-}
-
-fn capture() -> anyhow::Result<RawDesktop> {
-    let layout = crate::wayland::desktop_layout()?;
-    let ((image, coverage), overlay) =
+pub(crate) fn capture_display(display_id: Option<&str>) -> Result<RawDesktop, Refusal> {
+    let name = display_id.filter(|id| *id != "primary");
+    let layout = wayland::desktop_layout(name.is_some())?;
+    let selected = match (&layout, name) {
+        (Some(plan), Some(id)) => Some(plan.frame.output(id)?),
+        _ => None,
+    };
+    // A default X11 capture already carries the root dimensions. RandR is
+    // only needed to select a connector inside that image.
+    let x11 = if name.is_some() && layout.is_none() && !wayland::is_wayland() {
+        Some(x11::display(true)?)
+    } else {
+        None
+    };
+    let target = match (&layout, &x11) {
+        (Some(plan), _) => Some(selected.as_ref().unwrap_or(&plan.frame).geometry()),
+        (_, Some(root)) => Some(root.frame(name)?),
+        _ => {
+            if let Some(id) = name {
+                return Err(Refusal::display_unavailable(id));
+            }
+            None
+        }
+    };
+    let ((mut image, coverage), overlay) =
         capture_excluding_overlays(&crate::overlay_capture::OverlayExcluder, |_| {
             let capture = match &layout {
                 Some(plan) if plan.composite => (
-                    plan.backend.compose_display(&plan.frame)?,
+                    plan.backend
+                        .compose_display(selected.as_ref().unwrap_or(&plan.frame))?,
                     DisplayCoverage::Screen,
                 ),
                 _ => crate::desktop::desktop().capture_display()?,
             };
             Ok::<_, anyhow::Error>((capture, ResidualCheck::Clean))
         })?;
-    let native = image.dimensions()?;
-    let screen = match &layout {
-        Some(plan) => (plan.frame.width, plan.frame.height),
-        // An output without a logical layout is acted on in its own pixels.
-        None if crate::wayland::is_wayland() => native,
-        None => x11_screen_size()?,
-    };
-    // No image leaves here across a lock, whatever becomes of it later.
-    crate::interaction::admit_lock(cua_driver_core::screen_lock::LockScope::Capture, None)?;
-    let mut windows = crate::wayland::list_windows_dispatch(None);
-    windows.retain(|w| w.is_on_screen && w.pid.is_some_and(crate::proc_fs::is_process_live));
-    let mut scale = None;
-    if let Some(plan) = &layout {
-        let live = crate::wayland::desktop_layout()?;
-        anyhow::ensure!(
-            live.is_some_and(|live| live.backend == plan.backend && live.frame == plan.frame),
-            "the {:?} output layout changed during get_desktop_state; call it again",
-            plan.backend,
-        );
-        plan.frame.rebase_windows(&mut windows);
-        if matches!(plan.backend, Backend::KWin | Backend::Gnome) {
-            scale = Some(plan.frame.scale);
+    // A backend without a logical layout acts in the captured pixels.
+    let frame = target.unwrap_or(DisplayFrame {
+        origin: (0, 0),
+        screen: image.dimensions()?,
+        scale: 1.,
+    });
+    if name.is_some() {
+        if let Some(root) = &x11 {
+            image = root.frame(None)?.crop_output(image, frame)?;
+            frame.check_current(x11::display(true)?.frame(name)?)?;
+        } else if let Some(plan) = layout.as_ref().filter(|p| !p.composite) {
+            image = plan.frame.geometry().crop_output(image, frame)?;
         }
     }
+    // No image leaves here across a lock, whatever becomes of it later.
+    crate::interaction::admit_lock(cua_driver_core::screen_lock::LockScope::Capture, None)?;
+    let mut windows = wayland::list_windows_dispatch(None);
+    windows.retain(|w| w.is_on_screen && w.pid.is_some_and(crate::proc_fs::is_process_live));
+    let mut scale = name.map(|_| frame.scale);
+    if let Some(plan) = &layout {
+        let live = wayland::desktop_layout(name.is_some())?;
+        if !live.is_some_and(|live| live.backend == plan.backend && live.frame == plan.frame) {
+            return Err(Refusal::failed(format!(
+                "the {:?} output layout changed during get_desktop_state; call it again",
+                plan.backend,
+            )));
+        }
+        if matches!(plan.backend, Backend::KWin | Backend::Gnome) {
+            scale = Some(frame.scale);
+        }
+    }
+    rebase_windows(&mut windows, frame.origin);
+    if name.is_some() {
+        windows.retain(|w| {
+            w.x < frame.screen.0 as i32
+                && w.y < frame.screen.1 as i32
+                && i64::from(w.x) + i64::from(w.width) > 0
+                && i64::from(w.y) + i64::from(w.height) > 0
+        });
+    }
     Ok(RawDesktop {
-        capture: RawCapture { image, native },
-        screen,
+        capture: RawCapture::whole(image)?,
+        display_id: display_id.unwrap_or("primary").into(),
+        origin: frame.origin,
+        screen: frame.screen,
         scale,
         overlay: without_own_windows(coverage, overlay),
         detail: DesktopDetail::Session {
             windows: windows.iter().map(Into::into).collect(),
             distorted: layout
                 .and_then(|plan| plan.distorted)
-                .map(|distorted| Distorted {
-                    by: format!("KWin {}", distorted.kwin_version),
-                    outputs: distorted.outputs,
+                .and_then(|mut distorted| {
+                    distorted
+                        .outputs
+                        .retain(|id| name.is_none_or(|selected| selected == id));
+                    (!distorted.outputs.is_empty()).then(|| Distorted {
+                        by: format!("KWin {}", distorted.kwin_version),
+                        outputs: distorted.outputs,
+                    })
                 }),
             legacy_windows_only: coverage == DisplayCoverage::X11WindowsOnly,
         },
     })
+}
+
+/// List window geometry in the same local frame as the returned image.
+pub(crate) fn rebase_windows(windows: &mut [crate::x11::WindowInfo], (x, y): (i32, i32)) {
+    for window in windows.iter_mut().filter(|w| w.width > 0 && w.height > 0) {
+        window.x = window.x.saturating_sub(x);
+        window.y = window.y.saturating_sub(y);
+    }
 }
 
 /// What happened to the agent cursor in a capture whose route may have left

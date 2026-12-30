@@ -302,14 +302,9 @@ impl Os for Native {
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.captures)
     }
-    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
-        if let Some(target) = window {
-            self.verify_window(target)?;
-            Ok(px_frame::resolve_window_px_frame(target.window.0 as u32)?.native_size)
-        } else {
-            let screen = self.display()?;
-            Ok((screen.width as u32, screen.height as u32))
-        }
+    fn window_action_size(&self, target: WindowTarget) -> Result<(u32, u32), Refusal> {
+        self.verify_window(target)?;
+        Ok(px_frame::resolve_window_px_frame(target.window.0 as u32)?.native_size)
     }
     fn image_limits(&self, session: Option<&str>) -> ImageLimits {
         let config = self.state.config.read().unwrap();
@@ -322,8 +317,8 @@ impl Os for Native {
             desktop: max,
         }
     }
-    fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal> {
-        screen::capture_display(cap)
+    fn capture_display(&self, display_id: Option<&str>, cap: u32) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id, cap)
     }
     fn display(&self) -> Result<Display, Refusal> {
         screen::display()

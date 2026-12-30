@@ -70,9 +70,10 @@
           },
           "target": {
             "additionalProperties": true,
-            "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). \"primary\" is the portable desktop target.",
+            "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). Use the same display_id as get_desktop_state, defaulting to \"primary\".",
             "properties": {
               "display_id": {
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
@@ -521,9 +522,10 @@
           },
           "target": {
             "additionalProperties": true,
-            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
@@ -893,7 +895,7 @@
     },
     {
       "name": "get_desktop_state",
-      "description": "Read display geometry or pointer position with metadata_only, or capture the complete primary display for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
+      "description": "Read display geometry or pointer position with metadata_only, or capture the default desktop or a named monitor for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
       "platforms": [
         "macos",
         "windows",
@@ -917,6 +919,11 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "display_id": {
+            "description": "Monitor name from metadata_only=\"display\". Omit or use \"primary\"\nfor the default desktop. Use the same display_id on desktop actions.",
+            "minLength": 1,
+            "type": "string"
+          },
           "display_only": {
             "description": "Return pixels for display only: no `capture_id`, and the frame that\ndesktop-scope x/y refer to stays the previous capture's.",
             "type": "boolean"
@@ -1821,9 +1828,10 @@
           },
           "target": {
             "additionalProperties": true,
-            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
@@ -2895,7 +2903,8 @@
                   {
                     "properties": {
                       "display_id": {
-                        "const": "primary"
+                        "minLength": 1,
+                        "type": "string"
                       },
                       "kind": {
                         "const": "primary_desktop",
@@ -3250,9 +3259,10 @@
           },
           "target": {
             "additionalProperties": true,
-            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
@@ -3538,9 +3548,10 @@
           },
           "target": {
             "additionalProperties": true,
-            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {
@@ -4228,9 +4239,10 @@
           },
           "target": {
             "additionalProperties": true,
-            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
             "properties": {
               "display_id": {
+                "minLength": 1,
                 "type": "string"
               },
               "kind": {

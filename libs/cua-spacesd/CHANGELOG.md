@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.28.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.4...cua-spacesd-v0.28.5) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-relay:** close gaps in team removal, device approval and account erasure ([#11481](https://github.com/trycua/cua/issues/11481)) ([8dc122e](https://github.com/trycua/cua/commit/8dc122e73a71c7b52159ffa723b763f74443aa78))
+* **spacesd-server:** keep process starts off the workers and close three access gaps ([#11491](https://github.com/trycua/cua/issues/11491)) ([df7e742](https://github.com/trycua/cua/commit/df7e742ad1e9110cfe0e176da13aa8c9af76c724))
+* **spacesd:** harden keychain, browser and file teleport imports ([#11489](https://github.com/trycua/cua/issues/11489)) ([a8ef0ba](https://github.com/trycua/cua/commit/a8ef0baa04fd7514306323fb70ef22111d426c7d))
+
 ## [0.28.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.3...cua-spacesd-v0.28.4) (2026-12-30)
 
 

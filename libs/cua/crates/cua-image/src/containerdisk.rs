@@ -11,7 +11,6 @@ use std::time::Duration;
 use cua_vmm::VmmError;
 use cua_vmm::disk_image::{AdmittedDisk, DiskFormat};
 use flate2::Compression;
-use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
 use crate::cache::{CacheLock, ImageCache, LOCK_STALE};
@@ -23,26 +22,16 @@ use crate::media_types::{
     CONTAINER_DISK_PATH, CONTAINER_DISK_UID, OCI_LAYER_GZIP, is_vm_media_type,
 };
 use crate::registry::RegistryClient;
-use crate::untar::Untar;
+use crate::untar::{Untar, decompressed};
 
-/// Open a layer file, transparently gunzipping it (by magic bytes). `read`
-/// counts the layer's bytes consumed so far.
+/// Opens the tar of a layer file ([`decompressed`]). `read` counts the layer's
+/// bytes consumed so far.
 fn open_layer(path: &Path, read: Arc<AtomicU64>) -> Result<Box<dyn Read>> {
-    let mut f = std::fs::File::open(path)?;
-    let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
     let f = CountingReader {
         inner: std::fs::File::open(path)?,
         read,
     };
-    if n == 2 && magic == [0x1f, 0x8b] {
-        Ok(Box::new(GzDecoder::new(BufReader::with_capacity(
-            1 << 20,
-            f,
-        ))))
-    } else {
-        Ok(Box::new(BufReader::with_capacity(1 << 20, f)))
-    }
+    Ok(decompressed(BufReader::with_capacity(1 << 20, f))?)
 }
 
 /// A reader that counts the bytes read through it.
@@ -148,7 +137,7 @@ fn settle(dir: &Path, disk: &Path) -> Result<bool> {
     }
 }
 
-/// Extract `disk/disk.img` from a (possibly gzipped) layer tar into `dest`.
+/// Extract `disk/disk.img` from a (possibly compressed) layer tar into `dest`.
 /// Returns `false` when the layer does not contain it. The disk is admitted
 /// ([`AdmittedDisk::admit`]) before it gets its name: one that refers to
 /// other files, or is no qcow2 or raw disk, is an error and leaves nothing,
@@ -600,6 +589,37 @@ mod tests {
         // Deterministic: packing again yields the same digest.
         let again = pack(&disk, "arm64", &d.path().join("out2")).unwrap();
         assert_eq!(again.layers[0].0.digest, desc.digest);
+    }
+
+    /// eStargz and parallel gzip write a layer as several gzip members, and a
+    /// registry may serve it zstd compressed: the disk is found in each.
+    #[test]
+    fn extract_reads_every_gzip_member_and_zstd() {
+        let d = tempfile::tempdir().unwrap();
+        let disk = d.path().join("in");
+        let payload = vec![7u8; 5000];
+        std::fs::write(&disk, &payload).unwrap();
+        let img = pack(&disk, "arm64", &d.path().join("out")).unwrap();
+        let mut raw = Vec::new();
+        open_layer(&img.layers[0].1, Arc::default())
+            .unwrap()
+            .read_to_end(&mut raw)
+            .unwrap();
+        let gz = |part: &[u8]| {
+            let mut w = GzEncoder::new(Vec::new(), Compression::default());
+            w.write_all(part).unwrap();
+            w.finish().unwrap()
+        };
+        // Split after the entry of `disk/`, as eStargz does.
+        let members = [gz(&raw[..512]), gz(&raw[512..])].concat();
+        let zstd = zstd::stream::encode_all(&raw[..], 3).unwrap();
+        for (name, blob) in [("members", members), ("zstd", zstd)] {
+            let layer = d.path().join(name);
+            std::fs::write(&layer, blob).unwrap();
+            let dest = d.path().join(format!("{name}.qcow2"));
+            assert!(extract_disk(&layer, &dest).unwrap(), "{name}");
+            assert_eq!(std::fs::read(&dest).unwrap(), payload, "{name}");
+        }
     }
 
     /// Whatever a layer holds is checked before it gets a name a later step

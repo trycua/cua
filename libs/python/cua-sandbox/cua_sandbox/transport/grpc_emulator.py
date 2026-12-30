@@ -201,6 +201,23 @@ class GRPCEmulatorTransport(Transport):
     async def _send_touch(self, event: pb2.TouchEvent) -> None:
         await self._rpc(self._stub.sendTouch, event)
 
+    def _tap(self, x: int, y: int, count: int) -> None:
+        """Blocks. In one thread, which a cancelled caller does not stop between
+        the press and the release: that finger would be part of every later touch."""
+        assert self._stub is not None, "Transport not connected"
+        send = self._stub.sendTouch
+        for _ in range(count):
+            try:
+                send(
+                    pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=1)]),
+                    timeout=_RPC_TIMEOUT,
+                )
+            finally:
+                send(
+                    pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=0)]),
+                    timeout=_RPC_TIMEOUT,
+                )
+
     # ── Transport interface ───────────────────────────────────────────────────
 
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
@@ -236,14 +253,7 @@ class GRPCEmulatorTransport(Transport):
 
         if action in ("left_click", "right_click", "double_click"):
             x, y = int(params["x"]), int(params["y"])
-            n_taps = 2 if action == "double_click" else 1
-            for _ in range(n_taps):
-                await self._send_touch(
-                    pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=1)])
-                )
-                await self._send_touch(
-                    pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=0)])
-                )
+            await asyncio.to_thread(self._tap, x, y, 2 if action == "double_click" else 1)
             return {}
 
         if action == "mouse_down":

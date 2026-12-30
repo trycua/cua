@@ -15,6 +15,7 @@ import urllib.request
 import urllib.response
 from concurrent import futures
 from pathlib import Path
+from types import SimpleNamespace
 
 import grpc
 import pytest
@@ -865,3 +866,35 @@ async def test_a_stopped_emulator_is_not_running_because_of_a_longer_name(monkey
     monkeypatch.setattr(subprocess, "run", pgrep)
     vms = await android.AndroidEmulatorRuntime().list()
     assert [vm["name"] for vm in vms if vm["status"] == "running"] == ["box-2", "my.vm"]
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "failed"])
+async def test_a_tap_always_lifts_the_finger(outcome):
+    loop, pressed, go = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    lifted, pressures = asyncio.Event(), []
+
+    def send_touch(event, timeout):
+        pressure = event.touches[0].pressure
+        pressures.append(pressure)
+        if not pressure:
+            loop.call_soon_threadsafe(lifted.set)
+            return
+        loop.call_soon_threadsafe(pressed.set)
+        go.wait(5)
+        if outcome == "failed":
+            raise TimeoutError("no answer")
+
+    transport = grpc_emulator.GRPCEmulatorTransport(token=TOKEN)
+    transport._stub = SimpleNamespace(sendTouch=send_touch)
+    tap = asyncio.ensure_future(transport.send("left_click", x=1, y=2))
+    await asyncio.wait_for(pressed.wait(), 5)
+    if outcome == "cancelled":
+        tap.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tap
+    go.set()
+    if outcome == "failed":
+        with pytest.raises(TimeoutError):
+            await tap
+    await asyncio.wait_for(lifted.wait(), 5)
+    assert pressures == [1, 0]

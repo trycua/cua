@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 import struct
@@ -41,7 +42,14 @@ class RfbServer:
                 return
             threading.Thread(target=self._serve, args=(sock,), daemon=True).start()
 
+    def paint(self) -> None:
+        """Send the screen to the last client."""
+        rect = struct.pack(">HHHHi", 0, 0, WIDTH, HEIGHT, 0)
+        self._sock.sendall(b"\0\0\0\x01" + rect + b"\x40" * (WIDTH * HEIGHT * 4))
+
     def _serve(self, sock: socket.socket) -> None:
+        self._sock = sock
+
         def read(count: int) -> bytes:
             data = b""
             while len(data) < count:
@@ -72,8 +80,7 @@ class RfbServer:
                 elif kind == 3:
                     read(9)
                     if self.paints:
-                        rect = struct.pack(">HHHHi", 0, 0, WIDTH, HEIGHT, 0)
-                        sock.sendall(b"\0\0\0\x01" + rect + b"\x40" * (WIDTH * HEIGHT * 4))
+                        self.paint()
                 else:
                     read({4: 7, 5: 5}[kind])
         except (EOFError, OSError):
@@ -160,6 +167,50 @@ async def test_a_screenshot_that_never_comes_fails_and_leaves_no_file(
         await transport.screenshot()
     assert list(tmp_path.iterdir()) == []
     await transport.disconnect()
+
+
+async def test_parallel_calls_each_get_their_own_answer(serve):
+    server = serve()
+    transport = VNCTransport(port=server.port)
+    await transport.connect()
+    # Answered at different speeds: a screenshot by the server, a pause by a timer.
+    pauses = [asyncio.to_thread(transport._client.pause, 0.05) for _ in range(5)]
+    shots = await asyncio.gather(*pauses, *(transport.screenshot() for _ in range(10)))
+    assert all(shot.startswith(b"\x89PNG") for shot in shots[5:])
+    await transport.disconnect()
+
+
+async def test_a_late_answer_is_not_the_answer_to_the_next_call(serve):
+    server = serve(paints=False)
+    transport = VNCTransport(port=server.port)
+    await transport.connect()
+    transport._client.timeout = 0.3
+    with pytest.raises(TimeoutError):
+        await transport.screenshot()
+    transport._client.timeout = 10
+    server.paints = True
+    following = asyncio.ensure_future(transport.screenshot())
+    await asyncio.sleep(0.2)
+    server.paint()  # the answer to the first one
+    assert (await following).startswith(b"\x89PNG")
+    await transport.disconnect()
+
+
+async def test_disconnect_closes_a_connection_with_an_unanswered_call(serve, short_timeout):
+    server = serve(paints=False)
+    transport = VNCTransport(port=server.port)
+    await transport.connect()
+    with pytest.raises(TimeoutError):
+        await transport.screenshot()
+    await transport.disconnect()
+    assert server.closed.wait(5)
+
+
+async def test_a_handshake_that_times_out_closes_the_connection(serve, short_timeout):
+    server = serve(answers=False)
+    with pytest.raises(TimeoutError, match="did not answer"):
+        await VNCTransport(port=server.port).connect()
+    assert server.closed.wait(5)
 
 
 async def test_ssh_is_closed_when_vnc_cannot_connect(monkeypatch):

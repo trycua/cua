@@ -19,6 +19,7 @@ from e2b import (
     AsyncSandbox,
     CommandExitException,
     GitUpstreamException,
+    InvalidArgumentException,
     Sandbox,
     SandboxException,
 )
@@ -509,3 +510,73 @@ def test_a_command_whose_input_cannot_be_written(running):
         assert procs[0].done
     finally:
         set_backend(None)
+
+
+# ── names that look like git options ──────────────────────────────────────────
+
+
+@pytest.fixture
+def cloned(guest, remote):
+    """A clone (from a path) with one change that is not committed."""
+    repo = guest.home / "r"
+    do(guest.sb.git.clone(str(remote.path), str(repo)))
+    (repo / "a.txt").write_text("changed\n")
+    return repo
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda git, repo, run: git.pull(repo, f"--upload-pack={run}"),
+        lambda git, repo, run: git.pull(repo, branch=f"--upload-pack={run}"),
+        lambda git, repo, run: git.push(repo, f"--receive-pack={run}"),
+        lambda git, repo, run: git.push(repo, branch=f"--receive-pack={run}"),
+        lambda git, repo, run: git.push(repo, branch=f"--receive-pack={run}", set_upstream=False),
+    ],
+    ids=["pull-remote", "pull-branch", "push-remote", "push-branch", "push-branch-only"],
+)
+def test_a_remote_or_branch_name_runs_no_program(guest, cloned, call):
+    ran = guest.home / "ran"
+    try:
+        do(call(guest.sb.git, str(cloned), f"touch {ran};"))
+    except (InvalidArgumentException, CommandExitException) as e:
+        error = e
+    assert not ran.exists()
+    assert isinstance(error, InvalidArgumentException) and "start with '-'" in str(error)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda git, repo: git.checkout_branch(repo, "--force"),
+        lambda git, repo: git.reset(repo, target="--hard"),
+        lambda git, repo: git.delete_branch(repo, "--list"),
+        lambda git, repo: git.remote_get(repo, "--all"),
+        lambda git, repo: git.remote_add(repo, "--mirror=fetch", "https://example.com/r.git"),
+    ],
+    ids=["checkout", "reset", "delete", "remote-get", "remote-add"],
+)
+def test_a_name_is_no_option_of_a_local_command(guest, cloned, call):
+    try:
+        do(call(guest.sb.git, str(cloned)))
+        error = None
+    except (InvalidArgumentException, CommandExitException) as e:
+        error = e
+    assert (cloned / "a.txt").read_text() == "changed\n"  # `--force` and `--hard` discard it
+    assert isinstance(error, InvalidArgumentException) and "start with '-'" in str(error)
+
+
+def test_the_previous_branch_can_be_checked_out(guest, cloned):
+    git, repo = guest.sb.git, str(cloned)
+    do(git.create_branch(repo, "topic"))
+    do(git.checkout_branch(repo, "main"))
+    do(git.checkout_branch(repo, "-"))
+    assert do(git.status(repo)).current_branch == "topic"
+
+
+def test_a_path_or_value_that_starts_with_a_dash_is_taken_as_it_is(guest):
+    git = guest.sb.git
+    do(git.init("--bare"))
+    assert (guest.home / "--bare" / ".git").is_dir()
+    do(git.set_config("core.pager", "-R"))
+    assert do(git.get_config("core.pager")) == "-R"

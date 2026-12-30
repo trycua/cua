@@ -162,6 +162,23 @@ class TestCandidates:
         )
         assert peer.key() in {c.key() for c in cands}
 
+    def test_a_peer_click_on_the_gold_element_is_no_distractor(self):
+        """Another pixel of the same button is the same, correct answer."""
+        gold = ActionRecord("ClickAction", {"x": 72, "y": 145})
+        els = _elements()
+        target = target_element(gold, els)
+        assert target.role == "Button"
+        same = ActionRecord("ClickAction", {"x": 75, "y": 147})
+        assert target_element(same, els) is target
+        other = ActionRecord("RightClickAction", {"x": 75, "y": 147})
+        args = dict(gold=gold, peer_actions=[same, other], max_options=10)
+        keys = {c.key() for c in build_candidates(**args, elements=els, rng=random.Random(4))}
+        assert same.key() not in keys and other.key() in keys
+        # On a slider the pixel is the answer.
+        target.role = "Slider"
+        keys = {c.key() for c in build_candidates(**args, elements=els, rng=random.Random(4))}
+        assert same.key() in keys
+
     def test_same_target_type_confusions_are_offered(self):
         gold = ActionRecord("ClickAction", {"x": 72, "y": 145})
         cands = build_candidates(

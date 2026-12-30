@@ -93,21 +93,23 @@ _AIM_TOLERANCE_PX = 14  # ~half the Cacodemon's own bbox width at basic.cfg's ty
 
 # Per-scenario: (cfg filename, turn/move-left button name, turn/move-right
 # button name, attack button name, hostile actor names to treat as "target"
-# (labels buffer `object_name`; DoomPlayer itself is always excluded)).
+# (labels buffer `object_name`)). The names are the monsters the scenario
+# spawns, each spelled out: the buffer also labels the player, bullet puffs,
+# blood and corpses ("DeadDemon"), and none of those is a thing to shoot at.
 SCENARIOS: dict[str, dict] = {
     "basic": {
         "cfg": "basic.cfg",
         "left": "MOVE_LEFT",
         "right": "MOVE_RIGHT",
         "attack": "ATTACK",
-        "hostile_names": None,  # None = "any non-DoomPlayer label"
+        "hostile_names": ("Cacodemon",),
     },
     "defend_the_center": {
         "cfg": "defend_the_center.cfg",
         "left": "TURN_LEFT",
         "right": "TURN_RIGHT",
         "attack": "ATTACK",
-        "hostile_names": None,
+        "hostile_names": ("Demon", "MarineChainsawVzd"),
     },
 }
 
@@ -127,14 +129,13 @@ class DoomFrame:
     game_variables: dict
 
 
-def _pick_target(labels, hostile_names: tuple[str, ...] | None,
+def _pick_target(labels, hostile_names: tuple[str, ...],
                  screen_center_x: float) -> float | None:
     """Returns the x-center (in screen pixels) of the hostile actor closest
     to horizontal screen-center, or None if no hostile actor is visible.
     Real ground truth from ViZDoom's labels buffer -- never inferred from
     pixels."""
-    candidates = [l for l in labels if l.object_name != "DoomPlayer"
-                  and (hostile_names is None or l.object_name in hostile_names)]
+    candidates = [l for l in labels if l.object_name in hostile_names]
     if not candidates:
         return None
     return min((l.x + l.width / 2.0 for l in candidates), key=lambda x: abs(x - screen_center_x))

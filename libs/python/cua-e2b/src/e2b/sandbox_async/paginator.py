@@ -70,7 +70,7 @@ def _token(offset: int) -> str:
 def _page(paginator, items: list) -> list:
     """The page `paginator` is at, and its cursor state moved on."""
     start = _offset(paginator._next_token)
-    size = paginator.limit or DEFAULT_PAGE
+    size = int(paginator.limit or DEFAULT_PAGE)
     page = items[start : start + size]
     more = start + size < len(items)
     paginator._next_token = _token(start + size) if more else None
@@ -152,6 +152,7 @@ class AsyncSnapshotPaginator(SnapshotPaginatorBase):
         if not self.has_next:
             raise Exception("No more items to fetch")
         ConnectionConfig(**merge_api_params(self._opts, opts))
+        _check_limit(self.limit)
         _offset(self._next_token)
         try:
             found = await get_backend().list_snapshots()

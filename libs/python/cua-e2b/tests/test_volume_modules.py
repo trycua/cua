@@ -28,7 +28,7 @@ from e2b.volume.types import (
     VolumeInfo,
 )
 from e2b.volume.utils import DualMethod, RawEntryStat, convert_volume_entry_stat
-from e2b.volume.volume_async import MARKER, AsyncVolume, mount_source
+from e2b.volume.volume_async import DIR_MARKER, MARKER, AsyncVolume, mount_source
 from e2b.volume.volume_sync import Volume
 from fake_backend import FakeBackend
 
@@ -572,3 +572,18 @@ def test_an_object_for_a_place_outside_the_volumes_is_refused(cls, volume_id):
     """Its file calls would reach the rest of the user's Cua Volume."""
     with pytest.raises(InvalidArgumentException, match="one folder name"):
         cls(volume_id, "data")
+
+
+@pytest.mark.parametrize("path", [MARKER, f"d/{DIR_MARKER}"])
+async def test_the_markers_are_no_files_of_a_volume(vol, path):
+    """Removing one would lose the volume, or an empty directory of it."""
+    await vol.make_dir("d")
+    for call in (vol.remove(path), vol.read_file(path), vol.update_metadata(path, uid=1)):
+        with pytest.raises(VolumePathNotFoundException):
+            await call
+    assert not await vol.exists(path)
+    for call in (vol.make_dir(path), vol.write_file(f"{path}/x", b"", force=True)):
+        with pytest.raises(InvalidArgumentException):
+            await call
+    assert (await AsyncVolume.connect("data")).volume_id == "data"
+    assert await vol.exists("d")

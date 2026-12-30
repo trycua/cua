@@ -578,7 +578,13 @@ async def _copy_step(
     roots: Dict[str, str] = {}
     for member, target, content in _archive_placements(data, dest):
         if member.isdir():
-            await sb.commands.run(f"mkdir -p {shlex.quote(target)}", user="root", timeout=60)
+            made = f"mkdir -p {shlex.quote(target)}"
+            bits = member.mode & 0o7777
+            if mode is None and bits != 0o755 and target != (dest.rstrip("/") or "/"):
+                # As in Docker, a directory that is there already keeps its own mode.
+                quoted = shlex.quote(target)
+                made = f"[ -d {quoted} ] || {{ {made} && chmod {bits:o} {quoted}; }}"
+            await sb.commands.run(made, user="root", timeout=60)
         elif member.issym():
             parent = posixpath.dirname(target)
             await sb.commands.run(
@@ -711,8 +717,13 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                 deadline = loop.time() + READY_TIMEOUT_S
                 while True:
                     try:
+                        # A check may itself wait (`wait_for_timeout`): it has all the time left.
                         await sb.commands.run(
-                            spec["readyCmd"], user=user, cwd=cwd, envs=envs, timeout=30
+                            spec["readyCmd"],
+                            user=user,
+                            cwd=cwd,
+                            envs=envs,
+                            timeout=max(1, deadline - loop.time()),
                         )
                         break
                     except Exception:  # noqa: BLE001 - not ready yet

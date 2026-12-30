@@ -106,6 +106,10 @@ else
         warn "✗ Failed to install Wallpaper Manager APK"
     fi
 fi
+# Without this the app cannot open the image it is asked to set.
+interruptible timeout -k 5 60 adb shell pm grant com.example.cua.wallpaper \
+    android.permission.READ_EXTERNAL_STORAGE ||
+    warn "✗ Wallpaper Manager may not read images"
 
 # No in-guest daemon on Android (cua-spacesd does not target Android yet):
 # clients drive the emulator over ADB. Keep the container alive with the

@@ -2618,7 +2618,7 @@ mod engine_impl {
         }
 
         async fn egress(&self, name: &str) -> Result<crate::egress::EgressPolicy> {
-            Ok(crate::container::egress::kept(name)
+            Ok(crate::container::egress::kept(name)?
                 .map(|k| k.policy)
                 .unwrap_or_default())
         }

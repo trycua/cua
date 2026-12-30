@@ -1289,6 +1289,21 @@ impl MicroVmRuntime {
         try_lock_exclusive(&locks.join(name))
     }
 
+    /// Keeps checkpoint `name` from being deleted until the returned file is
+    /// dropped. Waits for a delete that is under way; other users of the
+    /// checkpoint are not in the way.
+    async fn hold_checkpoint(&self, name: &str) -> Result<std::fs::File> {
+        let locks = self.cfg.root.join("checkpoints").join(".locks");
+        std::fs::create_dir_all(&locks)?;
+        let path = locks.join(name);
+        blocking(move || {
+            let f = lock_file(&path)?;
+            f.lock_shared()?;
+            Ok(f)
+        })
+        .await
+    }
+
     fn base_dir(&self, base: &str) -> PathBuf {
         self.cfg.root.join("bases").join(base)
     }
@@ -3915,25 +3930,28 @@ impl Runtime for MicroVmRuntime {
             if self.dir(new_name).exists() {
                 return Err(VmmError::AlreadyExists(new_name.into()));
             }
-            if self.cfg.vmm == Vmm::Qemu {
-                // Windows refuses to rename a directory whose files QEMU holds open:
-                // the VM's files get a second name in the new directory (hard
-                // links), and the member's directory is retired (cleaned once
-                // the VM is gone).
-                let (from, to) = (self.dir(member), self.dir(new_name));
-                std::fs::create_dir_all(&to)?;
-                for f in ["scratch.ext4", "console.log", "qemu.log"] {
-                    if from.join(f).exists() {
-                        std::fs::hard_link(from.join(f), to.join(f))?;
+            let (from, to) = (self.dir(member), self.dir(new_name));
+            crate::tree::rename(&tree_key(member), &tree_key(new_name), &to, || {
+                if self.cfg.vmm == Vmm::Qemu {
+                    // Windows refuses to rename a directory whose files QEMU holds open:
+                    // the VM's files get a second name in the new directory (hard
+                    // links), and the member's directory is retired (cleaned once
+                    // the VM is gone).
+                    std::fs::create_dir_all(&to)?;
+                    for f in ["scratch.ext4", "console.log", "qemu.log"] {
+                        if from.join(f).exists() {
+                            std::fs::hard_link(from.join(f), to.join(f))?;
+                        }
                     }
+                    let _ = std::fs::remove_file(from.join("state.json"));
+                    let _ = std::fs::write(from.join("retired"), b"claimed");
+                } else {
+                    // The VMM's working directory, sockets and console move with
+                    // the directory: it keeps running under its new name.
+                    std::fs::rename(&from, &to)?;
                 }
-                let _ = std::fs::remove_file(from.join("state.json"));
-                let _ = std::fs::write(from.join("retired"), b"claimed");
-            } else {
-                // The VMM's working directory, sockets and console move with
-                // the directory: it keeps running under its new name.
-                std::fs::rename(self.dir(member), self.dir(new_name))?;
-            }
+                Ok(())
+            })?;
             st.name = new_name.to_string();
             if let Some(b) = &mut st.mem_base
                 && let Ok(rest) = b.path.strip_prefix(self.dir(member))
@@ -3989,8 +4007,18 @@ impl Runtime for MicroVmRuntime {
         let new_dir = self.dir(new_name);
         let ckpt = self.checkpoint_dir(source);
         if ckpt.join("meta.json").is_file() {
-            let meta: SnapshotMeta =
-                serde_json::from_slice(&std::fs::read(ckpt.join("meta.json"))?)?;
+            // Until the fork is saved (it then counts as a user of the
+            // checkpoint) or has its own copy of the disk.
+            let _held = self.hold_checkpoint(source).await?;
+            let meta = match std::fs::read(ckpt.join("meta.json")) {
+                Ok(m) => m,
+                // Deleted while this waited.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(VmmError::NotFound(source.into()));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let meta: SnapshotMeta = serde_json::from_slice(&meta)?;
             if !meta.memory && self.standby_limit() > 0 {
                 // A standby of this checkpoint (booted from its disk and
                 // paused) becomes the fork: it is running when `start` looks.
@@ -4245,9 +4273,22 @@ impl Runtime for MicroVmRuntime {
         }
         let _reserved = self.reserve_checkpoint(checkpoint)?.ok_or_else(|| {
             VmmError::invalid(format!(
-                "checkpoint {checkpoint} is being saved or deleted; try again when that is done"
+                "checkpoint {checkpoint} is being saved, forked or deleted; try again when that \
+                 is done"
             ))
         })?;
+        // A fork made but not started yet has no disk or memory but this one's.
+        if let Some(f) = self
+            .all_states()
+            .into_iter()
+            .find(|s| s.restore_from.as_ref() == Some(&d))
+        {
+            return Err(VmmError::invalid(format!(
+                "checkpoint '{checkpoint}' is still needed by fork '{}', which has not started \
+                 yet; start or delete it first",
+                f.name
+            )));
+        }
         if self.read_meta(&d).is_some_and(|m| m.pinned) {
             return Err(VmmError::invalid(format!(
                 "checkpoint {checkpoint} is pinned (a fork source to keep); unpin it first"
@@ -5443,6 +5484,80 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
+    }
+
+    /// A claimed member keeps the tree address it runs with.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_claim_keeps_the_members_tree_address() {
+        crate::host::temp_home();
+        crate::tree::force_enabled_in_this_test();
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["tree-vm-member"]);
+        let mut monitor = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(rt.dir("tree-vm-member"))
+            .spawn()
+            .unwrap();
+        let mut st = rt.load("tree-vm-member").unwrap();
+        st.pool_member = true;
+        st.set_process(ProcId::of(monitor.id()));
+        rt.save(&st).unwrap();
+        let had = crate::tree::join(
+            &tree_key("tree-vm-member"),
+            None,
+            &rt.dir("tree-vm-member"),
+            true,
+        )
+        .unwrap();
+        // There is no guest to take the new identity, so the claim ends the
+        // "monitor"; the VM has its new name by then.
+        rt.claim("tree-vm-member", "tree-vm", &ClaimIdentity::default())
+            .await
+            .unwrap_err();
+        monitor.wait().unwrap();
+        let next = crate::tree::assign(&tree_key("tree-vm-next"), None).unwrap();
+        assert_ne!(next, had.addr);
+        assert_eq!(crate::tree::address_by_name("tree-vm"), Some(had.addr));
+    }
+
+    /// A fork of a memory checkpoint has nothing of its own until it starts:
+    /// the checkpoint stays until then.
+    #[tokio::test]
+    async fn a_memory_checkpoint_outlives_its_forks_that_have_not_started() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &[]);
+        let ckpt = rt.checkpoint_dir("ck");
+        std::fs::create_dir_all(&ckpt).unwrap();
+        let saved = SnapshotMeta {
+            memory: true,
+            ..meta("ck")
+        };
+        std::fs::write(ckpt.join("meta.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        std::fs::write(ckpt.join("scratch.ext4"), b"disk").unwrap();
+        rt.fork("ck", "fork").await.unwrap();
+        let e = rt.delete_checkpoint("ck").await.unwrap_err().to_string();
+        assert!(e.contains("fork 'fork'"), "{e}");
+        assert_eq!(std::fs::read(ckpt.join("scratch.ext4")).unwrap(), b"disk");
+        rt.delete("fork").await.unwrap();
+        rt.delete_checkpoint("ck").await.unwrap();
+        assert!(!ckpt.exists());
+    }
+
+    /// A delete never takes a checkpoint a fork is being made from.
+    #[tokio::test]
+    async fn a_checkpoint_being_forked_is_not_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &[]);
+        std::fs::create_dir_all(rt.checkpoint_dir("ck")).unwrap();
+        let held = rt.hold_checkpoint("ck").await.unwrap();
+        // Another fork of it is not in the way.
+        let other = rt.hold_checkpoint("ck").await.unwrap();
+        rt.delete_checkpoint("ck").await.unwrap_err();
+        drop(held);
+        rt.delete_checkpoint("ck").await.unwrap_err();
+        drop(other);
+        rt.delete_checkpoint("ck").await.unwrap();
     }
 
     /// The monitor an older cua started is told by its program and directory;

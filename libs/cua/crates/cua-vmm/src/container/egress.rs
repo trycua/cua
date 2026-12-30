@@ -193,8 +193,26 @@ fn checkpoint_path(name: &str) -> PathBuf {
     dir().join("checkpoints").join(format!("{name}.json"))
 }
 
-fn read(path: &std::path::Path) -> Option<Kept> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+/// The record at `path`; `None` only when there is none. One that is there
+/// but cannot be read or understood is an error: taken for none, its
+/// container would start with the default network instead of the one it was
+/// given.
+fn read(path: &std::path::Path) -> Result<Option<Kept>> {
+    let refused = |why: String| {
+        VmmError::other(format!(
+            "the network settings in {} {why}, so Cua will not use them or replace them by the \
+             default ones",
+            path.display()
+        ))
+    };
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(refused(format!("cannot be read ({e})"))),
+    };
+    serde_json::from_slice(&data)
+        .map(Some)
+        .map_err(|e| refused(format!("are damaged or from a newer Cua ({e})")))
 }
 
 /// Where the record of a container that is being policed is.
@@ -207,10 +225,10 @@ enum Record<'a> {
 }
 
 impl Record<'_> {
-    fn get(&self, name: &str) -> Option<Kept> {
+    fn get(&self, name: &str) -> Result<Option<Kept>> {
         match self {
             Self::Named => kept(name),
-            Self::Held(k) => (*k).clone(),
+            Self::Held(k) => Ok((*k).clone()),
         }
     }
 
@@ -252,7 +270,12 @@ pub(crate) fn take_over(
     held: Option<Kept>,
     mac: &str,
 ) -> TakenOver {
-    let now = kept(name);
+    // The replacement has the name by now: a record damaged since `seen` was
+    // read is written again from that.
+    let now = kept(name).unwrap_or_else(|e| {
+        tracing::warn!(container = name, error = %e, "keeping the egress record read before");
+        seen.cloned()
+    });
     let changed = now
         .as_ref()
         .is_some_and(|n| seen.is_none_or(|s| (&s.policy, &s.network) != (&n.policy, &n.network)));
@@ -283,16 +306,22 @@ pub(crate) fn take_over(
     }
 }
 
-/// The policy kept for container `name`; `None` when none was ever set.
-pub(crate) fn kept(name: &str) -> Option<Kept> {
-    read(&path(name))
+/// The policy kept for container `name`; `None` when none was ever set. An
+/// error when there is one that cannot be used ([`read`]).
+pub(crate) fn kept(name: &str) -> Result<Option<Kept>> {
+    read(&path(name)).map_err(|e| {
+        VmmError::other(format!(
+            "{e}. Set the network of {name} again with `cua network set {name} --network \
+             internet` (or the network it should have)"
+        ))
+    })
 }
 
-/// Keeps `k` for container `name` (atomically via a unique sibling temp file).
+/// Keeps `k` for container `name`, whole also after a crash or a power loss.
 pub(crate) fn keep(name: &str, k: &Kept) -> Result<()> {
     std::fs::create_dir_all(dir())?;
     let data = serde_json::to_vec_pretty(k)?;
-    host::write_atomic(&path(name), &data)?;
+    host::write_durable(&path(name), &data)?;
     Ok(())
 }
 
@@ -319,9 +348,10 @@ pub(crate) fn forget(name: &str) {
 }
 
 /// Forgets what is kept for container `name`, unless another container took the
-/// name since `seen` was read.
+/// name since `seen` was read. A record that cannot be read counts as none, here
+/// and in `seen`: its container is gone.
 pub(crate) fn forget_unchanged(name: &str, seen: Option<&Kept>) {
-    if kept(name).as_ref() == seen {
+    if kept(name).ok().flatten().as_ref() == seen {
         forget(name);
     }
 }
@@ -333,8 +363,8 @@ pub(crate) fn keep_for_checkpoint(from: &str, checkpoint: &str) -> Result<()> {
     std::fs::create_dir_all(dir().join("checkpoints"))?;
     // Written even without a policy: an earlier checkpoint of this name may
     // have left one.
-    let k = kept(from).unwrap_or_default().copied(false);
-    host::write_atomic(&path, &serde_json::to_vec_pretty(&k)?)?;
+    let k = kept(from)?.unwrap_or_default().copied(false);
+    host::write_durable(&path, &serde_json::to_vec_pretty(&k)?)?;
     Ok(())
 }
 
@@ -345,8 +375,11 @@ pub(crate) fn forget_checkpoint(checkpoint: &str) {
 
 /// What a fork of checkpoint or base `source` starts with. A checkpoint made
 /// before checkpoints had records of their own has it under its plain name.
-pub(crate) fn kept_for_checkpoint(source: &str) -> Option<Kept> {
-    read(&checkpoint_path(source)).or_else(|| kept(source))
+pub(crate) fn kept_for_checkpoint(source: &str) -> Result<Option<Kept>> {
+    match read(&checkpoint_path(source))? {
+        Some(k) => Ok(Some(k)),
+        None => kept(source),
+    }
 }
 
 /// After a warm-pool claim renamed container `from` to `to`: its record moves
@@ -354,7 +387,7 @@ pub(crate) fn kept_for_checkpoint(source: &str) -> Option<Kept> {
 /// tree it was in (its own when it had none), since the container did not move
 /// networks when it was renamed.
 pub(crate) fn rename_claimed(from: &str, to: &str) -> Result<()> {
-    let Some(mut k) = kept(from) else {
+    let Some(mut k) = kept(from)? else {
         return Ok(());
     };
     k.tree = Some(claimed_tree(k.tree, from));
@@ -391,38 +424,44 @@ pub(crate) fn settings_from(k: Option<&Kept>) -> Option<NetworkSettings> {
 /// The network settings in force for `name` under the secure default
 /// (`None` under the old open default): its own, or its old policy
 /// migrated.
-pub(crate) fn settings(name: &str) -> Option<NetworkSettings> {
+pub(crate) fn settings(name: &str) -> Result<Option<NetworkSettings>> {
     if !secure() {
-        return None;
+        return Ok(None);
     }
-    settings_from(kept(name).as_ref())
+    Ok(settings_from(kept(name)?.as_ref()))
 }
 
 /// The tree `name` belongs to given its kept record `k` (without reading
 /// `name`'s own on-disk record).
-pub(crate) fn tree_of_from(name: &str, k: Option<&Kept>) -> String {
+pub(crate) fn tree_of_from(name: &str, k: Option<&Kept>) -> Result<String> {
     let tree = k
         .and_then(|k| k.tree.clone())
         .unwrap_or_else(|| name.to_string());
     canonical_tree(&tree, |root| {
         // The root names a file: only a real container name is looked up.
-        crate::types::validate_name(root).ok()?;
-        kept(root).and_then(|k| k.tree)
+        if crate::types::validate_name(root).is_err() {
+            return Ok(None);
+        }
+        Ok(kept(root)?.and_then(|k| k.tree))
     })
 }
 
 /// The tree `name` belongs to.
-pub(crate) fn tree_of(name: &str) -> String {
-    tree_of_from(name, kept(name).as_ref())
+pub(crate) fn tree_of(name: &str) -> Result<String> {
+    tree_of_from(name, kept(name)?.as_ref())
 }
 
 /// A tree named by its root Space (`local:<name>`, what a child is told) is the tree the root's container really sits
 /// in: a warm-claimed home keeps its pool member's tree, so its children must join THAT network, not a new one.
-pub(crate) fn canonical_tree(tree: &str, root_tree: impl Fn(&str) -> Option<String>) -> String {
-    match tree.strip_prefix("local:").and_then(root_tree) {
-        Some(real) => real,
-        None => tree.to_string(),
-    }
+pub(crate) fn canonical_tree(
+    tree: &str,
+    root_tree: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<String> {
+    let real = match tree.strip_prefix("local:") {
+        Some(root) => root_tree(root)?,
+        None => None,
+    };
+    Ok(real.unwrap_or_else(|| tree.to_string()))
 }
 
 #[cfg(test)]
@@ -431,11 +470,17 @@ mod canonical_tree_tests {
 
     #[test]
     fn the_children_of_a_claimed_home_join_the_homes_real_network() {
-        let kept = |root: &str| (root == "fancy-civet").then(|| "cua-pool-1".to_string());
-        assert_eq!(canonical_tree("local:fancy-civet", kept), "cua-pool-1");
+        let kept = |root: &str| Ok((root == "fancy-civet").then(|| "cua-pool-1".to_string()));
+        assert_eq!(
+            canonical_tree("local:fancy-civet", kept).unwrap(),
+            "cua-pool-1"
+        );
         // A home made cold has no kept tree: its tree is its id, as before.
-        assert_eq!(canonical_tree("local:cold", kept), "local:cold");
-        assert_eq!(canonical_tree("not-a-space-id", kept), "not-a-space-id");
+        assert_eq!(canonical_tree("local:cold", kept).unwrap(), "local:cold");
+        assert_eq!(
+            canonical_tree("not-a-space-id", kept).unwrap(),
+            "not-a-space-id"
+        );
     }
 
     #[test]
@@ -453,7 +498,7 @@ mod canonical_tree_tests {
             ..Default::default()
         };
         assert_eq!(
-            super::tree_of_from("member", Some(&member)),
+            super::tree_of_from("member", Some(&member)).unwrap(),
             "local:../outside"
         );
     }
@@ -793,8 +838,8 @@ pub(crate) fn tree_network_request(
 
 /// Whether container `name` is policed: always under the secure default,
 /// else when its policy blocks anything.
-pub(crate) fn blocks(name: &str) -> bool {
-    secure() || kept(name).is_some_and(|k| policy_blocks(&k.policy))
+pub(crate) fn blocks(name: &str) -> Result<bool> {
+    Ok(secure() || kept(name)?.is_some_and(|k| policy_blocks(&k.policy)))
 }
 
 /// The MAC address a container's rules are keyed by: the one its endpoint
@@ -1925,7 +1970,7 @@ impl ContainerRuntime {
             None => egress::new_engine_mac()?,
         };
         let cfg = self
-            .mac_config(name, &tree_of(name), &mac)
+            .mac_config(name, &tree_of(name)?, &mac)
             .await?
             .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
         let (net, endpoint) = cfg
@@ -2268,7 +2313,7 @@ impl ContainerRuntime {
             .inspect(id)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
-        let previous_kept = record.get(name);
+        let previous_kept = record.get(name)?;
         let previous = previous_kept.as_ref().and_then(|k| k.table.clone());
         let network = settings_from(previous_kept.as_ref());
         if network.is_none() && !legacy.blocks_anything() {
@@ -2349,7 +2394,7 @@ impl ContainerRuntime {
     /// counters of its drop rules on the engine host (by rule, so the
     /// destination is the rule's network).
     pub(crate) async fn blocked(&self, name: &str) -> Result<Vec<egress::NetworkEvent>> {
-        let Some(k) = kept(name) else {
+        let Some(k) = kept(name)? else {
             return Ok(vec![]);
         };
         let Some(table) = k.table else {
@@ -2390,15 +2435,18 @@ impl ContainerRuntime {
     /// (`resolv_key`): the removal goes through the helper, which must not be
     /// started for a file that was never written.
     pub(crate) async fn unpolice(&self, name: &str, mac: Option<&str>, resolv_key: Option<&str>) {
-        let record = kept(name);
+        // One that cannot be read goes with its container, like none.
+        let read = kept(name);
+        let unknown = read.is_err();
+        let record = read.ok().flatten();
         let ours = record.as_ref().is_none_or(|k| k.belongs_to(mac));
         let mut tables: Vec<String> = Vec::new();
         if ours {
             tables.extend(record.as_ref().and_then(|k| k.table.clone()));
         }
         // Under the secure default every container has rules, also one whose
-        // record does not say so.
-        if secure() || !ours {
+        // record does not say so (or cannot be read).
+        if secure() || !ours || unknown {
             tables.extend(mac.map(egress::engine_table));
         }
         tables.dedup();
@@ -2411,11 +2459,13 @@ impl ContainerRuntime {
         if !ours {
             return;
         }
-        let tree = tree_of(name);
+        let tree = tree_of_from(name, record.as_ref());
         egress::forget_counted(name);
         forget_unchanged(name, record.as_ref());
         // Its tree's network goes with the tree's last member.
-        self.drop_tree_network_if_empty(&tree).await;
+        if let Ok(tree) = tree {
+            self.drop_tree_network_if_empty(&tree).await;
+        }
     }
 
     /// Whether stopped container `i` must be recreated before it may start
@@ -2425,9 +2475,9 @@ impl ContainerRuntime {
         &self,
         name: &str,
         i: &bollard::models::ContainerInspectResponse,
-    ) -> bool {
-        if !blocks(name) {
-            return false;
+    ) -> Result<bool> {
+        if !blocks(name)? {
+            return Ok(false);
         }
         let labelled = labelled_mac(i);
         let running = matches!(
@@ -2455,14 +2505,17 @@ impl ContainerRuntime {
             .map(|n| n.keys().cloned().collect())
             .unwrap_or_default();
         // Under the secure default it must be on its tree's network.
-        let expected = secure().then(|| tree_network(&super::home_tag(), &tree_of(name)));
-        must_recreate(
+        let expected = match secure() {
+            true => Some(tree_network(&super::home_tag(), &tree_of(name)?)),
+            false => None,
+        };
+        Ok(must_recreate(
             expected.as_deref(),
             &networks,
             labelled.as_deref(),
             configured.as_deref(),
             raw_dropped,
-        )
+        ))
     }
 
     /// Starts container `name` under the policy kept for it. The policy is
@@ -2489,11 +2542,11 @@ impl ContainerRuntime {
     }
 
     async fn start_with(&self, name: &str, id: &str, mut record: Record<'_>) -> Result<()> {
+        let policy = enforced(record.get(name)?.as_ref());
         // A Space stopped while its tree network was removed (#9621) must get one back before anything looks at it.
         if secure() {
             self.repair_missing_tree_network(name, id).await;
         }
-        let policy = enforced(record.get(name).as_ref());
         let mut known = match &policy {
             Some(p) => self.police_with(name, id, p, None, &mut record).await?,
             None => None,
@@ -2658,12 +2711,12 @@ mod tests {
             drop_labels: vec![("a".into(), "b".into())],
         };
         let same = child.clone().copied(false);
-        assert_eq!(tree_of_from("fork", Some(&same)), "local:root");
+        assert_eq!(tree_of_from("fork", Some(&same)).unwrap(), "local:root");
         let apart = child.copied(true);
         assert_eq!(apart.tree, None);
         assert_eq!(
-            tree_of_from("fork", Some(&apart)),
-            tree_of_from("fork", None)
+            tree_of_from("fork", Some(&apart)).unwrap(),
+            tree_of_from("fork", None).unwrap()
         );
         assert!(apart.network.is_some(), "the network settings stay");
         assert!(apart.table.is_none());
@@ -3092,16 +3145,25 @@ mod tests {
         keep(other, &policy("192.0.2.0/24")).unwrap();
         // A checkpoint of `other` named as the running container `box`.
         keep_for_checkpoint(other, box_).unwrap();
-        assert_eq!(kept(box_), Some(policy("10.0.0.0/8")));
-        assert_eq!(kept_for_checkpoint(box_), Some(policy("192.0.2.0/24")));
+        assert_eq!(kept(box_).unwrap(), Some(policy("10.0.0.0/8")));
+        assert_eq!(
+            kept_for_checkpoint(box_).unwrap(),
+            Some(policy("192.0.2.0/24"))
+        );
         forget_checkpoint(box_);
-        assert_eq!(kept(box_), Some(policy("10.0.0.0/8")));
+        assert_eq!(kept(box_).unwrap(), Some(policy("10.0.0.0/8")));
         // One made without a policy does not keep an older one's.
         keep_for_checkpoint(other, "ckpt-ns-c").unwrap();
         keep_for_checkpoint("ckpt-ns-unknown", "ckpt-ns-c").unwrap();
-        assert_eq!(kept_for_checkpoint("ckpt-ns-c"), Some(Kept::default()));
+        assert_eq!(
+            kept_for_checkpoint("ckpt-ns-c").unwrap(),
+            Some(Kept::default())
+        );
         // A checkpoint from before they were kept apart.
-        assert_eq!(kept_for_checkpoint(other), Some(policy("192.0.2.0/24")));
+        assert_eq!(
+            kept_for_checkpoint(other).unwrap(),
+            Some(policy("192.0.2.0/24"))
+        );
         forget(box_);
         forget(other);
         forget_checkpoint("ckpt-ns-c");
@@ -3118,9 +3180,9 @@ mod tests {
         };
         keep("cua-pool-rec", &member).unwrap();
         rename_claimed("cua-pool-rec", "claimed-rec").unwrap();
-        assert_eq!(kept("cua-pool-rec"), None);
+        assert_eq!(kept("cua-pool-rec").unwrap(), None);
         assert_eq!(
-            kept("claimed-rec"),
+            kept("claimed-rec").unwrap(),
             Some(Kept {
                 tree: Some("cua-pool-rec".into()),
                 ..member

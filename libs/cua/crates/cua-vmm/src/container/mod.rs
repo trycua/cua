@@ -760,8 +760,8 @@ impl ContainerRuntime {
         // (applied at its start), and stays in its tree unless it is
         // another account's. They are kept for it once it has the name.
         let kept = match &src {
-            Some(_) => egress::kept(source),
-            None => egress::kept_for_checkpoint(source),
+            Some(_) => egress::kept(source)?,
+            None => egress::kept_for_checkpoint(source)?,
         }
         .map(|k| k.copied(apart));
         // Memory: a running gVisor Space (checkpointed now) or a memory
@@ -1307,16 +1307,16 @@ impl ContainerRuntime {
         let is_fresh = replaced.is_none();
         let (tree, net_settings, drops_raw, resolv_key_candidate) = match &planned_kept {
             None => (
-                egress::tree_of(name),
-                egress::settings(name),
-                egress::secure() || egress::policy_blocks(&spec.egress) || egress::blocks(name),
+                egress::tree_of(name)?,
+                egress::settings(name)?,
+                egress::policy_blocks(&spec.egress) || egress::blocks(name)?,
                 replaced
                     .as_ref()
                     .and_then(|r| r.resolv_key.clone())
                     .unwrap_or_else(|| name.to_string()),
             ),
             Some(planned) => (
-                egress::tree_of_from(name, planned.as_ref()),
+                egress::tree_of_from(name, planned.as_ref())?,
                 egress::settings_from(planned.as_ref()),
                 egress::secure()
                     || egress::policy_blocks(&spec.egress)
@@ -1969,7 +1969,7 @@ impl Runtime for ContainerRuntime {
         // Docker accepts the container (HTTP 201), so a racing loser hitting
         // HTTP 409 never deletes or overwrites a winner's entry.
         if existing_before {
-            match egress::kept(&spec.name) {
+            match egress::kept(&spec.name)? {
                 Some(k) => {
                     if k.network.is_none() && spec.network.is_some() {
                         egress::keep(
@@ -2048,7 +2048,7 @@ impl Runtime for ContainerRuntime {
                     // policy needs) are fixed at create time: another
                     // container takes over its files ([`rebind`]).
                     let mut replace = spec.ports.iter().any(|p| !have.contains(p))
-                        || self.needs_recreate(&spec.name, &i);
+                        || self.needs_recreate(&spec.name, &i)?;
                     if !replace && let Err(e) = self.start_policed(&spec.name, &id).await {
                         // So are host ports chosen by number: one was taken
                         // while it was stopped. (A memory restore is not in
@@ -2277,7 +2277,7 @@ impl Runtime for ContainerRuntime {
     async fn resume(&self, name: &str) -> Result<Instance> {
         let OwnedContainer { id, info: before } = self.verify_owned_container(name).await?;
         if Self::status_from(&before) == Status::Stopped {
-            if self.needs_recreate(name, &before) {
+            if self.needs_recreate(name, &before)? {
                 // Recreating it would drop its writable layer: never done for you.
                 return Err(VmmError::invalid(format!(
                     "{name} was made before its network settings, so it can start only on the \
@@ -2403,8 +2403,17 @@ impl Runtime for ContainerRuntime {
         // It names record files, one of which says what the engine's root
         // helper removes.
         validate_name(checkpoint).map_err(|_| VmmError::NotFound(checkpoint.into()))?;
+        let rec = snapshot::read_record("checkpoints", checkpoint);
+        if let Some(rec) = rec.as_ref().filter(|r| r.engine == self.endpoint.uri)
+            && let Some(fork) = self.pending_fork(checkpoint, &rec.dir).await?
+        {
+            return Err(VmmError::invalid(format!(
+                "checkpoint '{checkpoint}' is still needed by fork '{fork}', which has not \
+                 started yet; start or delete it first"
+            )));
+        }
         egress::forget_checkpoint(checkpoint);
-        if let Some(rec) = snapshot::read_record("checkpoints", checkpoint) {
+        if let Some(rec) = rec {
             if rec.engine == self.endpoint.uri {
                 self.helper().ensure().await?;
                 self.helper().remove(&[&rec.dir]).await?;
@@ -2506,7 +2515,7 @@ impl Runtime for ContainerRuntime {
         crate::egress::check(BackendKind::Container, policy)?;
         let OwnedContainer { id, info: i } = self.verify_owned_container(name).await?;
         let running = matches!(Self::status_from(&i), Status::Running | Status::Paused);
-        let previous = egress::kept(name);
+        let previous = egress::kept(name)?;
         egress::keep(
             name,
             &egress::Kept {
@@ -2525,7 +2534,7 @@ impl Runtime for ContainerRuntime {
                     .unwrap_or_default(),
             },
         )?;
-        if !running && self.needs_recreate(name, &i) {
+        if !running && self.needs_recreate(name, &i)? {
             // Applied, recreated, at its next start.
             return Ok(crate::egress::Enforcement::Host);
         }
@@ -2541,7 +2550,7 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn egress(&self, name: &str) -> Result<crate::egress::EgressPolicy> {
-        Ok(egress::kept(name).map(|k| k.policy).unwrap_or_default())
+        Ok(egress::kept(name)?.map(|k| k.policy).unwrap_or_default())
     }
 
     async fn network_events(&self, name: &str) -> Result<Vec<crate::egress::NetworkEvent>> {
@@ -2558,21 +2567,30 @@ impl Runtime for ContainerRuntime {
     ) -> Result<crate::network::Applied> {
         settings.validate()?;
         let OwnedContainer { id, info: i } = self.verify_owned_container(name).await?;
+        // These settings are whole, so they also take the place of a record
+        // that cannot be read (its tree is then the container's own).
         let previous = egress::kept(name);
         let k = egress::Kept {
             policy: settings.custom.split_domains().0,
             network: Some(settings.clone()),
-            ..previous.clone().unwrap_or_default()
+            ..previous
+                .as_ref()
+                .ok()
+                .cloned()
+                .flatten()
+                .unwrap_or_default()
         };
         egress::keep(name, &k)?;
         let running = matches!(Self::status_from(&i), Status::Running | Status::Paused);
-        if !running || self.needs_recreate(name, &i) {
+        if !running || self.needs_recreate(name, &i)? {
             return Ok(crate::network::Applied::NextStart);
         }
         if let Err(e) = self.police(name, &id, &k.policy).await {
             match previous {
-                Some(p) => egress::keep(name, &p)?,
-                None => egress::forget(name),
+                Ok(Some(p)) => egress::keep(name, &p)?,
+                Ok(None) => egress::forget(name),
+                // Nothing to go back to: the settings asked for stay kept.
+                Err(_) => {}
             }
             return Err(e);
         }
@@ -2580,7 +2598,8 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn delete(&self, name: &str) -> Result<()> {
-        let record = egress::kept(name);
+        // One that cannot be read does not keep its container from going.
+        let record = egress::kept(name).ok().flatten();
         // An engine that cannot say whose container this is gets no delete.
         let Some(i) = self.inspect_named(name).await? else {
             // Already gone: what this home still has of it goes too.
@@ -2696,6 +2715,9 @@ impl Runtime for ContainerRuntime {
                 "warm-pool member {member} is not running"
             )));
         }
+        // Its record moves along below: a member without a usable one
+        // becomes no Space.
+        egress::kept(member)?;
         // Two copies: inside the running guest (what a cua-spacesd restart
         // reads), and in the container's rootfs on the engine's side (what
         // the next container start reads: gVisor keeps the guest's own
@@ -3043,7 +3065,7 @@ impl ContainerRuntime {
             let mut body = sidecar_body(&spec.name, sc, runtime.clone());
             // It shares the sandbox's network, so it is held to the same: no
             // raw sockets under a policy ([`egress`]).
-            if egress::blocks(&spec.name)
+            if egress::blocks(&spec.name)?
                 && let Some(hc) = body.host_config.as_mut()
             {
                 hc.cap_drop = Some(vec!["NET_RAW".into()]);
@@ -3092,7 +3114,7 @@ impl ContainerRuntime {
         let resolv =
             egress::resolv_bind_key(info.host_config.as_ref().and_then(|h| h.binds.as_ref()));
         let mac = egress::labelled_mac(&info);
-        let record = egress::kept(name);
+        let record = egress::kept(name).ok().flatten();
         // Sidecars first: they hold the sandbox's network namespace. When
         // deleting only what one create owns, restrict to matching sidecars.
         for sc in self
@@ -3137,6 +3159,35 @@ impl ContainerRuntime {
                 .await;
         }
         Ok(())
+    }
+
+    /// A fork of memory checkpoint `checkpoint` that has not started yet: it
+    /// has nothing but the checkpoint's directory `dir` to start from.
+    async fn pending_fork(&self, checkpoint: &str, dir: &str) -> Result<Option<String>> {
+        let filters = HashMap::from([(
+            "label".to_string(),
+            vec![format!("cua.vmm.source={checkpoint}")],
+        )]);
+        let rows = self
+            .docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters: Some(filters),
+                ..Default::default()
+            }))
+            .await
+            .map_err(engine_err)?;
+        for id in rows.into_iter().filter_map(|c| c.id) {
+            // One that is gone by now needs nothing.
+            let Some(i) = self.inspect(&id).await? else {
+                continue;
+            };
+            if never_started(&i) && restore_dir(&i).as_deref() == Some(dir) {
+                let name = i.name.unwrap_or(id);
+                return Ok(Some(name.trim_start_matches('/').to_string()));
+            }
+        }
+        Ok(None)
     }
 
     /// The ids of the sidecars this cua home created for sandbox `name`
@@ -6155,7 +6206,7 @@ mod tests {
             matches!(err, VmmError::AlreadyExists(ref n) if n == &name),
             "{err:?}"
         );
-        assert_eq!(egress::kept(&name).as_ref(), Some(&winner));
+        assert_eq!(egress::kept(&name).unwrap().as_ref(), Some(&winner));
 
         // 2. Fresh create with a different egress/tree hitting 409 must NOT overwrite winner's.
         let mut loser_other = StartSpec::new(&name, ImageSource::oci("alpine:3.20"))
@@ -6168,7 +6219,7 @@ mod tests {
             matches!(err, VmmError::AlreadyExists(ref n) if n == &name),
             "{err:?}"
         );
-        assert_eq!(egress::kept(&name).as_ref(), Some(&winner));
+        assert_eq!(egress::kept(&name).unwrap().as_ref(), Some(&winner));
         assert!(state.lock().unwrap().deletes.is_empty());
 
         if egress::secure() {

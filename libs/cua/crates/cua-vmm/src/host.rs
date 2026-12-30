@@ -213,7 +213,15 @@ fn write_atomic_with_mode(
 
 /// Makes a rename to `path` durable by syncing its directory. A file system
 /// that cannot sync a directory is no error; Windows has no such call.
-#[cfg(all(any(feature = "lume", feature = "microvm", feature = "qemu"), unix))]
+#[cfg(all(
+    any(
+        feature = "lume",
+        feature = "microvm",
+        feature = "qemu",
+        feature = "container"
+    ),
+    unix
+))]
 pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -233,7 +241,12 @@ pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(all(
-    any(feature = "lume", feature = "microvm", feature = "qemu"),
+    any(
+        feature = "lume",
+        feature = "microvm",
+        feature = "qemu",
+        feature = "container"
+    ),
     not(unix)
 ))]
 pub(crate) fn sync_parent(_path: &Path) -> std::io::Result<()> {
@@ -270,7 +283,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// are on disk before the rename makes them visible, and the rename before
 /// this returns. `path` holds its old contents or the new ones, never an
 /// empty or cut-off file.
-#[cfg(any(feature = "lume", feature = "microvm"))]
+#[cfg(any(feature = "lume", feature = "microvm", feature = "container"))]
 pub(crate) fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_atomic_with_mode(path, data, false, true)?;
     sync_parent(path)

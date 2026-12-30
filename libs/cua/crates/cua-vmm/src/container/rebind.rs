@@ -425,7 +425,13 @@ impl ContainerRuntime {
         let mut attempt = 0;
         let (new, seen) = loop {
             attempt += 1;
-            let seen = egress::kept(name);
+            let seen = match egress::kept(name) {
+                Ok(k) => k,
+                Err(e) => {
+                    made.undo().await;
+                    return Err(e);
+                }
+            };
             let carried = Carried::of(&i, format!("{name}.new.{suffix}"));
             let created = self
                 .create(
@@ -480,8 +486,14 @@ impl ContainerRuntime {
             .await?;
         if changed {
             // It runs under the policy from before the change.
-            let policy = egress::kept(name).map(|k| k.policy).unwrap_or_default();
-            if let Err(e) = self.police(name, &new, &policy).await {
+            let policed = match egress::kept(name) {
+                Ok(k) => {
+                    let policy = k.map(|k| k.policy).unwrap_or_default();
+                    self.police(name, &new, &policy).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = policed {
                 let _ = self
                     .docker
                     .kill_container(
@@ -526,13 +538,13 @@ impl ContainerRuntime {
         hc.port_bindings = Some(bindings);
         let mut labels = cfg.labels;
         let mac = crate::egress::new_engine_mac()?;
-        let networking_config = self.mac_config(name, &egress::tree_of(name), &mac).await?;
+        let networking_config = self.mac_config(name, &egress::tree_of(name)?, &mac).await?;
         if networking_config.is_some() {
             labels
                 .get_or_insert_with(Default::default)
                 .insert(egress::LABEL_MAC.into(), mac);
         }
-        if egress::blocks(name) {
+        if egress::blocks(name)? {
             hc.cap_drop = Some(vec!["NET_RAW".into()]);
         }
         let body = ContainerCreateBody {

@@ -484,10 +484,11 @@ class TestInterruptedCalls:
     """A cancelled or interrupted call did not succeed."""
 
     @pytest.fixture
-    def recorded(self, monkeypatch):
+    def recorded(self, clean_env, monkeypatch):
         from cua_core.telemetry import otel
 
         calls: list = []
+        monkeypatch.setattr(otel, "_initialize_otel", lambda: False)
         for name in ("record_operation", "record_error"):
             monkeypatch.setattr(otel, name, lambda *a, _name=name, **k: calls.append((_name, a, k)))
         return calls

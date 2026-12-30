@@ -645,17 +645,14 @@ impl WriteBack {
         sent
     }
 
-    async fn drain_all(&self) -> Result<()> {
+    /// Sends everything held, before an operation on names. A write that fails
+    /// is its own file's to report ([`WriteBack::take_failed`]), not this
+    /// operation's, which may be another program's on another file.
+    async fn drain_all(&self) {
         let all: Vec<u64> = self.held.lock().unwrap().keys().copied().collect();
-        let mut first = Ok(());
         for ino in all {
-            if let Err(e) = self.drain(ino).await
-                && first.is_ok()
-            {
-                first = Err(e);
-            }
+            let _ = self.drain(ino).await;
         }
-        first
     }
 
     /// A write to `ino` that failed after it was acknowledged, once.
@@ -674,11 +671,11 @@ impl FsOps for WriteBack {
         self.inner.getattr(ino).await
     }
     async fn lookup(&self, parent: u64, name: &str) -> Result<Attr> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.lookup(parent, name).await
     }
     async fn readdir(&self, ino: u64) -> Result<Vec<(String, Attr)>> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.readdir(ino).await
     }
     async fn read(&self, ino: u64, offset: u64, len: u64) -> Result<(Vec<u8>, bool)> {
@@ -718,7 +715,7 @@ impl FsOps for WriteBack {
         Ok(acknowledged)
     }
     async fn create(&self, parent: u64, name: &str) -> Result<Attr> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.create(parent, name).await
     }
     async fn truncate(&self, ino: u64, size: u64) -> Result<Attr> {
@@ -726,15 +723,15 @@ impl FsOps for WriteBack {
         self.inner.truncate(ino, size).await
     }
     async fn mkdir(&self, parent: u64, name: &str) -> Result<Attr> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.mkdir(parent, name).await
     }
     async fn unlink(&self, parent: u64, name: &str) -> Result<()> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.unlink(parent, name).await
     }
     async fn rmdir(&self, parent: u64, name: &str) -> Result<()> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.rmdir(parent, name).await
     }
     async fn rename(
@@ -745,21 +742,26 @@ impl FsOps for WriteBack {
         to: &str,
         mode: RenameMode,
     ) -> Result<()> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.rename(from_dir, from, to_dir, to, mode).await
     }
     async fn flush_ino(&self, ino: u64) -> Result<()> {
-        self.drain(ino).await?;
+        // What fails is noted, and taken from there: said once.
+        let _ = self.drain(ino).await;
         self.take_failed(ino)?;
         self.inner.flush_ino(ino).await
     }
     async fn flush_all(&self) -> Result<()> {
-        let drained = self.drain_all().await;
+        self.drain_all().await;
+        let failed = std::mem::take(&mut *self.failed.lock().unwrap());
         let flushed = self.inner.flush_all().await;
-        drained.and(flushed)
+        match failed.into_values().next() {
+            Some((code, msg)) => Err(error_from_errno(code, msg)),
+            None => flushed,
+        }
     }
     async fn sync_writes(&self, ino: u64) -> Result<()> {
-        self.drain(ino).await?;
+        let _ = self.drain(ino).await;
         self.take_failed(ino)
     }
 }
@@ -1237,5 +1239,43 @@ mod tests {
         );
         stat.await.unwrap().unwrap();
         assert!(wb.held.lock().unwrap().is_empty(), "nothing kept for later");
+    }
+
+    /// A write that fails after it was acknowledged is reported once, by its
+    /// own file: what other programs do meanwhile goes on.
+    #[tokio::test]
+    async fn a_failed_write_is_reported_once_and_only_by_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::open_local(dir.path());
+        drive
+            .grant_migrated("space:local-lab", "public/", crate::acl::Mode::Read, "test")
+            .unwrap();
+        let user = drive.session(Context::user());
+        for k in ["public/ro.md", "spaces/local-lab/mine.md"] {
+            user.write(k, b"x".to_vec(), Condition::None).await.unwrap();
+        }
+        let ctx = Context::space("local:lab");
+        let vfs = Vfs::new(&drive, ctx, None, None, &dir.path().join("m")).unwrap();
+        let wb = WriteBack::new(vfs);
+        let public = wb.lookup(ROOT, "public").await.unwrap().ino;
+        let ro = wb.lookup(public, "ro.md").await.unwrap().ino;
+        let spaces = wb.lookup(ROOT, "spaces").await.unwrap().ino;
+        let own = wb.lookup(spaces, "local-lab").await.unwrap().ino;
+
+        wb.write(ro, 0, b"y").await.unwrap();
+        wb.lookup(own, "mine.md").await.unwrap();
+        wb.write(ro, 0, b"y").await.unwrap();
+        wb.create(own, "new.md").await.unwrap();
+        assert!(wb.sync_writes(ro).await.is_err());
+        wb.sync_writes(ro).await.unwrap();
+
+        wb.write(ro, 0, b"y").await.unwrap();
+        assert!(wb.sync_writes(ro).await.is_err());
+        wb.sync_writes(ro).await.unwrap();
+
+        // An unmount says so too.
+        wb.write(ro, 0, b"y").await.unwrap();
+        wb.readdir(own).await.unwrap();
+        assert!(wb.flush_all().await.is_err());
     }
 }

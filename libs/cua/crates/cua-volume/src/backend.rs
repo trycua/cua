@@ -47,7 +47,7 @@ pub(crate) fn split_folder(folder: &str, all: Vec<ObjectMeta>) -> (Vec<ObjectMet
     let mut files = vec![];
     let mut folders = std::collections::BTreeSet::new();
     for m in all {
-        let rest = &m.key[folder.len()..];
+        let rest = crate::path::below(&m.key, folder);
         match rest.find('/') {
             Some(i) => {
                 folders.insert(format!("{folder}{}/", &rest[..i]));

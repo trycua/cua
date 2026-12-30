@@ -42,7 +42,7 @@ use crate::drive::{
 };
 use crate::feed::{Conflict, Feed, FeedEntry, RemoteListener, conflict_path};
 use crate::fs::Temp;
-use crate::path::{check_portable, fold_component};
+use crate::path::{self, check_portable, fold_component};
 use crate::stream::Streamer;
 use crate::{Context, Drive, Error, Mode, Result, Session, now_ms};
 
@@ -487,7 +487,7 @@ impl Vfs {
             if !leftovers.is_empty() {
                 let keep = state.join(format!("spool-orphaned-{}", now_ms()));
                 let _ = fs::rename(&spool_dir, &keep);
-                fs::create_dir_all(&spool_dir)?;
+                crate::create_private_dir(&spool_dir)?;
             }
         }
         let backend = drive.backend();
@@ -606,6 +606,16 @@ impl Vfs {
         let session = self.session();
         session.context().principal == crate::Principal::User
             || matches!(session.mode(key), Ok(Some(m)) if m.allows(want))
+    }
+
+    /// Refuses a file kept on this machine only (`key`) once the principal
+    /// this filesystem acts as cannot see its folder: an inode from another's
+    /// view, or from before a grant was revoked, still names it.
+    fn check_local(&self, key: &str) -> Result<()> {
+        if self.session().sees_folder(&parent_of(key)) {
+            return Ok(());
+        }
+        Err(Error::Forbidden(format!("{key} is not visible here")))
     }
 
     /// The streamer for the drive's current backend (rebuilt after a
@@ -826,6 +836,7 @@ impl Vfs {
                 });
             }
             if local_only(&name) {
+                self.check_local(key)?;
                 let m = fs::metadata(self.local_path(key))
                     .map_err(|_| Error::NotFound(key.to_string()))?;
                 return Ok(Attr {
@@ -997,7 +1008,10 @@ impl Vfs {
                 return Err(Error::Forbidden(format!("{} is not readable here", n.key)));
             }
             Some(d) => Some(File::open(&d.spool)?),
-            None if local_only(name_of(&n.key)) => Some(File::open(self.local_path(&n.key))?),
+            None if local_only(name_of(&n.key)) => {
+                self.check_local(&n.key)?;
+                Some(File::open(self.local_path(&n.key))?)
+            }
             None => None,
         };
         if let Some(file) = spool {
@@ -1018,6 +1032,8 @@ impl Vfs {
     /// current content copied in unless `truncate` (the caller replaces it
     /// anyway).
     async fn ensure_dirty(&self, key: &str, truncate: bool) -> Result<Writing> {
+        // The drive would store it as another file.
+        path::check_exact(key)?;
         let session = self.session();
         session
             .mode(key)?
@@ -1103,12 +1119,16 @@ impl Vfs {
         check_name(name)?;
         let key = format!("{}{name}", p.key);
         if local_only(name) {
+            self.check_local(&key)?;
             let path = self.local_path(&key);
             if let Some(d) = path.parent() {
                 fs::create_dir_all(d)?;
             }
             File::create(&path)?;
             return self.attr_of(&key, false).await;
+        }
+        if self.snapshot(&p.key).await?.dirs.contains_key(name) {
+            return Err(Error::Invalid(format!("{key} is a folder")));
         }
         // Refused here, not at the upload, when the caller has gone.
         self.session().check_new_name(&key).await?;
@@ -1126,6 +1146,7 @@ impl Vfs {
         }
         check_size(offset.checked_add(data.len() as u64))?;
         let (path, writing) = if local_only(name_of(&n.key)) {
+            self.check_local(&n.key)?;
             let p = self.local_path(&n.key);
             if let Some(d) = p.parent() {
                 fs::create_dir_all(d)?;
@@ -1169,6 +1190,7 @@ impl Vfs {
         }
         check_size(Some(size))?;
         let (path, writing) = if local_only(name_of(&n.key)) {
+            self.check_local(&n.key)?;
             (self.local_path(&n.key), None)
         } else {
             let w = self.ensure_dirty(&n.key, size == 0).await?;
@@ -1181,7 +1203,8 @@ impl Vfs {
         self.written(ino).await
     }
 
-    /// Makes a folder.
+    /// Makes a folder. Fails when the name is taken: a program that makes a
+    /// folder for a lock counts on it.
     pub async fn mkdir(&self, parent: u64, name: &str) -> Result<Attr> {
         let p = self.dir_node(parent)?;
         check_name(name)?;
@@ -1189,7 +1212,13 @@ impl Vfs {
             return Err(Error::Forbidden(format!("{name}: not stored in the drive")));
         }
         let key = format!("{}{name}/", p.key);
-        self.session().mkdir(&key).await?;
+        path::check_exact(&key)?;
+        match self.lookup(parent, name).await {
+            Ok(_) => return Err(exists(&key)),
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.session().mkdir_new(&key).await?;
         self.attr_of(&key, true).await
     }
 
@@ -1216,9 +1245,11 @@ impl Vfs {
         check_name(name)?;
         let key = format!("{}{name}", p.key);
         if local_only(name) {
+            self.check_local(&key)?;
             fs::remove_file(self.local_path(&key))?;
             return Ok(());
         }
+        path::check_exact(&key)?;
         self.settle(&key).await;
         // What was not uploaded yet is held back now, and dropped once the
         // file is gone.
@@ -1279,6 +1310,7 @@ impl Vfs {
         let p = self.dir_node(parent)?;
         check_name(name)?;
         let key = format!("{}{name}/", p.key);
+        path::check_exact(&key)?;
         let has_pending = self
             .dirty
             .lock()
@@ -1316,6 +1348,11 @@ impl Vfs {
         check_name(to)?;
         let src = format!("{}{from}", fp.key);
         let dst = format!("{}{to}", tp.key);
+        for (name, key) in [(from, &src), (to, &dst)] {
+            if local_only(name) {
+                self.check_local(key)?;
+            }
+        }
         if local_only(from) && !local_only(to) {
             return self.rename_out_of_local(&src, &dst, mode).await;
         }
@@ -1361,12 +1398,16 @@ impl Vfs {
         let is_file =
             self.dirty.lock().unwrap().contains_key(&src) || backend.head(&src).await?.is_some();
         if is_file {
+            path::check_exact(&src)?;
+            path::check_exact(&dst)?;
             let replaces = self.check_target(&src, &dst, true, mode).await?;
             if !self.rename_spooled(&src, &dst, mode).await? {
                 self.rename_stored(&session, &src, &dst, mode, replaces)
                     .await?;
             }
         } else {
+            path::check_exact(&from_folder)?;
+            path::check_exact(&format!("{dst}/"))?;
             let moves = self.folder_moves(&session, &src, &dst).await?;
             self.check_target(&src, &dst, false, mode).await?;
             let moved = self.move_folder(&session, &src, &dst, &moves, mode).await;
@@ -1390,6 +1431,7 @@ impl Vfs {
         if is_internal(dst) {
             return Err(Error::Invalid(format!("{src} -> {dst}: reserved name")));
         }
+        path::check_exact(dst)?;
         let session = self.session();
         session.require_write_all([dst], "move")?;
         session.check_new_name(dst).await?;
@@ -1462,7 +1504,7 @@ impl Vfs {
         let moves: Vec<(ObjectMeta, String)> = objects
             .into_iter()
             .map(|m| {
-                let mut target = format!("{dst}/{}", &m.key[folder.len()..]);
+                let mut target = format!("{dst}/{}", path::below(&m.key, &folder));
                 if is_placeholder(&m.key) {
                     target.push_str(FOLDER_MARKER);
                 }
@@ -1484,6 +1526,10 @@ impl Vfs {
             .find(|key| is_internal(key.strip_suffix(FOLDER_MARKER).unwrap_or(key)))
         {
             return Err(Error::Invalid(format!("{key}: reserved name")));
+        }
+        for (m, target) in &moves {
+            path::check_exact(&m.key)?;
+            path::check_exact(target)?;
         }
         Ok(moves)
     }
@@ -3877,5 +3923,91 @@ mod tests {
         assert_eq!(read().await, b"old");
         d.set_backend(new);
         assert_eq!(read().await, b"new");
+    }
+
+    /// The drive takes `notes ` for `notes`: under that name nothing is made,
+    /// deleted or replaced.
+    #[tokio::test]
+    async fn a_name_that_ends_in_a_space_never_reaches_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, v, public) = two_files(dir.path(), [false, false]).await;
+        let b = d.backend();
+        // As another tool may leave it in a bucket.
+        for k in ["public/a.txt ", "public/pack/c ", "public/kept /d"] {
+            b.put(k, b"other".to_vec(), Condition::None).await.unwrap();
+        }
+        let refused = |r: Result<()>| assert_eq!(errno(&r.unwrap_err()), libc_errno::EINVAL);
+        refused(v.unlink(public, "a.txt ").await);
+        refused(v.create(public, "new ").await.map(|_| ()));
+        refused(v.rename(public, "b.txt", public, "a.txt ").await);
+        refused(v.rename(public, "a.txt ", public, "b.txt").await);
+        refused(v.rename(public, "pack", public, "moved").await);
+        let ino = v.lookup(public, "a.txt ").await.unwrap().ino;
+        refused(v.write(ino, 0, b"x").await.map(|_| ()));
+        for name in ["a.txt", "b.txt"] {
+            let key = format!("public/{name}");
+            assert_eq!(read_key(&d, &key).await, name.as_bytes());
+        }
+        // Inside a key a space is only a space.
+        v.rename(public, "kept ", public, "docs ").await.unwrap();
+        assert_eq!(read_key(&d, "public/docs /d").await, b"other");
+    }
+
+    #[tokio::test]
+    async fn a_taken_name_is_not_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_d, v, public) = two_files(dir.path(), [false, true]).await;
+        v.mkdir(public, "lock").await.unwrap();
+        for taken in ["lock", "a.txt", "b.txt"] {
+            let e = v.mkdir(public, taken).await.unwrap_err();
+            assert_eq!(errno(&e), libc_errno::EEXIST, "{taken}");
+        }
+        // A file of a folder's name would hide the folder.
+        assert!(v.create(public, "lock").await.is_err());
+        assert!(v.lookup(public, "lock").await.unwrap().is_dir);
+    }
+
+    /// Finder keeps parts of a file in `._name`: they are no more visible than
+    /// the folder is.
+    #[tokio::test]
+    async fn a_local_only_file_follows_the_access_to_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let ada = Context::agent("ada", Some("local:lab"));
+        let v = Vfs::new(&d, ada.clone(), None, None, &dir.path().join("m")).unwrap();
+        let folder = find(&v, "agents/ada").await.unwrap().ino;
+        let ino = v.create(folder, "._note").await.unwrap().ino;
+        v.write(ino, 0, b"hers").await.unwrap();
+
+        v.set_context(Context::space("local:lab")).await.unwrap();
+        let own = find(&v, "spaces/local-lab").await.unwrap().ino;
+        for e in [
+            v.read(ino, 0, 9).await.map(|_| ()),
+            v.getattr(ino).await.map(|_| ()),
+            v.lookup(folder, "._note").await.map(|_| ()),
+            v.write(ino, 0, b"mine").await.map(|_| ()),
+            v.truncate(ino, 0).await.map(|_| ()),
+            v.create(folder, "._note").await.map(|_| ()),
+            v.rename(folder, "._note", own, "._note").await,
+            v.unlink(folder, "._note").await,
+        ] {
+            assert_eq!(e.unwrap_err().tag(), "forbidden");
+        }
+        v.set_context(ada).await.unwrap();
+        assert_eq!(v.read(ino, 0, 9).await.unwrap().0, b"hers");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_spool_folder_stays_private_after_a_crash() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let state = dir.path().join("m");
+        fs::create_dir_all(state.join("spool")).unwrap();
+        fs::write(state.join("spool/left"), b"over").unwrap();
+        let _v = Vfs::new(&d, Context::user(), None, None, &state).unwrap();
+        let mode = fs::metadata(state.join("spool")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700);
     }
 }

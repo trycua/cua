@@ -763,7 +763,9 @@ pub struct AccessRequest {
     pub selectors: Vec<Selector>,
     /// Where (Space names).
     pub targets: Vec<String>,
-    /// Actions (default: teleport).
+    /// Actions (default: teleport). `login` stands alone: such a request
+    /// selects saved logins ([`Selector::Login`] or [`Selector::Item`]) and
+    /// carries no other action.
     #[serde(default)]
     pub actions: Vec<Action>,
     /// Requested lifetime (default 15 minutes).
@@ -849,6 +851,29 @@ fn validate_request_names(req: &AccessRequest) -> Result<()> {
         return Err(Error::Invalid("request too large".into()));
     }
     Ok(())
+}
+
+/// Keeps a sign-in request to signing in. Every consent surface describes a
+/// request with the `login` action as "sign in to <site>", so an approval must
+/// never cover a delivery or an import as well: those are asked for on their
+/// own.
+fn validate_request_purpose(req: &AccessRequest) -> Result<()> {
+    if !req.actions.contains(&Action::Login) {
+        return Ok(());
+    }
+    let only_login = req.actions.iter().all(|a| *a == Action::Login);
+    let only_saved = req
+        .selectors
+        .iter()
+        .all(|s| matches!(s, Selector::Login { .. } | Selector::Item { .. }));
+    if only_login && only_saved {
+        Ok(())
+    } else {
+        Err(Error::Invalid(
+            "ask to sign in separately: a sign-in request names saved logins and no other action"
+                .into(),
+        ))
+    }
 }
 
 /// A pending request, as the consent UI sees it.
@@ -3054,6 +3079,7 @@ impl Broker {
         if req.actions.is_empty() {
             req.actions = vec![Action::Teleport];
         }
+        validate_request_purpose(&req)?;
         let fp = caller.fingerprint();
         let budget = budget_key(caller);
         let now = crate::now_ms();

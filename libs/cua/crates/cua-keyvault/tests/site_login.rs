@@ -457,3 +457,121 @@ async fn the_presence_policy_holds_back_a_sign_in_nobody_was_asked_about() {
     assert!(matches!(res, Err(Error::Locked)), "{res:?}");
     assert!(r.backend.fills.lock().unwrap().is_empty());
 }
+
+/// Asks as the agent, and when the request is taken, has the user approve it
+/// and spends the token on a teleport of everything granted. Returns what the
+/// user was asked and what reached the Space.
+async fn approve_and_teleport(
+    r: &common::Rig,
+    ask: AccessRequest,
+) -> Result<(String, Vec<(String, Vec<String>)>), Error> {
+    let p = r.broker.request_access(&r.agent, ask).await?;
+    r.broker
+        .approve(&r.cua, &p.id, ApproveOptions::default())
+        .await?;
+    let asked = r.presence.asked.lock().unwrap().last().cloned().unwrap();
+    let wait = Duration::from_millis(20);
+    let Decision::Granted { token, items, .. } =
+        r.broker.await_decision(&r.agent, &p.id, wait).await?
+    else {
+        panic!("approved");
+    };
+    let req = TeleportRequest {
+        token: Some(token),
+        items,
+        target: "work".into(),
+        ..Default::default()
+    };
+    // Refused for a sign-in grant; what was delivered tells.
+    let _ = r.broker.teleport(&r.agent, req).await;
+    Ok((asked, r.backend.delivered.lock().unwrap().clone()))
+}
+
+/// The user is asked "sign in to github.com, once" for any request with the
+/// `login` action, so nothing else may ride along with it.
+#[tokio::test]
+async fn a_sign_in_request_cannot_carry_a_teleport() {
+    for unlocked in [false, true] {
+        let r = rig().await;
+        let logins = import_passwords(&r).await;
+        if unlocked {
+            let ids = logins.iter().map(|i| i.id.clone()).collect();
+            r.broker.set_locked(&r.cua, ids, false).await.unwrap();
+        }
+        for actions in [
+            vec![Action::Login, Action::Teleport],
+            vec![Action::Teleport, Action::Login],
+        ] {
+            let ask = AccessRequest {
+                selectors: vec![
+                    Selector::Login {
+                        site: "github.com".into(),
+                    },
+                    Selector::App {
+                        app: "slack".into(),
+                    },
+                ],
+                targets: vec!["work".into()],
+                actions,
+                ..Default::default()
+            };
+            let res = approve_and_teleport(&r, ask).await;
+            assert!(matches!(res, Err(Error::Invalid(_))), "{res:?}");
+        }
+        assert!(r.broker.list_pending(&r.cua).await.unwrap().is_empty());
+        assert!(r.broker.list_grants(&r.cua).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_request_cannot_import_an_app() {
+    let r = rig().await;
+    let before = import_passwords(&r).await.len();
+    for selector in [
+        Selector::App {
+            app: "slack".into(),
+        },
+        Selector::Site {
+            app: "chrome".into(),
+            site: "bank.test".into(),
+        },
+    ] {
+        let ask = AccessRequest {
+            selectors: vec![
+                Selector::Login {
+                    site: "github.com".into(),
+                },
+                selector,
+            ],
+            targets: vec!["work".into()],
+            actions: vec![Action::Login],
+            ..Default::default()
+        };
+        let res = approve_and_teleport(&r, ask).await;
+        let held = common::all_items(&r).await.len();
+        assert!(
+            matches!(res, Err(Error::Invalid(_))) && held == before,
+            "asked and delivered: {res:?}; items {before} -> {held}"
+        );
+    }
+}
+
+/// A saved login can still be named by its item id.
+#[tokio::test]
+async fn a_sign_in_request_may_name_the_saved_login_itself() {
+    let r = rig().await;
+    let github = import_passwords(&r)
+        .await
+        .into_iter()
+        .find(|i| i.domain.as_deref() == Some("https://github.com"))
+        .unwrap();
+    let ask = AccessRequest {
+        selectors: vec![Selector::Item { id: github.id }],
+        targets: vec!["work".into()],
+        actions: vec![Action::Login],
+        ..Default::default()
+    };
+    let (asked, delivered) = approve_and_teleport(&r, ask).await.unwrap();
+    assert!(asked.contains("sign in to github.com"), "{asked}");
+    assert!(delivered.is_empty(), "{delivered:?}");
+}

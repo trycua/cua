@@ -272,6 +272,62 @@ struct GCSArchiveContentTests {
         #expect(!content.contains("SECRET"))
     }
 
+    /// Accepts uploads in parts of `partSize` and keeps the parts.
+    private final class PartServer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sent: [Data] = []
+        private var aborts = 0
+        private(set) var host = ""
+        var parts: [Data] { lock.withLock { sent } }
+        var abortCount: Int { lock.withLock { aborts } }
+
+        init(partSize: Int) {
+            host = ScriptedServer.host { [self] request, body in
+                let url = request.url!
+                switch (request.httpMethod, url.path) {
+                case ("PUT", _):
+                    lock.withLock { sent.append(body) }
+                    return .reply(200, ["ETag": "e"])
+                case ("DELETE", _):
+                    lock.withLock { aborts += 1 }
+                    return .reply(200)
+                case (_, "/v1/images/img/upload"):
+                    return .reply(200, [:], json(["upload_id": "id", "part_size": partSize]))
+                case (_, let path) where path.contains("/part/"):
+                    return .reply(200, [:], json(["upload_url": "https://\(url.host!)/bucket/part"]))
+                default: return .reply(200)
+                }
+            }
+        }
+    }
+
+    @Test("a push sends parts of the size the API asks for")
+    func partSize() async throws {
+        let scratch = try Scratch()
+        let server = PartServer(partSize: 100)
+        try await push(scratch.gcs(server.host), usedVM(scratch))
+        let sizes = server.parts.map(\.count)
+        #expect(sizes.count > 1)
+        #expect(sizes.dropLast().allSatisfy { $0 == 100 })
+        #expect((1...100).contains(sizes.last ?? 0))
+
+        let archive = scratch.root.appendingPathComponent("uploaded.tar.gz")
+        try server.parts.reduce(Data(), +).write(to: archive)
+        #expect(try entries(archive) == Self.imageFiles)
+    }
+
+    @Test("a part size Lume cannot send ends the push and its upload",
+          arguments: [0, -1, 1 << 40])
+    func unusablePartSize(size: Int) async throws {
+        let scratch = try Scratch()
+        let server = PartServer(partSize: size)
+        await #expect(throws: GCSRegistryError.self) {
+            try await push(scratch.gcs(server.host), usedVM(scratch))
+        }
+        #expect(server.parts.isEmpty)
+        #expect(server.abortCount == 1)
+    }
+
     @Test("a push refuses a link in place of an image file, and a missing one",
           arguments: imageFiles)
     func pushNeedsRegularFiles(name: String) throws {

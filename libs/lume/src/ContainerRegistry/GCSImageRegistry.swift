@@ -7,6 +7,8 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
 
     /// Chunk size for multipart uploads (100MB as per Richmond API)
     private static let chunkSize: Int = 100 * 1024 * 1024
+    /// The largest part the API may ask for: a part is held in memory.
+    private static let maxPartSize = 1 << 30
 
     /// `urlProtocolClasses` lets tests serve the API locally.
     init(config: GCSConfig, urlProtocolClasses: [AnyClass]? = nil) throws {
@@ -205,6 +207,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
                 let parts = try await uploadInChunks(
                     imageName: imageName,
                     uploadId: uploadSession.uploadId,
+                    partSize: uploadSession.partSize,
                     filePath: archivePath,
                     fileSize: fileSize
                 )
@@ -393,7 +396,10 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         }
     }
 
-    private func uploadInChunks(imageName: String, uploadId: String, filePath: URL, fileSize: Int64) async throws -> [PartInfo] {
+    private func uploadInChunks(imageName: String, uploadId: String, partSize: Int, filePath: URL, fileSize: Int64) async throws -> [PartInfo] {
+        guard (1...Self.maxPartSize).contains(partSize) else {
+            throw GCSRegistryError.invalidPartSize(partSize)
+        }
         let fileHandle = try FileHandle(forReadingFrom: filePath)
         defer { try? fileHandle.close() }
 
@@ -406,7 +412,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
             let partURL = try await getPartUploadURL(imageName: imageName, uploadId: uploadId, partNumber: partNumber)
 
             // Read chunk
-            let chunkSize = min(GCSImageRegistry.chunkSize, Int(fileSize - bytesUploaded))
+            let chunkSize = min(partSize, Int(fileSize - bytesUploaded))
             guard let chunkData = try fileHandle.read(upToCount: chunkSize) else {
                 break
             }
@@ -569,6 +575,7 @@ public enum GCSRegistryError: Error, LocalizedError {
     case invalidImageFormat(String)
     case imageNotFound(String, String)
     case invalidResponse
+    case invalidPartSize(Int)
     case apiError(statusCode: Int, message: String)
     case downloadFailed(url: String, statusCode: Int)
     case uploadFailed(partURL: String, statusCode: Int)
@@ -590,6 +597,8 @@ public enum GCSRegistryError: Error, LocalizedError {
             return "Image '\(name):\(tag)' not found in GCS registry"
         case .invalidResponse:
             return "Invalid response from API"
+        case .invalidPartSize(let size):
+            return "The API asked for upload parts of \(size) bytes, which Lume cannot send"
         case .apiError(let statusCode, let message):
             return "API error (HTTP \(statusCode)): \(message)"
         case .downloadFailed(let url, let statusCode):

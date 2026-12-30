@@ -338,6 +338,36 @@ class LumierScripts(unittest.TestCase):
         self.assertEqual(process.wait(timeout=5), 0)
         self.assertEqual(self.changes(), ["vm", "run", "stop"])
 
+    def deleted(self):
+        """(path, storage) of every VM the scripts deleted."""
+        found = []
+        for line in (self.tmp / "curl.log").read_text().splitlines():
+            args = json.loads(line)
+            if "DELETE" in args:
+                url = urlsplit(args[-1])
+                found.append((url.path, parse_qs(url.query)["storage"]))
+        return found
+
+    def test_a_failed_start_leaves_no_ephemeral_vm_behind(self):
+        for storage, expected in (
+            ("ephemeral", [("/lume/vms/vm", ["ephemeral"])]),
+            ("/data/vms", []),
+        ):
+            with self.subTest(storage):
+                (self.tmp / "curl.log").write_text("")
+                process = self.start_entry(
+                    CURL_REPLY=STOPPED, API_FAILS="/run", HOST_STORAGE_PATH=storage
+                )
+                self.assertEqual(process.wait(timeout=20), 1)
+                self.assertIn("Failed to start VM", (self.tmp / "output").read_text())
+                self.assertEqual(self.deleted(), expected)
+
+    def test_a_failed_pull_deletes_nothing(self):
+        missing = '{"message": "Virtual machine not found"}'
+        process = self.start_entry(CURL_REPLY=missing, API_FAILS="/pull")
+        self.assertEqual(process.wait(timeout=20), 1)
+        self.assertEqual(self.deleted(), [])
+
     def test_docker_stop_during_a_pull_is_handled_at_once(self):
         missing = '{"message": "Virtual machine not found"}'
         process = self.start_entry(CURL_REPLY=missing, PULL_HANGS="1")

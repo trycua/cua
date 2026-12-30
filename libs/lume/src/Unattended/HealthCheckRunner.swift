@@ -112,6 +112,10 @@ struct HealthCheckRunner: Sendable {
         return false
     }
 
+    /// `sudo` as a command, by name or by its path in a `bin` directory. Not the
+    /// end of another word (`visudo`) or of another path (`/etc/pam.d/sudo`).
+    private static let sudoCommand = #"(?<![\w./-])((?:/(?:[\w.-]+/)*bin/)?sudo )"#
+
     /// How to run `command` so that each `sudo` in it gets the password.
     ///
     /// sudo asks a helper script for the password (`-A`), so its input stays the
@@ -122,10 +126,12 @@ struct HealthCheckRunner: Sendable {
     /// up in the process list. The braces make the shell read everything before
     /// it runs anything, and keep the rest of the input from the command.
     static func remoteCommand(_ command: String, password: String) -> (String, Data?) {
-        guard command.contains("sudo ") else { return (command, nil) }
+        guard command.range(of: sudoCommand, options: .regularExpression) != nil else {
+            return (command, nil)
+        }
         // One with its own `-S` reads the password from its input already.
         let asking = command.replacingOccurrences(
-            of: "sudo (?!-S )", with: "sudo -A ", options: .regularExpression)
+            of: "\(sudoCommand)(?!-S )", with: "$1-A ", options: .regularExpression)
         let script = """
             {
             SUDO_ASKPASS=$(mktemp /tmp/lume-askpass.XXXXXX) || exit 1

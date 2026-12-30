@@ -2016,9 +2016,11 @@ impl Host {
                     device_session: opts.device_session.clone(),
                 };
                 let live = Some((relay.base().to_string(), reg.machine.id.clone()));
-                let _ =
-                    tokio::time::timeout(REMOVALS_WAIT, self.run_removals(Some(&account), live))
-                        .await;
+                let _ = tokio::time::timeout(
+                    REMOVALS_WAIT,
+                    self.run_removals(Some((relay.base(), &account)), live),
+                )
+                .await;
                 config.mode = "relay".into();
                 config.relay_url = Some(relay.base().to_string());
                 config.machine_id = Some(reg.machine.id);
@@ -3721,7 +3723,11 @@ impl Host {
             RelayClient::new(&t.relay_url)?;
         }
         self.add_pending_removals(&targets)?;
-        let left = self.run_removals(account, None).await;
+        // The account is signed in for the relay this computer is on. Removals
+        // that still wait for one it left earlier are not its business.
+        let left = self
+            .run_removals(config.relay_url.as_deref().zip(account), None)
+            .await;
         self.manager_for_config(&config).uninstall()?;
         if config.runner == RunnerKind::AppHelper.as_str() {
             // Whatever an interrupted move left of the old agent.
@@ -3818,12 +3824,13 @@ impl Host {
     /// Takes off the relay every computer a removal could not reach it for
     /// (this computer's earlier registrations whose delete failed because
     /// the relay was unreachable or refused its token): first with the
-    /// computer's own token, then, with `account`, as the owner. One that
-    /// this computer has since registered again is never touched. Returns
-    /// the removals still waiting.
+    /// computer's own token, then, with `account` (and the URL of the relay
+    /// it is signed in for, the only one that is shown it), as the owner.
+    /// One that this computer has since registered again is never touched.
+    /// Returns the removals still waiting.
     pub async fn finish_removals(
         &self,
-        account: Option<&RemovalAccount<'_>>,
+        account: Option<(&str, &RemovalAccount<'_>)>,
     ) -> Vec<PendingRemoval> {
         let live = self
             .config()
@@ -3836,21 +3843,22 @@ impl Host {
         self.run_removals(account, live).await
     }
 
-    /// `live` is this computer's registration now: it is never deleted, and
-    /// `account` (which is on that relay) is not shown to another one.
+    /// `live` is this computer's registration now: it is never deleted.
+    /// `account` comes with the relay it is signed in for, and its tokens are
+    /// never sent to another one: a computer that moved can still have
+    /// removals waiting at the relay it left.
     async fn run_removals(
         &self,
-        account: Option<&RemovalAccount<'_>>,
+        account: Option<(&str, &RemovalAccount<'_>)>,
         live: Option<(String, String)>,
     ) -> Vec<PendingRemoval> {
         for p in self.read_pending_removals() {
             // Registered again since (setup reuses the id): it is live, not
             // a leftover.
             let is_live = live.as_ref().is_some_and(|(url, id)| p.same(url, id));
-            let account = account.filter(|_| {
-                live.as_ref()
-                    .is_none_or(|(url, _)| p.same(url, &p.machine_id))
-            });
+            let account = account
+                .filter(|(relay, _)| p.same(relay, &p.machine_id))
+                .map(|(_, account)| account);
             let failed = if is_live {
                 None
             } else {

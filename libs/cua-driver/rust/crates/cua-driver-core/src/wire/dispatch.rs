@@ -146,6 +146,13 @@ impl<B: Os> Session<B> {
         step: bool,
     ) -> Result<ToolResult, ToolResult> {
         let d = &self.driver.services;
+        if let Some(policy) = self
+            .exclusions
+            .as_ref()
+            .filter(|_| !matches!(name, "stop_recording" | "screen_lock"))
+        {
+            policy.verify()?;
+        }
         let def = d
             .get_def(name)
             .ok_or_else(|| ToolResult::error(format!("Unknown tool: {name}")))?;
@@ -180,6 +187,14 @@ impl<B: Os> Session<B> {
                 "permission_denied",
                 "cannot target the authorization process",
             ));
+        }
+        if let Some(policy) = &self.exclusions {
+            let pid = args["pid"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|&id| id != 0);
+            let window = args["window_id"].as_u64().filter(|&id| id != 0);
+            policy.admit_recipient(&self.os, pid, window)?;
         }
         let mut call = Call::decode(
             &args,
@@ -234,6 +249,14 @@ impl<B: Os> Session<B> {
                     &self.snapshots.frames,
                 )?)
             } else if d.host.contains_key(name) {
+                if matches!(name, "get_window_state" | "get_desktop_state")
+                    && args.get("capture_filter").is_some()
+                {
+                    return Err(crate::CaptureFilter::unavailable(
+                        "The registered handler cannot enforce a capture filter",
+                    )
+                    .into());
+                }
                 let browser = match name {
                     "browser_prepare"
                         if args.pointer("/strategy/kind").and_then(Value::as_str)
@@ -249,6 +272,8 @@ impl<B: Os> Session<B> {
                 Body::Host(call.clone(), browser)
             } else {
                 match name {
+                    "active_context" => Body::ActiveContext,
+                    "screen_lock" => Body::ScreenLock(parse_typed_projection(name, &args)?),
                     "clipboard_read" => Body::Read(parse_typed_projection(name, &args)?),
                     "clipboard_write" => Body::Write(parse_typed_projection(name, &args)?),
                     "get_config" | "set_config" => Body::Config(name == "get_config"),

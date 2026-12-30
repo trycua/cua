@@ -8,6 +8,94 @@
   "transport": "mcp_stdio",
   "tools": [
     {
+      "name": "active_context",
+      "description": "Read the frontmost app and window without a tree walk. Protected titles and documents are redacted.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "capabilities": [
+        "window.active_context"
+      ],
+      "annotations": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false
+      },
+      "schema_mode": "canonical_runtime",
+      "cursor_semantics": {
+        "action": "observe"
+      },
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "success_output_schema": {
+        "additionalProperties": true,
+        "properties": {
+          "app_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bundle_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "excluded": {
+            "type": "boolean"
+          },
+          "frontmost_pid": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "frontmost_window_id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "screen_locked": {
+            "type": "boolean"
+          },
+          "url_or_document": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "window_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "excluded",
+          "screen_locked"
+        ],
+        "type": "object"
+      }
+    },
+    {
       "name": "click",
       "description": "Click coordinates or a snapshot-bound element with an explicit target and delivery mode. Use count 2 for a double-click or button right for a context menu.",
       "platforms": [
@@ -919,6 +1007,37 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "capture_filter": {
+            "additionalProperties": false,
+            "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+            "properties": {
+              "exclude_bundle_ids": {
+                "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "exclude_pids": {
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "include_window_ids": {
+                "description": "Only these exact native window IDs may appear.",
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "display_id": {
             "description": "Monitor name from metadata_only=\"display\". Omit or use \"primary\"\nfor the default desktop. Use the same display_id on desktop actions.",
             "minLength": 1,
@@ -1253,6 +1372,37 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "capture_filter": {
+            "additionalProperties": false,
+            "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+            "properties": {
+              "exclude_bundle_ids": {
+                "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "exclude_pids": {
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "include_window_ids": {
+                "description": "Only these exact native window IDs may appear.",
+                "items": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "full_output": {
             "description": "Restore the previous full response (both representations, all\nmetadata, platform walk limits).",
             "type": "boolean"
@@ -3483,6 +3633,73 @@
         "required": [
           "effect",
           "route"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "screen_lock",
+      "description": "Read the session lock state, or wait for a change with after and timeout_ms.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "capabilities": [
+        "screen.lock"
+      ],
+      "annotations": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false
+      },
+      "schema_mode": "canonical_runtime",
+      "cursor_semantics": {
+        "action": "observe"
+      },
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "description": "Wait for a state different from this one. Omit for an immediate read.",
+            "enum": [
+              "locked",
+              "unlocked",
+              "unavailable",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Maximum wait in milliseconds, up to 30000. A timeout returns the current state.",
+            "maximum": 30000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "success_output_schema": {
+        "additionalProperties": true,
+        "properties": {
+          "screen_locked": {
+            "type": "boolean"
+          },
+          "state": {
+            "enum": [
+              "locked",
+              "unlocked",
+              "unavailable",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "screen_locked"
         ],
         "type": "object"
       }

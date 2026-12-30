@@ -13,6 +13,7 @@ use super::{
     window_image, Driver, Journal,
 };
 use anyhow::{ensure, Context, Result};
+use cua_driver_core::desktop_state::{CaptureCheck, Dispatch};
 use cua_driver_core::image_defaults::ImageDefaults;
 use cua_driver_core::image_utils::{RgbaFrame, ScreenshotEncoding};
 use serde_json::{json, Value};
@@ -74,6 +75,7 @@ pub struct Film {
     pub samples: u64,
     sampled_at: Option<Instant>,
     latest: Option<[u8; 32]>,
+    check: CaptureCheck,
     recent: VecDeque<(Instant, Arc<RgbaFrame>)>,
     // Why the latest capture attempt produced no frame, such as a modal.
     fault: Option<String>,
@@ -84,6 +86,11 @@ impl Film {
     fn fail(&mut self, at: Instant, reason: String) {
         self.sampled_at = Some(at);
         self.fault = Some(reason);
+        // A refusal revokes the old history. Republish a freshly admitted
+        // frame even when its pixel digest is unchanged after an unlock.
+        self.recent.clear();
+        self.latest = None;
+        self.check = CaptureCheck::default();
     }
 
     fn push(&mut self, at: Instant, frame: LiveFrame) -> Option<Arc<RgbaFrame>> {
@@ -103,6 +110,9 @@ impl Film {
     }
 
     async fn replay(&self, log: &mut Journal, capture: Capture) -> Result<()> {
+        if !self.check.allows_replay().await {
+            return Ok(());
+        }
         for (i, (at, frame)) in self.recent.iter().enumerate() {
             let sequence = self.sequence - self.recent.len() as u64 + i as u64 + 1;
             log.push(format!(
@@ -117,10 +127,16 @@ impl Film {
 
 struct Feed(preview::Publisher);
 
+impl Feed {
+    fn clear(&self) {
+        self.0.latest.send_if_modified(|last| last.take().is_some());
+        self.0.state.send_if_modified(|last| last.take().is_some());
+    }
+}
+
 impl Drop for Feed {
     fn drop(&mut self) {
-        self.0.latest.send_replace(None);
-        self.0.state.send_replace(None);
+        self.clear();
     }
 }
 
@@ -388,21 +404,23 @@ impl Camera {
                     let repaints = *changes.borrow_and_update();
                     let at = Instant::now();
                     last = Some(at);
-                    let frame = match capture_frame(|| {
+                    let (read, check) = Dispatch::with_capture_check(capture_frame(|| {
                         read_preview(&driver, window, Some(&feed.0), settings)
-                    })
-                    .await
-                    {
+                    }))
+                    .await;
+                    let frame = match read {
                         Ok(frame) => frame,
                         // A lost process ends the watch. Anything else is
                         // reported to the next check and retried on demand.
                         Err(_) if driver.target.verify().is_err() => return,
                         Err(error) => {
+                            feed.clear();
                             send.send_modify(|film| film.fail(at, error.to_string()));
                             continue;
                         }
                     };
                     send.send_modify(|film| {
+                        film.check = check.clone();
                         if let Some(image) = film.push(at, frame) {
                             feed.0.latest.send_replace(Some(preview::Frame {
                                 window,
@@ -410,6 +428,7 @@ impl Camera {
                                 repaints,
                                 at: at.into_std(),
                                 payload: image,
+                                check,
                             }));
                         }
                     });
@@ -1266,7 +1285,12 @@ mod tests {
         let (sender, mut camera) = camera(&frame);
         let mut log = Journal::new(0);
         sender.send_modify(|film| film.fail(Instant::now(), "blocked".into()));
-        camera.report(&mut log, None).await.unwrap();
+        assert!(sender.borrow().recent.is_empty());
+        camera
+            .report(&mut log, Some(Capture::default()))
+            .await
+            .unwrap();
+        assert_eq!(log.content.len(), 1);
         assert_eq!(
             log.content[0]["text"],
             "Preview unavailable for window 1: blocked"

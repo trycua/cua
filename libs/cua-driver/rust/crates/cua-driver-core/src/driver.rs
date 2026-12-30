@@ -71,12 +71,14 @@ impl<O: Os> Driver<O> {
         let rows = Observations::scoped(&life.id, self.ui_tree_revision.clone());
         let captures = Arc::new(CaptureService::default());
         let os = self.os.bind(rows.clone(), captures.clone());
+        let restrictions = self.restrictions.intersect(&restrictions);
         Arc::new(Session {
             driver: self.clone(),
             os,
             life,
             mode,
-            restrictions: self.restrictions.intersect(&restrictions),
+            exclusions: restrictions.exclusions(),
+            restrictions,
             snapshots: SnapshotRing {
                 rows,
                 captures,
@@ -210,6 +212,7 @@ pub struct Session<O: Os> {
     pub(crate) life: Life,
     pub(crate) mode: PermissionMode,
     pub(crate) restrictions: Restrictions,
+    pub(crate) exclusions: Option<Arc<crate::restrictions::Exclusions>>,
     pub(crate) snapshots: SnapshotRing<O::Snapshot>,
 }
 struct CallGuard<'a, O: Os>(&'a Session<O>);
@@ -284,6 +287,8 @@ pub(crate) enum Source<A> {
 }
 pub(crate) enum Body<O: Os> {
     Native(NativeCommand<O>),
+    ActiveContext,
+    ScreenLock(cua_driver_contract::ScreenLockInput),
     Read(cua_driver_contract::ClipboardReadInput),
     Write(cua_driver_contract::ClipboardWriteInput),
     Perceive(
@@ -632,21 +637,44 @@ impl<O: Os> Session<O> {
     pub async fn run<R: Request<O>>(&self, req: R) -> Result<R::Output, Refusal> {
         let _call = self.admit()?;
         let mut command = req.command();
+        let policy = self
+            .exclusions
+            .as_ref()
+            .filter(|_| !matches!(command.name.as_str(), "stop_recording" | "screen_lock"));
+        if let Some(policy) = policy {
+            policy.admit(&self.os, &command).map_err(ToolResult::from)?;
+            policy.bind(&mut command);
+        }
         let process = self.authorize(&mut command).await?;
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
+        let lanes = self.lanes(&command).await?;
+        // A queued action can outlive the policy file or a native window.
+        if let Some(policy) = policy.filter(|_| physical) {
+            policy.admit(&self.os, &command).map_err(ToolResult::from)?;
+        }
         if physical
             || matches!(
                 command.name.as_str(),
-                "get_window_state" | "get_desktop_state" | "debug_window_info"
+                "get_window_state"
+                    | "get_desktop_state"
+                    | "debug_window_info"
+                    | "start_recording"
+                    | "browser_cdp"
+                    | "get_browser_state"
+                    | "parse_visual_regions"
             )
         {
+            let scope = if physical {
+                command.target.scope
+            } else {
+                crate::screen_lock::LockScope::Capture
+            };
             if let Some(check) = &self.driver.services.lock_probe {
-                let scope = if physical {
-                    command.target.scope
-                } else {
-                    crate::screen_lock::LockScope::Capture
-                };
                 check(&scope).map_err(ToolResult::from)?
+            } else {
+                crate::screen_lock::admit(scope, &self.os.lock_state(), None)
+                    .map_err(crate::os::Refusal::from)
+                    .map_err(ToolResult::from)?;
             }
         }
         if physical && self.mode != PermissionMode::Unrestricted {
@@ -654,7 +682,6 @@ impl<O: Os> Session<O> {
                 check(&command.target).map_err(ToolResult::from)?
             }
         }
-        let lanes = self.lanes(&command).await?;
         if let Some(expected) = command.expected_ui_tree_revision.take() {
             crate::ui_tree_revision::check(
                 self.observations(),
@@ -685,7 +712,13 @@ impl<O: Os> Session<O> {
         if let Some(turn) = turn {
             crate::blocking::run_blocking_section(|| recording.finish_call(turn, &result))
         }
-        R::output(result?, self)
+        let mut outcome = result?;
+        if let Some(policy) = policy {
+            policy
+                .filter_inventory(&self.os, &mut outcome)
+                .map_err(ToolResult::from)?;
+        }
+        R::output(outcome, self)
     }
     async fn lanes(&self, command: &Command<O>) -> Result<crate::lanes::InputAdmission, Refusal> {
         use crate::lanes::*;
@@ -806,6 +839,19 @@ impl<O: Os> Session<O> {
                     }
                     return Ok(result);
                 }
+                Body::ActiveContext => {
+                    let context =
+                        crate::active_context::context(self.os.clone(), self.exclusions.clone())
+                            .await
+                            .map_err(ToolResult::from)?;
+                    wire::ambient(context)
+                }
+                Body::ScreenLock(input) => {
+                    let status = crate::active_context::watch(self, input)
+                        .await
+                        .map_err(ToolResult::from)?;
+                    wire::ambient(status)
+                }
                 Body::Read(input) => {
                     crate::clipboard::read(d.clipboard.clone().unwrap(), input).await
                 }
@@ -873,7 +919,7 @@ impl<A> Source<A> {
 impl<O: Os> Command<O> {
     /// The window this command acts on. A token names its element's window
     /// even when the call leaves `window_id` out.
-    fn window(&self) -> Option<u64> {
+    pub(crate) fn window(&self) -> Option<u64> {
         use NativeCommand as N;
         let decoded = match &self.body {
             Body::Native(N::Click(input)) => input.window_id,
@@ -887,6 +933,21 @@ impl<O: Os> Command<O> {
             _ => None,
         };
         decoded.or(self.target.window_id).filter(|&w| w > 0)
+    }
+
+    pub(crate) fn resolved_pid(&self) -> Option<u32> {
+        use NativeCommand as N;
+        let pid = match &self.body {
+            Body::Native(N::Click(input)) => input.pid,
+            Body::Native(N::Hover(input)) => input.pid,
+            Body::Native(N::Drag(input)) => input.pid,
+            Body::Native(N::Scroll(input)) => input.pid,
+            Body::Native(N::Key(input)) => input.pid,
+            Body::Native(N::Text(input)) => input.pid,
+            Body::Native(N::Value(input)) => input.pid,
+            _ => u32::try_from(self.target.pid?).ok()?,
+        };
+        (pid > 0).then_some(pid)
     }
 
     fn window_input(&self) -> Option<crate::os::WindowInput> {

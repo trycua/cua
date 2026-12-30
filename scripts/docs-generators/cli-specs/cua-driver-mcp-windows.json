@@ -1,4 +1,5 @@
 {
+ "provenance": "Shared ambient tools and capture_filter schema from the Cua Driver contract, applied to the native Windows snapshot.",
  "tools": [
   {
    "description": "List Windows apps — both currently running and installed-but-not-running — with per-app state flags:\n\n- running: is a process for this app live? (pid is 0 when false)\n- active: is it the system-frontmost app? (implies running)\n- kind: `\"desktop\"` for `.exe`-backed apps (resolved from Start-Menu shortcuts) or `\"uwp\"` for packaged store apps.\n- launch_path: what `launch_app` would consume.\n* desktop: full `.exe` commandline (path + any arguments preserved from the source `.lnk`; the exe is quoted when it contains whitespace).\n* uwp: `shell:appsFolder\\{PackageFamilyName}!{AppId}` where `{AppId}` falls back to `App` when the package manifest does not expose a specific Application.Id.\n- last_used: RFC3339 mtime of the launcher (`.lnk` for desktop, package install location for UWP), when readable.\n\nRunning apps are derived from visible top-level windows + the foreground pid (mirrors NSApplicationActivationPolicyRegular's intent: background services and console processes are excluded). Installed apps are merged from Start-Menu `.lnk` enumeration and the WinRT PackageManager — running processes whose executable matches a Start-Menu target, and running packaged apps whose package identity matches a `uwp` entry, are folded into a single entry with `running: true`.\n\nUse this for \"is X installed?\" as well as \"is X running?\". For per-window state — on-screen, minimized, window titles — call list_windows instead. For just opening an app — running or not — call launch_app({path: ...}) directly; list_apps is not a prerequisite.",
@@ -53,6 +54,37 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_filter": {
+      "additionalProperties": false,
+      "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+      "properties": {
+       "exclude_bundle_ids": {
+        "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+        "items": {
+         "minLength": 1,
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "exclude_pids": {
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "type": "array"
+       },
+       "include_window_ids": {
+        "description": "Only these exact native window IDs may appear.",
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "minItems": 1,
+        "type": "array"
+       }
+      },
+      "type": "object"
+     },
      "capture_id": {
       "description": "Read region in this previous screenshot of the same target, without consuming it.",
       "minLength": 1,
@@ -1375,12 +1407,95 @@
    "read_only": false
   },
   {
+   "description": "Read the frontmost app and window without a tree walk. Protected titles and documents are redacted.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "active_context",
+   "read_only": true
+  },
+  {
+   "description": "Read the session lock state, or wait for a change with after and timeout_ms.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "after": {
+      "description": "Wait for a state different from this one. Omit for an immediate read.",
+      "enum": [
+       "locked",
+       "unlocked",
+       "unavailable",
+       "unknown"
+      ],
+      "type": "string"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "timeout_ms": {
+      "description": "Maximum wait in milliseconds, up to 30000. A timeout returns the current state.",
+      "maximum": 30000,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "screen_lock",
+   "read_only": true
+  },
+  {
    "description": "Capture the full display in true screen pixels, full size unless `max_image_dimension` caps it. Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. Returns the true screen size. Vision-only: no UIA tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass metadata_only \"display\" or \"pointer\".",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_filter": {
+      "additionalProperties": false,
+      "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+      "properties": {
+       "exclude_bundle_ids": {
+        "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+        "items": {
+         "minLength": 1,
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "exclude_pids": {
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "type": "array"
+       },
+       "include_window_ids": {
+        "description": "Only these exact native window IDs may appear.",
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "minItems": 1,
+        "type": "array"
+       }
+      },
+      "type": "object"
+     },
      "capture_id": {
       "description": "Read region in this previous screenshot of the same target, without consuming it.",
       "minLength": 1,

@@ -124,6 +124,8 @@ CUA_DRIVER_API void cua_driver_buffer_free_v1(CuaDriverBuffer *buffer);
 
 /**
  * Create an in-process driver. `options_json` is empty or a UTF-8 JSON object.
+ * Optional `policy_file` and `excluded_apps` narrow every session. Invalid
+ * configuration returns INVALID_ARGUMENT and leaves the handle null.
  * It accepts an optional immutable `authorization` ceiling. Unknown fields fail closed.
  */
 CUA_DRIVER_API
@@ -175,6 +177,43 @@ CuaDriverStatus cua_driver_invoke_v1(CuaDriverHandle *handle,
                                      void *context,
                                      CuaDriverOperation **out_operation,
                                      CuaDriverBuffer *out_error);
+
+/**
+ * Read the foreground context. Uses the same completion and ownership
+ * rules as cua_driver_invoke_v1. Protected titles and documents are null.
+ */
+CUA_DRIVER_API
+CuaDriverStatus cua_driver_active_context_v1(CuaDriverHandle *handle,
+                                             CuaDriverCompletionV1 callback,
+                                             void *context,
+                                             CuaDriverOperation **out_operation,
+                                             CuaDriverBuffer *out_error);
+
+/**
+ * Read lock status with {} or wait for a change with {"after":"unlocked",
+ * "timeout_ms":30000}. The returned operation is cancellable.
+ */
+CUA_DRIVER_API
+CuaDriverStatus cua_driver_screen_lock_v1(CuaDriverHandle *handle,
+                                          const uint8_t *arguments_json,
+                                          size_t arguments_len,
+                                          CuaDriverCompletionV1 callback,
+                                          void *context,
+                                          CuaDriverOperation **out_operation,
+                                          CuaDriverBuffer *out_error);
+
+/**
+ * Invoke get_desktop_state with a required, nonempty capture_filter object.
+ * The request can only narrow the runtime policy.
+ */
+CUA_DRIVER_API
+CuaDriverStatus cua_driver_capture_filtered_v1(CuaDriverHandle *handle,
+                                               const uint8_t *arguments_json,
+                                               size_t arguments_len,
+                                               CuaDriverCompletionV1 callback,
+                                               void *context,
+                                               CuaDriverOperation **out_operation,
+                                               CuaDriverBuffer *out_error);
 
 /**
  * Create a trusted, immutable session binding below this runtime's ceiling.

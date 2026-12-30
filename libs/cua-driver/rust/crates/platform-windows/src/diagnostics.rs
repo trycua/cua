@@ -128,6 +128,23 @@ unsafe fn desktop_name(handle: HDESK) -> Result<String, String> {
     Ok(String::from_utf16_lossy(&buf[..end]))
 }
 
+/// Lock and UAC screens switch away from the interactive input desktop.
+/// Access denied is the normal observation for a non-elevated caller during
+/// a transition to the secure desktop. Never treat it as unlocked.
+#[cfg(target_os = "windows")]
+pub(crate) fn lock_state() -> cua_driver_core::screen_lock::LockState {
+    use cua_driver_core::screen_lock::LockState;
+    let state = desktop_state();
+    if state.session_id == Some(0) || !state.has_process_window_station {
+        return LockState::Unavailable("no interactive window station".into());
+    }
+    if state.input_desktop_is_default() {
+        LockState::Unlocked
+    } else {
+        LockState::Locked("the interactive input desktop is locked or inaccessible".into())
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn desktop_state() -> DesktopState {
     unsafe {

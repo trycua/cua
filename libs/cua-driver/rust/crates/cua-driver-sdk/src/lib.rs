@@ -9,20 +9,22 @@
 //! MCP and daemon transports are downstream adapters rather than peer contracts.
 
 use cua_driver_contract::{
-    ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    EndSessionOutput, GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput,
-    GetWindowStateInput, HoverInput, InvokeMenuInput, ListAppsInput, ListAppsOutput,
-    ListSessionsInput, ListSessionsOutput, ListWindowsInput, ListWindowsOutput,
-    ParseVisualRegionsInput, PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput,
-    SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput,
-    ToolOutput, TypeTextInput, WindowStateOutput,
+    ActionResult, ActiveContextInput, ClickInput, ClipboardReadInput, ClipboardWriteInput,
+    DragInput, EndSessionInput, EndSessionOutput, GetAgentCursorStateInput, GetDesktopStateInput,
+    GetSessionInput, GetWindowStateInput, HoverInput, InvokeMenuInput, ListAppsInput,
+    ListAppsOutput, ListSessionsInput, ListSessionsOutput, ListWindowsInput, ListWindowsOutput,
+    ParseVisualRegionsInput, PressKeyInput, ScreenLockInput, ScrollInput, SessionOutput,
+    SetAgentCursorInput, SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput,
+    ToolInput, ToolOutput, TypeTextInput, WindowStateOutput,
 };
+pub use cua_driver_contract::{ActiveContext, ScreenLockState, ScreenLockStatus};
 use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
     DaemonRequest, ToolObservationOrigin,
 };
 use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::paths::{AppPaths, RELEASE_NAMESPACE};
+pub use cua_driver_core::{CaptureFilter, ExcludedAppsPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -689,6 +691,43 @@ impl From<SdkClientKind> for DaemonClientKind {
     }
 }
 
+// UniFFI describes the core records here, without introducing a second
+// filter or a binding dependency into core.
+#[uniffi::remote(Record)]
+struct CaptureFilter {
+    #[uniffi(default = [])]
+    exclude_bundle_ids: Vec<String>,
+    #[uniffi(default = [])]
+    exclude_pids: Vec<u32>,
+    #[uniffi(default = [])]
+    include_window_ids: Vec<u64>,
+}
+
+#[uniffi::remote(Record)]
+struct ExcludedAppsPolicy {
+    #[uniffi(default = false)]
+    password_managers: bool,
+    #[uniffi(default = [])]
+    exclude_bundle_ids: Vec<String>,
+    #[uniffi(default = [])]
+    exclude_pids: Vec<u32>,
+}
+
+fn filtered_arguments<T: ToolInput>(input: T, filter: CaptureFilter) -> Result<Value, DriverError> {
+    let invalid = |reason| DriverError::InvalidArguments {
+        tool: T::TOOL_NAME.into(),
+        reason,
+    };
+    input.validate().map_err(invalid)?;
+    filter.validate().map_err(|e| invalid(e.to_string()))?;
+    let mut arguments = serde_json::to_value(input).map_err(|e| invalid(e.to_string()))?;
+    if !filter.is_empty() {
+        arguments["capture_filter"] =
+            serde_json::to_value(filter).map_err(|e| invalid(e.to_string()))?;
+    }
+    Ok(arguments)
+}
+
 macro_rules! desktop_tool_methods {
     ($callback:ident) => {
         $callback! {
@@ -747,6 +786,8 @@ macro_rules! define_exported_tool_names {
             <ListWindowsInput as ToolInput>::TOOL_NAME,
             <GetWindowStateInput as ToolInput>::TOOL_NAME,
             <ClickInput as ToolInput>::TOOL_NAME,
+            ActiveContextInput::TOOL_NAME,
+            ScreenLockInput::TOOL_NAME,
             $(<$input as ToolInput>::TOOL_NAME,)*
         ];
     };
@@ -758,6 +799,64 @@ macro_rules! define_native_window_methods {
     ($driver:ty) => {
         #[uniffi::export(async_runtime = "tokio")]
         impl $driver {
+            /// Read a single foreground window without walking an accessibility tree.
+            pub async fn active_context(&self) -> Result<ActiveContext, DriverError> {
+                self.invoke_typed(ActiveContextInput::TOOL_NAME, ActiveContextInput {})
+                    .await?
+                    .typed_success(ActiveContextInput::TOOL_NAME)
+            }
+
+            pub async fn screen_lock(&self) -> Result<ScreenLockStatus, DriverError> {
+                self.invoke_typed(ScreenLockInput::TOOL_NAME, ScreenLockInput::default())
+                    .await?
+                    .typed_success(ScreenLockInput::TOOL_NAME)
+            }
+
+            /// Wait for the state to differ from `after`. On timeout the current
+            /// status is returned. Cancelling the operation stops the wait.
+            pub async fn wait_for_screen_lock_change(
+                &self,
+                after: ScreenLockState,
+                timeout_ms: u32,
+            ) -> Result<ScreenLockStatus, DriverError> {
+                let input = ScreenLockInput {
+                    after: Some(after),
+                    timeout_ms: Some(timeout_ms),
+                };
+                self.invoke_typed(ScreenLockInput::TOOL_NAME, input)
+                    .await?
+                    .typed_success(ScreenLockInput::TOOL_NAME)
+            }
+
+            /// Apply an additional filter under this session's immutable policy.
+            pub async fn get_desktop_state_filtered(
+                &self,
+                input: GetDesktopStateInput,
+                filter: CaptureFilter,
+            ) -> Result<ToolResult, DriverError> {
+                self.invoke(
+                    GetDesktopStateInput::TOOL_NAME,
+                    filtered_arguments(input, filter)?,
+                )
+                .await
+            }
+
+            pub async fn get_window_state_filtered(
+                &self,
+                mut input: GetWindowStateInput,
+                filter: CaptureFilter,
+            ) -> Result<WindowStateOutput, DriverError> {
+                if input.tree_format.is_none() && input.full_output.is_none() {
+                    input.full_output = Some(true);
+                }
+                self.invoke(
+                    GetWindowStateInput::TOOL_NAME,
+                    filtered_arguments(input, filter)?,
+                )
+                .await?
+                .window_state_success()
+            }
+
             pub async fn list_apps(
                 &self,
                 input: ListAppsInput,
@@ -823,6 +922,18 @@ impl CuaDriver {
     #[uniffi::constructor]
     pub fn create(options: Option<DriverOptions>) -> Result<Arc<Self>, DriverError> {
         create_for_client(options, DaemonClientKind::Unknown)
+    }
+
+    /// Add an application exclusion ceiling to every session of an embedded runtime.
+    #[uniffi::constructor]
+    pub fn create_with_excluded_apps(policy: ExcludedAppsPolicy) -> Result<Arc<Self>, DriverError> {
+        create_with_policy(serde_json::json!({"excluded_apps": policy}))
+    }
+
+    /// Load the same restrictions document accepted by CUA_DRIVER_POLICY_FILE.
+    #[uniffi::constructor]
+    pub fn create_with_policy_file(path: String) -> Result<Arc<Self>, DriverError> {
+        create_with_policy(serde_json::json!({"policy_file": path}))
     }
 
     /// Create a same-process runtime with an explicit immutable authorization
@@ -1003,6 +1114,18 @@ impl CuaDriver {
     }
 }
 
+fn create_with_policy(options: Value) -> Result<Arc<CuaDriver>, DriverError> {
+    cua_driver_core::restrictions::validate_startup_authorization().map_err(|e| {
+        DriverError::Configuration {
+            reason: e.to_string(),
+        }
+    })?;
+    Ok(Arc::new(CuaDriver {
+        backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_configured(options)?)),
+        client_kind: DaemonClientKind::Unknown,
+    }))
+}
+
 fn create_for_client(
     _options: Option<DriverOptions>,
     client_kind: DaemonClientKind,
@@ -1132,6 +1255,7 @@ impl CuaDriver {
     /// admission.
     pub fn inspect_host_tools(options: DriverHostOptions) -> Value {
         runtime::tool_inventory(RuntimeOptions {
+            restrictions: None,
             cursor: options.cursor,
             host_owns_permission_ux: options.host_owns_permission_ux,
             host_bundle_id: options.host_bundle_id,
@@ -1274,6 +1398,7 @@ impl CuaDriver {
         Ok(Arc::new(Self {
             backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
                 RuntimeOptions {
+                    restrictions: None,
                     cursor: options.cursor,
                     host_owns_permission_ux: options.host_owns_permission_ux,
                     host_bundle_id: options.host_bundle_id,
@@ -1318,6 +1443,7 @@ impl CuaDriver {
         Ok(Arc::new(Self {
             backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
                 RuntimeOptions {
+                    restrictions: None,
                     cursor: options.cursor,
                     host_owns_permission_ux: options.host_owns_permission_ux,
                     host_bundle_id: options.host_bundle_id,
@@ -1714,6 +1840,35 @@ impl CuaDriver {
         self.invoke(name, arguments).await
     }
 
+    /// Read a raw, display-only frame through the same admission and publication
+    /// guards as get_desktop_state. No file, PNG, or action token is created.
+    pub async fn capture_frame(
+        &self,
+        display_id: Option<String>,
+        filter: CaptureFilter,
+    ) -> Result<Arc<RgbaFrame>, DriverError> {
+        if !matches!(&self.backend, DriverBackend::Embedded(_)) {
+            return Err(DriverError::Configuration {
+                reason: "raw frames require an embedded runtime".into(),
+            });
+        }
+        let input = GetDesktopStateInput {
+            display_id,
+            display_only: Some(true),
+            max_image_dimension: Some(0),
+            ..Default::default()
+        };
+        let (result, frame) = cua_driver_core::desktop_state::Dispatch::with_desktop_frame(
+            self.get_desktop_state_filtered(input, filter),
+        )
+        .await;
+        let result = result?;
+        result.ensure_success(GetDesktopStateInput::TOOL_NAME)?;
+        frame.ok_or_else(|| DriverError::Protocol {
+            reason: "missing desktop frame".into(),
+        })
+    }
+
     /// A live adapter consumes the pixels in process. Only the embedded
     /// backend shares this request's result slot. Across a process boundary
     /// the ordinary MCP images remain in the result for the adapter to read.
@@ -1851,14 +2006,19 @@ impl ToolResult {
         self.action.as_ref()
     }
 
-    fn typed_success<T: ToolOutput>(self, tool: &str) -> Result<T, DriverError> {
+    fn ensure_success(&self, tool: &str) -> Result<(), DriverError> {
         if self.is_error {
             return Err(DriverError::Tool {
                 tool: tool.into(),
                 message: self.refusal_message(),
-                error_code: self.error_code.unwrap_or_default(),
+                error_code: self.error_code.clone().unwrap_or_default(),
             });
         }
+        Ok(())
+    }
+
+    fn typed_success<T: ToolOutput>(self, tool: &str) -> Result<T, DriverError> {
+        self.ensure_success(tool)?;
         let structured = self.structured_json.ok_or_else(|| DriverError::Protocol {
             reason: format!("{tool} response omitted structuredContent"),
         })?;

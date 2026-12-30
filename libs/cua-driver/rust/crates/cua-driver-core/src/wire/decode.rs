@@ -357,8 +357,9 @@ impl DesktopRead {
         call: Call,
         crop: Option<crate::region::Crop>,
     ) -> Result<Self, ToolResult> {
+        let access = crate::capture_filter::CaptureAccess::parse(&args)?;
         if let Some(fields) = args.as_object_mut() {
-            for name in ["region", "coordinate_space", "capture_id"] {
+            for name in ["region", "coordinate_space", "capture_id", "capture_filter"] {
                 fields.remove(name);
             }
         }
@@ -369,7 +370,15 @@ impl DesktopRead {
             Some(_) => ScreenshotEncoding::Png,
             None => encoding?,
         };
+        if input.metadata_only.is_some() && access.filter().is_some() {
+            return Err(Refusal::new(
+                RefusalCode::InvalidArguments,
+                "metadata_only cannot be combined with capture_filter",
+            )
+            .into());
+        }
         Ok(Self {
+            access,
             display_only,
             encoding,
             crop,
@@ -441,6 +450,7 @@ impl WindowRead {
         Ok(Self {
             pid,
             window_id,
+            access: crate::capture_filter::CaptureAccess::parse(args)?,
             crop: None,
             call: Call::parse(args),
             timeout_ms: args

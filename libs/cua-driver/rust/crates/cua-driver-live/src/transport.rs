@@ -336,7 +336,7 @@ async fn send_metadata(
             .as_ref()
             .is_some_and(|p| p["uri"] == preview::URI)
     {
-        if let Some(frame) = viewer.read() {
+        if let Some(frame) = viewer.read().await {
             let reply = mcp_wire::finish_response(era, &req.method, frame.resource(id));
             return out.send_with(reply, media::Attachments::Preview(frame.payload));
         }

@@ -38,6 +38,12 @@ pub(crate) use observe::{
     Shortfall, Timings, TIMED_OUT,
 };
 
+/// Existing text-only clients and structured clients see the same redaction.
+pub(crate) fn ambient(result: impl serde::Serialize) -> crate::protocol::ToolResult {
+    let data = serde_json::to_value(result).expect("ambient metadata serializes");
+    crate::protocol::ToolResult::text(data.to_string()).with_structured(data)
+}
+
 fn answer(text: impl Into<String>, facts: Value) -> ToolResult {
     ToolResult::text(text).with_structured(facts)
 }

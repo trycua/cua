@@ -199,7 +199,34 @@ impl Os for Native {
             .dimensions()?)
     }
     fn capture_display(&self, display_id: Option<&str>, _cap: u32) -> Result<RawDesktop, Refusal> {
-        screen::capture_display(display_id)
+        screen::capture_display(display_id, None)
+    }
+    fn capture_display_filtered(
+        &self,
+        display_id: Option<&str>,
+        _cap: u32,
+        filter: &cua_driver_core::CaptureFilter,
+    ) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id, (!filter.is_empty()).then_some(filter))
+    }
+    fn frontmost(&self) -> cua_driver_core::active_context::Frontmost {
+        screen::frontmost().unwrap_or_default()
+    }
+    fn window_owner(&self, id: u64) -> Option<u32> {
+        crate::win32::window_owner_pid(id)
+    }
+    fn hosted_app(&self, pid: u32, id: u64) -> Option<u32> {
+        crate::win32::windows::hosted_app_pid(pid, id)
+    }
+    fn app_identifiers(&self, pid: u32, _window: Option<u64>) -> Vec<String> {
+        screen::identifiers(pid)
+    }
+    fn lock_state(&self) -> cua_driver_core::screen_lock::LockState {
+        crate::diagnostics::lock_state()
+    }
+    fn admit_capture(&self) -> anyhow::Result<()> {
+        use cua_driver_core::screen_lock::{admit, LockScope};
+        admit(LockScope::Capture, &self.lock_state(), None)
     }
     fn display(&self) -> Result<Display, Refusal> {
         screen::display()

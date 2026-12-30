@@ -65,7 +65,7 @@ pub(crate) fn register_all_with_overlay_reason(
         Arc::new(MacosClipboard::new()),
     );
     registry.lock_probe = Some(Arc::new(|&scope| {
-        admit_lock_state(scope, &crate::session::lock_state())
+        admit_lock_state(scope, &crate::session::current_lock_state())
     }));
     registry.prompt_probe = Some(Arc::new(|target| {
         if let Some(pid) = target.pid.and_then(|n| i32::try_from(n).ok()) {

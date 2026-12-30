@@ -466,6 +466,10 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
     // screenshot space before delivery (see `crate::coordinate_space`).
     let observation = matches!(tool_name, "get_window_state" | "get_desktop_state");
     if observation {
+        properties.insert(
+            "capture_filter".into(),
+            cua_driver_contract::capture_filter_schema(),
+        );
         let description = "Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space.";
         properties.insert("region".into(), region_schema(description));
     }

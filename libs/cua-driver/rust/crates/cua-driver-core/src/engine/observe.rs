@@ -110,15 +110,24 @@ impl DesktopImage {
 fn capture_desktop<B: Os>(
     os: &B,
     call: &Call,
+    access: &crate::capture_filter::CaptureAccess,
     cap: Option<u32>,
     encoding: ScreenshotEncoding,
     crop: Option<crate::region::Crop>,
 ) -> Result<(DesktopImage, RgbaFrame), Refusal> {
     let cap = cap.unwrap_or_else(|| os.image_limits(call.session()).desktop);
-    let raw = os.capture_display(
-        call.display_id.as_deref(),
-        if crop.is_some() { 0 } else { cap },
-    )?;
+    let native_cap = if crop.is_some() { 0 } else { cap };
+    let display = call.display_id.as_deref();
+    let mut raw = match access.filter() {
+        Some(filter) => os.capture_display_filtered(display, native_cap, filter)?,
+        None => os.capture_display(display, native_cap)?,
+    };
+    if let (Some(filter), DesktopDetail::Session { windows, .. }) =
+        (access.filter(), &mut raw.detail)
+    {
+        windows.retain(|w| filter.visible_record(os, w));
+        crate::engine::windows::dense_z(windows);
+    }
     DesktopImage::prepare(raw, cap, encoding, crop)
 }
 
@@ -132,6 +141,7 @@ pub struct DesktopObservation {
 }
 
 pub struct DesktopRead {
+    pub(crate) access: crate::capture_filter::CaptureAccess,
     pub(crate) crop: Option<crate::region::Crop>,
     pub(crate) call: Call,
     pub(crate) display_only: bool,
@@ -140,6 +150,7 @@ pub struct DesktopRead {
 }
 pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome, ToolResult> {
     let DesktopRead {
+        access,
         crop,
         input,
         encoding,
@@ -194,10 +205,18 @@ pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome,
     let file = input.screenshot_out_file.map(output_path);
     let os = os.clone();
     spawn_blocking(move || {
-        let image = capture_desktop(&os, &call, input.max_image_dimension, encoding, crop)?;
+        let image = capture_desktop(
+            &os,
+            &call,
+            &access,
+            input.max_image_dimension,
+            encoding,
+            crop,
+        )?;
         let response = crate::wire::observe::desktop_output(
             &os,
             call.session(),
+            &access,
             image,
             file,
             observation_only,

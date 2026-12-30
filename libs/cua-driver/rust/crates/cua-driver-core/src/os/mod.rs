@@ -107,6 +107,46 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn app_bundle(&self, _pid: u32) -> AppNames {
         AppNames::default()
     }
+    /// Native application identities, never document or window titles.
+    fn app_identifiers(&self, pid: u32, _window: Option<u64>) -> Vec<String> {
+        let mut app = self.app_bundle(pid);
+        app.names.extend(app.bundle_id);
+        app.names
+    }
+    /// Look up a window's owner independently of the caller's claimed pid.
+    fn window_owner(&self, id: u64) -> Option<u32> {
+        self.windows(WindowScope {
+            pid: None,
+            on_screen_only: false,
+            wanted: &|_, _| true,
+        })
+        .ok()?
+        .windows
+        .into_iter()
+        .find(|w| w.id.0 == id)?
+        .pid
+        .map(|p| p.0)
+    }
+    /// A packaged application can paint into a separate host process.
+    fn hosted_app(&self, _pid: u32, _window: u64) -> Option<u32> {
+        None
+    }
+    /// Read only the active surface. An unsupported desktop has no attributes.
+    fn frontmost(&self) -> crate::active_context::Frontmost {
+        Default::default()
+    }
+    /// Optional, bounded attribute read only after the foreground owner
+    /// has passed the session exclusion policy.
+    fn frontmost_document(&self, _pid: u32, _window: u64) -> Option<String> {
+        None
+    }
+    fn lock_state(&self) -> crate::screen_lock::LockState {
+        if self.screen_locked() {
+            crate::screen_lock::LockState::Locked("screen locked".into())
+        } else {
+            crate::screen_lock::LockState::Unavailable("no lock source".into())
+        }
+    }
     /// Put the window, or the app, a call names in front, and leave it there.
     /// Returns once the OS says who is, which need not be the target.
     async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal>;
@@ -153,6 +193,21 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// Capture the selected monitor or the default desktop. `cap` lets the OS scale the image down as
     /// it takes it.
     fn capture_display(&self, display_id: Option<&str>, cap: u32) -> Result<RawDesktop, Refusal>;
+    /// A backend must explicitly support filtering. Never fall through to
+    /// an unfiltered read on a platform without a complete inventory.
+    fn capture_display_filtered(
+        &self,
+        display_id: Option<&str>,
+        cap: u32,
+        filter: &crate::CaptureFilter,
+    ) -> Result<RawDesktop, Refusal> {
+        if !filter.is_empty() {
+            return Err(crate::CaptureFilter::unavailable(
+                "Filtered display capture is unavailable on this desktop",
+            ));
+        }
+        self.capture_display(display_id, cap)
+    }
     fn display(&self) -> Result<Display, Refusal>;
     /// `None` when nothing in the session says where the pointer is.
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;
@@ -179,6 +234,16 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
             recorder.record(attempt.clone());
         }
         read
+    }
+    /// A filtered read may only return a window-owned surface. Backends
+    /// with a desktop-crop fast path can bypass that path here.
+    fn capture_isolated_window(
+        &self,
+        window: &Self::Window,
+        request: ShotRequest,
+        recorder: &ShotRecorder,
+    ) -> ShotRead {
+        self.capture_window_recording(window, request, recorder)
     }
     /// What the window system says of the window now, or why it no longer is
     /// the one that was read.

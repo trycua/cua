@@ -1158,6 +1158,48 @@ fn display_root() -> Result<u32> {
     )
 }
 
+/// Read the X screen or a client drawable and visible geometry in one transaction.
+/// The short-lived connection also releases the grab on every early return.
+/// Process lookup, pixel conversion and masking run after the grab is released.
+pub(crate) fn filtered_x11(
+    filter: &cua_driver_core::CaptureFilter,
+    target: Option<(u32, u64)>,
+) -> Result<(RgbaFrame, cua_driver_core::accessibility::Frame)> {
+    use crate::x11::visibility;
+    use cua_driver_core::accessibility::Frame;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    require_x11_capture_unlocked()?;
+    let root = display_root()?;
+    let (raw, mut windows, origin) = {
+        let mut session = XGetImageSession::connect(current_display())?;
+        session.conn.grab_server()?.check()?;
+        let windows = visibility::surfaces(&session.conn, root)?;
+        let (drawable, origin) = if let Some((pid, id)) = target {
+            anyhow::ensure!(
+                windows.iter().any(|w| w.id == id && w.pid == Some(pid)),
+                "cannot verify the visible X11 window owner"
+            );
+            let position = session
+                .conn
+                .translate_coordinates(xid_to_window(id)?, root, 0, 0)?
+                .reply()?;
+            (id, (i32::from(position.dst_x), i32::from(position.dst_y)))
+        } else {
+            (root.into(), (0, 0))
+        };
+        let raw = session.capture_raw(drawable)?;
+        session.conn.ungrab_server()?.check()?;
+        (raw, windows, origin)
+    };
+    if !filter.exclude_bundle_ids.is_empty() {
+        visibility::bind_owners(&mut windows, filter);
+    }
+    let mut image = raw.into_image()?;
+    let extent = Frame::Pixels(origin.0, origin.1, image.width, image.height);
+    filter.mask(&mut image, extent, &windows)?;
+    Ok((image, extent))
+}
+
 pub(crate) fn screenshot_display_x11() -> Result<(RgbaFrame, DisplayCoverage)> {
     require_x11_capture_unlocked()?;
     let root = display_root().map_err(|e| anyhow!("{e}{}", crate::no_display_hint()))?;

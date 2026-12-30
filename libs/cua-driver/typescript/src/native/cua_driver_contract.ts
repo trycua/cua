@@ -632,6 +632,112 @@ const FfiConverterTypeActionResult = (() => {
     return new FFIConverter();
 })();
 
+export type ActiveContext = {
+    frontmostPid?: number,
+    frontmostWindowId?: bigint,
+    appName?: string,
+    bundleId?: string,
+    windowTitle?: string,
+    urlOrDocument?: string,
+    displayId?: string,
+    excluded: boolean,
+    screenLocked: boolean
+}
+
+/**
+ * Generated factory for {@link ActiveContext} record objects.
+ */
+export const ActiveContext = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ActiveContext, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ActiveContext>,
+    });
+})();
+
+const FfiConverterTypeActiveContext = (() => {
+    type TypeName = ActiveContext;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                frontmostPid: FfiConverterOptionalUInt32.read(from),
+                frontmostWindowId: FfiConverterOptionalUInt64.read(from),
+                appName: FfiConverterOptionalString.read(from),
+                bundleId: FfiConverterOptionalString.read(from),
+                windowTitle: FfiConverterOptionalString.read(from),
+                urlOrDocument: FfiConverterOptionalString.read(from),
+                displayId: FfiConverterOptionalString.read(from),
+                excluded: FfiConverterBool.read(from),
+                screenLocked: FfiConverterBool.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterOptionalUInt32.write(value.frontmostPid, into);
+            FfiConverterOptionalUInt64.write(value.frontmostWindowId, into);
+            FfiConverterOptionalString.write(value.appName, into);
+            FfiConverterOptionalString.write(value.bundleId, into);
+            FfiConverterOptionalString.write(value.windowTitle, into);
+            FfiConverterOptionalString.write(value.urlOrDocument, into);
+            FfiConverterOptionalString.write(value.displayId, into);
+            FfiConverterBool.write(value.excluded, into);
+            FfiConverterBool.write(value.screenLocked, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterOptionalUInt32.allocationSize(value.frontmostPid) +
+             FfiConverterOptionalUInt64.allocationSize(value.frontmostWindowId) +
+             FfiConverterOptionalString.allocationSize(value.appName) +
+             FfiConverterOptionalString.allocationSize(value.bundleId) +
+             FfiConverterOptionalString.allocationSize(value.windowTitle) +
+             FfiConverterOptionalString.allocationSize(value.urlOrDocument) +
+             FfiConverterOptionalString.allocationSize(value.displayId) +
+             FfiConverterBool.allocationSize(value.excluded) +
+             FfiConverterBool.allocationSize(value.screenLocked);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type ActiveContextInput = {
+}
+
+/**
+ * Generated factory for {@link ActiveContextInput} record objects.
+ */
+export const ActiveContextInput = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ActiveContextInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ActiveContextInput>,
+    });
+})();
+
+const FfiConverterTypeActiveContextInput = (() => {
+    type TypeName = ActiveContextInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+        }
+        allocationSize(value: TypeName): number {
+            return 0;
+        }
+    };
+    return new FFIConverter();
+})();
+
 export type AppInfo = {
     pid: number,
     name: string,
@@ -3969,6 +4075,135 @@ const FfiConverterTypePressKeyInput = (() => {
     return new FFIConverter();
 })();
 
+export enum ScreenLockState {
+    Locked,
+    Unlocked,
+    Unavailable,
+    Unknown
+}
+
+const FfiConverterTypeScreenLockState = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = ScreenLockState;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return ScreenLockState.Locked;
+                case 2: return ScreenLockState.Unlocked;
+                case 3: return ScreenLockState.Unavailable;
+                case 4: return ScreenLockState.Unknown;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case ScreenLockState.Locked: return ordinalConverter.write(1, into);
+                case ScreenLockState.Unlocked: return ordinalConverter.write(2, into);
+                case ScreenLockState.Unavailable: return ordinalConverter.write(3, into);
+                case ScreenLockState.Unknown: return ordinalConverter.write(4, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+export type ScreenLockInput = {
+    /**
+     * Wait for a state different from this one. Omit for an immediate read.
+     */
+    after?: ScreenLockState,
+    /**
+     * Maximum wait in milliseconds, up to 30000. A timeout returns the current state.
+     */
+    timeoutMs?: number
+}
+
+/**
+ * Generated factory for {@link ScreenLockInput} record objects.
+ */
+export const ScreenLockInput = (() => {
+    const defaults = () => ({
+        after: undefined,
+        timeoutMs: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ScreenLockInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ScreenLockInput>,
+    });
+})();
+
+const FfiConverterTypeScreenLockInput = (() => {
+    type TypeName = ScreenLockInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                after: FfiConverterOptionalTypeScreenLockState.read(from),
+                timeoutMs: FfiConverterOptionalUInt32.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterOptionalTypeScreenLockState.write(value.after, into);
+            FfiConverterOptionalUInt32.write(value.timeoutMs, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterOptionalTypeScreenLockState.allocationSize(value.after) +
+             FfiConverterOptionalUInt32.allocationSize(value.timeoutMs);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type ScreenLockStatus = {
+    state: ScreenLockState,
+    screenLocked: boolean
+}
+
+/**
+ * Generated factory for {@link ScreenLockStatus} record objects.
+ */
+export const ScreenLockStatus = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ScreenLockStatus, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ScreenLockStatus>,
+    });
+})();
+
+const FfiConverterTypeScreenLockStatus = (() => {
+    type TypeName = ScreenLockStatus;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                state: FfiConverterTypeScreenLockState.read(from),
+                screenLocked: FfiConverterBool.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterTypeScreenLockState.write(value.state, into);
+            FfiConverterBool.write(value.screenLocked, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterTypeScreenLockState.allocationSize(value.state) +
+             FfiConverterBool.allocationSize(value.screenLocked);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 export enum ScrollDirection {
     Up,
     Down,
@@ -5246,6 +5481,9 @@ const FfiConverterOptionalTypeActionCommit = new FfiConverterOptional(FfiConvert
 // FfiConverter for ActionNextCall | undefined
 const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConverterTypeActionNextCall);
 
+// FfiConverter for bigint | undefined
+const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
+
 // FfiConverter for ClickButton | undefined
 const FfiConverterOptionalTypeClickButton = new FfiConverterOptional(FfiConverterTypeClickButton);
 
@@ -5257,9 +5495,6 @@ const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
 
 // FfiConverter for ActionTarget | undefined
 const FfiConverterOptionalTypeActionTarget = new FfiConverterOptional(FfiConverterTypeActionTarget);
-
-// FfiConverter for bigint | undefined
-const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
 
 // FfiConverter for Array<string> | undefined
 const FfiConverterOptionalSequenceString = new FfiConverterOptional(FfiConverterSequenceString);
@@ -5311,6 +5546,9 @@ const FfiConverterSequenceTypeVisualRegion = new FfiConverterArray(FfiConverterT
 
 // FfiConverter for Array<VisualParseWarning>
 const FfiConverterSequenceTypeVisualParseWarning = new FfiConverterArray(FfiConverterTypeVisualParseWarning);
+
+// FfiConverter for ScreenLockState | undefined
+const FfiConverterOptionalTypeScreenLockState = new FfiConverterOptional(FfiConverterTypeScreenLockState);
 
 // FfiConverter for ScrollBy | undefined
 const FfiConverterOptionalTypeScrollBy = new FfiConverterOptional(FfiConverterTypeScrollBy);
@@ -5387,6 +5625,8 @@ export default Object.freeze({
     FfiConverterTypeActionResult,
     FfiConverterTypeActionRoute,
     FfiConverterTypeActionTarget,
+    FfiConverterTypeActiveContext,
+    FfiConverterTypeActiveContextInput,
     FfiConverterTypeAppInfo,
     FfiConverterTypeCheckedState,
     FfiConverterTypeClickButton,
@@ -5425,6 +5665,9 @@ export default Object.freeze({
     FfiConverterTypeParseVisualRegionsOutput,
     FfiConverterTypePlatform,
     FfiConverterTypePressKeyInput,
+    FfiConverterTypeScreenLockInput,
+    FfiConverterTypeScreenLockState,
+    FfiConverterTypeScreenLockStatus,
     FfiConverterTypeScrollBy,
     FfiConverterTypeScrollDirection,
     FfiConverterTypeScrollInput,

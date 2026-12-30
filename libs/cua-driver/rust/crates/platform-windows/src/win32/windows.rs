@@ -105,7 +105,7 @@ fn merge_top_level_windows(
 
 /// Every top-level HWND on this desktop, including the immersive windows
 /// `EnumWindows` leaves out.
-fn top_level_handles() -> Vec<u64> {
+pub(crate) fn top_level_handles() -> Vec<u64> {
     let mut handles = Vec::new();
     let mut after = HWND::default();
     while let Ok(next) = unsafe { FindWindowExW(None, Some(after), PCWSTR::null(), PCWSTR::null()) }

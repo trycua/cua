@@ -215,6 +215,35 @@ fn read_list_raw(on_screen_only: bool) -> Option<Vec<WindowDescription>> {
     parse_list(unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) })
 }
 
+/// A fresh, complete WindowServer snapshot. Filtered pixels must never use
+/// the best-effort list (which skips malformed rows) or a cached snapshot.
+pub(crate) fn visible_surfaces(include_desktop: bool) -> Option<Vec<WindowDescription>> {
+    let mut options = kCGWindowListOptionOnScreenOnly;
+    if !include_desktop {
+        options |= kCGWindowListExcludeDesktopElements;
+    }
+    // SAFETY: a successful Copy returns an owned array of window dictionaries.
+    let raw = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
+    if raw.is_null() {
+        return None;
+    }
+    let rows: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw as _) };
+    rows.iter()
+        .map(|item| {
+            let window = parse(*item)?;
+            let row = dictionary(*item)?;
+            let bounds = dictionary(value(&row, "kCGWindowBounds")?)?;
+            for key in ["X", "Y", "Width", "Height"] {
+                cast::<CFNumber>(&bounds, key)?
+                    .to_f64()?
+                    .is_finite()
+                    .then_some(())?;
+            }
+            (window.pid > 0 && window.window_id != 0).then_some(window)
+        })
+        .collect()
+}
+
 fn read_all_list() -> Option<Vec<WindowDescription>> {
     let _ = cache::ensure_window_description_observers();
     let cache_fence = cache::window_description_cache_fence();

@@ -220,8 +220,7 @@ export class MotionPlayer {
   pos: Pt = { x: 0, y: 0 };
   heading = REST_HEADING;
   trajectory: Trajectory | null = null;
-  /** Playback speed; 0.25 plays at quarter speed. */
-  timeScale = 1;
+  private speed = 1;
   private motionT = 0;
   private arrival: (() => void) | null = null;
   private clickAge: number | null = null;
@@ -243,6 +242,17 @@ export class MotionPlayer {
     if (!g) throw new Error('canvas 2d context unavailable');
     this.g = g;
     this.raf = requestAnimationFrame(this.frame);
+  }
+
+  /** Playback speed; 0.25 plays at quarter speed, 0 pauses. */
+  get timeScale(): number {
+    return this.speed;
+  }
+
+  set timeScale(speed: number) {
+    requireFinite('timeScale', speed);
+    if (speed < 0) throw new RangeError(`timeScale must be 0 or more, got ${speed}`);
+    this.speed = speed;
   }
 
   /** Put the cursor at rest on `p` without motion. */
@@ -303,7 +313,7 @@ export class MotionPlayer {
     this.raf = requestAnimationFrame(this.frame);
     const dt = this.last ? Math.min((now - this.last) / 1000, 0.1) : 0;
     this.last = now;
-    this.tick(dt * this.timeScale);
+    this.tick(dt * this.speed);
     this.paint();
   };
 

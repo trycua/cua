@@ -21,6 +21,7 @@ import {
   type Transport,
   TransportError,
 } from "./types.js"
+import { timerDelay } from "../timer.js"
 
 /** The MCP revision offered. The Rust server accepts 2025-06-18, 2025-03-26
  * and 2024-11-05, and answers with the one it picked. */
@@ -164,7 +165,7 @@ export class McpSession {
         ? undefined
         : setTimeout(
             () => giveUp(new TransportError(`initialize timed out after ${options.timeoutSeconds} s (AbortError)`)),
-            options.timeoutSeconds * 1000,
+            timerDelay(options.timeoutSeconds * 1000),
           )
     handshake.waiters++
     try {

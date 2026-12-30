@@ -159,6 +159,19 @@ def test_a_mirror_password_is_refused_and_not_printed(cli, tmp_path, monkeypatch
     assert cli.BASE_ENV in str(error.value)
 
 
+@pytest.mark.parametrize(
+    "base",
+    ["/srv/mirror", "mirror.example/cua", "http://[mirror/cua", "user:hunter2@mirror.example/cua"],
+)
+def test_a_mirror_that_is_not_a_url_is_a_fetch_error(cli, tmp_path, monkeypatch, base):
+    _, manifest = served(cli, tmp_path)
+    monkeypatch.setenv(cli.BASE_ENV, base)
+    with pytest.raises(cli.FetchError) as error:
+        cli.fetch(manifest, quiet=True)
+    assert cli.BASE_ENV in str(error.value)
+    assert "hunter2" not in str(error.value)
+
+
 def test_the_copy_another_process_finished_first_is_used(cli, tmp_path, monkeypatch):
     _, manifest = served(cli, tmp_path)
     download = cli._download

@@ -138,8 +138,14 @@ def _verified(final: Path, sha256: str) -> bool:
 
 def _base_url(manifest: dict[str, Any]) -> str:
     base = os.environ.get(BASE_ENV) or manifest["base_url"]
-    if "@" in urllib.parse.urlsplit(base).netloc:
-        # Not echoed: urllib cannot use it and would print the password.
+    # The value is never echoed: it may hold a password.
+    try:
+        parts = urllib.parse.urlsplit(base)
+    except ValueError:
+        raise FetchError(f"{BASE_ENV} is not a valid URL") from None
+    if parts.scheme not in ("https", "http", "ftp", "file"):
+        raise FetchError(f"{BASE_ENV} must be a URL that starts with https://, http://, ftp:// or file:///")
+    if "@" in parts.netloc:
         raise FetchError(f"{BASE_ENV} must not contain a user name or password")
     return base.rstrip("/") + "/"
 

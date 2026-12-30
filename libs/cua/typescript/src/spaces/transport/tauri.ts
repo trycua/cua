@@ -64,10 +64,7 @@ export class TauriTransport implements Transport {
     // The Rust side owns the wait, including the timeout, because it owns the
     // pending-reply map: a deadline enforced only here would leave the bridge
     // holding a waiter for a reply nobody wants any more.
-    const call = this.invoke<Json>(this.requestCommand, {
-      message: message as unknown as Json,
-      timeoutSecs: options.timeoutSeconds ?? null,
-    })
+    const call = this.request(message, options.timeoutSeconds)
 
     const value = options.signal ? await race(call, options.signal, message.method) : await call
 
@@ -78,6 +75,19 @@ export class TauriTransport implements Transport {
       throw new TransportError(`${message.method}: the bridge returned a non-object reply`)
     }
     return value as unknown as RpcResponse
+  }
+
+  private async request(message: RpcOutgoing, timeoutSeconds: number | undefined): Promise<Json> {
+    try {
+      return await this.invoke<Json>(this.requestCommand, {
+        message: message as unknown as Json,
+        timeoutSecs: timeoutSeconds ?? null,
+      })
+    } catch (cause) {
+      // Tauri rejects with whatever the command's `Err` holds, often a plain string.
+      const reason = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : JSON.stringify(cause)
+      throw new TransportError(`${message.method}: the bridge refused the call (${reason})`)
+    }
   }
 
   /**

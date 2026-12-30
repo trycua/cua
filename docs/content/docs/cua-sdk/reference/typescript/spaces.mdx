@@ -1511,7 +1511,7 @@ new Thread(init): Thread;
 | Property | Modifier | Type | Description |
 | ------ | ------ | ------ | ------ |
 | <a id="property-agent"></a> `agent` | `readonly` | [`AgentId`](#agentid) | - |
-| <a id="property-isolation"></a> `isolation` | `readonly` | `"space"` \| `"none"` | `space` when the thread has its Space to itself, `none` when shared. |
+| <a id="property-isolation"></a> `isolation` | `readonly` | `"space"` \| `"none"` | `space` when the thread has its Space to itself, `none` when shared or, for an adopted run, not known. |
 | <a id="property-label"></a> `label` | `readonly` | `string` \| `undefined` | - |
 | <a id="property-notes"></a> `notes` | `readonly` | `string`[] | Preparation steps the runtime could not complete, named. |
 | <a id="property-runid"></a> `runId` | `readonly` | `string` | - |
@@ -3295,7 +3295,7 @@ function waitForPresence(
 ```
 
 Reads `session` until an event matches, folding every event into `roster`
-when given. Throws after `timeoutMs` or `maxEvents` events.
+when given. Throws after `timeoutMs` (`Infinity`: no limit) or `maxEvents` events.
 
 #### Parameters
 

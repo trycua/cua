@@ -48,7 +48,7 @@ class FakeFiles:
         return self.data[path]
 
     async def exists(self, path: str) -> bool:
-        return path in self.data or path in self.dirs
+        return path in self.data  # like cua-sandbox, not true for a directory
 
     async def is_dir(self, path: str) -> bool:
         return path in self.dirs

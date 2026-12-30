@@ -151,7 +151,8 @@ def test_a_real_process_is_verified_and_stopped(monkeypatch, tmp_path):
             real_kill(pid, sig)
 
         monkeypatch.setattr(process_mod.os, "kill", kill)
-        monkeypatch.setattr(process_mod.time, "sleep", lambda _s: child.wait(timeout=10))
+        # Without a timeout: Popen.wait(timeout=...) itself calls time.sleep.
+        monkeypatch.setattr(process_mod.time, "sleep", lambda _s: child.wait())
         processes.stop("vm")
         child.wait(timeout=10)
         assert sent == [(child.pid, signal.SIGTERM)] and child.returncode == -signal.SIGTERM

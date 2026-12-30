@@ -38,8 +38,30 @@ logger = logging.getLogger(__name__)
 #: Transfers above this go in chunks (computer-server's limit per message).
 CHUNK_SIZE = 1024 * 1024
 LARGE_FILE = 5 * 1024 * 1024
-#: Retries when a proxy cuts the SSE reply off (bounded).
+#: Attempts when a proxy cuts the SSE reply off (bounded). The command may have
+#: run by then, so only one of :func:`_repeatable` is sent again.
 EMPTY_REPLY_RETRIES = 3
+#: Commands that leave the machine as it is after one more run.
+_REPEATABLE = frozenset(
+    {
+        "copy_to_clipboard",
+        "create_dir",
+        "directory_exists",
+        "file_exists",
+        "get_accessibility_tree",
+        "get_cursor_position",
+        "get_desktop_environment",
+        "get_file_size",
+        "get_screen_size",
+        "list_dir",
+        "move_cursor",
+        "read_bytes",
+        "screenshot",
+        "set_clipboard",
+        "version",
+    }
+)
+MAX_REDIRECTS = 5
 #: What ``ComputerServerInterface`` reports when the server gave no usable answer
 #: (cua-computer's texts: harnesses match them to retry).
 REQUEST_FAILED = "Request failed"
@@ -92,6 +114,24 @@ def _unreachable(error: BaseException) -> bool:
     than an error, so these are never a "not found".
     """
     return isinstance(error, _unreachable_errors())
+
+
+def _repeatable(command: str, params: Dict[str, Any]) -> bool:
+    if command == "write_bytes":
+        return not params.get("append")
+    return command in _REPEATABLE
+
+
+def _same_server(source: Any, target: Any) -> bool:
+    """Whether a redirect between these ``yarl`` URLs stays on one server.
+
+    The upgrade from http to https on the default ports counts as staying.
+    """
+    if source.host != target.host:
+        return False
+    if source.scheme == target.scheme:
+        return source.port == target.port
+    return (source.scheme, source.port, target.scheme, target.port) == ("http", 80, "https", 443)
 
 
 class LegacyInterface:
@@ -414,22 +454,39 @@ class ComputerServerInterface(LegacyInterface):
 
     async def _post(self, payload: Dict[str, Any], timeout: Optional[float]) -> tuple[int, str]:
         import aiohttp
+        from yarl import URL
 
         client_timeout = aiohttp.ClientTimeout(total=timeout, sock_connect=30)
+        url: Any = self.rest_uri
         async with aiohttp.ClientSession(timeout=client_timeout) as session:
-            async with session.post(self.rest_uri, json=payload, headers=self._headers()) as reply:
-                return reply.status, (await reply.text()).strip()
+            for _ in range(MAX_REDIRECTS + 1):
+                # aiohttp would send the API key and the command to any server.
+                async with session.post(
+                    url, json=payload, headers=self._headers(), allow_redirects=False
+                ) as reply:
+                    if reply.status not in (301, 302, 303, 307, 308):
+                        return reply.status, (await reply.text()).strip()
+                    target = reply.url.join(URL(reply.headers.get("Location", "")))
+                    # The other statuses turn the POST into a GET without the command.
+                    if reply.status not in (307, 308) or not _same_server(reply.url, target):
+                        where = target.origin() if target.is_absolute() and target.host else "?"
+                        raise RuntimeError(
+                            f"refused the HTTP {reply.status} redirect of the command to {where}"
+                        )
+                    url = target
+        raise RuntimeError(f"more than {MAX_REDIRECTS} redirects")
 
     async def _send_command(self, command: str, params: Optional[Dict] = None) -> Dict[str, Any]:
         timeout = self._request_timeout
         payload = {"command": command, "params": dict(params or {})}
-        for attempt in range(EMPTY_REPLY_RETRIES):
+        attempts = EMPTY_REPLY_RETRIES if _repeatable(command, payload["params"]) else 1
+        for attempt in range(attempts):
             try:
                 status, text = await self._post(payload, timeout)
             except Exception as error:  # noqa: BLE001 - reported like cua-computer
                 logger.debug("computer-server %s failed: %r", command, error)
                 return {"success": False, "error": REQUEST_FAILED, "message": str(error)}
-            if not text and attempt < EMPTY_REPLY_RETRIES - 1:
+            if not text and attempt < attempts - 1:
                 await asyncio.sleep(2**attempt)
                 continue
             if text.startswith("data: "):
@@ -440,7 +497,7 @@ class ComputerServerInterface(LegacyInterface):
             return {
                 "success": False,
                 "error": MALFORMED_RESPONSE,
-                "message": text[:500],
+                "message": text[:500] or "empty reply; the command may have run",
                 "status": status,
             }
         return {"success": False, "error": MALFORMED_RESPONSE, "message": ""}
@@ -501,7 +558,8 @@ class SandboxInterface(LegacyInterface):
         """Whether ``path`` is an existing directory; raises like :meth:`file_exists`."""
         files = self._sb.files
         try:
-            return bool(await files.exists(path)) and bool(await files.is_dir(path))
+            # Not files.exists(): that is true for files only.
+            return bool(await files.is_dir(path))
         except Exception as error:  # noqa: BLE001
             if _unreachable(error):
                 raise
@@ -517,7 +575,9 @@ class SandboxInterface(LegacyInterface):
 
     async def write_bytes(self, path: str, content: bytes, append: bool = False) -> None:
         try:
-            if append and await self.file_exists(path):
+            # Not self.file_exists(): a failed check would read as "missing", and
+            # the write below would replace the file.
+            if append and await self._sb.files.exists(path):
                 content = await self._sb.files.read_bytes(path) + content
             await self._sb.files.write_bytes(path, content)
         except Exception as error:  # noqa: BLE001

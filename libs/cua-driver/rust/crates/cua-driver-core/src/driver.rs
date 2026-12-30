@@ -652,8 +652,6 @@ impl<O: Os> Session<O> {
         if let Some(policy) = policy.filter(|_| physical) {
             policy.admit(&self.os, &command).map_err(ToolResult::from)?;
         }
-        let locked_window_input = O::PLATFORM == cua_driver_contract::Platform::Macos
-            && command.admits_locked_window_input();
         if physical
             || matches!(
                 command.name.as_str(),
@@ -678,7 +676,10 @@ impl<O: Os> Session<O> {
                     .map_err(crate::os::Refusal::from)
             };
             if let Err(refusal) = lock_check {
-                if !(locked_window_input && refusal.is(crate::os::RefusalCode::ScreenLocked)) {
+                let locked_window_input = O::PLATFORM == cua_driver_contract::Platform::Macos
+                    && refusal.is(crate::os::RefusalCode::ScreenLocked)
+                    && command.admits_locked_window_input();
+                if !locked_window_input {
                     return Err(ToolResult::from(refusal).into());
                 }
             }
@@ -1149,7 +1150,15 @@ mod tests {
     fn decoded<O: Os>(os: &O, op: Operation, mut args: Value) -> Command<O> {
         let name = op.name();
         wire::normalize_argument_aliases(name, &mut args).unwrap();
-        let call = Call::parse(&args);
+        let mut call = Call::parse(&args);
+        if matches!(op, Operation::TypeText | Operation::PressKey)
+            && args.get("locked_input") == Some(&Value::Bool(true))
+        {
+            call.explicit_window_id = args
+                .get("window_id")
+                .and_then(Value::as_u64)
+                .is_some_and(|window| window > 0);
+        }
         let action = wire::decode(os, op, args.clone(), call, &Default::default())
             .unwrap_or_else(|error| panic!("{name} {args}: {error:?}"));
         Command {
@@ -1701,6 +1710,112 @@ resources:
                 Some("foreground_unavailable"),
                 "{tool} {args}: {reply:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_steps_token_inherited_window_stays_refused_after_lock_transition() {
+        use std::sync::atomic::AtomicBool;
+        const PID: u32 = 8_675_435;
+        const WINDOW: u64 = 8_675_434;
+
+        type MacWithTargets = crate::engine::observe::window::tests::Fake<'M'>;
+
+        let make_wire = || {
+            let locked = Arc::new(AtomicBool::new(false));
+            let lock_flag = Arc::clone(&locked);
+            let mut wire = crate::wire::Wire::build(MacWithTargets::default());
+            wire.register_session_tools();
+            for op in [
+                Operation::Window,
+                Operation::Click,
+                Operation::TypeText,
+                Operation::PressKey,
+            ] {
+                wire.operations.insert(op.name().into(), op);
+                wire.describe(op.definition(cua_driver_contract::Platform::Macos));
+            }
+            wire.lock_probe = Some(Arc::new(move |scope: &crate::screen_lock::LockScope| {
+                let state = if lock_flag.load(Ordering::Acquire) {
+                    crate::screen_lock::LockState::Locked("locked mid-batch".into())
+                } else {
+                    crate::screen_lock::LockState::Unlocked
+                };
+                // First target-bound action (step 1 click) runs unlocked; the
+                // screen locks immediately before step 2's admission probe.
+                if *scope == crate::screen_lock::LockScope::TargetBoundInput
+                    && !lock_flag.load(Ordering::Acquire)
+                {
+                    lock_flag.store(true, Ordering::Release);
+                }
+                crate::screen_lock::admit(*scope, &state, None).map_err(crate::os::Refusal::from)
+            }));
+            (wire, locked)
+        };
+
+        for step in [
+            json!({"tool": "type_text", "args": {"text": "hello", "locked_input": true}}),
+            json!({"tool": "press_key", "args": {"key": "return", "locked_input": true}}),
+        ] {
+            // PID-only batch: step 1 resolves window via element_token while
+            // unlocked, then lock engages before step 2. Step 2 must not treat
+            // the token-inherited window_id as explicit.
+            let (wire, locked) = make_wire();
+            let read = wire
+                .invoke("get_window_state", json!({"pid": PID, "window_id": WINDOW}))
+                .await;
+            assert_ne!(read.is_error, Some(true), "{read:?}");
+            let sid = read.structured_content.as_ref().unwrap()["snapshot_id"]
+                .as_str()
+                .unwrap();
+            let token = format!("{sid}:0");
+            locked.store(false, Ordering::Release);
+            let reply = wire
+                .invoke(
+                    "run_steps",
+                    json!({
+                        "pid": PID,
+                        "steps": [
+                            {"tool": "click", "args": {"element_token": token}},
+                            step.clone(),
+                        ],
+                    }),
+                )
+                .await;
+            assert_eq!(reply.is_error, Some(true), "pid-only {step}: {reply:?}");
+            let structured = reply.structured_content.as_ref().unwrap();
+            assert_eq!(structured["steps"][0]["ok"], json!(true));
+            assert_eq!(
+                structured["steps"][1]["code"].as_str(),
+                Some("screen_locked"),
+                "pid-only {step}: {reply:?}"
+            );
+
+            // Explicit batch window_id still qualifies after the same transition.
+            let (wire, locked) = make_wire();
+            let read = wire
+                .invoke("get_window_state", json!({"pid": PID, "window_id": WINDOW}))
+                .await;
+            assert_ne!(read.is_error, Some(true), "{read:?}");
+            let sid = read.structured_content.as_ref().unwrap()["snapshot_id"]
+                .as_str()
+                .unwrap();
+            let token = format!("{sid}:0");
+            locked.store(false, Ordering::Release);
+            let reply = wire
+                .invoke(
+                    "run_steps",
+                    json!({
+                        "pid": PID,
+                        "window_id": WINDOW,
+                        "steps": [
+                            {"tool": "click", "args": {"element_token": token}},
+                            step.clone(),
+                        ],
+                    }),
+                )
+                .await;
+            assert_ne!(reply.is_error, Some(true), "explicit {step}: {reply:?}");
         }
     }
 

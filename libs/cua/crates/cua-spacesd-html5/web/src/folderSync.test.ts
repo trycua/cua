@@ -173,7 +173,9 @@ function guest(disk: Disk, before: (call: string, path: string) => void | Promis
     },
     commitUpload: async () => {
       const upload = uploads.get("u")!;
+      await before("commitUpload", upload.path);
       disk.set(upload.path, upload.data);
+      await before("committed", upload.path);
       return { entry: entry(upload.path) };
     },
     abortUpload: async () => ({}),
@@ -192,10 +194,18 @@ function pair(before?: (call: string, path: string) => void | Promise<void>) {
   const remote = new Disk();
   const errors: string[] = [];
   const saved: Base[] = [];
-  const share = new FolderShare(new LocalSide(folder(local)), new RemoteSide(guest(remote, (c, p) => before?.(c, p)), "/g"), null, {
-    onError: (message) => errors.push(message),
-    onSynced: (b) => void saved.push(loadBase(JSON.parse(JSON.stringify(storeBase(b))))),
-  });
+  let second = 0;
+  const share = new FolderShare(
+    new LocalSide(folder(local)),
+    new RemoteSide(guest(remote, (c, p) => before?.(c, p)), "/g"),
+    null,
+    {
+      onError: (message) => errors.push(message),
+      onSynced: (b) => void saved.push(loadBase(JSON.parse(JSON.stringify(storeBase(b))))),
+    },
+    // Every conflict copy gets a name of its own.
+    () => new Date(2026, 0, 1, 0, 0, second++),
+  );
   return { local, remote, share, errors, saved };
 }
 
@@ -304,6 +314,68 @@ describe("folder sync engine", () => {
     edit = true;
     await p.share.syncOnce();
     expect(p.remote.text()).toEqual({ b: "edited", c: "c" });
+  });
+
+  it.each(["beginUpload", "uploadChunk", "commitUpload"])("saves one copy of a conflict, however often %s fails", async (step) => {
+    let full = true;
+    const p = pair((call, path) => {
+      if (full && call === step && path === "a.txt") throw new Error("no space left on device");
+    });
+    p.local.set("a.txt", "mine");
+    p.remote.set("a.txt", "the guest's");
+    for (let pass = 0; pass < 5; pass++) await p.share.syncOnce();
+    expect(p.errors).toHaveLength(5);
+    expect(p.local.text()).toEqual({ "a.txt": "mine" });
+    expect(p.remote.text()).toEqual({ "a.txt": "the guest's" });
+    full = false;
+    await p.share.syncOnce();
+    await p.share.syncOnce();
+    expect(Object.values(p.local.text()).sort()).toEqual(["mine", "the guest's"]);
+    expect(p.remote.text()).toEqual(p.local.text());
+    expect(p.local.text()["a.txt"]).toBe("mine");
+  });
+
+  it("does not pile up copies of a guest file that keeps changing", async () => {
+    let line = 0;
+    const p = pair((call, path) => {
+      if (call === "uploadChunk" && path === "log") p.remote.set("log", `guest line ${++line}`);
+    });
+    p.local.set("log", "mine");
+    p.remote.set("log", "guest line 0");
+    for (let pass = 0; pass < 5; pass++) await p.share.syncOnce();
+    expect(line).toBe(5);
+    expect(p.local.text()).toEqual({ log: "mine" });
+    expect(p.remote.text()).toEqual({ log: "guest line 5" });
+  });
+
+  it("keeps the copy when the upload replaced the guest's file but its answer was lost", async () => {
+    let lose = true;
+    const p = pair((call, path) => {
+      if (lose && call === "committed" && path === "a") {
+        lose = false;
+        throw new Error("connection lost");
+      }
+    });
+    p.local.set("a", "mine");
+    p.remote.set("a", "the guest's");
+    await p.share.syncOnce();
+    expect(p.remote.text()).toEqual({ a: "mine" });
+    expect(Object.values(p.local.text()).sort()).toEqual(["mine", "the guest's"]);
+    await p.share.syncOnce();
+    expect(p.remote.text()).toEqual(p.local.text());
+    expect(Object.keys(p.local.text())).toHaveLength(2);
+  });
+
+  it("keeps a copy that was edited before the upload failed", async () => {
+    const p = pair((call, path) => {
+      if (call !== "uploadChunk" || path !== "a") return;
+      p.local.set([...p.local.files.keys()].find((name) => name !== "a")!, "edited copy");
+      throw new Error("connection lost");
+    });
+    p.local.set("a", "mine");
+    p.remote.set("a", "the guest's");
+    await p.share.syncOnce();
+    expect(Object.values(p.local.text()).sort()).toEqual(["edited copy", "mine"]);
   });
 
   it("leaves no empty file behind when a download fails", async () => {

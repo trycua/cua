@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, header};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
 use crate::{
@@ -165,8 +165,12 @@ impl SpacesdClient {
             let body = Limited::new(response.into_body(), limit)
                 .collect()
                 .await
-                .map_err(|_| {
-                    Error::Protocol("HTTP response exceeds the configured size limit".into())
+                .map_err(|e| {
+                    if e.is::<LengthLimitError>() {
+                        Error::Protocol("HTTP response exceeds the configured size limit".into())
+                    } else {
+                        Error::Transport(format!("the HTTP response broke off: {e}"))
+                    }
                 })?
                 .to_bytes()
                 .to_vec();

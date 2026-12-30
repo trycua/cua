@@ -264,7 +264,7 @@ fn native_channel(cfg: &ChannelConfig) -> Result<RawChannel> {
             .tls_config(
                 ClientTlsConfig::new()
                     .trust_anchors(crate::tls::root_store()?.roots)
-                    .domain_name(cfg.endpoint.host().to_string()),
+                    .domain_name(cfg.endpoint.server_name()),
             )
             .map_err(|e| Error::Transport(e.to_string()))?;
     }
@@ -834,5 +834,16 @@ mod extra_header_tests {
         let mut req = Request::new(());
         plain.apply(&mut req).await.unwrap();
         assert!(decode(&req).is_none());
+    }
+
+    #[tokio::test]
+    async fn tls_to_an_ipv6_address_builds_a_channel() {
+        for transport in [Transport::Native, Transport::GrpcWeb] {
+            let mut cfg = config(Arc::new(WithSession));
+            cfg.endpoint = Endpoint::parse("https://[::1]:3211").unwrap();
+            if let Err(e) = build_channel(&cfg, transport) {
+                panic!("{transport:?}: {e}");
+            }
+        }
     }
 }

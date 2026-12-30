@@ -146,6 +146,7 @@ public final class RosterStream: AsyncSequence, Sendable {
             let task = Task { [space, interval, tail, state, rotateUnwatched,
                                includesForeignRuns] in
                 var previous: [RunID: RunSnapshot] = [:]
+                var published: [RunSnapshot] = []
                 var rotationCursor = 0
                 while !Task.isCancelled {
                     var trips = 0
@@ -204,13 +205,15 @@ public final class RosterStream: AsyncSequence, Sendable {
                             previous[gone] = nil
                             changed.insert(gone)
                         }
+                        published = snapshots
                         continuation.yield(RosterUpdate(runs: snapshots, changed: changed,
                                                         roundTrips: trips, rotated: rotated))
                     } catch {
-                        // A failed roster read is reported as an empty tick
-                        // rather than ending the subscription: a Space that
-                        // blips should not make every consumer re-subscribe.
-                        continuation.yield(RosterUpdate(runs: Array(previous.values),
+                        // A failed roster read repeats the last roster, in its
+                        // order, with nothing changed, rather than ending the
+                        // subscription: a Space that blips should not make
+                        // every consumer re-subscribe.
+                        continuation.yield(RosterUpdate(runs: published,
                                                         changed: [], roundTrips: trips))
                     }
                     try? await Task.sleep(for: interval)

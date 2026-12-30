@@ -306,4 +306,43 @@ import Testing
         XCTAssertTrue(framed.hasPrefix("[group:Launch] You are in a group chat with the user and Bo."))
         XCTAssertEqual(framed.split(separator: "\n").last, "Status?")
     }
+
+    /// Answers each Bot at once; `during` runs in the middle of every call.
+    @MainActor private final class Room: GroupMessenger {
+        var told: [String] = []
+        var during: (String) -> Void = { _ in }
+
+        func deliver(_ text: String, to botID: String) async -> GroupDelivery {
+            told.append(botID)
+            during(botID)
+            return GroupDelivery(botID: botID, accepted: true, reason: "")
+        }
+        func latestReply(from botID: String) async -> String? {
+            during(botID)
+            return "\(botID) here"
+        }
+        func isWorking(_ botID: String) -> Bool { false }
+        func displayName(_ botID: String) -> String { botID }
+    }
+
+    /// A Bot removed while a message goes round is not told it.
+    @MainActor @Test func testABotRemovedDuringASendIsNotTold() async throws {
+        let room = Room()
+        let store = GroupChatStore(messenger: room)
+        let chat = try store.create(title: "Launch", members: ["ada", "bo", "cy"])
+        room.during = { if $0 == "ada" { try? store.remove("cy", from: chat.id) } }
+        let sent = await store.send("The plan", in: chat.id)
+        XCTAssertEqual(room.told, ["ada", "bo"])
+        XCTAssertEqual(sent.map(\.botID), ["ada", "bo"])
+    }
+
+    /// A Bot removed while its reply is read adds no line after it left.
+    @MainActor @Test func testABotRemovedDuringAPollAddsNoLine() async throws {
+        let room = Room()
+        let store = GroupChatStore(messenger: room)
+        let chat = try store.create(title: "Launch", members: ["ada", "bo", "cy"])
+        room.during = { if $0 == "cy" { try? store.remove("cy", from: chat.id) } }
+        let added = await store.collectReplies(in: chat.id)
+        XCTAssertEqual(added.map(\.speaker), [.bot("ada"), .bot("bo")])
+    }
 }

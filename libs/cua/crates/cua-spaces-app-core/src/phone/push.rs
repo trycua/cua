@@ -150,12 +150,17 @@ impl std::fmt::Debug for RegistrationInput {
             .field("locale", &self.locale)
             .field("needs_you", &self.needs_you)
             .field("done", &self.done)
-            .field("registered", &self.registered)
+            // The fingerprint starts with the token.
+            .field(
+                "registered",
+                &self.registered.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// `Debug` never prints the token (in the body and the fingerprint).
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Registration {
     /// `register`, `unregister` or `none`.
@@ -166,6 +171,22 @@ pub struct Registration {
     /// Stored after a successful call; compared next time.
     pub fingerprint: Option<String>,
     pub reason: Option<String>,
+}
+
+impl std::fmt::Debug for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registration")
+            .field("action", &self.action)
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("body", &self.body.as_ref().map(|_| "<redacted>"))
+            .field(
+                "fingerprint",
+                &self.fingerprint.as_ref().map(|_| "<redacted>"),
+            )
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 fn none(reason: &str) -> Registration {
@@ -435,6 +456,20 @@ mod tests {
             registration(&again).body.unwrap()["categories"],
             json!(["needs_you", "done"])
         );
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_push_token() {
+        let r = registration(&reg());
+        let mut again = reg();
+        again.registered = r.fingerprint.clone();
+        for text in [format!("{r:?}"), format!("{again:?}")] {
+            assert!(
+                !text.to_ascii_lowercase().contains(&"ab".repeat(32)),
+                "{text}"
+            );
+        }
+        assert!(format!("{r:?}").contains("register"));
     }
 
     #[test]

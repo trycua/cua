@@ -106,13 +106,14 @@ fn read_config(home: &Path) -> Value {
 // ── `cua-driver telemetry` ───────────────────────────────────────────────
 
 pub fn run_set_enabled(enabled: bool) {
-    let save = || -> std::io::Result<()> {
-        let home = home().ok_or(std::io::ErrorKind::NotFound)?;
-        let mut config = read_config(&home);
-        config["telemetry_enabled"] = enabled.into();
-        write_atomic(&home.join(CONFIG), format!("{config:#}").as_bytes())
-    };
-    if let Err(error) = save() {
+    let saved = home()
+        .ok_or_else(|| "$HOME is not set".to_owned())
+        .and_then(|home| {
+            cua_driver_core::config_file::update_at(&home.join(CONFIG), |config| {
+                config.insert("telemetry_enabled".into(), enabled.into());
+            })
+        });
+    if let Err(error) = saved {
         eprintln!("cua-driver: failed to save the telemetry setting: {error}");
         crate::cli::exit(1);
     }

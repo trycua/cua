@@ -35,6 +35,7 @@ def test_unix_local_uninstall_removes_owned_links_and_preserves_release(tmp_path
     local_marker.parent.mkdir(parents=True)
     local_marker.write_text("local\n", encoding="utf-8")
     for runtime_file in (
+        ".config.lock",
         ".telemetry_identity.lock",
         ".telemetry_lifecycle.lock",
         ".telemetry_retry_after",

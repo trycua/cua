@@ -51,6 +51,12 @@ const REGISTRY_DOMAINS: &[(&str, &[&str])] = &[
     ("tr", &["av", "bbs", "bel", "biz", "dr", "gen", "info", "kep", "name", "pol", "tel", "tsk", "tv", "web"]),
     ("tw", &["club", "ebiz", "game", "idv"]),
     ("uk", &["ltd", "me", "nhs", "plc", "police"]),
+    ("us", &[
+        "ak", "al", "ar", "as", "az", "ca", "co", "ct", "dc", "de", "dni", "fl", "ga", "gu", "hi",
+        "ia", "id", "il", "in", "isa", "ks", "ky", "la", "ma", "md", "me", "mi", "mn", "mo", "ms",
+        "mt", "nc", "nd", "ne", "nh", "nj", "nm", "nsn", "nv", "ny", "oh", "ok", "or", "pa", "pr",
+        "ri", "sc", "sd", "tn", "tx", "ut", "va", "vi", "vt", "wa", "wi", "wv", "wy",
+    ]),
     ("ve", &["info", "web"]),
     ("vn", &["biz", "health", "info", "name", "pro"]),
     ("za", &["law", "school", "web"]),
@@ -263,6 +269,11 @@ mod tests {
             ("api.id.me", "id.me"),
             ("www.example.de", "example.de"),
             ("alice.k12.ca.us", "alice.k12.ca.us"),
+            // A state's names belong to its cities, counties and agencies.
+            ("www.courts.ca.us", "courts.ca.us"),
+            ("www.dmv.ny.us", "dmv.ny.us"),
+            ("tx.us", "tx.us"),
+            ("www.example.us", "example.us"),
             ("www.shop.art.br", "shop.art.br"),
             ("www.shop.uk.com", "shop.uk.com"),
             ("www.shop.com.bd", "shop.com.bd"),
@@ -354,6 +365,7 @@ mod tests {
             ("alice.github.io", "github.io"),
             ("127.0.0.1", "0.1"),
             ("github.com", ""),
+            ("courts.ca.us", "ca.us"),
         ] {
             assert!(!host_in_site(host, site), "{host} in {site}");
         }

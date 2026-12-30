@@ -525,6 +525,30 @@ async fn a_failed_listing_does_not_delete_the_volumes_files() {
     assert!(!x.mock.volume.lock().await.contains_key("modal-volumes/v/b"));
 }
 
+/// A file pushed from here and then committed by another container is fetched
+/// by `reload`, its size the same or not; one nobody changed is not.
+#[tokio::test]
+async fn a_reload_fetches_what_another_container_committed_over_a_push() {
+    let x = fixture();
+    let s = synced(&x, Default::default()).await;
+    let state = x.mock.state("modal-sb-1").await.unwrap();
+    let unpacked = || {
+        let changed = |(p, d): &(String, Vec<u8>)| p == "/vol/a" && d == b"changed meanwhile";
+        state.files().iter().any(changed)
+    };
+    s.reload().await.unwrap();
+    assert!(!unpacked(), "fetched what was just pushed");
+    state.put_file("/vol/b", b"B2".to_vec());
+    s.push().await;
+    let who = Identity::default();
+    x.mock
+        .volume_write(&who, "modal-volumes/v/b", b"B3".to_vec())
+        .await
+        .unwrap();
+    s.reload().await.unwrap();
+    assert!(unpacked(), "the other container's commit was not fetched");
+}
+
 /// A volume whose files could not all be deleted stays: its folder is not
 /// free for the next volume of that name, another key's even.
 #[tokio::test]

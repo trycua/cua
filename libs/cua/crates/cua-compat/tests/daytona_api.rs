@@ -309,6 +309,24 @@ async fn lifecycle_follows_the_documented_rules() {
     assert_eq!(g.get(&format!("/sandbox/{id}")).await.0, 404);
 }
 
+/// The auto-delete interval counts from the stop: changed on a stopped
+/// sandbox it moves the deadline, and `-1` keeps the sandbox.
+#[tokio::test]
+async fn auto_delete_changes_apply_to_a_stopped_sandbox() {
+    let g = start().await;
+    let sb = g.create(json!({"autoDeleteInterval": 30})).await;
+    let path = format!("/sandbox/{}", sb["id"].as_str().unwrap());
+    let (s, stopped) = g.post(&format!("{path}/stop"), json!({})).await;
+    assert_eq!(s, 200, "{stopped}");
+    let first = stopped["autoDestroyAt"].as_str().unwrap().to_string();
+    let (_, later) = g.post(&format!("{path}/autodelete/90"), json!({})).await;
+    assert!(later["autoDestroyAt"].as_str().unwrap() > first.as_str());
+    let (_, kept) = g.post(&format!("{path}/autodelete/-1"), json!({})).await;
+    assert!(kept["autoDestroyAt"].is_null(), "still deleted: {kept}");
+    let (_, again) = g.post(&format!("{path}/autodelete/0"), json!({})).await;
+    assert!(again["autoDestroyAt"].is_string(), "{again}");
+}
+
 #[tokio::test]
 async fn build_info_becomes_an_image_or_layers() {
     let g = start().await;

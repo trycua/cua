@@ -1517,7 +1517,33 @@ macro_rules! interval {
 interval!(interval_autostop, "autoStopInterval");
 interval!(interval_autopause, "autoPauseInterval");
 interval!(interval_autoarchive, "autoArchiveInterval");
-interval!(interval_autodelete, "autoDeleteInterval");
+
+/// `POST .../autodelete/{n}`: it counts from when the sandbox stopped, so a
+/// stopped one has a deadline to move, or to drop (`-1`).
+async fn interval_autodelete(
+    State(d): State<Arc<Daytona>>,
+    Path((id, n)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    set_field(&d, &headers, &id, |r| {
+        r.extra.insert("autoDeleteInterval".into(), json!(n));
+        if !r.paused {
+            return;
+        }
+        let paused = r.extra.get("pausedAs").and_then(Value::as_str) == Some("paused");
+        if n < 0 {
+            r.end_at_ms = None;
+        } else if !paused || r.end_at_ms.is_some() {
+            let now = now_ms();
+            let stopped = r.extra.get("stoppedAt").and_then(Value::as_u64);
+            let since = now.saturating_sub(stopped.unwrap_or(now));
+            let end = deadline_in((n as u64).saturating_mul(60_000));
+            r.end_at_ms = Some(end.saturating_sub(since));
+            r.on_timeout = OnTimeout::Kill;
+        }
+    })
+    .await
+}
 
 async fn ttl(
     State(d): State<Arc<Daytona>>,

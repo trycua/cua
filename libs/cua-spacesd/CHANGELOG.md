@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.15...cua-spacesd-v0.28.0) (2026-12-30)
+
+
+### Features
+
+* **cua-relay:** let a connected chat make its one call to Cua Live, off by default (CUA-5418) ([#11340](https://github.com/trycua/cua/issues/11340)) ([58a1c4e](https://github.com/trycua/cua/commit/58a1c4ead94e2b5840f44142a684974e14de7ef4))
+
 ## [0.27.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.14...cua-spacesd-v0.27.15) (2026-12-29)
 
 

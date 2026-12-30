@@ -17,6 +17,9 @@
 //!   within its time that no record accounts for is reported as
 //!   [`UNTRACKED`] and left to a person (`cua cloud sweep --delete`) or to
 //!   its expiry, because a missing record does not mean an unused machine.
+//!   The share edge is no sandbox's either, but its own record
+//!   ([`crate::share_net::EdgeManager`]) and sweep account for it: until it
+//!   expires only `all` deletes it here.
 //!   Shared resources (a security group, a
 //!   firewall rule) go only with `all` and only once no Cua instance is
 //!   left.
@@ -161,6 +164,9 @@ pub fn verdict(
     }
     if expires > 0 && now >= expires {
         return del("expired");
+    }
+    if tags.get(model::tag::ROLE).map(String::as_str) == Some(crate::share_edge::ROLE_EDGE) {
+        return keep("the share edge (its lease and its own sweep end it)");
     }
     match recorded {
         Some(x) if x.state == "failed" => del("a failed create left it"),
@@ -590,6 +596,28 @@ mod tests {
             )
             .delete
         );
+    }
+
+    /// The share edge is recorded in `share/edge.json`, never here: it is
+    /// not an orphan while its lease runs.
+    #[test]
+    fn a_share_edge_is_kept_until_its_lease_ends() {
+        let plan = crate::share_edge::plan(&crate::share_edge::EdgeInputs {
+            provider: "aws",
+            region: "us-west-2",
+            owner: "me",
+            token: "edge-test-token-not-a-secret",
+            version: "1.2.3",
+            now: NOW,
+        });
+        let edge = inst("i-edge", plan.tags.clone(), NOW - GRACE_SECS - 1);
+        for scope in [Scope::Auto, Scope::Orphans] {
+            let v = verdict(&edge, &plan.tags, "me", &[], scope, true, NOW);
+            assert!(!v.delete && !v.untracked, "{scope:?}: {v:?}");
+            let v = verdict(&edge, &plan.tags, "me", &[], scope, true, plan.expires);
+            assert_eq!((v.delete, v.reason.as_str()), (true, "expired"));
+        }
+        assert!(verdict(&edge, &plan.tags, "me", &[], Scope::All, true, NOW).delete);
     }
 
     #[test]

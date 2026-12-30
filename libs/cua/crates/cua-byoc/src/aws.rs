@@ -644,8 +644,10 @@ impl Aws {
         Ok(v)
     }
 
-    /// This home's security group in `vpc` for `peer_ports` (the
-    /// outbound-only one, or the pool hosts' one), if it exists.
+    /// This home's security group in `vpc` for its sandboxes (outbound only)
+    /// or, with `pool`, for its pool hosts, if it exists. Neither has a
+    /// `cua-role`: one that does is somebody else's (the share edge's, open
+    /// to the internet, is in the same VPC), and no machine may join it.
     async fn find_group(
         &self,
         ec2: &aws_sdk_ec2::Client,
@@ -669,6 +671,7 @@ impl Aws {
         Ok(out.into_iter().find(|g| {
             let t = tags_of(g.tags());
             model::is_ours(&t, owner)
+                && !t.contains_key(tag::ROLE)
                 && (t.get(tag::GROUP).map(String::as_str) == Some(POOL_GROUP)) == pool
         }))
     }

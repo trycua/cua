@@ -191,6 +191,9 @@ impl Hetzner {
     ) -> Self {
         Hetzner {
             http: reqwest::Client::builder()
+                // A redirect would send a create's body, which holds the new
+                // machine's token, on to wherever it points.
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(60))
                 .build()
                 .expect("http client"),

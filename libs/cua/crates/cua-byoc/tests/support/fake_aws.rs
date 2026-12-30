@@ -52,6 +52,10 @@ pub struct Acct {
     /// Answer each filtered listing with an empty first page and a token, as
     /// EC2 may.
     pub paged: bool,
+    /// Elastic IPs: allocation id -> (instance, tags).
+    pub addresses: BTreeMap<String, (Option<String>, BTreeMap<String, String>)>,
+    /// New machines are running at once instead of pending.
+    pub boots_at_once: bool,
 }
 
 /// A route table of the fake.
@@ -482,8 +486,29 @@ async fn handle(State(s): State<S>, body: Bytes) -> axum::response::Response {
             ec2(&action, "<return>true</return>")
         }
         "DeleteSecurityGroup" => {
+            // EC2 keeps a group that a machine still uses.
+            if a.instances
+                .iter()
+                .any(|(i, (st, _))| st != "terminated" && a.placed.get(i).is_some_and(|x| x.2 == p["GroupId"]))
+            {
+                return error(StatusCode::BAD_REQUEST, "DependencyViolation");
+            }
             a.groups.remove(&p["GroupId"]);
             ec2(&action, "<return>true</return>")
+        }
+        "AllocateAddress" => {
+            a.next += 1;
+            let id = format!("eipalloc-{}", a.next);
+            let tags = spec_tags(&p, "elastic-ip");
+            a.addresses.insert(id.clone(), (None, tags));
+            ec2(&action, &format!("<publicIp>198.51.100.10</publicIp><domain>vpc</domain><allocationId>{id}</allocationId>"))
+        }
+        "AssociateAddress" => {
+            let Some(x) = a.addresses.get_mut(&p["AllocationId"]) else {
+                return error(StatusCode::BAD_REQUEST, "InvalidAllocationID.NotFound");
+            };
+            x.0 = Some(p["InstanceId"].clone());
+            ec2(&action, "<return>true</return><associationId>eipassoc-1</associationId>")
         }
         "GetConsoleOutput" => {
             use base64::Engine as _;
@@ -509,7 +534,8 @@ async fn handle(State(s): State<S>, body: Bytes) -> axum::response::Response {
             let public = p.get("NetworkInterface.1.AssociatePublicIpAddress").map(String::as_str) == Some("true");
             let group = p.get("NetworkInterface.1.SecurityGroupId.1").or(p.get("SecurityGroupId.1")).cloned().unwrap_or_default();
             a.placed.insert(id.clone(), (subnet.clone(), public, group));
-            a.instances.insert(id.clone(), ("pending".into(), tags.clone()));
+            let state = if a.boots_at_once { "running" } else { "pending" };
+            a.instances.insert(id.clone(), (state.into(), tags.clone()));
             let vpc = a.subnets.get(&subnet).map(|s| s.0.clone()).unwrap_or_else(|| "vpc-default".into());
             ec2(&action, &format!("<reservationId>r-1</reservationId><instancesSet>{}</instancesSet>", instance_xml_vpc(&id, "pending", &tags, &vpc)))
         }

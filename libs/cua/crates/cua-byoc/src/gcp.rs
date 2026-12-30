@@ -170,6 +170,9 @@ impl Gcp {
     ) -> Self {
         Gcp {
             http: reqwest::Client::builder()
+                // A redirect would send a create's body, which holds the new
+                // machine's token, on to wherever it points.
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(120))
                 .build()
                 .expect("http client"),

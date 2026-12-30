@@ -63,6 +63,63 @@ fn duplicate<E: ProvideErrorMetadata>(e: &E) -> bool {
     e.code() == Some("InvalidPermission.Duplicate")
 }
 
+/// Makes the security group of `plan`'s edge in `vpc`, with no rules yet.
+/// Its name is the same for every edge of this home, so one that an earlier
+/// edge left behind (its deploy or its removal was cut short) is deleted
+/// first; EC2 refuses that while a machine still uses it.
+async fn new_edge_group(ec2: &aws_sdk_ec2::Client, plan: &EdgePlan, vpc: &str) -> Result<String> {
+    let create = || {
+        ec2.create_security_group()
+            .group_name(&plan.name)
+            .description("Cua share edge: the tunnel and the share ports, nothing else")
+            .vpc_id(vpc)
+            .tag_specifications(spec(ResourceType::SecurityGroup, &plan.tags))
+            .send()
+    };
+    const CREATE: &str = "create the share edge's firewall";
+    let made = match create().await {
+        Err(e)
+            if e.as_service_error().and_then(ProvideErrorMetadata::code)
+                == Some("InvalidGroup.Duplicate") =>
+        {
+            let owner = plan.tags.get(tag::OWNER).cloned().unwrap_or_default();
+            let mut filters = owned(&owner, ROLE_EDGE);
+            filters.push(filter("vpc-id", &[vpc]));
+            filters.push(filter("group-name", &[&plan.name]));
+            let left: Vec<_> = ec2
+                .describe_security_groups()
+                .set_filters(Some(filters))
+                .into_paginator()
+                .items()
+                .send()
+                .collect::<std::result::Result<_, _>>()
+                .await
+                .map_err(|e| err("find the firewall an earlier share edge left", e))?;
+            // Checked here again: only an edge's own group is ever deleted.
+            let Some(id) = left
+                .iter()
+                .find(|g| {
+                    let t = tags_of(g.tags());
+                    crate::model::is_ours(&t, &owner)
+                        && t.get(tag::ROLE).map(String::as_str) == Some(ROLE_EDGE)
+                })
+                .and_then(|g| g.group_id())
+            else {
+                return Err(err(CREATE, e));
+            };
+            match ec2.delete_security_group().group_id(id).send().await {
+                Ok(_) => {}
+                Err(e) if e.as_service_error().is_some_and(gone) => {}
+                Err(e) => return Err(err("remove the firewall an earlier share edge left", e)),
+            }
+            create().await
+        }
+        made => made,
+    };
+    let made = made.map_err(|e| err(CREATE, e))?;
+    Ok(made.group_id().unwrap_or_default().to_owned())
+}
+
 fn gone<E: ProvideErrorMetadata>(e: &E) -> bool {
     matches!(
         e.code(),
@@ -222,16 +279,7 @@ impl ShareNetApi for Aws {
             expires: plan.expires,
         };
         let result: Result<()> = async {
-            let sg = ec2
-                .create_security_group()
-                .group_name(&plan.name)
-                .description("Cua share edge: the tunnel and the share ports, nothing else")
-                .vpc_id(&vpc.id)
-                .tag_specifications(spec(ResourceType::SecurityGroup, &plan.tags))
-                .send()
-                .await
-                .map_err(|e| err("create the share edge's firewall", e))?;
-            made.group = sg.group_id().unwrap_or_default().to_owned();
+            made.group = new_edge_group(ec2, plan, &vpc.id).await?;
             for rule in &plan.ingress {
                 let mut perm = IpPermission::builder()
                     .ip_protocol("tcp")

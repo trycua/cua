@@ -19,6 +19,8 @@ use serde_json::json;
 #[path = "support/fake_hetzner.rs"]
 mod fake_hetzner;
 use fake_hetzner::{S, handle};
+#[path = "support/redirect.rs"]
+mod redirect;
 
 #[derive(Default)]
 struct MemStore(Mutex<Option<String>>);
@@ -1052,4 +1054,25 @@ async fn a_token_being_checked_is_not_used_by_other_calls() {
         !used.is_empty() && used.iter().all(|t| t == "Bearer other-project"),
         "{used:?}"
     );
+}
+
+/// A create's body holds the new machine's token: a redirect of it is a
+/// refusal, never followed.
+#[tokio::test]
+async fn a_create_never_follows_a_redirect() {
+    let cloud = axum::Router::new()
+        .fallback(handle)
+        .with_state(S::default());
+    let (url, redirected, got) =
+        redirect::redirecting(cloud, axum::http::Method::POST, "/servers").await;
+    let store = Arc::new(MemStore::default());
+    store.save("tok").unwrap();
+    let h = Hetzner::with_endpoint(&format!("{url}/v1"), store, None)
+        .with_poll(std::time::Duration::from_millis(10));
+    let made = h
+        .provision(&conn(&h), &spec("cua-hetzner-aaaa", "owner1"))
+        .await;
+    assert!(made.is_err());
+    assert!(*redirected.lock().unwrap() > 0);
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
 }

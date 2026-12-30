@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use cua_byoc::aws::Aws;
 use cua_byoc::model::{self, ProvisionSpec, Resource};
+use cua_byoc::share_edge::{EdgeInputs, EdgePlan, plan};
+use cua_byoc::share_net::ShareNetApi as _;
 use cua_byoc::{CloudApi, Connection};
 
 #[path = "support/fake_aws.rs"]
@@ -1051,4 +1053,92 @@ async fn a_new_instance_ec2_does_not_show_yet_is_not_gone() {
         ..new
     };
     aws.delete(&conn(), &old, "me").await.unwrap();
+}
+
+fn edge_plan(owner: &str) -> EdgePlan {
+    plan(&EdgeInputs {
+        provider: "aws",
+        region: "us-west-2",
+        owner,
+        token: "edge-test-token-not-a-secret",
+        version: "1.2.3",
+        now: 1_900_000_000,
+    })
+}
+
+/// The share edge's group is open to the internet and in the same VPC with
+/// the same owner: neither a sandbox nor a pool host is ever put into it.
+#[tokio::test]
+async fn no_machine_joins_the_share_edges_open_group() {
+    let (url, s) = fake().await;
+    s.lock().unwrap().boots_at_once = true;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let edge = aws
+        .deploy_edge(&conn(), &edge_plan("owner1"))
+        .await
+        .unwrap();
+    let made = aws.provision(&conn(), &spec("owner1")).await.unwrap();
+    let host = ProvisionSpec {
+        name: "cua-host-1".into(),
+        tags: model::tags("owner1", "host:aws-1", "", 1_900_000_000),
+        peer_ports: Some((0, 65535)),
+        ..spec("owner1")
+    };
+    let hosts = aws.provision(&conn(), &host).await.unwrap();
+    let a = s.lock().unwrap();
+    let group = |id: &str| a.placed[id].2.clone();
+    assert_eq!(group(&edge.instance), edge.group);
+    let (sandbox, pool) = (group(&made[0].id), group(&hosts[0].id));
+    assert_eq!(a.groups[&sandbox].0, "cua-sandboxes-owner1");
+    assert_eq!(a.groups[&pool].0, "cua-pool-hosts-owner1");
+    assert_eq!(a.groups[&edge.group].1, a.groups[&sandbox].1, "one VPC");
+    assert!(
+        !a.rules
+            .iter()
+            .any(|r| r.starts_with(&format!("{sandbox} "))),
+        "{:?}",
+        a.rules
+    );
+}
+
+/// An edge that went away without its group (a deploy or a removal cut
+/// short, the machine terminated by hand) does not block the next one: EC2
+/// allows a group name once per VPC.
+#[tokio::test]
+async fn a_group_an_earlier_share_edge_left_does_not_block_the_next_one() {
+    let (url, s) = fake().await;
+    s.lock().unwrap().boots_at_once = true;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let plan = edge_plan("owner1");
+    let first = aws.deploy_edge(&conn(), &plan).await.unwrap();
+
+    // While its machine runs, the group stays, and so does the machine.
+    let e = aws.deploy_edge(&conn(), &plan).await.unwrap_err();
+    assert!(e.to_string().contains("DependencyViolation"), "{e}");
+    assert!(s.lock().unwrap().groups.contains_key(&first.group));
+    assert_eq!(s.lock().unwrap().instances[&first.instance].0, "running");
+
+    s.lock()
+        .unwrap()
+        .instances
+        .get_mut(&first.instance)
+        .unwrap()
+        .0 = "terminated".into();
+    let next = aws.deploy_edge(&conn(), &plan).await.unwrap();
+    assert_ne!(next.group, first.group);
+    {
+        let a = s.lock().unwrap();
+        assert!(!a.groups.contains_key(&first.group));
+        assert_eq!(a.placed[&next.instance].2, next.group);
+    }
+
+    // A group of that name without the edge's tags is nobody's to delete.
+    {
+        let mut a = s.lock().unwrap();
+        a.instances.get_mut(&next.instance).unwrap().0 = "terminated".into();
+        a.groups.get_mut(&next.group).unwrap().2 = model::tags("owner1", "", "", 0);
+    }
+    let e = aws.deploy_edge(&conn(), &plan).await.unwrap_err();
+    assert!(e.to_string().contains("InvalidGroup.Duplicate"), "{e}");
+    assert!(s.lock().unwrap().groups.contains_key(&next.group));
 }

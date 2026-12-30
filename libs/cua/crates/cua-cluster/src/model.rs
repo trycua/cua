@@ -510,6 +510,13 @@ impl JobSpec {
         if self.attempt == 0 {
             return Some("attempts count from 1".into());
         }
+        self.unrunnable()
+    }
+
+    /// Why no host runs this job whatever its id and attempt, if none does.
+    /// Whoever takes a job in asks this first: a host's refusal reads as "no
+    /// room here", so a job every host refuses would be offered for ever.
+    pub fn unrunnable(&self) -> Option<String> {
         if self.argv.is_empty() || self.argv[0].trim().is_empty() {
             return Some("a job needs a command (argv)".into());
         }
@@ -522,11 +529,18 @@ impl JobSpec {
         if self.kind == KIND_PROCESS {
             return Some(process_refused());
         }
-        if self.run_id.len() > MAX_ID || self.run_id.contains(char::is_control) {
-            return Some(format!("a run id is at most {MAX_ID} characters"));
+        if let Some(why) = bad_run_id(&self.run_id) {
+            return Some(why);
         }
         normalize_accelerator(&self.accelerator).err()
     }
+}
+
+/// Why `run` cannot be a run's id on a host, if it cannot.
+pub fn bad_run_id(run: &str) -> Option<String> {
+    (run.len() > MAX_ID || run.contains(char::is_control)).then(|| {
+        format!("a run id is at most {MAX_ID} characters, none of them a control character")
+    })
 }
 
 /// Why this host does not run `job` for an account it is shared with, if it

@@ -374,12 +374,20 @@ impl Drop for TempFile {
 /// relay's limit, and nothing schedules on an old run's result.
 pub const SNAPSHOT_RESULTS_BUDGET: u64 = 16 << 20;
 
+/// Bytes a snapshot keeps of what ended jobs printed and of ended gangs'
+/// bundles (the newest first). With the results it stays well under what the
+/// relay takes (64 MiB of a snapshot sealed and in base64 twice: about 36 MiB
+/// here), even when none of it compresses. A pool whose snapshot is refused
+/// records nothing more once its log is full.
+pub const SNAPSHOT_OUTPUTS_BUDGET: u64 = 12 << 20;
+
 /// A gzip of the database (`VACUUM INTO`), for a snapshot. Taken by the
 /// writer between groups, so it is the state at the position it records,
-/// except that results of ended jobs past [`SNAPSHOT_RESULTS_BUDGET`]
-/// (oldest first) are left out: a coordinator that starts from it answers
-/// `run_result` for those runs without a result. The hosts' tokens are left
-/// out too, as they are from the log.
+/// except for what nothing schedules on: the bundles of ended jobs, and past
+/// [`SNAPSHOT_RESULTS_BUDGET`] and [`SNAPSHOT_OUTPUTS_BUDGET`] (oldest first)
+/// the results of ended jobs, what they printed and the bundles of ended
+/// gangs. A coordinator that starts from it answers for those runs without
+/// them. The hosts' tokens are left out too, as they are from the log.
 pub fn snapshot_bytes(c: &rusqlite::Connection, dir: &std::path::Path) -> StoreResult<Vec<u8>> {
     use std::io::Write as _;
     // `VACUUM INTO` writes into a file that is there when it is empty.
@@ -387,7 +395,7 @@ pub fn snapshot_bytes(c: &rusqlite::Connection, dir: &std::path::Path) -> StoreR
     c.execute("VACUUM INTO ?1", [tmp.0.display().to_string()])
         .map_err(|e| format!("cluster database snapshot: {e}"))?;
     strip_tokens(&tmp.0)?;
-    trim_results(&tmp.0, SNAPSHOT_RESULTS_BUDGET)?;
+    trim_ended(&tmp.0, SNAPSHOT_RESULTS_BUDGET, SNAPSHOT_OUTPUTS_BUDGET)?;
     let raw = std::fs::read(&tmp.0).map_err(|e| format!("{}: {e}", tmp.0.display()))?;
     drop(tmp);
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -410,40 +418,71 @@ fn strip_tokens(path: &std::path::Path) -> StoreResult<()> {
     Ok(())
 }
 
-/// Drops the result files of ended jobs in the database at `path` once the
-/// newer ones add up to `budget` bytes, and compacts it.
-fn trim_results(path: &std::path::Path, budget: u64) -> StoreResult<()> {
+/// Drops what a snapshot does not keep of ended jobs and gangs from the
+/// database at `path` (see [`snapshot_bytes`]), and compacts it.
+fn trim_ended(path: &std::path::Path, results: u64, outputs: u64) -> StoreResult<()> {
     let e = |e: rusqlite::Error| format!("pool snapshot: {e}");
-    let c = rusqlite::Connection::open(path).map_err(e)?;
-    let sizes: Vec<(i64, u64)> = {
-        let mut q = c
-            .prepare(
-                "SELECT id, length(result) FROM jobs WHERE result IS NOT NULL \
-                 AND finished_ms > 0 ORDER BY finished_ms DESC, id DESC",
-            )
-            .map_err(e)?;
-        q.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
-        })
-        .map_err(e)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(e)?
-    };
-    let mut kept = 0u64;
-    let mut dropped = 0;
-    for (id, size) in sizes {
-        if kept + size <= budget {
-            kept += size;
-            continue;
-        }
-        c.execute("UPDATE jobs SET result = NULL WHERE id = ?1", [id])
-            .map_err(e)?;
-        dropped += 1;
-    }
+    let mut c = rusqlite::Connection::open(path).map_err(e)?;
+    let tx = c.transaction().map_err(e)?;
+    // An ended job never goes to a host again (a gang's next attempt is made
+    // from the gang's own spec).
+    let mut dropped = tx
+        .execute(
+            "UPDATE jobs SET spec = json_remove(spec, '$.bundle') WHERE finished_ms > 0 \
+             AND CASE WHEN json_valid(spec) THEN json_type(spec, '$.bundle') END IS NOT NULL",
+            [],
+        )
+        .map_err(e)?;
+    dropped += keep_newest(
+        &tx,
+        "SELECT 'result', id, length(result) FROM jobs \
+         WHERE finished_ms > 0 AND length(result) > 0 ORDER BY finished_ms DESC, id DESC",
+        results,
+    )
+    .map_err(e)?;
+    dropped += keep_newest(
+        &tx,
+        "SELECT what, id, size FROM ( \
+           SELECT 'stderr' AS what, id, length(stderr) AS size, finished_ms AS at FROM jobs \
+           UNION ALL SELECT 'stdout', id, length(stdout), finished_ms FROM jobs \
+           UNION ALL SELECT 'gang', rowid, CASE WHEN json_valid(spec) \
+             THEN length(json_extract(spec, '$.bundle')) END, finished_ms FROM gangs) \
+         WHERE at > 0 AND size > 0 ORDER BY at DESC, id DESC, what",
+        outputs,
+    )
+    .map_err(e)?;
+    tx.commit().map_err(e)?;
     if dropped > 0 {
         c.execute_batch("VACUUM").map_err(e)?;
     }
     Ok(())
+}
+
+/// Goes through the `(what, id, bytes)` rows of `sql` and drops each one that
+/// no longer fits in `budget` with those kept before it. Returns how many.
+fn keep_newest(c: &rusqlite::Connection, sql: &str, budget: u64) -> rusqlite::Result<usize> {
+    let rows: Vec<(String, i64, u64)> = c
+        .prepare(sql)?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut kept = 0u64;
+    let mut dropped = 0;
+    for (what, id, size) in rows {
+        if kept + size <= budget {
+            kept += size;
+            continue;
+        }
+        let drop = match what.as_str() {
+            "result" => "UPDATE jobs SET result = NULL WHERE id = ?1",
+            "stdout" => "UPDATE jobs SET stdout = NULL WHERE id = ?1",
+            "stderr" => "UPDATE jobs SET stderr = NULL WHERE id = ?1",
+            _ => "UPDATE gangs SET spec = json_remove(spec, '$.bundle') WHERE rowid = ?1",
+        };
+        dropped += c.execute(drop, [id])?;
+    }
+    Ok(dropped)
 }
 
 /// What the writer needs to record a group: the journal, the pool id the
@@ -500,18 +539,24 @@ mod snapshot_tests {
     fn a_snapshot_keeps_the_newest_results_within_its_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.db");
+        drop(super::Store::open(&path).unwrap());
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute_batch(
-            "CREATE TABLE jobs (id INTEGER PRIMARY KEY, result BLOB, finished_ms INTEGER);
-             INSERT INTO jobs VALUES (1, x'00000000000000000000', 100);
-             INSERT INTO jobs VALUES (2, x'00000000000000000000', 300);
-             INSERT INTO jobs VALUES (3, x'00000000000000000000', 200);
-             INSERT INTO jobs VALUES (4, x'00000000000000000000', 0);
-             INSERT INTO jobs VALUES (5, NULL, 400);",
-        )
-        .unwrap();
+        for (id, result, finished_ms) in [
+            (1, Some([0u8; 10]), 100),
+            (2, Some([0; 10]), 300),
+            (3, Some([0; 10]), 200),
+            (4, Some([0; 10]), 0),
+            (5, None, 400),
+        ] {
+            c.execute(
+                "INSERT INTO jobs(id, key, spec, state, max_attempts, submitted_ms, result, \
+                 finished_ms) VALUES(?1, ?1, '{}', '', 1, 1, ?2, ?3)",
+                rusqlite::params![id, result, finished_ms],
+            )
+            .unwrap();
+        }
         drop(c);
-        super::trim_results(&path, 25).unwrap();
+        super::trim_ended(&path, 25, 0).unwrap();
         let c = rusqlite::Connection::open(&path).unwrap();
         let kept: Vec<i64> = c
             .prepare("SELECT id FROM jobs WHERE result IS NOT NULL ORDER BY id")
@@ -523,6 +568,76 @@ mod snapshot_tests {
         // The two newest ended results fit; the oldest goes; a job still
         // running keeps its (none yet, here a stand-in) result.
         assert_eq!(kept, [2, 3, 4]);
+    }
+
+    /// A pool that ran many jobs still makes a snapshot the relay takes: one
+    /// it refuses is never written, and once the log is full nothing is.
+    #[tokio::test]
+    async fn a_snapshot_of_many_ended_jobs_stays_under_the_relays_limit() {
+        use std::io::Read as _;
+        // 64 MiB of JSON, less base64 twice (the sealed text, the body).
+        const RELAY_TAKES: usize = (64 << 20) / 16 * 9;
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::Store::open(&dir.path().join("c.db")).unwrap();
+        let at = dir.path().to_path_buf();
+        let gz = store
+            .call(move |c| {
+                // Jobs 1 to 48 ended in that order, 49 runs; gangs g1 to g4
+                // ended in that order, g5 runs. Nothing compresses.
+                c.execute_batch(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 49)
+                     INSERT INTO jobs(id, key, spec, state, max_attempts, submitted_ms,
+                                      finished_ms, stdout, stderr)
+                     SELECT i, 'k' || i, json_object('argv', json_array('true'), 'bundle', 'AAAA'),
+                            iif(i < 49, 'succeeded', 'running'), 1, 1, iif(i < 49, i, 0),
+                            randomblob(1048576), randomblob(1024) FROM n;
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5)
+                     INSERT INTO gangs(run, min, max, retries, spec, state, submitted_ms,
+                                       finished_ms)
+                     SELECT 'g' || i, 1, 1, 1,
+                            json_object('argv', json_array('true'),
+                                        'bundle', hex(randomblob(2097152))),
+                            iif(i < 5, 'succeeded', 'running'), 1, iif(i < 5, 44 + i, 0) FROM n;",
+                )
+                .map_err(|e| e.to_string())?;
+                super::snapshot_bytes(c, &at)
+            })
+            .await
+            .unwrap();
+        assert!(gz.len() < RELAY_TAKES, "{} bytes", gz.len());
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_end(&mut raw)
+            .unwrap();
+        let path = dir.path().join("back.db");
+        std::fs::write(&path, raw).unwrap();
+        let c = rusqlite::Connection::open(&path).unwrap();
+        let names = |sql: &str| -> String {
+            c.query_row(sql, [], |r| r.get::<_, Option<String>>(0))
+                .unwrap()
+                .unwrap_or_default()
+        };
+        // Every job and gang is there, with its command.
+        assert_eq!(
+            names(
+                "SELECT (SELECT count(*) FROM jobs WHERE spec LIKE '%true%') || ' ' || \
+                 (SELECT count(*) FROM gangs WHERE spec LIKE '%true%')"
+            ),
+            "49 5"
+        );
+        // What still runs keeps all it has, the newest of the rest too.
+        assert_eq!(
+            names("SELECT group_concat(id) FROM jobs WHERE spec LIKE '%bundle%'"),
+            "49"
+        );
+        assert_eq!(
+            names("SELECT group_concat(run) FROM gangs WHERE spec LIKE '%bundle%'"),
+            "g3,g4,g5"
+        );
+        assert_eq!(
+            names("SELECT group_concat(id) FROM jobs WHERE stdout IS NOT NULL"),
+            "46,47,48,49"
+        );
     }
 
     /// What a snapshot leaves this machine with: no host's token.

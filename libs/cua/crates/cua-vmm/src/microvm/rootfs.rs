@@ -11,7 +11,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::layers::{Item, Kind, MAX_META_BYTES, Node, Tree};
+use super::layers::{Item, Kind, MAX_BYTES, MAX_META_BYTES, Node, Tree};
 use super::publish::Staged;
 #[cfg(target_os = "macos")]
 use super::publish::blocking;
@@ -259,6 +259,25 @@ pub fn squashfs_dev(major: u32, minor: u32) -> u32 {
     ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & !0xff) << 12)
 }
 
+/// Refuses a tree whose files hold more than [`MAX_BYTES`] when each hard
+/// link is a copy: a link costs its layer nothing, so a small image could
+/// otherwise have the host compress one large file any number of times.
+fn check_copied_size(tree: &Tree) -> Result<()> {
+    let mut left = MAX_BYTES;
+    for Item { id, .. } in tree.walk() {
+        if let Kind::File { size, .. } = &tree.node(id).kind {
+            left = left.checked_sub(*size).ok_or_else(|| {
+                VmmError::invalid(format!(
+                    "the image's files, with a copy for each hard link, are over the {} GiB \
+                     limit on file data",
+                    MAX_BYTES >> 30
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Builds `out` (zstd squashfs, 1 MiB blocks) from the image's layers in
 /// process, for hosts without `sqfstar` (macOS): the contents of the merged
 /// tree's files are written one after the other to a spool file next to
@@ -274,6 +293,7 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
     let staged = Staged::file(out);
     {
         let mut tree = Tree::read(layers)?;
+        check_copied_size(&tree)?;
         list_xattrs(&mut tree)?;
         let mut offsets = vec![0u64; tree.capacity()];
         let mut end = 0;
@@ -1141,6 +1161,30 @@ mod tests {
             elf_interpreter(&elf),
             Some(Some("/lib64/ld-linux-x86-64.so.2".into()))
         );
+    }
+
+    /// A hard link is written as a copy: links to one large file count as
+    /// often as they are written, before anything is.
+    #[test]
+    fn hard_links_count_toward_the_size_of_a_native_squashfs() {
+        use super::super::layers::testing::{Layer, save};
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("rootfs.squashfs");
+        let linked = |size: u64| {
+            let l = Layer::default().sparse("big", size);
+            save(
+                d.path(),
+                vec![(0..4).fold(l, |l, i| l.hardlink(&format!("l{i}"), "big"))],
+            )
+        };
+        let e = build_squashfs_native(&linked(MAX_BYTES / 4), &out).unwrap_err();
+        assert!(e.to_string().contains("copy for each hard link"), "{e}");
+        let left: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["l0.tar"], "nothing was written");
+        build_squashfs_native(&linked(1 << 20), &out).unwrap();
     }
 
     #[test]

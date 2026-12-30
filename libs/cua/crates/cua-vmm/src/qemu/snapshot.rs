@@ -168,16 +168,6 @@ pub fn live_migration(accel: &str) -> bool {
         && std::env::var("CUA_QEMU_LIVE_MIGRATION").map_or(true, |v| v != "0")
 }
 
-/// `n` random bytes from the OS, hex encoded.
-fn random_hex(n: usize) -> Result<String> {
-    use std::io::Read as _;
-    let mut b = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .map_err(|e| VmmError::other(format!("no OS randomness for a guest secret: {e}")))?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
-}
-
 /// A tmpfs file with room for a `bytes` migration stream of VM `name`
 /// (Linux `/dev/shm`, keeping a quarter of it free), or `None`.
 fn stage_file(name: &str, bytes: u64) -> Option<PathBuf> {
@@ -602,7 +592,7 @@ impl QemuRuntime {
                 .await
                 .ok_or_else(|| VmmError::other("no managed SSH key for the template"))?;
             // Same length as a Space token, so the seed has the same shape.
-            let secret = random_hex(16)?;
+            let secret = crate::host::random_hex(16)?;
             let mut tspec = spec.clone();
             tspec
                 .env
@@ -1547,14 +1537,5 @@ mod tests {
                 .all(|e| !e.file_name().to_string_lossy().starts_with(REC_PREFIX)),
             "no template VM was started"
         );
-    }
-
-    #[test]
-    fn secrets_are_random_hex() {
-        let a = random_hex(16).unwrap();
-        let b = random_hex(16).unwrap();
-        assert_eq!(a.len(), 32);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b);
     }
 }

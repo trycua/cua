@@ -41,7 +41,7 @@ const MAX_XATTR_BYTES_PER_NODE: u64 = 64 << 10;
 const XATTR_COST: u64 = 64;
 /// Most file data one image may hold: a sparse tar entry can claim any size
 /// without carrying it.
-const MAX_BYTES: u64 = 32 << 30;
+pub(super) const MAX_BYTES: u64 = 32 << 30;
 /// Most bytes of tar between the contents of two entries: headers and the
 /// long-name, PAX and sparse records, which the `tar` crate reads whole.
 const MAX_HEADER_BYTES: u64 = 1 << 20;

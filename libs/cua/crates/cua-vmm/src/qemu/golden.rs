@@ -174,7 +174,7 @@ impl QemuRuntime {
     }
 
     fn golden_lock_file(&self) -> Result<std::fs::File> {
-        std::fs::create_dir_all(&self.cfg.root)?;
+        self.make_root()?;
         Ok(std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

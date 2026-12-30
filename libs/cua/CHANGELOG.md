@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.36.26](https://github.com/trycua/cua/compare/cua-sdk-v0.36.25...cua-sdk-v0.36.26) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-byoc:** keep live hosts on a failed sweep read, serve the AWS share edge's real name ([#11458](https://github.com/trycua/cua/issues/11458)) ([65f0f11](https://github.com/trycua/cua/commit/65f0f115d3c17d72f5d07c9e95c1586d5438479f))
+* **cua-host,cua-cli,cua-sdk:** keep relay tokens on their relay and settings from being lost ([#11442](https://github.com/trycua/cua/issues/11442)) ([d5efda7](https://github.com/trycua/cua/commit/d5efda7a2b561990c9fbc9d4325d6e0f89934708))
+* **media:** keep audio in sync, slow keyframes and the last encoder ([#11456](https://github.com/trycua/cua/issues/11456)) ([9712216](https://github.com/trycua/cua/commit/9712216cfb86d3b8fbb788cf3b09b091eda2b516))
+* **teleport:** ask before every credential export and send complete databases ([#11455](https://github.com/trycua/cua/issues/11455)) ([d7b3434](https://github.com/trycua/cua/commit/d7b3434713468806618c3951b4773a44bc38b7e3))
+
 ## [0.36.25](https://github.com/trycua/cua/compare/cua-sdk-v0.36.24...cua-sdk-v0.36.25) (2026-12-30)
 
 

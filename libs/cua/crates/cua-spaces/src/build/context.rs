@@ -65,25 +65,31 @@ impl CopyEntry {
 }
 
 /// Patterns of `<context>/.dockerignore`, as Docker reads them.
-pub(super) struct DockerIgnore(Option<Gitignore>);
+#[derive(Default)]
+pub(super) struct DockerIgnore {
+    patterns: Option<Gitignore>,
+    /// The parts of each `!` pattern, between its slashes.
+    again: Vec<Vec<String>>,
+}
 
 impl DockerIgnore {
     /// An error when the file is there but can't be read or understood:
     /// going on would copy what it keeps out (keys, `.env`) into the image.
     pub fn load(context: &Path) -> Result<Self> {
         match std::fs::read_to_string(context.join(".dockerignore")) {
-            Ok(text) => Ok(Self(Self::parse(context, &text)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Ok(text) => Self::parse(context, &text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(Error::invalid(format!(".dockerignore can't be read: {e}"))),
         }
     }
 
-    pub fn parse(context: &Path, text: &str) -> Result<Option<Gitignore>> {
+    fn parse(context: &Path, text: &str) -> Result<Self> {
         let bad = |line: &str, e: ignore::Error| {
             Error::invalid(format!(".dockerignore: {line:?} is not a pattern: {e}"))
         };
         let mut b = GitignoreBuilder::new(context);
         let mut any = false;
+        let mut again = Vec::new();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -102,22 +108,47 @@ impl DockerIgnore {
             let line = format!("{}/{pat}", if neg { "!" } else { "" });
             b.add_line(None, &line).map_err(|e| bad(raw, e))?;
             any = true;
+            if neg {
+                let parts = pat.split('/').filter(|p| !p.is_empty());
+                again.push(parts.map(str::to_string).collect());
+            }
         }
         if !any {
-            return Ok(None);
+            return Ok(Self::default());
         }
-        b.build().map(Some).map_err(|e| bad("the file", e))
+        let patterns = b.build().map_err(|e| bad("the file", e))?;
+        Ok(Self {
+            patterns: Some(patterns),
+            again,
+        })
     }
 
     /// Whether `rel` (a context-relative path) is excluded, itself or by
     /// an excluded parent directory.
     pub fn excludes(&self, context: &Path, rel: &str, is_dir: bool) -> bool {
-        match &self.0 {
+        match &self.patterns {
             Some(g) => g
                 .matched_path_or_any_parents(context.join(rel), is_dir)
                 .is_ignore(),
             None => false,
         }
+    }
+
+    /// Whether a `!` pattern may name something below the directory `rel`.
+    /// Only then is an excluded one looked into: it may be huge
+    /// (`node_modules`) or not readable.
+    fn includes_below(&self, rel: &str) -> bool {
+        self.again.iter().any(|pattern| {
+            let mut parts = pattern.iter();
+            for name in rel.split('/') {
+                match parts.next().map(String::as_str) {
+                    Some("**") => return true,
+                    Some(part) if part == name || part.contains(['*', '?', '[', '{', '\\']) => {}
+                    _ => return false,
+                }
+            }
+            parts.next().is_some()
+        })
     }
 }
 
@@ -182,7 +213,9 @@ fn has_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
-/// The context's paths under `rel` (itself first), not following symlinks.
+/// The context's paths under `rel`, a directory before what it holds, not
+/// following symlinks. An excluded directory is there only for what a `!`
+/// pattern includes again under it.
 fn walk(context: &Path, rel: &str, ignore: &DockerIgnore, out: &mut Vec<String>) -> Result<()> {
     let abs = if rel.is_empty() {
         context.to_path_buf()
@@ -202,9 +235,11 @@ fn walk(context: &Path, rel: &str, ignore: &DockerIgnore, out: &mut Vec<String>)
         };
         let ft = e.file_type()?;
         let is_dir = ft.is_dir();
-        if ignore.excludes(context, &child, is_dir) {
+        let excluded = ignore.excludes(context, &child, is_dir);
+        if excluded && !(is_dir && ignore.includes_below(&child)) {
             continue;
         }
+        let at = out.len();
         out.push(child.clone());
         if out.len() > MAX_COPY_ENTRIES {
             return Err(Error::invalid(format!(
@@ -213,6 +248,9 @@ fn walk(context: &Path, rel: &str, ignore: &DockerIgnore, out: &mut Vec<String>)
         }
         if is_dir {
             walk(context, &child, ignore, out)?;
+            if excluded && out.len() == at + 1 {
+                out.pop();
+            }
         }
     }
     Ok(())
@@ -326,7 +364,15 @@ pub(super) fn plan_copy(
             let abs = context.join(&rel);
             let exists = std::fs::symlink_metadata(&abs).is_ok();
             let is_dir = abs.is_dir();
-            if !exists || (!rel.is_empty() && ignore.excludes(context, &rel, is_dir)) {
+            let excluded = !rel.is_empty() && ignore.excludes(context, &rel, is_dir) && {
+                let mut below = Vec::new();
+                if is_dir && ignore.includes_below(&rel) {
+                    within_context(context, &abs, src)?;
+                    walk(context, &rel, &ignore, &mut below)?;
+                }
+                below.is_empty()
+            };
+            if !exists || excluded {
                 return Err(Error::invalid(format!(
                     "{verb} {src:?}: not found in the build context (or excluded by .dockerignore)"
                 )));
@@ -554,6 +600,50 @@ mod tests {
             err.to_string().contains("excluded by .dockerignore"),
             "{err}"
         );
+    }
+
+    /// `*` and then what to keep, the usual way to write an allow list.
+    #[test]
+    fn dockerignore_includes_again_below_an_excluded_directory() {
+        let d = tree();
+        let ignore = |text: &str| std::fs::write(d.path().join(".dockerignore"), text).unwrap();
+        let copy = |src: &str| plan_copy(Some(d.path()), &[src.into()], "/w/", false);
+        ignore("*\n!app/lib/util.py\n!docs/*.md\n");
+        let kept = [
+            "/w",
+            "/w/app",
+            "/w/app/lib",
+            "/w/app/lib/util.py",
+            "/w/docs",
+            "/w/docs/a.md",
+        ];
+        assert_eq!(dests(&copy(".").unwrap()), kept);
+        assert_eq!(dests(&copy("docs/*.md").unwrap()), ["/w/a.md"]);
+        assert_eq!(
+            dests(&copy("app").unwrap()),
+            ["/w", "/w/lib", "/w/lib/util.py"]
+        );
+        assert!(copy("app/main.py").is_err());
+        assert!(copy("docs/sub").is_err());
+        // The last pattern that matches decides.
+        ignore("app\n!app/lib\napp/lib/util.py\n");
+        let got = dests(&copy(".").unwrap());
+        assert!(!got.iter().any(|p| p.ends_with(".py")), "{got:?}");
+        assert!(got.contains(&"/w/app/lib".to_string()), "{got:?}");
+    }
+
+    /// An excluded directory is not looked into without need.
+    #[test]
+    fn only_a_pattern_for_something_below_opens_an_excluded_directory() {
+        let d = tree();
+        let ignore = DockerIgnore::parse(d.path(), "*\n!a.md\n!app/*/x\n!**/y/z\n!docs/").unwrap();
+        assert!(ignore.includes_below("app"));
+        assert!(ignore.includes_below("app/lib"));
+        assert!(ignore.includes_below("docs"), "`**` is any folder");
+        let ignore = DockerIgnore::parse(d.path(), "*\n!a.md\n!app/*/x\n!docs/").unwrap();
+        for dir in ["a.md", "docs", "docs/sub", "node_modules", "app/lib/x"] {
+            assert!(!ignore.includes_below(dir), "{dir}");
+        }
     }
 
     /// What a `.dockerignore` keeps out never gets in because the file could

@@ -111,7 +111,8 @@ pub struct JobLogs {
     pub offset: u64,
     /// Where to read on from.
     pub next_offset: u64,
-    /// The bytes read (lossy UTF-8).
+    /// The bytes read (lossy UTF-8). A character the read would cut in two
+    /// is left whole for the next one.
     pub text: String,
     /// More log exists after `next_offset`.
     pub more: bool,
@@ -425,7 +426,7 @@ pub fn logs_script(id: &str, offset: Option<u64>, limit: u64) -> Result<String> 
             "off={o}\necho \"offset=$off\"\necho '---CUA-LOG---'\ntail -c +$((off+1)) \"$J/{id}/log\" 2>/dev/null | head -c {limit}\n"
         ),
         None => format!(
-            "sz=$(wc -c < \"$J/{id}/log\" 2>/dev/null | tr -d ' ')\nsz=${{sz:-0}}\nif [ \"$sz\" -gt {limit} ]; then off=$((sz-{limit})); else off=0; fi\necho \"offset=$off\"\necho '---CUA-LOG---'\ntail -c +$((off+1)) \"$J/{id}/log\" 2>/dev/null | head -c {limit}\n"
+            "sz=$(wc -c < \"$J/{id}/log\" 2>/dev/null | tr -d ' ')\nsz=${{sz:-0}}\nif [ \"$sz\" -gt {limit} ]; then off=$((sz-{limit})); echo cut=1; else off=0; fi\necho \"offset=$off\"\necho '---CUA-LOG---'\ntail -c +$((off+1)) \"$J/{id}/log\" 2>/dev/null | head -c {limit}\n"
         ),
     };
     Ok(format!("{PRELUDE}\nshow {id}\n{read}"))
@@ -535,6 +536,24 @@ pub fn parse_list(out: &str) -> Vec<JobStatus> {
     jobs
 }
 
+/// Whether `b` is a UTF-8 byte after the first of its character.
+fn continues(b: u8) -> bool {
+    b & 0b1100_0000 == 0b1000_0000
+}
+
+/// How much of `body` is left without the start of a character cut off at its
+/// end. Bytes that are no UTF-8 are not cut.
+fn whole_characters(body: &[u8]) -> usize {
+    let tail = &body[body.len().saturating_sub(3)..];
+    let Some(at) = tail.iter().rposition(|b| !continues(*b)) else {
+        return body.len();
+    };
+    match std::str::from_utf8(&tail[at..]) {
+        Err(e) if e.error_len().is_none() => body.len() - (tail.len() - at),
+        _ => body.len(),
+    }
+}
+
 /// Reads the output of [`logs_script`]: the header, and the log bytes after
 /// the mark.
 pub fn parse_logs(out: &[u8], limit: u64) -> Result<JobLogs> {
@@ -554,12 +573,25 @@ pub fn parse_logs(out: &[u8], limit: u64) -> Result<JobLogs> {
     if body.len() as u64 > limit {
         body = &body[..limit as usize];
     }
-    let next_offset = offset + body.len() as u64;
+    // The last bytes of a log may start within a character.
+    let mut offset = offset;
+    if f.contains_key("cut") {
+        let rest = body.iter().take(3).take_while(|b| continues(**b)).count();
+        body = &body[rest..];
+        offset += rest as u64;
+    }
+    let more = status.size > offset + body.len() as u64;
+    // What follows completes a character cut at the end: it is left for the
+    // next read, unless it is all this one has and it may not grow.
+    let whole = whole_characters(body);
+    if whole < body.len() && if more { whole > 0 } else { !status.finished() } {
+        body = &body[..whole];
+    }
     Ok(JobLogs {
-        more: status.size > next_offset,
+        more,
         status,
         offset,
-        next_offset,
+        next_offset: offset + body.len() as u64,
         text: String::from_utf8_lossy(body).into_owned(),
     })
 }
@@ -1037,6 +1069,52 @@ mod tests {
         let (_, out, _) = run_sh(home.path(), &logs_script(&st.job, None, 3).unwrap());
         let c = parse_logs(&out, 3).unwrap();
         assert_eq!((c.text.as_str(), c.offset), ("hij", 7));
+    }
+
+    #[test]
+    fn logs_never_cut_a_character_in_two() {
+        let home = tempfile::tempdir().unwrap();
+        let text = "né€😀x";
+        let st = start(home.path(), &job(&format!("printf '{text}'")));
+        wait_done(home.path(), &st.job);
+        let read = |offset, limit| {
+            let (_, out, _) = run_sh(home.path(), &logs_script(&st.job, offset, limit).unwrap());
+            parse_logs(&out, limit).unwrap()
+        };
+        for limit in 4..12 {
+            let (mut got, mut at) = (String::new(), 0);
+            loop {
+                let logs = read(Some(at), limit);
+                assert_eq!(logs.offset, at);
+                got += &logs.text;
+                at = logs.next_offset;
+                if !logs.more {
+                    break;
+                }
+            }
+            assert_eq!(got, text, "{limit} bytes at a time");
+            // The end of the log starts with a whole character.
+            let end = read(None, limit);
+            assert!(text.ends_with(&end.text), "{limit}: {:?}", end.text);
+            assert_eq!(end.offset as usize, text.len() - end.text.len());
+        }
+        // A read too small for a character still moves on.
+        assert_eq!(read(Some(1), 1).next_offset, 2);
+    }
+
+    #[test]
+    fn a_character_still_being_written_is_read_when_it_is_whole() {
+        let read = |state: &str, log: &[u8]| {
+            let head = format!("job=j-1\nstate={state}\nsize={}\noffset=0\n", log.len());
+            let out = [head.as_bytes(), LOG_MARK.as_bytes(), log].concat();
+            let logs = parse_logs(&out, 100).unwrap();
+            (logs.text, logs.next_offset, logs.more)
+        };
+        assert_eq!(read("running", b"ab\xe2\x82"), ("ab".into(), 2, false));
+        assert_eq!(read("running", b"\xe2\x82"), (String::new(), 0, false));
+        // One that never will be, and bytes that are no text.
+        assert_eq!(read("exited", b"ab\xe2"), ("ab\u{fffd}".into(), 3, false));
+        assert_eq!(read("running", b"ab\xff").1, 3);
     }
 
     #[test]

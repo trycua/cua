@@ -256,16 +256,19 @@ impl PrivateMode for std::fs::OpenOptions {
 use crate::{
     client::SpacesdClient,
     error::{Error, Result},
-    fs::{DownloadOptions, DownloadSink, UploadOptions, UploadSource, next_message},
+    fs::{DownloadOptions, DownloadSink, FileVersion, UploadOptions, UploadSource, next_message},
 };
 use bytes::Bytes;
 use cua_proto::env::v1::{self as pb, read_file_response::Message as ReadMsg};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
-/// A window being read (its bytes and the file's size), and how many bytes
+/// A window being read (its bytes and the file's entry), and how many bytes
 /// were asked for.
-type Window = (tokio::task::JoinHandle<Result<(Vec<u8>, u64)>>, u64);
+type Window = (
+    tokio::task::JoinHandle<Result<(Vec<u8>, pb::EntryInfo)>>,
+    u64,
+);
 
 /// Windows a transfer keeps in flight (bounded by the lane's slots).
 const DEPTH: usize = 3;
@@ -320,15 +323,15 @@ impl SpacesdClient {
         *self.inner.bulk.write().expect("bulk lane") = None;
     }
 
-    /// Reads one window of `path` through a slot: the bytes, the file's size
-    /// and whether the guest's digest matched.
+    /// Reads one window of `path` through a slot: the bytes, checked against
+    /// the guest's digest, and the file's entry.
     async fn bulk_window(
         &self,
         lane: &Lane,
         path: &str,
         offset: u64,
         len: u64,
-    ) -> Result<(Vec<u8>, u64)> {
+    ) -> Result<(Vec<u8>, pb::EntryInfo)> {
         let slot = lane
             .acquire()
             .await
@@ -350,10 +353,10 @@ impl SpacesdClient {
             .await
             .map_err(|_| Error::Timeout(idle))??
             .into_inner();
-        let (mut size, mut end) = (0u64, None);
+        let (mut entry, mut end) = (None, None);
         while let Some(msg) = next_message(&mut stream, idle).await? {
             match msg.message {
-                Some(ReadMsg::Entry(e)) => size = e.size,
+                Some(ReadMsg::Entry(e)) => entry = Some(e),
                 Some(ReadMsg::End(e)) => end = Some(e),
                 Some(ReadMsg::Chunk(_)) => {
                     return Err(Error::Protocol("chunk in a bulk read".into()));
@@ -361,6 +364,7 @@ impl SpacesdClient {
                 None => {}
             }
         }
+        let entry = entry.ok_or_else(|| Error::Protocol("bulk read without an entry".into()))?;
         let end = end.ok_or_else(|| Error::Protocol("bulk read without an end".into()))?;
         if end.bytes_read > len {
             return Err(Error::Protocol(format!(
@@ -385,13 +389,14 @@ impl SpacesdClient {
                 actual: got,
             });
         }
-        Ok((data, size))
+        Ok((data, entry))
     }
 
     /// Downloads through the lane from `options.offset`, feeding `sink` and
     /// `total`. Returns `Ok(true)` when the whole range arrived. On
     /// `Ok(false)` the first `received` bytes were delivered and the caller
-    /// continues over the network from there. `Err` is the sink's failure.
+    /// continues over the network from there. `Err` ends the download: the
+    /// sink failed, or the file is not the one it began with (`version`).
     // The caller's running state (hash, byte count, size hint) is passed
     // piece by piece: the network path below continues from it on failure.
     #[allow(clippy::too_many_arguments)]
@@ -404,6 +409,7 @@ impl SpacesdClient {
         total: &mut Sha256,
         received: &mut u64,
         sized: &mut bool,
+        version: &mut FileVersion,
     ) -> Result<bool> {
         let window = lane.header.slot_bytes;
         let end_limit = (options.length > 0).then(|| options.offset.saturating_add(options.length));
@@ -436,11 +442,17 @@ impl SpacesdClient {
             let Some((handle, asked)) = inflight.pop_front() else {
                 break None;
             };
-            let (data, size) = match handle.await {
+            let (data, entry) = match handle.await {
                 Ok(Ok(w)) => w,
                 Ok(Err(e)) => break Some(e),
                 Err(e) => break Some(Error::Protocol(e.to_string())),
             };
+            // Every window opens the path again.
+            if let Err(e) = version.check(&entry) {
+                abort(inflight);
+                return Err(e);
+            }
+            let size = entry.size;
             if !*sized {
                 *sized = true;
                 let rest = size.saturating_sub(options.offset);

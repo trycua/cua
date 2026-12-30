@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import selectors
 import signal
 import socket
 import subprocess
@@ -383,31 +384,85 @@ class PilotResumeTest(TempDirTest):
 
 
 class FixtureServerTest(TempDirTest):
+    def _read_port(
+        self, server: subprocess.Popen[bytes], stderr_log: Path, limit: float = 10.0
+    ) -> int:
+        assert server.stdout is not None
+        fd = server.stdout.fileno()
+        buf = bytearray()
+        deadline = time.monotonic() + limit
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while b"\n" not in buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    stderr = stderr_log.read_text(errors="replace").strip()
+                    self.fail(
+                        f"fixture_server did not report a port within {limit}s "
+                        f"(rc={server.poll()}, stdout={bytes(buf)!r}, stderr={stderr!r})"
+                    )
+                if selector.select(min(remaining, 0.25)):
+                    chunk = os.read(fd, 64)
+                    if not chunk:
+                        try:
+                            rc: int | None = server.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            rc = server.poll()
+                        stderr = stderr_log.read_text(errors="replace").strip()
+                        self.fail(
+                            f"fixture_server exited before reporting a port "
+                            f"(rc={rc}, stdout={bytes(buf)!r}, stderr={stderr!r})"
+                        )
+                    buf.extend(chunk)
+        line = buf.split(b"\n", 1)[0].decode().strip()
+        try:
+            return int(line)
+        except ValueError:
+            stderr = stderr_log.read_text(errors="replace").strip()
+            self.fail(f"fixture_server reported invalid port {line!r} (stderr={stderr!r})")
+
+    def test_server_bind_skips_reverse_dns(self) -> None:
+        import fixture_server
+
+        with (
+            mock.patch.object(socket, "getfqdn", side_effect=AssertionError("called getfqdn")),
+            mock.patch.object(
+                socket, "gethostbyaddr", side_effect=AssertionError("called gethostbyaddr")
+            ),
+            fixture_server.FixtureServer(("127.0.0.1", 0), fixture_server.H) as server,
+        ):
+            self.assertGreater(server.server_port, 0)
+            self.assertEqual(server.server_name, "127.0.0.1")
+
     def test_an_idle_browser_connection_does_not_block_the_page(self) -> None:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
         state = self.tmp / "state.json"
-        server = subprocess.Popen(
-            [
-                sys.executable,
-                str(BENCH / "tools" / "controls" / "fixture_server.py"),
-                str(port),
-                str(state),
-            ],
-            stderr=subprocess.DEVNULL,
-        )
+        stderr_log = self.tmp / "fixture_server.stderr"
+        with stderr_log.open("wb") as stderr_file:
+            server = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(BENCH / "tools" / "controls" / "fixture_server.py"),
+                    "0",
+                    str(state),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+            )
+        assert server.stdout is not None
+        self.addCleanup(server.stdout.close)
         self.addCleanup(server.wait)
         self.addCleanup(server.kill)
 
-        def connect() -> socket.socket | None:
-            with contextlib.suppress(OSError):
-                return socket.create_connection(("127.0.0.1", port), timeout=1)
-            return None
-
-        idle: list[socket.socket] = []
-        self.assertTrue(wait_until(lambda: bool((s := connect()) and not idle.append(s))))
-        self.addCleanup(idle[0].close)
+        port = self._read_port(server, stderr_log)
+        try:
+            idle = socket.create_connection(("127.0.0.1", port), timeout=3)
+        except OSError as exc:
+            stderr = stderr_log.read_text(errors="replace").strip()
+            self.fail(
+                f"could not connect to fixture_server on port {port} "
+                f"(rc={server.poll()}, stderr={stderr!r}): {exc}"
+            )
+        self.addCleanup(idle.close)
         url = f"http://127.0.0.1:{port}/set?customer_name=Ada"
         with urllib.request.urlopen(url, timeout=3) as response:
             self.assertEqual(response.read(), b"ok")

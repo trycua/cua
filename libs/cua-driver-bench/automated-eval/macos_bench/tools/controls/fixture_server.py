@@ -5,11 +5,12 @@
 back (`/set?key=value`) and written to STATE as {"fields": {...}} (the same shape BenchLab writes), so the arrangement
 oracles can ask "did the action land in the intended window" without touching the page.
 
-usage: fixture_server.py PORT STATE_JSON
+usage: fixture_server.py PORT STATE_JSON  (0 picks a free port; prints the listening port)
 """
 
 import json
 import os
+import socketserver
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -88,7 +89,19 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class FixtureServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # Skip HTTPServer.server_bind's socket.getfqdn() call: reverse-DNS lookups on
+        # 127.0.0.1 can stall before listen() on macOS, and BaseHTTPRequestHandler never uses server_name.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host.decode() if isinstance(host, (bytes, bytearray)) else host
+        self.server_port = port
+
+
 if __name__ == "__main__":
     write_state()
     # Browsers open spare connections and send nothing on them: one must not block the rest.
-    ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+    with FixtureServer(("127.0.0.1", int(sys.argv[1])), H) as server:
+        print(server.server_port, flush=True)
+        server.serve_forever()

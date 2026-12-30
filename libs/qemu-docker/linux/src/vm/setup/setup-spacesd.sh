@@ -35,13 +35,18 @@ sudo apt-get update
 sudo apt-get install -y curl ca-certificates x11-xserver-utils
 
 case "$(uname -m)" in
-    x86_64|amd64)
-        ARCH=x86_64
-        DEFAULT_SHA256=d149f36cbc8a453794700d4ba4377eacfe2e9275cdced63719de3a7818dfb820 ;;
-    aarch64|arm64)
-        ARCH=aarch64
-        DEFAULT_SHA256=a00431c866ded68c0add722a05a630a2b74a2423ddd36197d2a7a055c8d917e1 ;;
-    *) log "Unsupported architecture: $(uname -m)"; exit 1 ;;
+x86_64 | amd64)
+    ARCH=x86_64
+    DEFAULT_SHA256=d149f36cbc8a453794700d4ba4377eacfe2e9275cdced63719de3a7818dfb820
+    ;;
+aarch64 | arm64)
+    ARCH=aarch64
+    DEFAULT_SHA256=a00431c866ded68c0add722a05a630a2b74a2423ddd36197d2a7a055c8d917e1
+    ;;
+*)
+    log "Unsupported architecture: $(uname -m)"
+    exit 1
+    ;;
 esac
 PINNED_SHA256="${CUA_SPACESD_SHA256:-}"
 if [ -z "$PINNED_SHA256" ]; then
@@ -93,7 +98,7 @@ if ! echo "$PINNED_SHA256  $WORK/spacesd.tar.gz" | sha256sum -c - >/dev/null 2>&
 fi
 sudo tar -xzf "$WORK/spacesd.tar.gz" -C /usr/local/bin cua-spacesd
 sudo chmod 0755 /usr/local/bin/cua-spacesd
-sudo ln -sfn cua-spacesd /usr/local/bin/cua-guestd  # older names, one release
+sudo ln -sfn cua-spacesd /usr/local/bin/cua-guestd # older names, one release
 sudo ln -sfn cua-spacesd /usr/local/bin/cua-env-driver
 log "cua-spacesd installed at /usr/local/bin/cua-spacesd"
 
@@ -101,6 +106,8 @@ log "cua-spacesd installed at /usr/local/bin/cua-spacesd"
 sudo install -d -m 0755 /etc/cua
 if [ -s "$SCRIPT_DIR/env-token" ]; then
     sudo install -m 0640 -o root -g "$USER_NAME" "$SCRIPT_DIR/env-token" /etc/cua/env-token
+    # Every local user can read the files next to the setup scripts.
+    sudo rm -f "$SCRIPT_DIR/env-token"
 elif [ ! -s /etc/cua/env-token ]; then
     # $WORK is private to this user, so the token is never readable by others.
     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$WORK/env-token"
@@ -108,13 +115,13 @@ elif [ ! -s /etc/cua/env-token ]; then
 fi
 log "Token stored at /etc/cua/env-token"
 
-if command -v ufw &> /dev/null; then
+if command -v ufw &>/dev/null; then
     log "Opening firewall for port $PORT..."
     sudo ufw allow "$PORT/tcp" || true
 fi
 
 START_SCRIPT="/usr/local/bin/start-cua-spacesd"
-sudo tee "$START_SCRIPT" > /dev/null << 'EOF2'
+sudo tee "$START_SCRIPT" >/dev/null <<'EOF2'
 #!/bin/bash
 # Start cua-spacesd; the token reaches it through the environment, never argv.
 set -euo pipefail
@@ -133,14 +140,14 @@ EOF2
 sudo chmod 0755 "$START_SCRIPT"
 
 # Grant local X11 access to the driver (runs as the desktop user)
-sudo tee /etc/X11/Xsession.d/99xauth > /dev/null << 'EOF2'
+sudo tee /etc/X11/Xsession.d/99xauth >/dev/null <<'EOF2'
 #!/bin/sh
 export DISPLAY=:0
 xhost +local: 2>/dev/null || true
 EOF2
 sudo chmod +x /etc/X11/Xsession.d/99xauth
 
-sudo tee /etc/systemd/system/$SERVICE_NAME.service > /dev/null << EOF2
+sudo tee /etc/systemd/system/$SERVICE_NAME.service >/dev/null <<EOF2
 [Unit]
 Description=cua-spacesd (in-sandbox daemon, :$PORT)
 After=graphical.target

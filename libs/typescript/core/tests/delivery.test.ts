@@ -76,3 +76,15 @@ it('reports its own version, not that of the program that uses it', async () => 
   await telemetry.shutdown();
   expect(sent[0].properties.version).toBe('test');
 });
+
+it.each([
+  ['off', []],
+  ['0', []],
+  ['100%', ['evt', 'telemetry_counters']],
+  ['', ['evt', 'telemetry_counters']],
+])('with a sample rate of "%s" sends %j', async (rate, expected) => {
+  const sampled = new Telemetry({ env: { CUA_TELEMETRY_SAMPLE_RATE: rate }, homeDir: home });
+  sampled.recordEvent('evt');
+  await sampled.shutdown();
+  expect(names()).toEqual(expected);
+});

@@ -240,6 +240,26 @@ class EntrypointTest(ScriptTest):
         self.assertEqual(process.wait(timeout=5), 0)
         self.assertTrue((self.tmp / "vm.stopped").exists())
 
+    def test_docker_stop_during_a_slow_adb_call_reaches_the_emulator(self):
+        # Every limit of an adb call is as long as the time docker stop allows, or longer.
+        for call, started in (
+            ("start-server", False),
+            ("devices", True),
+            ("*getprop*", True),
+            ("*packages", True),
+        ):
+            with self.subTest(call):
+                (self.tmp / "vm.stopped").unlink(missing_ok=True)
+                slow = self.tmp / "slow"
+                slow.unlink(missing_ok=True)
+                process = self.start_android(
+                    f'{call}) touch "{slow}"; exec /bin/sleep 8 ;;', LIMIT="60"
+                )
+                self.wait_for_file("slow")
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=4), 0)
+                self.assertEqual((self.tmp / "vm.stopped").exists(), started)
+
     def test_android_ends_with_the_status_of_the_emulator(self):
         process = self.android()
         (self.tmp / "vm.crash").touch()
@@ -250,6 +270,24 @@ class EntrypointTest(ScriptTest):
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(timeout=5), 0)
         self.assertTrue((self.tmp / "vm.stopped").exists())
+
+
+class AndroidHealthTest(ScriptTest):
+    def test_only_an_emulator_that_adb_can_use_is_healthy(self):
+        for name in ("Dockerfile", "dev.Dockerfile"):
+            text = (ROOT / "android" / name).read_text(encoding="utf-8")
+            check = re.search(r"HEALTHCHECK .*\\\n\s+CMD (.*)", text).group(1)
+            for state, healthy in (
+                ("emulator-5554\\tdevice", True),
+                ("emulator-5554\\toffline", False),
+                ("emulator-5554\\tunauthorized", False),
+                ("", False),
+            ):
+                with self.subTest(name, state=state):
+                    self.stub("adb", f'printf "List of devices attached\\n{state}\\n\\n"')
+                    env = {"PATH": f"{self.tmp}/bin:{os.environ['PATH']}"}
+                    result = subprocess.run(["sh", "-c", check], env=env)
+                    self.assertEqual(result.returncode == 0, healthy)
 
 
 class LinuxSetupTest(ScriptTest):
@@ -341,6 +379,18 @@ class LinuxSetupTest(ScriptTest):
         self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o640)
         # The token was never written first and restricted later.
         self.assertFalse((self.tmp / "chown.log").exists())
+
+    @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
+    def test_no_readable_copy_of_a_chosen_token_is_left(self):
+        (self.oem / "env-token").write_text("chosen")
+        self.assertEqual(self.install_spacesd(), 0, self.log.read_text())
+        token = self.tmp / "etc" / "cua" / "env-token"
+        self.assertEqual(token.read_text(), "chosen")
+        self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o640)
+        self.assertFalse((self.oem / "env-token").exists())
+        # Running setup again keeps the token.
+        self.assertEqual(self.install_spacesd(), 0, self.log.read_text())
+        self.assertEqual(token.read_text(), "chosen")
 
     @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
     def test_spacesd_with_another_checksum_is_refused(self):
@@ -501,11 +551,54 @@ class WindowsSetupTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertRegex((root / "token").read_bytes().decode(), rf"\A{expected}\Z")
                 self.assertTrue((root / "acl").exists(), "every local user can read the token")
+                self.assertFalse((root / "env-token").exists(), "a readable copy is left")
                 self.assertEqual((root / "size").read_text().strip(), "0")
                 self.assertEqual(
                     (root / "acl").read_text().strip(),
                     f"{root}/token /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F Docker:R",
                 )
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_every_benchmark_app_is_installed_on_a_new_machine(self):
+        setup = (WINDOWS_SETUP / "setup.ps1").read_text(encoding="utf-8")
+        apps = setup[setup.index("if ($installWinarenaApps) {") :]
+        result = self.pwsh(
+            f"""
+            Set-StrictMode -Version Latest
+            $ErrorActionPreference = 'Continue'
+            Import-Module '{WINDOWS_SETUP / "setup-utils.psm1"}'
+            # Nothing is installed yet, and every download works.
+            function Test-Path {{ $false }}
+            function Get-Command {{ }}
+            function Get-WmiObject {{ }}
+            function Get-ChildItem {{ }}
+            function New-Item {{ }}
+            function Set-ItemProperty {{ }}
+            function Remove-Item {{ }}
+            function Add-ToEnvPath {{ }}
+            function 7z {{ }}
+            function Invoke-DownloadFileFromAvailableMirrors {{ $true }}
+            function Start-Process {{ Write-Host "RUN $args" }}
+            $env:TEMP = 'T'
+            $installWinarenaApps = $true
+            $toolsList = Get-Tools -toolsConfigJson (Get-Content -Raw '{WINDOWS_SETUP}/tools_config.json')
+            {apps}
+            """
+        )
+        output = result.stdout + result.stderr
+        # ffmpeg is an archive. Git is installed before the others.
+        for installer in (
+            "7_zip.exe",
+            "chrome_installer.exe",
+            "libreOffice_installer.msi",
+            "vlc_installer.exe",
+            "gimp_installer.exe",
+            "VSCodeSetup.exe",
+            "ThunderbirdSetup.exe",
+        ):
+            with self.subTest(installer):
+                self.assertRegex(output, rf"RUN .*{re.escape(installer)}")
+        self.assertNotIn("already installed", output)
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
     def test_powershell_scripts_parse(self):

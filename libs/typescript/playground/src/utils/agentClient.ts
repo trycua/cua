@@ -11,6 +11,8 @@ const CUA_VERSION_HEADERS: Record<string, string> = {
 
 const MAX_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1000;
+// Waiting longer would use up the time of the step, and end it as if its outcome were unknown
+const MAX_RETRY_DELAY_MS = 30_000;
 // A step returns a few messages and at most a few screenshots
 const MAX_REPLY_BYTES = 100 * 1024 * 1024;
 
@@ -54,6 +56,14 @@ function parseReply(text: string): AgentResponse {
     ...(reply as AgentResponse),
     ...(isObject(error) && { error: JSON.stringify(error) }),
   };
+}
+
+/** How long the server asks to wait: `Retry-After` is a number of seconds or a date. */
+function getRetryAfterMs(response: Response): number {
+  const value = response.headers.get('retry-after')?.trim() ?? '';
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? 0 : date - Date.now();
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
@@ -113,9 +123,10 @@ export async function createAgentResponse(
 
     const message = `Request failed: ${response.status}`;
     const declined = response.status === 429 || response.status === 503;
-    if (declined && attempt < MAX_RETRIES) {
+    const retryDelay = Math.max(RETRY_BASE_DELAY_MS * 2 ** attempt, getRetryAfterMs(response));
+    if (declined && attempt < MAX_RETRIES && retryDelay <= MAX_RETRY_DELAY_MS) {
       onRetry?.(attempt + 1, MAX_RETRIES);
-      await delay(RETRY_BASE_DELAY_MS * 2 ** attempt, signal);
+      await delay(retryDelay, signal);
       continue;
     }
     // 409 is the usual answer while the same idempotency key is still being handled, and a proxy can

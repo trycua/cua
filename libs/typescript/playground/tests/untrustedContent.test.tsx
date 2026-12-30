@@ -255,3 +255,99 @@ describe('saved chats', () => {
     expect(await persistence.loadChats()).toEqual([chat]);
   });
 });
+
+describe('tool results', () => {
+  const call = (id: string) => ({ type: 'computer_call', call_id: id, action: { type: 'wait' } });
+  const shot = (id: string, image: string) => ({
+    type: 'computer_call_output',
+    call_id: id,
+    output: { type: 'input_image', image_url: `data:image/png;base64,${image}` },
+  });
+  const run = (id: string) => ({
+    type: 'function_call',
+    call_id: id,
+    name: 'run',
+    arguments: '{}',
+  });
+  const result = (id: string, output: string) => ({
+    type: 'function_call_output',
+    call_id: id,
+    output,
+  });
+  const results = (messages: unknown[]) =>
+    processMessagesForRendering(messages as AgentMessage[])[0].toolCalls!.map((toolCall) => [
+      toolCall.message.type,
+      toolCall.screenshot?.output.image_url.split(',')[1] ??
+        (toolCall.output as { output?: string } | undefined)?.output,
+    ]);
+
+  it('belong to their call when the model makes several at once', () => {
+    expect(
+      results([call('a'), run('b'), call('c'), result('b', 'B'), shot('c', 'C'), shot('a', 'A')])
+    ).toEqual([
+      ['computer_call', 'A'],
+      ['function_call', 'B'],
+      ['computer_call', 'C'],
+    ]);
+  });
+
+  it('belong to the latest call when an id is used again', () => {
+    expect(results([run('0'), result('0', 'one'), run('0'), run('0'), result('0', 'two')])).toEqual(
+      [
+        ['function_call', 'one'],
+        ['function_call', undefined],
+        ['function_call', 'two'],
+      ]
+    );
+  });
+
+  it('without a call are still listed', () => {
+    expect(results([run('a'), result('x', 'X')])).toEqual([
+      ['function_call', undefined],
+      ['function_call_output', undefined],
+    ]);
+  });
+});
+
+describe('copying a message', () => {
+  const copyIcon = () => container.querySelector('button[title="Copy message"] svg')!.outerHTML;
+  const show = () =>
+    act(async () =>
+      root.render(
+        <ChatMessage
+          message={{ type: 'message', role: 'user', content: 'hi' }}
+          isLastConsecutiveUserMessage
+        />
+      )
+    );
+  const copy = () =>
+    act(async () =>
+      container.querySelector<HTMLButtonElement>('button[title="Copy message"]')!.click()
+    );
+
+  it.each([
+    ['refuses', { writeText: vi.fn(async () => Promise.reject(new Error('denied'))) }],
+    ['has no clipboard', undefined],
+  ])('does not claim success when the browser %s', async (_name, clipboard) => {
+    vi.spyOn(navigator, 'clipboard', 'get').mockReturnValue(clipboard as unknown as Clipboard);
+    const onError = vi.fn((event: Event) => event.preventDefault());
+    window.addEventListener('error', onError);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await show();
+    const before = copyIcon();
+    await copy();
+    window.removeEventListener('error', onError);
+    expect(onError).not.toHaveBeenCalled();
+    expect(copyIcon()).toBe(before);
+  });
+
+  it('shows that it worked', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.spyOn(navigator, 'clipboard', 'get').mockReturnValue({ writeText } as unknown as Clipboard);
+    await show();
+    const before = copyIcon();
+    await copy();
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('hi');
+    expect(copyIcon()).not.toBe(before);
+  });
+});

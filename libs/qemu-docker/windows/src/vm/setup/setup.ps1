@@ -148,12 +148,13 @@ if ($installWinarenaApps) {
     # --- LibreOffice ---
     Write-Host "Installing LibreOffice..."
     $libreOfficeToolDetails = Get-ToolDetails -toolsList $toolsList -toolName "LibreOffice"
-    $installedVersion = (Get-WmiObject -Query "SELECT * FROM Win32_Product WHERE Name like 'LibreOffice%'" -ErrorAction SilentlyContinue).Version
-    if ($libreOfficeToolDetails -and [string]::IsNullOrWhiteSpace($installedVersion)) {
+    $libreOfficeExecutablePath = "C:\Program Files\LibreOffice\program\soffice.exe"
+    if ($libreOfficeToolDetails -and -not (Test-Path $libreOfficeExecutablePath)) {
         $libreOfficeInstallerFilePath = "$env:TEMP\libreOffice_installer.msi"
         $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $libreOfficeToolDetails.mirrors -sha256 $libreOfficeToolDetails.sha256 -outfile $libreOfficeInstallerFilePath
         if ($downloadResult) {
             Start-Process "msiexec.exe" -ArgumentList "/i `"$libreOfficeInstallerFilePath`" /quiet" -Wait -NoNewWindow
+            Remove-Item -Path $libreOfficeInstallerFilePath -ErrorAction SilentlyContinue
             Add-ToEnvPath -NewPath "C:\Program Files\LibreOffice\program"
             Write-Host "[OK] LibreOffice installed"
         }

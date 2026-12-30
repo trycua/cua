@@ -84,6 +84,22 @@ fn next_turn(session: &Path) -> u32 {
         + 1
 }
 
+/// Creates the next turn's directory. Two commands of one session can run at
+/// the same time: the one that finds the number taken goes on to the next.
+fn create_turn(session: &Path) -> std::io::Result<(String, PathBuf)> {
+    cua_home::create_private_dirs(session)?;
+    let mut n = next_turn(session);
+    loop {
+        let name = format!("turn_{n:03}");
+        let dir = session.join(&name);
+        match cua_home::create_new_private_dir(&dir) {
+            Ok(()) => return Ok((name, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Records one turn, for the owner only: it holds the screen and the text
 /// typed.
 pub fn record_turn(
@@ -92,10 +108,7 @@ pub fn record_turn(
     params: serde_json::Value,
     screenshot: Option<&[u8]>,
 ) -> Result<PathBuf, CuaError> {
-    let n = next_turn(session);
-    let name = format!("turn_{n:03}");
-    let dir = session.join(&name);
-    cua_home::create_private_dirs(&dir).map_err(internal)?;
+    let (name, dir) = create_turn(session).map_err(internal)?;
     if let Some(png) = screenshot {
         util::write_private(&dir.join("screenshot.png"), png)?;
     }
@@ -1059,6 +1072,36 @@ mod tests {
             let t = String::from_utf8_lossy(&o.stdout);
             assert!(t.contains("No errors detected"), "{t}");
         }
+    }
+
+    /// Commands of one session that run at once each keep their own turn.
+    #[test]
+    fn turns_recorded_at_once_do_not_overwrite_each_other() {
+        let d = tempfile::tempdir().unwrap();
+        let session = d.path().join("20260101-000000");
+        const EACH: usize = 20;
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (session, start) = (&session, &start);
+                s.spawn(move || {
+                    start.wait();
+                    for i in 0..EACH {
+                        let shot = format!("{t}-{i}");
+                        let dir = record_turn(
+                            session,
+                            "click",
+                            serde_json::json!({}),
+                            Some(shot.as_bytes()),
+                        )
+                        .unwrap();
+                        let kept = std::fs::read_to_string(dir.join("screenshot.png")).unwrap();
+                        assert_eq!(kept, shot);
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&session).unwrap().count(), 8 * EACH);
     }
 
     #[test]

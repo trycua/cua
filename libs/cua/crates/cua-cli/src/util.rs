@@ -523,15 +523,25 @@ fn launch_command(url: &str) -> (&'static str, Vec<String>) {
     (program, vec![url.to_string()])
 }
 
-/// A reqwest client with sane timeouts.
-pub fn http() -> reqwest::Client {
+/// The client for requests to a model provider. It follows no redirect: one
+/// would send the provider's key (`x-api-key` is not dropped for another
+/// host) and the screenshot wherever the answer points.
+pub fn model_http() -> reqwest::Client {
     cua_spacesd_client::transport::ensure_crypto_provider();
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("cua-cli/{}", cua_sdk::VERSION))
         .build()
         .expect("http client")
+}
+
+/// The JSON object in a model's answer `text`, which may have words around
+/// it: from the first `{` to the last `}`.
+pub fn json_object_in(text: &str) -> Option<serde_json::Value> {
+    let object = text.get(text.find('{')?..=text.rfind('}')?)?;
+    serde_json::from_str(object).ok()
 }
 
 /// Current local time as `YYYYMMDD_HHMMSS`-style strings.
@@ -1015,7 +1025,9 @@ mod secret_tests {
 #[cfg(test)]
 pub mod test_env {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    const VARS: [&str; 5] = [
+    const VARS: [&str; 7] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
         "CUA_HOME",
         "CUA_SPACESD_BIN",
         "CUA_DEFAULT_ON",

@@ -90,10 +90,13 @@
 #   -NoConnect  do not connect Claude Code, Codex and Cursor to Cua Driver.
 #               Same as $env:CUA_DRIVER_NO_CONNECT=1 (use the env var with
 #               `irm | iex`, which cannot take switches).
+#   -NoSkills   do not refresh an agent skill pack that is already installed.
+#               Same as $env:CUA_DRIVER_NO_SKILLS=1.
 #   -NoTest     do not run `cua-driver test` at the end. Same as
 #               $env:CUA_DRIVER_NO_TEST=1.
 #
-# After installing, this script runs `cua-driver connect` and then
+# After installing, this script runs `cua-driver skills update` when the agent
+# skill pack is already installed, then `cua-driver connect` and
 # `cua-driver test`. Each is skipped when the installed binary does not have
 # it yet, and a failing step never fails the install. There is no permission
 # step on Windows.
@@ -120,9 +123,11 @@ param(
     [switch]$NoPathUpdate,
     [switch]$RequireSignature,
     [switch]$NoConnect,
+    [switch]$NoSkills,
     [switch]$NoTest
 )
 if ($env:CUA_DRIVER_NO_CONNECT -eq '1') { $NoConnect = $true }
+if ($env:CUA_DRIVER_NO_SKILLS -eq '1') { $NoSkills = $true }
 if ($env:CUA_DRIVER_NO_TEST -eq '1') { $NoTest = $true }
 # `-NoAutoStart` is the explicit opt-out and takes precedence over
 # the default-true `-AutoStart`.
@@ -2135,6 +2140,22 @@ function Test-CuaDriverCommand {
     # From 0.88, `--help` lists one command per line; before, on one line.
     $command = [regex]::Escape($Name)
     return [bool]($helpText -match "(?m)^Subcommands:.*(: |, )$command(,|\s*$)|^  $command\s")
+}
+
+# Keep an installed agent skill pack on the release just installed. Runs before
+# `connect`, which may install the pack for the agents it connects: that is not
+# a pack this user had. Offline, the installed pack stays as it is.
+if (-not $NoSkills -and (Test-Path -LiteralPath (Join-Path $HomeDir 'skills\cua-driver') -PathType Container)) {
+    Write-Host "Refreshing the installed agent skill pack..."
+    $skillsRc = 1
+    try {
+        & $installedBinary skills update
+        $skillsRc = $LASTEXITCODE
+    } catch { }
+    if ($skillsRc -ne 0) {
+        Write-Host "Warning: the agent skill pack was not refreshed. Run it again later: $installedBinary skills update" -ForegroundColor Yellow
+    }
+    Write-Host ""
 }
 
 $ConnectedAgent = ''

@@ -293,6 +293,7 @@ cua-driver skills install [OPTIONS]
 | --- | --- | --- | --- |
 | <span id="cua-driver-skills-install--from"></span>`--from` | `main` |  | Fetch from the main branch instead of the tagged release. |
 | <span id="cua-driver-skills-install--all-platforms"></span>`--all-platforms` | boolean | `false` | Keep platform-specific skill files for every platform. |
+| <span id="cua-driver-skills-install--replace-copies"></span>`--replace-copies` | boolean | `false` | Replace plain copies of the skill pack in agent folders with links, so they receive updates. Each copy is moved to a backup folder first. |
 | <span id="cua-driver-skills-install--force"></span>`--force` | boolean | `false` | Re-fetch the skill pack even when a local copy exists. |
 
 **Examples**
@@ -317,12 +318,16 @@ cua-driver skills update [OPTIONS]
 | --- | --- | --- | --- |
 | <span id="cua-driver-skills-update--from"></span>`--from` | `main` |  | Fetch from the main branch instead of the tagged release. |
 | <span id="cua-driver-skills-update--all-platforms"></span>`--all-platforms` | boolean | `false` | Keep platform-specific skill files for every platform. |
+| <span id="cua-driver-skills-update--replace-copies"></span>`--replace-copies` | boolean | `false` | Replace plain copies of the skill pack in agent folders with links, so they receive updates. Each copy is moved to a backup folder first. |
 
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-driver-skills-update"
 # Refresh the skill pack and links
 cua-driver skills update
+
+# Also turn old plain copies in agent folders into links
+cua-driver skills update --replace-copies
 ```
 
 ### `cua-driver skills uninstall`

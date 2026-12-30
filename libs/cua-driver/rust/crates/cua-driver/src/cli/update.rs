@@ -130,6 +130,9 @@ pub(super) fn update(apply: bool, json: bool) {
         return;
     }
     say(&format!("Downloading and installing cua-driver {latest}…"));
+    // Asked before the install: the installer's `connect` step may add the pack
+    // for one agent, and that is no reason to link every other one.
+    let had_skill_pack = crate::skills::installed_pack().is_some();
     telemetry::capture_update_started(&latest, daemon_was_running);
     match updater::run_install_script(&latest) {
         Ok(status) if status.success() => {
@@ -137,6 +140,12 @@ pub(super) fn update(apply: bool, json: bool) {
             // The answer from before this install is no longer the answer.
             version_check::invalidate_cache();
             say(&format!("Installed cua-driver {latest}."));
+            if let Err(error) = updater::refresh_skill_pack(had_skill_pack) {
+                eprintln!(
+                    "Warning: the agent skill pack was not refreshed: {error}. cua-driver itself \
+                     is updated. Run `cua-driver skills update` to retry."
+                );
+            }
             if daemon_was_running {
                 say(if cfg!(target_os = "macos") {
                     "The installer reloads an active Cua Driver LaunchAgent. If you started serve manually, restart it with your original flags and environment."

@@ -436,6 +436,8 @@ mod tests {
             "skills",
             "skills install --from=main --all-platforms --force",
             "skills update --from main --all-platforms",
+            "skills update --replace-copies",
+            "skills install --migrate-copies",
             "skills uninstall --all",
             "skills path",
             "manifest -p",

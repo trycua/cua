@@ -375,7 +375,9 @@ mod placement {
 
         let output = sandbox.run(&["--client", "claude"]);
         assert!(output.status.success());
-        assert!(only_line(&output).contains("already installed"));
+        let line = only_line(&output);
+        assert!(line.contains("left alone"), "{line}");
+        assert!(!line.contains("already installed"), "{line}");
         assert_eq!(
             fs::read_to_string(mine.join("SKILL.md")).unwrap(),
             "my own notes"

@@ -757,7 +757,7 @@ pub fn run_connect(
             .filter(|r| r.ok() && r.status != Status::OtherDriver)
         {
             let note = match crate::skills::install_for_client(r.agent.id()) {
-                Ok(crate::skills::ClientSkills::Installed(_)) => "installed",
+                Ok(crate::skills::ClientSkills::Installed { .. }) => "installed",
                 Ok(crate::skills::ClientSkills::NotFound(_)) => "folder_not_found",
                 Ok(crate::skills::ClientSkills::Unsupported) => "unsupported",
                 Err(_) => "failed",

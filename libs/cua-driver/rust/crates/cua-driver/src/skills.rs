@@ -18,7 +18,12 @@
 //!
 //! - `install` — fetch + place + symlink (idempotent: re-run is a no-op).
 //! - `update` — same as `install --force`: re-fetch even if local copy
-//!   already exists, refreshes content.
+//!   already exists, refreshes content. The old copy stays in place until the
+//!   new one has downloaded, so a failed refresh changes nothing.
+//!   `cua-driver update --apply` and the installers run it after an upgrade
+//!   when the pack is already installed.
+//! - `--replace-copies` (on `install` and `update`) — turn plain copies of the
+//!   pack in agent skills dirs into links, keeping each copy as a backup.
 //! - `uninstall [--all]` — remove the agent symlinks. With `--all`, also
 //!   delete the local copy under `<HomeDir>/skills/cua-driver/` (and the
 //!   pre-rename `cua-driver-rs/` location if present).
@@ -72,10 +77,13 @@
 //! the explicit `skills install` verb also creates it when the client's own
 //! home directory proves that client is installed. Never clobbers an existing
 //! `<agent_skills>/cua-driver` link — preserves dev users' hand-rolled symlinks.
+//! [`classify_link`] is the one place that decides what sits at that path;
+//! `install`, `update`, `status`, `mcp-config` and `doctor` all report from it.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::bundle::cli_name;
 use crate::cli::args::{SkillsCommand, SkillsFetchArgs};
@@ -102,6 +110,10 @@ const SKILL_FILES: &[&str] = &[
     "RECORDING.md",
     "EMBEDDING.md",
 ];
+
+/// Files earlier releases shipped in the pack and later ones dropped. A copy
+/// may hold them; anything else in a copy belongs to the user.
+const RETIRED_SKILL_FILES: &[&str] = &["TESTS.md", "WEB_APPS.md", ".clawhubignore"];
 
 /// Per-host filter: returns the platform-specific docs that should NOT
 /// land in the local stage. The skill pack ships docs for all three
@@ -355,24 +367,37 @@ fn windows_hermes_home(local_appdata: Option<&str>, userprofile: Option<&str>) -
 }
 
 impl Agent {
-    fn parent_path(&self) -> Result<PathBuf> {
+    /// The folder `parent_path` is resolved in: the user's home, `%APPDATA%`
+    /// or Hermes' home.
+    fn base_path(&self) -> Result<PathBuf> {
         match self.parent {
-            AgentParent::Home(seg) => {
+            AgentParent::Home(_) => {
                 #[cfg(windows)]
                 let base =
                     std::env::var("USERPROFILE").map_err(|_| anyhow!("USERPROFILE not set"))?;
                 #[cfg(not(windows))]
                 let base = std::env::var("HOME").map_err(|_| anyhow!("HOME not set"))?;
-                Ok(PathBuf::from(base).join(seg.replace('/', std::path::MAIN_SEPARATOR_STR)))
+                Ok(PathBuf::from(base))
             }
-            AgentParent::Hermes => hermes_skills_dir_from_env(),
-            AgentParent::AppData(seg) => {
+            AgentParent::Hermes => {
+                let skills = hermes_skills_dir_from_env()?;
+                Ok(skills.parent().map(Path::to_path_buf).unwrap_or(skills))
+            }
+            AgentParent::AppData(_) => {
                 #[cfg(windows)]
                 let base = std::env::var("APPDATA").map_err(|_| anyhow!("APPDATA not set"))?;
                 #[cfg(not(windows))]
                 let base = std::env::var("HOME").map_err(|_| anyhow!("HOME not set"))?;
-                Ok(PathBuf::from(base).join(seg.replace('/', std::path::MAIN_SEPARATOR_STR)))
+                Ok(PathBuf::from(base))
             }
+        }
+    }
+    fn parent_path(&self) -> Result<PathBuf> {
+        match self.parent {
+            AgentParent::Home(seg) | AgentParent::AppData(seg) => Ok(self
+                .base_path()?
+                .join(seg.replace('/', std::path::MAIN_SEPARATOR_STR))),
+            AgentParent::Hermes => hermes_skills_dir_from_env(),
         }
     }
     fn install_marker_path(&self) -> Result<Option<PathBuf>> {
@@ -424,7 +449,14 @@ fn install(fetch: &SkillsFetchArgs, force: bool) -> Result<()> {
     let local = local_skill_dir()?;
     let already_present = local.join("SKILL.md").exists();
 
-    if !already_present || force {
+    if already_present && force && is_symlink_or_junction(&local) {
+        // A developer's hand-rolled setup; `mcp-config` leaves it alone too.
+        println!(
+            "Skill pack at {} is a link to {}; that folder was left as it is",
+            local.display(),
+            link_target(&local).display()
+        );
+    } else if !already_present || force {
         fetch_into(&local, from_main, all_platforms)
             .with_context(|| format!("failed to fetch skill pack to {}", local.display()))?;
         println!("✅ Skill pack at {}", local.display());
@@ -439,7 +471,9 @@ fn install(fetch: &SkillsFetchArgs, force: bool) -> Result<()> {
     let mut detected_any = false;
     for agent in AGENTS {
         match link_agent(*agent, &local) {
-            Ok(LinkStatus::Created | LinkStatus::Existing) => detected_any = true,
+            Ok(LinkStatus::Created | LinkStatus::Existing | LinkStatus::Left) => {
+                detected_any = true
+            }
             Ok(LinkStatus::NotDetected) => {}
             Err(e) => eprintln!("  warning: failed to link {}: {e}", agent.label),
         }
@@ -447,7 +481,308 @@ fn install(fetch: &SkillsFetchArgs, force: bool) -> Result<()> {
     if !detected_any {
         println!("(No supported agent installation or skills directory detected. Install an agent, then re-run.)");
     }
+
+    // Last, so the paths that will not receive this pack are what the user
+    // reads at the end. Agents that share a folder are reported once.
+    let version = pack_version(&local);
+    let mut refused = false;
+    for link in agent_links(&local) {
+        if fetch.replace_copies && matches!(link.state, LinkState::Copy { .. }) {
+            match replace_copy(&link, &local) {
+                Ok(backup) => println!(
+                    "  ✅ replaced the {} copy at {} with a link to the skill pack (old copy kept at {})",
+                    link.agents(),
+                    link.path.display(),
+                    backup.display()
+                ),
+                Err(e) => {
+                    refused = true;
+                    eprintln!(
+                        "  warning: did not replace the {} copy at {}: {e:#}",
+                        link.agents(),
+                        link.path.display()
+                    );
+                }
+            }
+        } else if let Some(problem) = link.problem(version.as_deref()) {
+            eprintln!("  warning: {problem}");
+        }
+    }
+    if refused {
+        bail!("not every plain copy was replaced (see the warnings above)");
+    }
     Ok(())
+}
+
+// ── what sits at an agent's skill path ────────────────────────────────────
+
+/// What sits at an agent's `<skills dir>/cua-driver`, relative to the local
+/// skill pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkState {
+    /// Nothing is there.
+    Missing,
+    /// It resolves to the local pack, so the agent reads what `skills update`
+    /// installs.
+    Linked,
+    /// A link this command made whose target is gone. Safe to recreate.
+    Broken { target: PathBuf },
+    /// Somebody's own link to another place.
+    Custom { target: PathBuf },
+    /// A plain directory holding a copy of the cua-driver skill, frozen at
+    /// `version` (`None` when its `SKILL.md` declares none).
+    Copy { version: Option<String> },
+    /// A file, or a directory that is not a cua-driver skill.
+    Unrecognized { directory: bool },
+}
+
+/// One agent skill path and every agent that reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentLink {
+    pub(crate) labels: Vec<&'static str>,
+    /// The folder the agent's skills dir is resolved in.
+    base: PathBuf,
+    pub(crate) path: PathBuf,
+    pub(crate) state: LinkState,
+}
+
+impl AgentLink {
+    pub(crate) fn agents(&self) -> String {
+        self.labels.join(", ")
+    }
+
+    /// Why the agent will not follow the local pack (`pack_version`), and what
+    /// to do about it. `None` when it does, or when nothing is there yet.
+    pub(crate) fn problem(&self, pack_version: Option<&str>) -> Option<String> {
+        let (agents, path, cli) = (self.agents(), self.path.display(), cli_name());
+        match &self.state {
+            LinkState::Missing | LinkState::Linked => None,
+            LinkState::Broken { target } => Some(format!(
+                "{agents}: the link at {path} points to {}, which is gone. \
+                 Run `{cli} skills install` to repair it.",
+                target.display()
+            )),
+            LinkState::Custom { target } => Some(format!(
+                "{agents}: {path} is a custom link to {}, not to the local skill pack. \
+                 It was left alone and does not follow `{cli} skills update`.",
+                target.display()
+            )),
+            LinkState::Copy { version } => Some(format!(
+                "{agents}: {path} is a plain directory copy, not a link, so it will NOT receive \
+                 updates ({}). Replace it with a link: `{cli} skills update --replace-copies`",
+                version_drift(version.as_deref(), pack_version)
+            )),
+            LinkState::Unrecognized { directory } => Some(format!(
+                "{agents}: {path} is a {} that is not a cua-driver skill, so it was left alone \
+                 and this agent will NOT receive updates. Move it away, then run \
+                 `{cli} skills install`.",
+                if *directory { "directory" } else { "file" }
+            )),
+        }
+    }
+}
+
+/// `0.73.1 -> 0.89.0`, or words when either side is unknown or they match.
+fn version_drift(copy: Option<&str>, pack: Option<&str>) -> String {
+    let (copy, pack) = (
+        copy.unwrap_or("unknown version"),
+        pack.unwrap_or("unknown version"),
+    );
+    if copy == pack {
+        format!("both {copy} for now")
+    } else {
+        format!("{copy} -> {pack}")
+    }
+}
+
+/// The version in a pack directory's `SKILL.md`, when it has one.
+fn pack_version(dir: &Path) -> Option<String> {
+    installed_version(dir).ok().flatten()
+}
+
+/// `Err` when `dir` does not hold a cua-driver skill.
+fn installed_version(dir: &Path) -> Result<Option<String>> {
+    let text = fs::read_to_string(dir.join("SKILL.md"))?;
+    cua_driver_core::mcp_skills::installed_skill_version(&text).map_err(|e| anyhow!(e))
+}
+
+/// The one classifier of an agent's skill path. Never follows the path itself
+/// except to ask whether it ends at `local`.
+pub(crate) fn classify_link(link: &Path, local: &Path) -> LinkState {
+    let Ok(metadata) = link.symlink_metadata() else {
+        return LinkState::Missing;
+    };
+    // Compared resolved: a skills dir that is itself a link into the driver
+    // home holds the local pack, not a copy of it.
+    let resolved = fs::canonicalize(link).ok();
+    if resolved.is_some() && resolved == fs::canonicalize(local).ok() {
+        return LinkState::Linked;
+    }
+    if is_symlink_or_junction(link) {
+        let target = link_target(link);
+        return if resolved.is_none() && is_managed_target(&target, local) {
+            LinkState::Broken { target }
+        } else {
+            LinkState::Custom { target }
+        };
+    }
+    if !metadata.is_dir() {
+        return LinkState::Unrecognized { directory: false };
+    }
+    match installed_version(link) {
+        Ok(version) => LinkState::Copy { version },
+        Err(_) => LinkState::Unrecognized { directory: true },
+    }
+}
+
+/// Where a link points, as an absolute path.
+fn link_target(link: &Path) -> PathBuf {
+    let target = fs::read_link(link).unwrap_or_default();
+    link.parent()
+        .map(|parent| parent.join(&target))
+        .unwrap_or(target)
+}
+
+/// Whether this command could have made a link to `target`: the local pack, or
+/// one of the pre-rename places [`sweep_legacy_skill_pack`] removes.
+fn is_managed_target(target: &Path, local: &Path) -> bool {
+    let named = [SKILL_PACK_NAME, LEGACY_SKILL_PACK_NAME]
+        .iter()
+        .any(|name| target.ends_with(name));
+    named
+        && target.parent().is_some_and(|skills| {
+            Some(skills) == local.parent()
+                || skills.ends_with(Path::new(LEGACY_HOME_SUBDIRECTORY).join("skills"))
+        })
+}
+
+/// Every agent skills dir on this computer, one entry per path.
+fn agent_links(local: &Path) -> Vec<AgentLink> {
+    let mut links: Vec<AgentLink> = Vec::new();
+    for agent in AGENTS {
+        let (Ok(base), Ok(parent)) = (agent.base_path(), agent.parent_path()) else {
+            continue;
+        };
+        if !parent.is_dir() {
+            continue;
+        }
+        let path = parent.join(SKILL_PACK_NAME);
+        match links.iter_mut().find(|link| link.path == path) {
+            Some(link) => link.labels.push(agent.label),
+            None => links.push(AgentLink {
+                labels: vec![agent.label],
+                base,
+                state: classify_link(&path, local),
+                path,
+            }),
+        }
+    }
+    links
+}
+
+/// The installed skill pack as `doctor` reports it.
+pub(crate) struct InstalledPack {
+    pub(crate) path: PathBuf,
+    /// Set when the pack is a link to somebody's checkout.
+    pub(crate) linked_to: Option<PathBuf>,
+    pub(crate) version: Option<String>,
+    pub(crate) links: Vec<AgentLink>,
+}
+
+/// The local pack and every agent path, or `None` when no pack is installed.
+pub(crate) fn installed_pack() -> Option<InstalledPack> {
+    let path = local_skill_dir().ok().filter(|path| path.exists())?;
+    Some(InstalledPack {
+        linked_to: is_symlink_or_junction(&path).then(|| link_target(&path)),
+        version: pack_version(&path),
+        links: agent_links(&path),
+        path,
+    })
+}
+
+/// Turn a plain copy of the skill into a link to `local`, and return where the
+/// copy went. The copy is moved, never deleted: an edited pack file cannot be
+/// told from an old one. Anything unexpected refuses and changes nothing.
+fn replace_copy(link: &AgentLink, local: &Path) -> Result<PathBuf> {
+    let path = &link.path;
+    // The move must act on the agent's own folder, not on wherever a linked
+    // skills dir (a dotfiles checkout, for example) leads.
+    if let Some(linked) = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != link.base)
+        .find(|dir| is_symlink_or_junction(dir))
+    {
+        bail!(
+            "{} is itself a link; replace the copy where that folder really is",
+            linked.display()
+        );
+    }
+    if !matches!(classify_link(path, local), LinkState::Copy { .. }) {
+        bail!("it is not a plain copy of the cua-driver skill");
+    }
+    installed_version(local)
+        .with_context(|| format!("no usable skill pack at {}", local.display()))?;
+    let mut extra = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // `DirEntry::file_type` does not follow links.
+        let known = entry.file_type()?.is_file()
+            && (name == ".DS_Store"
+                || SKILL_FILES.contains(&name.as_str())
+                || RETIRED_SKILL_FILES.contains(&name.as_str()));
+        if !known {
+            extra.push(name);
+        }
+    }
+    if !extra.is_empty() {
+        extra.sort();
+        bail!(
+            "it holds files that are not part of the skill pack ({}); move them elsewhere and re-run",
+            extra.join(", ")
+        );
+    }
+
+    let backup = backup_path(link, local)?;
+    fs::rename(path, &backup)
+        .with_context(|| format!("could not move it to {}", backup.display()))?;
+    if let Err(error) = make_dir_symlink(local, path) {
+        return Err(match fs::rename(&backup, path) {
+            Ok(()) => error.context("could not create the link; the copy was put back"),
+            Err(restore) => error.context(format!(
+                "could not create the link or put the copy back ({restore}); it is at {}",
+                backup.display()
+            )),
+        });
+    }
+    Ok(backup)
+}
+
+/// `<driver home>/skill-backups/<agent folder>-<unix time>`: outside every
+/// agent's skills dir, where a second copy would load as a duplicate skill.
+fn backup_path(link: &AgentLink, local: &Path) -> Result<PathBuf> {
+    let backups = local
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| anyhow!("no driver home above {}", local.display()))?
+        .join("skill-backups");
+    fs::create_dir_all(&backups).with_context(|| format!("create {}", backups.display()))?;
+    let folder = link
+        .path
+        .parent()
+        .and_then(|parent| parent.strip_prefix(&link.base).ok())
+        .map(|folder| folder.to_string_lossy().replace(['/', '\\', '.'], "-"))
+        .unwrap_or_default();
+    let backup = backups.join(format!(
+        "{}-{}",
+        folder.trim_matches('-'),
+        crate::version_check::unix_now()
+    ));
+    if backup.symlink_metadata().is_ok() {
+        bail!("{} already exists; re-run in a second", backup.display());
+    }
+    Ok(backup)
 }
 
 /// Best-effort removal of any pre-rename skill pack. Three legacy
@@ -544,7 +879,10 @@ fn sweep_legacy_skill_pack() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkStatus {
     Created,
+    /// Already resolves to the local pack.
     Existing,
+    /// Something else is there; [`AgentLink::problem`] says what.
+    Left,
     NotDetected,
 }
 
@@ -567,8 +905,8 @@ fn ensure_skills_parent(parent: &Path, install_marker: Option<&Path>) -> Result<
 }
 
 /// Links one detected agent and reports whether the link was created, already
-/// present, or skipped because neither a skills directory nor installation
-/// marker exists.
+/// present, left because something else is there, or skipped because neither a
+/// skills directory nor installation marker exists.
 fn link_agent(agent: Agent, local_skill_dir: &Path) -> Result<LinkStatus> {
     let parent = agent.parent_path()?;
     let install_marker = agent.install_marker_path()?;
@@ -602,48 +940,31 @@ fn link_agent_paths_with(
         return Ok(LinkStatus::NotDetected);
     }
     let link = parent.join(SKILL_PACK_NAME);
-    // Four states for `link`:
-    //   1. doesn't exist at all                 → create
-    //   2. exists + resolves                    → already linked (skip)
-    //   3. exists as link/junction but target dangling → remove + recreate
-    //   4. exists as a real directory           → user-managed, leave alone
-    //
-    // `Path::exists()` follows symlinks, so it returns false for a
-    // dangling link even though `symlink_metadata` succeeds — that's
-    // the signature of case 3. We then check `is_symlink_or_junction`
-    // before deleting, so we never touch a real user directory.
-    let has_metadata = link.symlink_metadata().is_ok();
-    let resolves = link.exists();
-    if has_metadata && resolves {
-        if chatty {
-            println!(
-                "  {} skill link already exists at {} (skipping)",
-                agent_label,
-                link.display()
-            );
-        }
-        return Ok(LinkStatus::Existing);
-    }
-    if has_metadata && !resolves && is_symlink_or_junction(&link) {
-        // Dangling link/junction — target was removed (typical after
-        // sweep_legacy_skill_pack cleaned a pre-rename pack out from
-        // under it). Remove + recreate pointing at the new target.
-        if let Err(e) = remove_link(&link) {
+    match classify_link(&link, local_skill_dir) {
+        LinkState::Missing => {}
+        LinkState::Linked => {
             if chatty {
-                eprintln!(
-                    "  warning: could not remove stale {} link at {}: {e}",
+                println!(
+                    "  {} skill link already exists at {} (skipping)",
                     agent_label,
                     link.display()
                 );
             }
             return Ok(LinkStatus::Existing);
         }
-        if chatty {
-            println!(
-                "  cleaned up stale {} link at {}",
-                agent_label,
-                link.display()
-            );
+        LinkState::Broken { .. } => {
+            remove_link(&link)
+                .with_context(|| format!("remove the stale link at {}", link.display()))?;
+            if chatty {
+                println!(
+                    "  cleaned up stale {} link at {}",
+                    agent_label,
+                    link.display()
+                );
+            }
+        }
+        LinkState::Custom { .. } | LinkState::Copy { .. } | LinkState::Unrecognized { .. } => {
+            return Ok(LinkStatus::Left)
         }
     }
     make_dir_symlink(local_skill_dir, &link).with_context(|| {
@@ -716,8 +1037,13 @@ fn client_agents(client: &str) -> Vec<Agent> {
 pub enum ClientSkills {
     /// The client has no skills directory to install into.
     Unsupported,
-    /// Linked for these agents; `true` when this run created the link.
-    Installed(Vec<(&'static str, PathBuf, bool)>),
+    /// The pack is installed.
+    Installed {
+        /// Linked for these agents; `true` when this run created the link.
+        links: Vec<(&'static str, PathBuf, bool)>,
+        /// Why other agents of this client do not follow the pack.
+        left: Vec<String>,
+    },
     /// The client's own folder is not on this computer yet.
     NotFound(Vec<&'static str>),
 }
@@ -739,7 +1065,8 @@ pub fn install_for_client(client: &str) -> Result<ClientSkills> {
     }
     let local = local_skill_dir()?;
     let mut staged = false;
-    let mut installed = Vec::new();
+    let mut links = Vec::new();
+    let mut left = Vec::new();
     let mut missing = Vec::new();
     for agent in agents {
         let parent = agent.parent_path()?;
@@ -755,20 +1082,26 @@ pub fn install_for_client(client: &str) -> Result<ClientSkills> {
             stage_embedded(&local)?;
             staged = true;
         }
+        let path = parent.join(SKILL_PACK_NAME);
         match link_agent_paths_with(agent.label, &parent, marker.as_deref(), &local, false)? {
-            LinkStatus::Created => {
-                installed.push((agent.label, parent.join(SKILL_PACK_NAME), true))
-            }
-            LinkStatus::Existing => {
-                installed.push((agent.label, parent.join(SKILL_PACK_NAME), false))
-            }
+            LinkStatus::Created => links.push((agent.label, path, true)),
+            LinkStatus::Existing => links.push((agent.label, path, false)),
+            LinkStatus::Left => left.extend(
+                AgentLink {
+                    labels: vec![agent.label],
+                    base: agent.base_path()?,
+                    state: classify_link(&path, &local),
+                    path,
+                }
+                .problem(pack_version(&local).as_deref()),
+            ),
             LinkStatus::NotDetected => missing.push(agent.label),
         }
     }
-    Ok(if installed.is_empty() {
+    Ok(if links.is_empty() && left.is_empty() {
         ClientSkills::NotFound(missing)
     } else {
-        ClientSkills::Installed(installed)
+        ClientSkills::Installed { links, left }
     })
 }
 
@@ -804,7 +1137,10 @@ fn client_skills_line(client: &str, outcome: Result<ClientSkills>) -> Option<Str
     let cli = cli_name();
     match outcome {
         Ok(ClientSkills::Unsupported) => None,
-        Ok(ClientSkills::Installed(links)) => {
+        Ok(ClientSkills::Installed { links, left }) => {
+            if links.is_empty() {
+                return Some(format!("{cli}: {}", left.join(" ")));
+            }
             let names = links
                 .iter()
                 .map(|(label, _, _)| *label)
@@ -815,14 +1151,19 @@ fn client_skills_line(client: &str, outcome: Result<ClientSkills>) -> Option<Str
                 .map(|(_, path, _)| path.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            Some(if links.iter().all(|(_, _, created)| !created) {
+            let mut line = if links.iter().all(|(_, _, created)| !created) {
                 format!("{cli}: the skill pack for {names} is already installed at {paths}.")
             } else {
                 format!(
                     "{cli}: installed the skill pack for {names} at {paths} \
                      (skip with --no-skills, remove with `{cli} skills uninstall`)."
                 )
-            })
+            };
+            for problem in left {
+                line.push(' ');
+                line.push_str(&problem);
+            }
+            Some(line)
         }
         Ok(ClientSkills::NotFound(labels)) => Some(format!(
             "{cli}: no {} folder found yet, so the skill pack was not installed. \
@@ -838,16 +1179,53 @@ fn client_skills_line(client: &str, outcome: Result<ClientSkills>) -> Option<Str
 
 // ── fetch ──────────────────────────────────────────────────────────────────
 
+/// Replace the pack at `dest` with a freshly downloaded one. The download goes
+/// to a sibling folder first, so a failed or killed refresh leaves the
+/// installed pack, and every agent linked to it, as it was.
 fn fetch_into(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent directory", dest.display()))?;
+    fs::create_dir_all(parent)?;
+    let staging = parent.join(format!(".{SKILL_PACK_NAME}.new-{}", std::process::id()));
+    let result = fs::create_dir(&staging)
+        .map_err(Into::into)
+        .and_then(|()| download_pack(&staging, from_main, all_platforms))
+        .and_then(|()| swap_pack(&staging, dest));
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
     }
-    // Wipe stale content so an update is a clean replace, not a merge.
-    if dest.exists() {
-        fs::remove_dir_all(dest)?;
-    }
-    fs::create_dir_all(dest)?;
+    result
+}
 
+/// Move `staging` to `dest`, putting the previous `dest` back if that fails.
+fn swap_pack(staging: &Path, dest: &Path) -> Result<()> {
+    installed_version(staging).context("the downloaded skill pack has no usable SKILL.md")?;
+    if dest.symlink_metadata().is_err() {
+        return fs::rename(staging, dest).map_err(Into::into);
+    }
+    let old = dest.with_file_name(format!(".{SKILL_PACK_NAME}.old-{}", std::process::id()));
+    fs::rename(dest, &old)?;
+    if let Err(error) = fs::rename(staging, dest) {
+        fs::rename(&old, dest)
+            .with_context(|| format!("put back the previous pack from {}", old.display()))?;
+        return Err(error.into());
+    }
+    let removed = if is_symlink_or_junction(&old) {
+        remove_link(&old)
+    } else {
+        fs::remove_dir_all(&old).map_err(Into::into)
+    };
+    if let Err(error) = removed {
+        eprintln!(
+            "  warning: could not remove the previous pack at {}: {error}",
+            old.display()
+        );
+    }
+    Ok(())
+}
+
+fn download_pack(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
     if from_main {
         // Per-file raw GitHub fetch — used for bleeding-edge dev validation.
         let base = "https://raw.githubusercontent.com/trycua/cua/main/libs/cua-driver/rust/Skills/cua-driver";
@@ -866,8 +1244,7 @@ fn fetch_into(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
     let version = env!("CARGO_PKG_VERSION");
     let url = skill_release_url(version);
     let bytes = http_get_bytes(&url).with_context(|| format!("GET {url}"))?;
-    extract_tar_gz(&bytes, dest, all_platforms)?;
-    Ok(())
+    extract_tar_gz(&bytes, dest, all_platforms)
 }
 
 fn skill_release_url(version: &str) -> String {
@@ -898,8 +1275,19 @@ fn is_nightly_version(version: &str) -> bool {
             && run.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Bounded, so an installer that refreshes the pack never hangs on a stalled
+/// connection. The pack is well under a megabyte.
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build()
+        .new_agent()
+}
+
 fn http_get_text(url: &str) -> Result<String> {
-    let resp = ureq::get(url)
+    let resp = http_agent()
+        .get(url)
         .call()
         .map_err(|e| anyhow!("HTTP error fetching {url}: {e}"))?;
     if resp.status() != 200 {
@@ -909,7 +1297,8 @@ fn http_get_text(url: &str) -> Result<String> {
 }
 
 fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
-    let resp = ureq::get(url)
+    let resp = http_agent()
+        .get(url)
         .call()
         .map_err(|e| anyhow!("HTTP error fetching {url}: {e}"))?;
     if resp.status() != 200 {
@@ -1075,8 +1464,16 @@ fn remove_link(p: &Path) -> Result<()> {
 
 fn status() -> Result<()> {
     let local = local_skill_dir()?;
+    let version = pack_version(&local);
     if local.exists() && local.join("SKILL.md").exists() {
-        println!("Local skill pack: {} ✅", local.display());
+        println!(
+            "Local skill pack: {} ✅{}",
+            local.display(),
+            version
+                .as_deref()
+                .map(|version| format!(" ({version})"))
+                .unwrap_or_default()
+        );
     } else {
         println!(
             "Local skill pack: not installed (`{} skills install` to fetch)",
@@ -1086,13 +1483,10 @@ fn status() -> Result<()> {
     println!();
     println!("Agent links:");
     for agent in AGENTS {
-        let parent = match agent.parent_path() {
-            Ok(p) => p,
-            Err(_) => continue,
+        let (Ok(base), Ok(parent)) = (agent.base_path(), agent.parent_path()) else {
+            continue;
         };
-        let link = parent.join(SKILL_PACK_NAME);
-        let parent_exists = parent.exists();
-        if !parent_exists {
+        if !parent.exists() {
             println!(
                 "  {} — agent dir not present ({})",
                 agent.label,
@@ -1100,25 +1494,31 @@ fn status() -> Result<()> {
             );
             continue;
         }
-        if !link.exists() && link.symlink_metadata().is_err() {
-            println!("  {} — not linked ({})", agent.label, link.display());
-        } else if is_symlink_or_junction(&link) {
-            let target = fs::read_link(&link).ok();
-            match target {
-                Some(t) => println!(
-                    "  {} — ✅ linked: {} → {}",
-                    agent.label,
-                    link.display(),
-                    t.display()
-                ),
-                None => println!("  {} — ✅ linked: {}", agent.label, link.display()),
+        let path = parent.join(SKILL_PACK_NAME);
+        let link = AgentLink {
+            labels: vec![agent.label],
+            base,
+            state: classify_link(&path, &local),
+            path,
+        };
+        match &link.state {
+            LinkState::Missing => {
+                println!("  {} — not linked ({})", agent.label, link.path.display())
             }
-        } else {
-            println!(
-                "  {} — non-symlink path at {} (left alone)",
+            LinkState::Linked if is_symlink_or_junction(&link.path) => println!(
+                "  {} — ✅ linked: {} → {}",
                 agent.label,
-                link.display()
-            );
+                link.path.display(),
+                link_target(&link.path).display()
+            ),
+            LinkState::Linked => {
+                println!("  {} — ✅ linked: {}", agent.label, link.path.display())
+            }
+            _ => {
+                if let Some(problem) = link.problem(version.as_deref()) {
+                    println!("  ⚠️  {problem}");
+                }
+            }
         }
     }
     Ok(())
@@ -1133,8 +1533,8 @@ fn print_path() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_skills_line, ensure_skills_parent, extract_tar_gz, link_agent_paths,
-        resolve_hermes_skills_dir, skill_release_url, stage_embedded, unix_hermes_home,
+        client_skills_line, ensure_skills_parent, extract_tar_gz, link_agent_paths, pack_version,
+        resolve_hermes_skills_dir, skill_release_url, stage_embedded, swap_pack, unix_hermes_home,
         windows_hermes_home, ClientSkills, LinkStatus, SKILL_FILES,
     };
     use anyhow::anyhow;
@@ -1298,11 +1698,10 @@ mod tests {
         let link = PathBuf::from("/home/me/.claude/skills/cua-driver");
         let created = client_skills_line(
             "claude",
-            Ok(ClientSkills::Installed(vec![(
-                "Claude Code",
-                link.clone(),
-                true,
-            )])),
+            Ok(ClientSkills::Installed {
+                links: vec![("Claude Code", link.clone(), true)],
+                left: vec![],
+            }),
         )
         .unwrap();
         assert_eq!(created.lines().count(), 1);
@@ -1313,7 +1712,10 @@ mod tests {
 
         let again = client_skills_line(
             "claude",
-            Ok(ClientSkills::Installed(vec![("Claude Code", link, false)])),
+            Ok(ClientSkills::Installed {
+                links: vec![("Claude Code", link, false)],
+                left: vec![],
+            }),
         )
         .unwrap();
         assert!(again.contains("already installed"));
@@ -1421,6 +1823,30 @@ mod tests {
              nightly-cua-driver-rs-v0.19.4-nightly.20260812.3097/\
              cua-driver-rs-v0.19.4-nightly.20260812.3097-skills.tar.gz"
         );
+    }
+
+    #[test]
+    fn a_new_pack_replaces_the_old_one_whole_or_not_at_all() {
+        let root = tempdir().unwrap();
+        let dest = root.path().join("cua-driver");
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("SKILL.md"), "old").unwrap();
+        std::fs::write(dest.join("WEB_APPS.md"), "retired").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+
+        std::fs::write(staging.join("SKILL.md"), "<html>captive portal</html>").unwrap();
+        assert!(swap_pack(&staging, &dest).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+            "old"
+        );
+
+        stage_embedded(&staging).unwrap();
+        swap_pack(&staging, &dest).unwrap();
+        assert!(pack_version(&dest).is_some());
+        assert!(!dest.join("WEB_APPS.md").exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     /// Build a gzipped tarball with the entries given as

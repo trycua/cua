@@ -235,3 +235,10 @@ test("output waits in the guest while the spill file is slow", async () => {
   assert.equal((await running).value.spillPath, "/tmp/pi-output-1.log")
   assert.equal(written, 64 << 20)
 })
+
+test("without the login environment, an unset variable stays unset", async () => {
+  const spacesd = new FakeSpacesd(() => [exit({ code: 0 })])
+  await execOnSpacesd(spacesd, request({ options: { inheritEnv: false, env: { A: "1", TOKEN: undefined } } }), context)
+  const [command] = spacesd.spawned
+  assert.deepEqual([command.program, ...command.args], ["env", "-i", "A=1", "bash", "-c", "echo hi"])
+})

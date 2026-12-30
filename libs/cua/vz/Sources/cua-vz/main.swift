@@ -51,8 +51,7 @@ final class BoundedLog {
 
     init(_ url: URL) throws {
         path = url.path
-        file = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
-        guard file >= 0 else { throw Sockets.Failure("open \(path)") }
+        file = try Sockets.openLog(path)
         var fds: [Int32] = [0, 0]
         guard Darwin.pipe(&fds) == 0 else { throw Sockets.Failure("pipe") }
         pipe = fds[0]

@@ -148,6 +148,20 @@ public enum Sockets {
         return nil
     }
 
+    /// Opens the log at `path` for appending, readable by its owner only:
+    /// what a guest prints on its console can hold secrets. One an earlier
+    /// version left readable by others is tightened.
+    public static func openLog(_ path: String) throws -> Int32 {
+        let fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure("open \(path)") }
+        guard fchmod(fd, 0o600) == 0 else {
+            let e = Failure("chmod \(path)")
+            close(fd)
+            throw e
+        }
+        return fd
+    }
+
     /// Writes all of `data`.
     @discardableResult
     public static func writeAll(_ fd: Int32, _ data: Data) -> Bool {

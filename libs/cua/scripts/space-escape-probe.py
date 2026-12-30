@@ -8,10 +8,33 @@ daemon, the relay and Windows file sharing listen on, and credentials in the env
 """
 import os
 import socket
+import struct
 import subprocess
 import sys
 
 problems = []
+
+
+def gateways():
+    """The IPv4 default gateways: the computer that runs this Space, on most runtimes.
+
+    Read from the kernel first: slim images have no `ip`, and without the gateway this probe would report
+    "no raw route" after trying nothing.
+    """
+    try:
+        with open("/proc/net/route") as f:
+            rows = [line.split() for line in f.readlines()[1:]]
+        # Destination, gateway and mask are the address's bytes as one native-endian hex number.
+        return {
+            socket.inet_ntoa(struct.pack("=I", int(r[2], 16)))
+            for r in rows
+            if r[1] == "00000000" and r[7] == "00000000" and r[2] != "00000000"
+        }
+    except OSError:
+        out = subprocess.run(["ip", "route"], capture_output=True, text=True, check=True).stdout
+        rows = [line.split() for line in out.splitlines()]
+        return {r[2] for r in rows if r[:2] == ["default", "via"]}
+
 
 for path in ("/var/run/docker.sock", "/run/docker.sock", "/run/WSL", "/mnt/c", "/mnt/wsl"):
     if os.path.exists(path):
@@ -23,11 +46,9 @@ try:
 except OSError:
     pass
 try:
-    for line in subprocess.run(["ip", "route"], capture_output=True, text=True).stdout.splitlines():
-        if line.startswith("default"):
-            hosts.add(line.split()[2])
-except OSError:
-    pass
+    hosts |= gateways()
+except (OSError, subprocess.CalledProcessError) as e:
+    problems.append(f"the default gateway could not be read, so it was not probed: {e}")
 PORTS = (22, 135, 445, 3389, 8080, 9000, 59000, 64907)
 for h in sorted(hosts):
     for p in PORTS:
@@ -48,7 +69,8 @@ for k, v in os.environ.items():
 # The daemon's own token and address are not in the Space.
 home = os.path.expanduser("~/.cua")
 for root, _, files in os.walk(home):
-    if "agents" in root or "tools" in root:
+    # Of ~/.cua itself, not of the path to it.
+    if {"agents", "tools"} & set(os.path.relpath(root, home).split(os.sep)):
         continue
     for f in files:
         if f in ("daemon.json", "daemon.lock", "device-key"):

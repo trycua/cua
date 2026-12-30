@@ -67,7 +67,7 @@ function argv(request: ExecRequest): string[] | ExecutionError {
   }
   if (inheritEnv) return base
   // No login environment: `env -i` with only the given variables.
-  const vars = Object.entries(request.options?.env ?? {}).map(([k, v]) => `${k}=${v}`)
+  const vars = Object.entries(request.options?.env ?? {}).flatMap(([k, v]) => (v === undefined ? [] : [`${k}=${v}`]))
   return ["env", "-i", ...vars, ...base]
 }
 

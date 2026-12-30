@@ -28,8 +28,9 @@ private func fields(_ mirror: Mirror, hiding secrets: Set<String>) -> String {
 }
 
 /// `value` as Swift prints it, with the properties (or associated values)
-/// named in `secrets` masked.
-private func redacted(_ value: Any, _ secrets: Set<String>) -> String {
+/// named in `secrets` masked. The Spaces app binding (libs/spaces-app-swift)
+/// prints its own values with it.
+@_spi(Redaction) public func redacted(_ value: Any, _ secrets: Set<String>) -> String {
     let mirror = Mirror(reflecting: value)
     let type = String(describing: mirror.subjectType)
     guard mirror.displayStyle == .enum else { return "\(type)(\(fields(mirror, hiding: secrets)))" }

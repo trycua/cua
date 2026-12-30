@@ -2483,7 +2483,12 @@ fn is_secure_url(url: &str) -> bool {
 /// The body of an identity provider's answer, up to [`MAX_ANSWER_BYTES`].
 async fn answer(mut r: reqwest::Response) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = r.chunk().await.map_err(http_err)? {
+    // A connection lost half way through an answer is as good as none.
+    while let Some(chunk) = r
+        .chunk()
+        .await
+        .map_err(|e| Error::Http(format!("{UNREACHABLE}: {e}")))?
+    {
         if body.len() + chunk.len() > MAX_ANSWER_BYTES {
             return Err(Error::Http(
                 "the sign-in service's answer is too large".into(),
@@ -2904,9 +2909,10 @@ impl PendingLogin {
                     .unwrap_or(Duration::from_secs(1));
                 let deadline = tokio::time::Instant::now() + unit * expires_in as u32;
                 // Hard bound on iterations, independent of the clock.
-                // A network drop or the provider's own trouble (5xx) while
-                // the person confirms is retried until the code expires; it
-                // is the error then, never a silent "expired".
+                // A network drop, the provider's own trouble (5xx) or a
+                // throttled or timed out request (429, 408) while the person
+                // confirms is retried until the code expires; it is the error
+                // then, never a silent "expired".
                 let mut last: Option<Error> = None;
                 for _ in 0..(expires_in / interval + 20) {
                     if cancel.is_cancelled() {
@@ -2952,6 +2958,17 @@ impl PendingLogin {
                             }
                             _ if status >= 500 => {
                                 last = Some(token_refusal(status, &v, "token request failed"));
+                            }
+                            // Says nothing about the code: often a proxy's
+                            // page in front of the provider.
+                            _ if matches!(status, 408 | 429) => {
+                                if status == 429 {
+                                    interval += 5;
+                                }
+                                last = Some(Error::Http(describe(
+                                    &v,
+                                    &format!("the sign-in service answered HTTP {status}"),
+                                )));
                             }
                             _ => {
                                 return Err(token_refusal(

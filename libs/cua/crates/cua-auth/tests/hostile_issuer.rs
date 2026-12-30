@@ -233,6 +233,46 @@ async fn a_device_sign_in_ends_when_its_code_expires() {
     assert!(matches!(e, Error::Timeout(_)), "{e}");
 }
 
+/// A device sign-in whose first poll gets `first`, and the tokens after it.
+async fn device_sign_in_after(first: Answer) -> cua_auth::Result<Credentials> {
+    let polls = std::sync::atomic::AtomicUsize::new(0);
+    let url = serve(move |base, path, _| match path {
+        "/device" => ok(json!({"device_code": "dc", "user_code": "A",
+            "verification_uri": "https://login.test/", "expires_in": 60, "interval": 1})),
+        "/token" if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => first.clone(),
+        "/token" => ok(json!({"access_token": "at", "refresh_token": "rt", "expires_in": 3600})),
+        _ => ok(endpoints(base)),
+    });
+    let d = tempfile::tempdir().unwrap();
+    let p = session(&url, d.path())
+        .begin_login(Flow::Device)
+        .await
+        .unwrap();
+    // Longer than `soon`: a throttled poll waits five seconds more.
+    tokio::time::timeout(Duration::from_secs(30), p.complete())
+        .await
+        .expect("still waiting")
+}
+
+#[tokio::test]
+async fn a_throttled_device_sign_in_goes_on() {
+    let page = || "<html>slow down</html>".to_string();
+    let (throttled, timed_out) = tokio::join!(
+        device_sign_in_after((429, String::new(), page())),
+        device_sign_in_after((408, String::new(), page())),
+    );
+    assert_eq!(throttled.unwrap().access_token, "at");
+    assert_eq!(timed_out.unwrap().access_token, "at");
+}
+
+#[tokio::test]
+async fn a_device_sign_in_goes_on_after_an_answer_cut_short() {
+    // The server closes the connection before the last chunk.
+    let headers = "transfer-encoding: chunked\r\nx-".to_string();
+    let c = device_sign_in_after((400, headers, "5\r\n{\"err".into())).await;
+    assert_eq!(c.unwrap().access_token, "at");
+}
+
 /// The browser attempt's redirect, as the provider would send it.
 fn approved(p: &PendingLogin) -> url::Url {
     let u = url::Url::parse(&p.url).unwrap();

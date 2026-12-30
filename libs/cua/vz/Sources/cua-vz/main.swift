@@ -161,14 +161,12 @@ final class Host: NSObject, VZVirtualMachineDelegate {
 
     func machineIdentifier() throws -> VZGenericMachineIdentifier {
         let file = url(cfg.machineID)
-        if let d = try? Data(contentsOf: file) {
-            guard let id = VZGenericMachineIdentifier(dataRepresentation: d) else {
-                throw Sockets.Failure("\(file.path) is not a machine identifier")
-            }
-            return id
+        let data = try MachineID.load(file, restoring: cfg.restore != nil) {
+            VZGenericMachineIdentifier().dataRepresentation
         }
-        let id = VZGenericMachineIdentifier()
-        try id.dataRepresentation.write(to: file, options: .atomic)
+        guard let id = VZGenericMachineIdentifier(dataRepresentation: data) else {
+            throw Sockets.Failure("\(file.path) is not a machine identifier")
+        }
         return id
     }
 

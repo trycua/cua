@@ -53,6 +53,7 @@ async def bake(c, image: str, cpus: int, memory_mb: int, kind=None, runtime=None
     name = f"bench-fb-{secrets.token_hex(3)}"
     token = secrets.token_hex(16)
     t0 = time.monotonic()
+    ck = f"{name}-ck"
     await sbx.create(
         cua.SandboxCreateOptions(
             on="local",
@@ -71,11 +72,12 @@ async def bake(c, image: str, cpus: int, memory_mb: int, kind=None, runtime=None
         )
     )
     boot = time.monotonic() - t0
-    ck = f"{name}-ck"
-    t1 = time.monotonic()
-    await sbx.checkpoint(name, ck, True)
-    print(f"baked {ck}: boot {boot:.1f}s, checkpoint {time.monotonic() - t1:.1f}s", file=sys.stderr)
-    await sbx.delete(name)
+    try:
+        t1 = time.monotonic()
+        await sbx.checkpoint(name, ck, True)
+        print(f"baked {ck}: boot {boot:.1f}s, checkpoint {time.monotonic() - t1:.1f}s", file=sys.stderr)
+    finally:
+        await sbx.delete(name)
     return ck
 
 
@@ -85,6 +87,26 @@ async def run(args) -> dict:
     baked = None
     if args.bake:
         baked = await bake(c, args.bake, args.cpus, args.memory_mb, args.kind, args.runtime)
+    items = []
+    try:
+        return await measure(sbx, args, baked, items)
+    finally:
+        if not args.keep:
+            spaces = c.spaces()
+            for i in items:
+                if i["error"]:
+                    continue
+                try:
+                    await spaces.delete(i["space"])
+                except cua.CuaError as e:  # noqa: PERF203 - report and go on
+                    print(f"could not delete {i['space']}: {e}", file=sys.stderr)
+            if baked:
+                await sbx.pin_checkpoint(baked, False)
+                await sbx.delete_checkpoint(baked)
+
+
+async def measure(sbx, args, baked, items) -> dict:
+    """Runs the batch; each fork's outcome is added to `items` as it comes."""
     fallback = None
     if args.fallback_dir or args.fallback_bucket:
         fallback = cua.SnapshotFallbackOptions(
@@ -110,7 +132,7 @@ async def run(args) -> dict:
         source = baked or args.source
         batch = await sbx.fork_many(source, args.count, opts)
         count = args.count
-    items, placements, syncs, summary = [], [], [], None
+    placements, syncs, summary = [], [], None
     first_ready = None
     while (ev := await batch.next()) is not None:
         now = (time.monotonic() - t0) * 1000
@@ -172,14 +194,19 @@ async def run(args) -> dict:
     hosts_per_group = {}
     for i in ok:
         hosts_per_group.setdefault((i["source"], i["group"]), set()).add(i["host"])
-    out = {
+    # A fork the batch never reported (it ended early) failed too.
+    missing = count - len(items)
+    failures = {i["error_code"] for i in items if i["error"]}
+    if missing:
+        failures.add("not_reported")
+    return {
         "on": args.on,
         "count": count,
         "group_size": args.group_size,
         "parallel": args.parallel,
         "ok": len(ok),
-        "failed": len(items) - len(ok),
-        "failures": sorted({i["error_code"] for i in items if i["error"]}),
+        "failed": count - len(ok),
+        "failures": sorted(failures),
         "total_ms": round(total_ms),
         "first_ready_ms": first_ready,
         "fork_ms_p50": pct([i["fork_ms"] for i in ok], 50),
@@ -193,17 +220,6 @@ async def run(args) -> dict:
         "placements": placements,
         "items": sorted(items, key=lambda i: i["index"]),
     }
-    if not args.keep:
-        spaces = c.spaces()
-        for i in ok:
-            try:
-                await spaces.delete(i["space"])
-            except cua.CuaError as e:  # noqa: PERF203 - report and go on
-                print(f"could not delete {i['space']}: {e}", file=sys.stderr)
-        if baked:
-            await sbx.pin_checkpoint(baked, False)
-            await sbx.delete_checkpoint(baked)
-    return out
 
 
 def main() -> int:

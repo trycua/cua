@@ -61,6 +61,14 @@ def sweep(pattern: str) -> None:
     subprocess.run(["pkill", "-9", "-f", pattern], capture_output=True)
 
 
+def is_lab(pid: int, state: Path) -> bool:
+    """True when ``pid`` is still the BenchLab that writes ``state``, not a process that got its number since."""
+    done = subprocess.run(
+        ["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True
+    )
+    return pid > 1 and f"--state {state} " in done.stdout
+
+
 def setup(task: str, seed: int, d: Path, build: Path = DEFAULT_BUILD) -> dict[str, Any]:
     t0 = time.monotonic()
     d.mkdir(parents=True, exist_ok=True)
@@ -121,7 +129,9 @@ def reset(task: str, d: Path) -> dict[str, Any]:
     p = paths(d)
     if p["pid"].exists():
         try:
-            os.kill(int(p["pid"].read_text()), signal.SIGKILL)
+            pid = int(p["pid"].read_text())
+            if is_lab(pid, p["state"]):
+                os.kill(pid, signal.SIGKILL)
         except (OSError, ValueError):
             pass
     if desktop.detect_platform() == "linux":

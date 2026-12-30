@@ -16,9 +16,12 @@ apt-get install -y -qq xdotool wmctrl psmisc x11-utils flatpak curl ca-certifica
 
 # LibreOffice 26.2 from The Document Foundation's debs (the distro's version differs).
 LO=26.2.7
+LO_SHA256=8cd04a88396a9230264ff784ec89cc090cbfd0960c192483ba2b80fa53939416
 if [ ! -x /opt/libreoffice26.2/program/soffice ]; then
   tmp=$(mktemp -d)
   curl -fsSL -o "$tmp/lo.tgz" "https://download.documentfoundation.org/libreoffice/stable/$LO/deb/x86_64/LibreOffice_${LO}_Linux_x86-64_deb.tar.gz"
+  # Served by third-party mirrors, installed as root: only the archive the project published.
+  echo "$LO_SHA256  $tmp/lo.tgz" | sha256sum -c -
   tar -C "$tmp" -xzf "$tmp/lo.tgz"
   apt-get purge -y -qq 'libreoffice*' >/dev/null 2>&1 || true
   apt-get install -y -qq "$tmp"/LibreOffice_${LO}*_deb/DEBS/*.deb

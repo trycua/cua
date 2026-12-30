@@ -97,6 +97,11 @@ async fn xdg_defaults_through_the_embedded_sdk() {
     use cua_driver_sdk::PreferredAppSource::*;
     use std::{env, fs, process::Command};
 
+    if env::var_os("CUA_TEST_XDG_SLEEPER").is_some() {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        return;
+    }
+
     // Keep XDG variables local to one test process. An actual live process
     // matches the desktop entry by its kernel-reported executable name.
     if env::var_os("CUA_TEST_XDG_DEFAULTS").is_none() {
@@ -121,15 +126,24 @@ async fn xdg_defaults_through_the_embedded_sdk() {
         fs::write(root.join("mimeapps.list"),
             "[Default Applications]\nx-scheme-handler/https=custom-browser.desktop;\nx-scheme-handler/mailto=custom-mail.desktop;\n"
         ).unwrap();
+        // /proc/<pid>/exe resolves symlinks, and multicall utilities can
+        // dispatch on argv[0]. A copy of this test runs under either name.
+        let executable = env::current_exe().unwrap();
+        let test = ["--exact", "xdg_defaults_through_the_embedded_sdk"];
         let player = root.join("spotify");
-        fs::copy("/bin/sleep", &player).unwrap();
-        let mut child = Command::new(player).arg("60").spawn().unwrap();
-        let result = Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "xdg_defaults_through_the_embedded_sdk",
-                "--nocapture",
-            ])
+        fs::copy(&executable, &player).unwrap();
+        let mut child = Command::new(player)
+            .args(test)
+            .env("CUA_TEST_XDG_SLEEPER", "1")
+            .spawn()
+            .unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "XDG test player exited before app discovery"
+        );
+        let result = Command::new(executable)
+            .args(test)
+            .arg("--nocapture")
             .env("CUA_TEST_XDG_DEFAULTS", child.id().to_string())
             .env("CUA_DRIVER_RS_HOME", root.join("state"))
             .env("XDG_CONFIG_HOME", root)

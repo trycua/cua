@@ -119,9 +119,10 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
     let erasing = relay.begin_erase(sub);
     erasing.requests_done().await;
     // The addresses the caller named plus every one the relay itself holds
-    // for the account, found before anything is erased.
+    // for the account, found before anything is erased (by an earlier call
+    // that failed, too).
     let mut emails: Vec<String> = given.to_vec();
-    let mut held: Vec<String> = Vec::new();
+    let mut held: Vec<String> = relay.erasures.remembered_emails(sub);
     held.extend(
         relay
             .directory
@@ -148,6 +149,7 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
             emails.push(e);
         }
     }
+    relay.erasures.remember_emails(sub, &emails);
     let emails = &emails[..];
     let mut people = vec![sub.to_owned()];
     people.extend(emails.iter().cloned());
@@ -314,6 +316,7 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         .erase_account(sub)
         .await
         .map_err(|e| failed("pending_deletions", e))?;
+    relay.erasures.forget_emails(sub);
 
     Ok(serde_json::json!({
         "machines": machine_ids.len(),

@@ -664,6 +664,11 @@ impl Meter {
     /// Replaces where plans and teams come from (a team directory).
     pub fn set_plan_source(&self, source: Arc<dyn PlanSource>) {
         *self.source.write().expect("plan source") = source;
+        self.refresh_users();
+    }
+
+    /// Re-reads the plan and team of everyone metered.
+    fn refresh_users(&self) {
         let users: Vec<String> = {
             let st = self.state.lock().expect("meter");
             st.users.keys().cloned().collect()
@@ -724,9 +729,11 @@ impl Meter {
         }
     }
 
-    /// Where relay teams come from, so a paying team pools its members.
+    /// Where relay teams come from, so a paying team pools its members
+    /// (those restored from the usage file included).
     pub fn set_team_directory(&self, directory: Arc<dyn TeamDirectory>) {
         *self.directory.write().expect("team directory") = Some(directory);
+        self.refresh_users();
     }
 
     /// Records a proxied stream of `who` to `machine` opening. Returns the
@@ -1911,6 +1918,50 @@ mod tests {
         assert!(raw.len() < 200, "{raw}");
         let m = meter(config);
         assert_eq!(m.usage(&ada).hours_used, 1.5);
+    }
+
+    #[test]
+    fn hours_restored_after_a_restart_count_in_the_team_pool() {
+        struct Dir;
+        impl TeamDirectory for Dir {
+            fn memberships(&self, _: &str) -> Vec<Membership> {
+                vec![Membership {
+                    team: "team-x".into(),
+                    members: 2,
+                }]
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let plans = dir.path().join("plans.json");
+        std::fs::write(
+            &plans,
+            r#"{"teams": {"team-x": {"plan": "teams", "seats": 1}}}"#,
+        )
+        .unwrap();
+        let config = MeterConfig {
+            usage_file: Some(dir.path().join("machines.usage.json")),
+            plans_file: Some(plans),
+            allowances: parse_allowances("free=2/20,teams=5/1").unwrap(),
+            enforce_plans: parse_plan_set("teams"),
+            ..fast()
+        };
+        let (ada, bob) = (who("ada", "ada@x.io"), who("bob", "bob@x.io"));
+        let m = meter(config.clone());
+        m.set_team_directory(Arc::new(Dir));
+        let (g, _) = m.enter(&bob, "mach-1").unwrap();
+        let now = now_secs();
+        m.tick(Duration::ZERO, now);
+        m.tick(Duration::from_secs(7200), now);
+        m.persist(true);
+        m.flush_blocking(Duration::from_secs(10));
+        drop((g, m));
+
+        // Bob does not connect again; his two hours still fill the pool's one.
+        let m = meter(config);
+        m.set_team_directory(Arc::new(Dir));
+        assert_eq!(m.usage(&ada).hours_used, 2.0);
+        let refused = m.enter_enforced(&ada, "mach-2").unwrap_err();
+        assert_eq!(refused.code, "plan_limit_hours");
     }
 
     #[tokio::test]

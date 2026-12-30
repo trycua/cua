@@ -1345,6 +1345,7 @@ impl OrgAccess {
             }
         }
         let question = self.asking_access.begin(key.clone());
+        let asked = self.config.clock.now();
         let query = {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("sub", &key.sub)
@@ -1396,6 +1397,23 @@ impl OrgAccess {
             entries.retain(|_, e| now.saturating_duration_since(e.at) < window.max(e.ttl));
             if entries.len() >= MAX_ENTRIES {
                 entries.clear();
+            }
+        }
+        // Only the device's approval is about the device: older answers from
+        // the person's other devices take the rest, so a removal or a lower
+        // role holds for them too.
+        for (k, e) in entries.iter_mut() {
+            if k.sub == key.sub
+                && k.org == key.org
+                && k.machine == key.machine
+                && k.device != key.device
+                && e.at <= asked
+            {
+                e.answer = AccessAnswer {
+                    device_approved: e.answer.device_approved && answer.member,
+                    ttl: e.answer.ttl,
+                    ..answer.clone()
+                };
             }
         }
         entries.insert(
@@ -2168,6 +2186,58 @@ mod tests {
         *mode.lock().unwrap() = Some(404);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(!o.access("bo", "o1", "m1", None).await.unwrap().member);
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_one_device_updates_the_persons_other_devices() {
+        let (url, mode, members) = fake_api().await;
+        members.lock().unwrap().extend(["ada".into(), "bob".into()]);
+        let o = org_for(&url, 20, 60_000);
+        o.access("ada", "o1", "m1", None).await.unwrap();
+        assert!(
+            o.access("bob", "o1", "m1", Some("d1"))
+                .await
+                .unwrap()
+                .device_approved
+        );
+        assert_eq!(o.cached_orgs("bob", "ada", "m1"), vec!["o1"]);
+        // Removed from the team, which his other device learns first.
+        members.lock().unwrap().retain(|m| m != "bob");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let d2 = o.access("bob", "o1", "m1", Some("d2")).await.unwrap();
+        assert!(!d2.member);
+        assert!(o.cached_orgs("bob", "ada", "m1").is_empty());
+        assert!(!o.cached_device_approved("bob", &["o1".into()], "d1"));
+        // An outage does not bring the first device's old "yes" back.
+        *mode.lock().unwrap() = Some(503);
+        assert!(o.access("bob", "o1", "m1", Some("d1")).await.is_err());
+        assert_eq!(stale(&o), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lower_machine_role_holds_for_the_persons_other_devices() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let app = axum::Router::new().fallback(move || {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                axum::Json(serde_json::json!({
+                    "member": true, "machine_in_org": true, "device_approved": first,
+                    "machine_role": if first { "editor" } else { "viewer" },
+                }))
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let o = org_for(&url, 60_000, 60_000);
+        for device in ["d1", "d2"] {
+            o.access("bob", "o1", "m1", Some(device)).await.unwrap();
+        }
+        // The first device's answer is still fresh, so it is not asked again.
+        let d1 = o.access("bob", "o1", "m1", Some("d1")).await.unwrap();
+        assert!(d1.viewer_only());
+        assert!(d1.device_approved, "its approval is its own");
+        assert_eq!(o.counters.api_calls.load(Ordering::Relaxed), 2);
     }
 
     /// A Spaces API that says yes to the first question on each route, but

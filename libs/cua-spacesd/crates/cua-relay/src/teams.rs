@@ -133,6 +133,10 @@ pub struct Invite {
     pub expires_at: u64,
     /// Joins left.
     pub uses_left: u32,
+    /// Accounts removed from the team while this link was open: it does not
+    /// let them back in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub barred: Vec<String>,
 }
 
 /// `decided_by` of a device approved because its owner is an owner or admin.
@@ -850,6 +854,7 @@ impl Teams {
                 } else {
                     uses.unwrap_or(LINK_INVITE_USES).clamp(1, 500)
                 },
+                barred: Vec::new(),
             };
             t.invites.push(invite.clone());
             let mut e = actor.entry("invite_created");
@@ -911,7 +916,9 @@ impl Teams {
             let found = match code {
                 Some(code) => {
                     let hash = sha256_hex(code.trim());
-                    t.invites.iter().position(|i| i.code_sha256 == hash)
+                    t.invites.iter().position(|i| {
+                        i.code_sha256 == hash && !i.barred.contains(&actor.who.account)
+                    })
                 }
                 None => email.and_then(|e| {
                     t.invites.iter().position(|i| {
@@ -1048,6 +1055,11 @@ impl Teams {
                     });
                 }
                 team.devices.retain(|d| d.account != account);
+                for d in &mut team.devices {
+                    if d.decided_by.as_deref().is_some_and(is_me) {
+                        d.decided_by = Some(GONE.into());
+                    }
+                }
                 // Machines it contributed (a deleted owner's machines are gone).
                 let theirs: Vec<String> = team
                     .grants
@@ -1060,6 +1072,9 @@ impl Teams {
                 }
                 team.invites
                     .retain(|i| i.created_by != account && !i.email.as_deref().is_some_and(is_me));
+                for i in &mut team.invites {
+                    i.barred.retain(|a| a != account);
+                }
                 for e in &mut team.audit {
                     let by_me = is_me(&e.actor);
                     if by_me {
@@ -1183,7 +1198,9 @@ impl Teams {
     }
 
     /// Removes a member: the owner removes anyone else, an admin removes
-    /// members. Returns the removed member.
+    /// members. Returns the removed member. No invite from before lets them
+    /// back in: those to their email or created by them are revoked, and the
+    /// other open links refuse them.
     pub async fn remove_member(
         &self,
         id: &str,
@@ -1213,19 +1230,44 @@ impl Teams {
             let mut e = actor.entry("member_removed");
             e.subject = Some(member_label(&target));
             t.log(e);
+            let theirs = |i: &Invite| {
+                i.created_by == target.account
+                    || i.email.as_deref().is_some_and(|to| {
+                        target
+                            .email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(to))
+                    })
+            };
+            let (revoked, mut kept): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut t.invites).into_iter().partition(theirs);
+            for i in kept.iter_mut().filter(|i| i.email.is_none()) {
+                if !i.barred.contains(&target.account) {
+                    i.barred.push(target.account.clone());
+                }
+            }
+            t.invites = kept;
+            for i in revoked {
+                let mut e = actor.entry("invite_revoked");
+                e.subject = Some(i.id);
+                e.detail = Some("member removed".to_owned());
+                t.log(e);
+            }
             Ok(target)
         })
         .await
     }
 
     /// Changes a member's role between `member` and `admin` (owner only).
+    /// Returns the member, and whether devices of theirs lost their approval
+    /// (the caller then ends their streams on the team's machines).
     pub async fn set_role(
         &self,
         id: &str,
         actor: &Actor<'_>,
         who: &str,
         role: TeamRole,
-    ) -> Result<Member, TeamError> {
+    ) -> Result<(Member, bool), TeamError> {
         self.change(id, |t| {
             match t.role_of(&actor.who.account) {
                 Some(TeamRole::Owner) => {}
@@ -1262,8 +1304,8 @@ impl Teams {
             // A demoted admin's devices were approved only because of the
             // role: they need a fresh approval. Devices another admin
             // approved explicitly stay approved.
+            let mut reset = Vec::new();
             if before.manages() && !role.manages() {
-                let mut reset = Vec::new();
                 for d in t.devices.iter_mut().filter(|d| {
                     d.account == after.account
                         && d.state == DeviceApproval::Approved
@@ -1274,14 +1316,14 @@ impl Teams {
                     d.decided_at = None;
                     reset.push(d.device.clone());
                 }
-                for device in reset {
+                for device in &reset {
                     let mut e = actor.entry("device_approval_reset");
-                    e.subject = Some(device);
+                    e.subject = Some(device.clone());
                     e.detail = Some("role change".to_owned());
                     t.log(e);
                 }
             }
-            Ok(after)
+            Ok((after, !reset.is_empty()))
         })
         .await
     }
@@ -2083,6 +2125,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state_of("dev_bob_role").state, DeviceApproval::Approved);
+    }
+
+    fn on(who: &Identity) -> Actor<'_> {
+        Actor {
+            who,
+            device: Some("dev_1"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_member_does_not_come_back_with_an_old_email_invite() {
+        let teams = Teams::in_memory();
+        let (ada, bob) = (who("ada", "ada@x.io"), who("bob", "bob@x.io"));
+        let (a, b) = (on(&ada), on(&bob));
+        let t = teams.create(&a, "Removal").await.unwrap();
+        // Invited by email too, but joined with the link.
+        let link = teams
+            .invite(&t.id, &a, None, TeamRole::Member, None)
+            .await
+            .unwrap();
+        let email = || teams.invite(&t.id, &a, Some("bob@x.io"), TeamRole::Admin, None);
+        email().await.unwrap();
+        teams.join(&b, None, Some(&link.code), None).await.unwrap();
+
+        teams.remove_member(&t.id, &a, "bob").await.unwrap();
+
+        // Listing his machines accepts open email invites.
+        let none: Vec<String> = Vec::new();
+        assert_eq!(teams.accept_email_invites(&b, "laptop").await, none);
+        // Invited anew, he is back.
+        email().await.unwrap();
+        assert_eq!(teams.accept_email_invites(&b, "laptop").await, vec![t.id]);
+    }
+
+    #[tokio::test]
+    async fn a_removed_member_does_not_come_back_with_an_open_link() {
+        let teams = Teams::in_memory();
+        let (ada, bob, cy) = (
+            who("ada", "ada@x.io"),
+            who("bob", "bob@x.io"),
+            who("cy", "cy@x.io"),
+        );
+        let (a, b, c) = (on(&ada), on(&bob), on(&cy));
+        let t = teams.create(&a, "Removal").await.unwrap();
+        let link = teams
+            .invite(&t.id, &a, None, TeamRole::Admin, Some(5))
+            .await
+            .unwrap();
+        teams.join(&b, None, Some(&link.code), None).await.unwrap();
+
+        teams.remove_member(&t.id, &a, "bob").await.unwrap();
+
+        assert!(matches!(
+            teams.join(&b, None, Some(&link.code), None).await,
+            Err(TeamError::Forbidden(_))
+        ));
+        // It still works for others, and names him until he is erased.
+        teams.join(&c, None, Some(&link.code), None).await.unwrap();
+        teams.erase_account("bob", &[]).await.unwrap();
+        let invites = teams.get_for(&t.id, "ada").unwrap().0.invites;
+        let raw = serde_json::to_string(&invites).unwrap();
+        assert!(!raw.contains("bob"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn the_invites_of_a_removed_admin_are_revoked() {
+        let teams = Teams::in_memory();
+        let (ada, bob, cy) = (
+            who("ada", "ada@x.io"),
+            who("bob", "bob@x.io"),
+            who("cy", "cy@x.io"),
+        );
+        let (a, b, c) = (on(&ada), on(&bob), on(&cy));
+        let t = teams.create(&a, "Removal").await.unwrap();
+        let link = teams
+            .invite(&t.id, &a, None, TeamRole::Admin, Some(1))
+            .await
+            .unwrap();
+        teams.join(&b, None, Some(&link.code), None).await.unwrap();
+        let his = teams
+            .invite(&t.id, &b, None, TeamRole::Member, Some(5))
+            .await
+            .unwrap();
+
+        teams.remove_member(&t.id, &a, "bob").await.unwrap();
+
+        assert!(matches!(
+            teams.join(&c, None, Some(&his.code), None).await,
+            Err(TeamError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_erased_admin_is_not_named_on_the_devices_they_approved() {
+        let teams = Teams::in_memory();
+        let ada = who("ada-sub", "ada@x.io");
+        let bob = who("bob-sub", "bob@x.io");
+        let a = Actor {
+            who: &ada,
+            device: None,
+        };
+        let b = Actor {
+            who: &bob,
+            device: Some("dev_bob"),
+        };
+        let t = teams.create(&a, "Erased").await.unwrap();
+        let inv = teams
+            .invite(&t.id, &a, None, TeamRole::Member, None)
+            .await
+            .unwrap();
+        teams.join(&b, None, Some(&inv.code), None).await.unwrap();
+        teams
+            .decide_device(&t.id, &a, "dev_bob", true)
+            .await
+            .unwrap();
+
+        teams
+            .erase_account("ada-sub", &["ada@x.io".into()])
+            .await
+            .unwrap();
+
+        let team = teams.get_for(&t.id, "bob-sub").unwrap().0;
+        assert_eq!(team.devices[0].state, DeviceApproval::Approved);
+        let raw = serde_json::to_string(&team).unwrap();
+        for me in ["ada-sub", "ada@x.io"] {
+            assert!(!raw.contains(me), "{raw}");
+        }
     }
 
     #[tokio::test]

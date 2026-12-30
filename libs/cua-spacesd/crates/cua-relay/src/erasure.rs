@@ -71,6 +71,10 @@ struct State {
     /// The requests holding each account, by [`Scope::id`], and what ends
     /// them.
     held: HashMap<String, HashMap<u64, CancellationToken>>,
+    /// The addresses found for accounts whose erasure has not finished
+    /// ([`Erasures::remember_emails`]).
+    #[cfg(feature = "hosted")]
+    emails: HashMap<String, Vec<String>>,
 }
 
 /// The accounts being erased and the requests that hold accounts. Its lock is
@@ -255,6 +259,27 @@ impl Erasures {
             erasures: self.clone(),
             account: account.to_owned(),
         }
+    }
+}
+
+#[cfg(feature = "hosted")]
+impl Erasures {
+    /// Keeps the addresses an erasure of `account` found until it finishes
+    /// ([`Self::forget_emails`]). The stores that hold them are erased one by
+    /// one, so a second try no longer finds them all. Lost with the process.
+    pub(crate) fn remember_emails(&self, account: &str, emails: &[String]) {
+        let mut state = self.state.lock().expect("erasures");
+        state.emails.insert(account.to_owned(), emails.to_vec());
+    }
+
+    /// What an unfinished erasure of `account` found.
+    pub(crate) fn remembered_emails(&self, account: &str) -> Vec<String> {
+        let state = self.state.lock().expect("erasures");
+        state.emails.get(account).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn forget_emails(&self, account: &str) {
+        self.state.lock().expect("erasures").emails.remove(account);
     }
 }
 

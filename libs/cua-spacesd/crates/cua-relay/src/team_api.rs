@@ -471,7 +471,16 @@ async fn set_role(
         device: device.as_deref(),
     };
     match relay.teams.set_role(&id, &actor, &member, body.role).await {
-        Ok(m) => Json(m).into_response(),
+        Ok((m, approvals_reset)) => {
+            // What they opened on the role's approval ends with it, like a
+            // denied device's.
+            if approvals_reset {
+                if let Ok((t, _)) = relay.teams.get_for(&id, &who.account) {
+                    relay.cut_account(&m.account, Some(&t.machines));
+                }
+            }
+            Json(m).into_response()
+        }
         Err(e) => team_error(e),
     }
 }

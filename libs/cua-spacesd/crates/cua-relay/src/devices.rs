@@ -2091,14 +2091,15 @@ impl DeviceStore {
                     });
                 }
             }
-            // The same machine already has a live device on this account: a
-            // re-key (another build kept its own key, or the old one was
-            // lost), not a new device, so it needs no extra proof (S4).
+            // The same machine already has a device that was let in on this
+            // account: a re-key (another build kept its own key, or the old
+            // one was lost), not a new device, so it needs no extra proof
+            // (S4). One still waiting for approval vouches for nothing.
             let is_rekey = machine.as_deref().is_some_and(|m| {
                 state
                     .devices
                     .values()
-                    .any(|d| d.account == account && d.id != id && d.revoked_at.is_none() && d.machine.as_deref() == Some(m))
+                    .any(|d| d.account == account && d.id != id && d.revoked_at.is_none() && d.enrolled_at.is_some() && d.machine.as_deref() == Some(m))
             });
             // A brand-new device of an account that already has an enrolled
             // device: never enrolled before, not a re-key of a known machine.
@@ -4572,6 +4573,34 @@ pub(crate) mod tests {
             .filter(|e| e.kind == "device_session")
             .count();
         assert_eq!(sessions, 1);
+    }
+
+    #[tokio::test]
+    async fn strict_a_waiting_device_does_not_let_in_a_second_key_of_its_machine() {
+        let store = DeviceStore::in_memory(DevicePolicy {
+            require_approval: true,
+            ..enforcing()
+        });
+        let at = Some(now_secs());
+        let first = TestKey::new();
+        register_on(&store, "acct", &first, true, at, true, Some("hw-1"), true)
+            .await
+            .unwrap();
+        // Two keys that name the same new machine: both wait.
+        for key in [TestKey::new(), TestKey::new()] {
+            let r = register_on(&store, "acct", &key, true, at, true, Some("hw-x"), false)
+                .await
+                .unwrap();
+            assert_eq!(r.device.state(now_secs()), DeviceState::Pending);
+            assert!(r.code.is_some());
+        }
+        // A new key of the enrolled machine is a re-key.
+        let again = TestKey::new();
+        let r = register_on(&store, "acct", &again, true, at, true, Some("hw-1"), false)
+            .await
+            .unwrap();
+        assert_eq!(r.device.state(now_secs()), DeviceState::Enrolled);
+        assert_eq!(r.superseded, vec![first.id()]);
     }
 
     #[tokio::test]

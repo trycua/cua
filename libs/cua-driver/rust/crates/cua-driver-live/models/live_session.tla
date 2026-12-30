@@ -78,7 +78,8 @@ Closes(w) == Change(w \in open /\ open' = open \ {w}
 Moves(w)  == Change(bounds' = Flip(bounds, w) /\ UNCHANGED <<alive, open, title, pixels, modal, fault, drift>>)
 Retitles(w) == Change(title' = Flip(title, w) /\ UNCHANGED <<alive, open, bounds, pixels, modal, fault, drift>>)
 \* A change to image dimensions or guarded pixels (each static point's crop,
-\* both ends of a drag, no pixels for scroll alone).
+\* both ends of a drag, no pixels for scrolls or non-pixel actions; push
+\* clients still check the whole frame except for scroll-only plans).
 \* An unrelated repaint stutters. After the first input a repaint is a response.
 Repaints  == Change(/\ pixels' = (pixels + 1) % 3
                     /\ drift' = (drift \/ (phase \in {"Ready", "Executing"} /\ sent = 0))

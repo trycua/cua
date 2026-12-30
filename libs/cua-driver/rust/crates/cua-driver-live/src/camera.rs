@@ -937,9 +937,21 @@ mod tests {
             });
         }
         let animated = scene(200, Some([150, 50]));
-        verify_frame(&mut camera, &sender, &click, animated)
+        verify_frame(&mut camera, &sender, &click, animated.clone())
             .await
             .unwrap();
+        assert_eq!(
+            verify_frame(
+                &mut camera,
+                &sender,
+                &FrameCheck::Points(vec![[150, 50]]),
+                animated,
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "pixels changed"
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.8...cua-spacesd-v0.28.9) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** keep the daemon's secrets out of the programs it starts ([#11520](https://github.com/trycua/cua/issues/11520)) ([9cd018c](https://github.com/trycua/cua/commit/9cd018cdfa5ded4d08bbed37b67cf568b77a46fc))
+
 ## [0.28.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.7...cua-spacesd-v0.28.8) (2026-12-30)
 
 

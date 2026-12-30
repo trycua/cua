@@ -70,6 +70,8 @@ export interface AudioTrackStats {
 interface Track {
   config: AudioConfigMessage;
   decoder: AudioDecoder | null;
+  /** When the decoder was last opened (`performance.now()` ms). */
+  openedAt: number;
   node: AudioWorkletNode | null;
   jitter: JitterController;
   lastSequence: number | null;
@@ -78,6 +80,9 @@ interface Track {
 
 /** Most channels the playout worklet mixes. */
 const MAX_CHANNELS = 8;
+
+/** Minimum gap between two decoders of one track. */
+const DECODER_RETRY_MS = 1000;
 
 const WORKLET_URL = new URL("./audioWorklet.js", import.meta.url);
 
@@ -112,6 +117,7 @@ export class AudioPlayer {
     const track: Track = {
       config,
       decoder: null,
+      openedAt: 0,
       node: null,
       jitter: new JitterController(Math.max(2.5, config.frame_ms || 20)),
       lastSequence: null,
@@ -129,37 +135,41 @@ export class AudioPlayer {
     this.tracks.set(config.track_id, track);
     if (!AudioPlayer.supported()) return;
     void this.ensureNode(track);
-    if (config.codec === "opus" && typeof AudioDecoder !== "undefined") {
-      try {
-        const decoder = new AudioDecoder({
-          output: (data) => {
-            try {
-              const planes: Float32Array[] = [];
-              for (let c = 0; c < data.numberOfChannels; c++) {
-                const plane = new Float32Array(data.numberOfFrames);
-                data.copyTo(plane, { planeIndex: c, format: "f32-planar" });
-                planes.push(plane);
-              }
-              track.stats.decoded += 1;
-              this.play(track, planes);
-            } finally {
-              data.close();
+    if (config.codec === "opus") this.openDecoder(track);
+  }
+
+  private openDecoder(track: Track): void {
+    if (typeof AudioDecoder === "undefined") return;
+    track.openedAt = performance.now();
+    try {
+      const decoder = new AudioDecoder({
+        output: (data) => {
+          try {
+            const planes: Float32Array[] = [];
+            for (let c = 0; c < data.numberOfChannels; c++) {
+              const plane = new Float32Array(data.numberOfFrames);
+              data.copyTo(plane, { planeIndex: c, format: "f32-planar" });
+              planes.push(plane);
             }
-          },
-          error: () => {
-            // A closed decoder never recovers; the next audio_config rebuilds.
-            track.decoder = null;
-          },
-        });
-        decoder.configure({
-          codec: "opus",
-          sampleRate: config.sample_rate_hz,
-          numberOfChannels: config.channels,
-        });
-        track.decoder = decoder;
-      } catch {
-        track.decoder = null;
-      }
+            track.stats.decoded += 1;
+            this.play(track, planes);
+          } finally {
+            data.close();
+          }
+        },
+        error: () => {
+          // A closed decoder never recovers; `packet` opens another.
+          if (track.decoder === decoder) track.decoder = null;
+        },
+      });
+      track.decoder = decoder;
+      decoder.configure({
+        codec: "opus",
+        sampleRate: track.config.sample_rate_hz,
+        numberOfChannels: track.config.channels,
+      });
+    } catch {
+      closeDecoder(track);
     }
   }
 
@@ -200,13 +210,16 @@ export class AudioPlayer {
     if (header.dtx) track.jitter.onSilence(performance.now());
     this.pushTarget(track);
     if (track.config.codec === "opus") {
-      if (!track.decoder || typeof EncodedAudioChunk === "undefined") return;
+      if (typeof EncodedAudioChunk === "undefined") return;
+      // Every Opus packet decodes on its own, so a new decoder can start here.
+      if (!track.decoder && performance.now() - track.openedAt >= DECODER_RETRY_MS) this.openDecoder(track);
+      if (!track.decoder) return;
       try {
         track.decoder.decode(
           new EncodedAudioChunk({ type: "key", timestamp: header.ptsUs, data: payload }),
         );
       } catch {
-        track.decoder = null;
+        closeDecoder(track);
       }
     } else {
       const planes = pcmS16leToPlanes(payload, track.config.channels, header.frameSamples);
@@ -282,11 +295,7 @@ export class AudioPlayer {
   private dropTrack(trackId: number): void {
     const track = this.tracks.get(trackId);
     if (!track) return;
-    try {
-      track.decoder?.close();
-    } catch {
-      // already closed
-    }
+    closeDecoder(track);
     if (track.node) {
       track.node.port.onmessage = null;
       track.node.port.postMessage({ type: "stop" });
@@ -294,4 +303,13 @@ export class AudioPlayer {
     }
     this.tracks.delete(trackId);
   }
+}
+
+function closeDecoder(track: Track): void {
+  try {
+    track.decoder?.close();
+  } catch {
+    // already closed
+  }
+  track.decoder = null;
 }

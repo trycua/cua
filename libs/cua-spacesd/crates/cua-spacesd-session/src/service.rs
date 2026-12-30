@@ -775,6 +775,8 @@ struct ActiveSession {
     preference_updates: u64,
     last_geometry_revision: u64,
     awaiting_keyframe: bool,
+    /// The newest frame that reached this session, sent or not.
+    last_frame_sequence: u64,
     capture_format: PixelFormat,
     capture_generation: Arc<std::sync::Mutex<u64>>,
     codec_epoch_offset: u64,
@@ -1021,11 +1023,6 @@ impl Connection {
             for session in self.sessions.values_mut() {
                 if session.target.id == target {
                     session.frames_replaced = session.frames_replaced.saturating_add(replaced);
-                    if session.opened.codec == VideoCodec::H264 {
-                        session.awaiting_keyframe = true;
-                        session.keyframe_requests = session.keyframe_requests.saturating_add(1);
-                        session.capture.request_keyframe();
-                    }
                 }
             }
         }
@@ -1198,6 +1195,10 @@ impl Connection {
                 if session.target.id != frame.target {
                     continue;
                 }
+                // Whichever mailbox on the way replaced a frame, the sequence
+                // tells: what follows cannot be decoded without it.
+                let missed = frame.sequence.0 > session.last_frame_sequence.saturating_add(1);
+                session.last_frame_sequence = frame.sequence.0;
                 if let Some(WireFramePayload {
                     codec,
                     payload,
@@ -1215,6 +1216,11 @@ impl Connection {
                     } else {
                         source_codec_epoch
                     };
+                    if codec == VideoCodec::H264 && missed && !keyframe {
+                        session.awaiting_keyframe = true;
+                        session.keyframe_requests = session.keyframe_requests.saturating_add(1);
+                        session.capture.request_keyframe();
+                    }
                     if codec == VideoCodec::H264 && session.awaiting_keyframe && !keyframe {
                         session.frames_replaced = session.frames_replaced.saturating_add(1);
                         continue;
@@ -1591,6 +1597,7 @@ impl Connection {
                 preference_updates: 0,
                 last_geometry_revision: 0,
                 awaiting_keyframe,
+                last_frame_sequence: 0,
                 capture_format: format,
                 capture_generation,
                 codec_epoch_offset: 0,
@@ -2094,7 +2101,13 @@ impl Connection {
         }
         let target = session.target.id.clone();
         let format = session.capture_format;
-        let geometry = session.opened.geometry.clone();
+        // The window may have moved to a display of another scale since it was
+        // opened, and the new capture only reports the next change.
+        let geometry = self
+            .hub
+            .target_snapshot(&target)
+            .and_then(|snapshot| snapshot.geometry)
+            .unwrap_or_else(|| session.opened.geometry.clone());
         let generation_state = session.capture_generation.clone();
         let (old_generation, new_generation) = {
             let mut generation = generation_state
@@ -3505,6 +3518,104 @@ mod tests {
             );
             assert!(connection.sessions[&session_id].awaiting_keyframe);
         }
+    }
+
+    fn h264_frame(target: &ProviderTargetId, sequence: u64, keyframe: bool) -> Arc<SessionFrame> {
+        Arc::new(SessionFrame {
+            target: target.clone(),
+            sequence: FrameSequence(sequence),
+            geometry_epoch: GeometryEpoch(0),
+            geometry: SurfaceGeometry {
+                width_px: 2,
+                height_px: 2,
+                scale_factor: 2.0,
+            },
+            capture_timestamp_us: sequence,
+            first_after_actions: Vec::new(),
+            payload: FramePayload::H264 {
+                bytes: Arc::from([0, 0, 0, 1].as_slice()),
+                codec_epoch: CodecEpoch(1),
+                keyframe,
+                encode_duration_us: None,
+            },
+        })
+    }
+
+    /// The hub's own mailbox keeps the newest frame only and counts nothing:
+    /// the gap in the sequence is all that says a frame is missing.
+    #[tokio::test]
+    async fn h264_waits_for_a_keyframe_after_a_frame_lost_on_the_way() {
+        let provider = Arc::new(MockProvider::new());
+        let mut connection = runtime(provider).connect();
+        hello(&mut connection).await;
+        let opened = connection
+            .handle(ClientMessage::OpenSession(open_request(
+                SessionPolicy::BackgroundOnly,
+                1,
+            )))
+            .await;
+        // The capture's first frame, which the hub delivers from its thread.
+        if !opened
+            .iter()
+            .any(|packet| matches!(packet, OutboundPacket::Video { .. }))
+        {
+            wait_for_video(&mut connection, 2, 2, None).await;
+        }
+        let session = connection.sessions.values_mut().next().unwrap();
+        session.opened.codec = VideoCodec::H264;
+        let target = session.target.id.clone();
+        let mut sent = |sequence: u64, keyframe: bool| {
+            connection
+                .runtime_mailbox
+                .push_frame(h264_frame(&target, sequence, keyframe));
+            let sent = connection
+                .drain_outbound()
+                .iter()
+                .any(|packet| matches!(packet, OutboundPacket::Video { .. }));
+            let session = connection.sessions.values().next().unwrap();
+            (sent, session.keyframe_requests)
+        };
+        assert_eq!(sent(2, true), (true, 0));
+        assert_eq!(sent(3, false), (true, 0));
+        // 4 is lost.
+        assert_eq!(sent(5, false), (false, 1));
+        assert_eq!(sent(6, false), (false, 1));
+        // So is the keyframe (7) that answers: it is asked for again.
+        assert_eq!(sent(8, false), (false, 2));
+        assert_eq!(sent(9, true), (true, 2));
+        assert_eq!(sent(10, false), (true, 2));
+    }
+
+    #[tokio::test]
+    async fn new_preferences_keep_the_scale_of_the_display_the_window_moved_to() {
+        let provider = Arc::new(MockProvider::new());
+        let mut connection = runtime(provider.clone()).connect();
+        hello(&mut connection).await;
+        let session_id = open(&mut connection, SessionPolicy::BackgroundOnly).await;
+        let target = connection.sessions[&session_id].target.id.clone();
+        let sink = provider
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .clone();
+        sink.on_event(CaptureEvent::GeometryChanged(SurfaceGeometry {
+            width_px: 2,
+            height_px: 2,
+            scale_factor: 1.0,
+        }));
+
+        // The replacement capture sends a frame as it starts.
+        connection
+            .handle(ClientMessage::SetStreamPreferences(StreamPreferences {
+                session_id,
+                max_fps: 30,
+                max_dimension: 1_280,
+                target_bitrate_kbps: None,
+            }))
+            .await;
+
+        let geometry = connection.hub.target_snapshot(&target).unwrap().geometry;
+        assert_eq!(geometry.unwrap().scale_factor, 1.0);
     }
 
     #[tokio::test]

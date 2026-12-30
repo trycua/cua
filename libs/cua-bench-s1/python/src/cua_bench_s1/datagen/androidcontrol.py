@@ -22,7 +22,8 @@ What this module does, end to end:
      github.com/google-deepmind/android_env/tree/main/android_env/proto/a11y.
   3. Flattens the forest into this benchmark's flat `elements` format,
      keeping only nodes that are visible AND (clickable OR checkable OR
-     editable) -- i.e., nodes a GUI-action model could plausibly act on.
+     editable) -- i.e., nodes a GUI-action model could plausibly act on. For a
+     `scroll` step, nodes that are only scrollable count too.
   4. Maps AndroidControl's one-gold-action-per-step JSON onto this
      benchmark's action vocabulary (fill/check/click/select/scroll/skip),
      resolving the action's screen coordinates (or focus state, for
@@ -81,6 +82,9 @@ from . import _pbwire as pb
 # bounding box to "snap" to it when no node's bounds directly contain the
 # click point (device coordinate rounding / recorder jitter).
 _CLICK_SNAP_PX = 24
+
+# The role of a node that can only be scrolled, such as a plain list or page.
+_SCROLL_ROLE = "ScrollArea"
 
 _SPINNER_HINTS = ("spinner", "dropdown", "combobox")
 
@@ -162,6 +166,8 @@ class A11yNode:
             return "Select"
         if self.is_clickable:
             return "Button"
+        if self.is_scrollable:
+            return _SCROLL_ROLE
         return None
 
 
@@ -219,9 +225,12 @@ def parse_forest(raw: bytes) -> list[A11yNode]:
     return nodes
 
 
-def interactable_elements(nodes: list[A11yNode]) -> list[A11yNode]:
+def interactable_elements(nodes: list[A11yNode], *, scroll: bool = False) -> list[A11yNode]:
+    """The nodes an action can target. Nodes that are only scrollable are left out
+    unless `scroll` is set: they fill the screen, and would claim every stray click."""
+    hidden_roles = (None,) if scroll else (None, _SCROLL_ROLE)
     return [n for n in nodes
-            if n.is_visible_to_user and n.is_enabled and n.role() is not None
+            if n.is_visible_to_user and n.is_enabled and n.role() not in hidden_roles
             and n.w > 0 and n.h > 0]
 
 
@@ -230,10 +239,12 @@ def interactable_elements(nodes: list[A11yNode]) -> list[A11yNode]:
 # ---------------------------------------------------------------------------
 
 def _nearest(nodes: list[A11yNode], x: float, y: float, max_dist: float) -> A11yNode | None:
+    """The node whose bounding box is nearest to the point, within `max_dist`."""
     best, best_d = None, max_dist
     for n in nodes:
-        cx, cy = (n.left + n.right) / 2, (n.top + n.bottom) / 2
-        d = ((cx - x) ** 2 + (cy - y) ** 2) ** 0.5
+        dx = max(n.left - x, 0, x - n.right)
+        dy = max(n.top - y, 0, y - n.bottom)
+        d = (dx**2 + dy**2) ** 0.5
         if d < best_d:
             best, best_d = n, d
     return best
@@ -413,7 +424,7 @@ def convert_step(
     `hard_distractor`: see `_build_elements_and_options`'s note -- adds one
     plausible same-role/near-label decoy option per task, gold=skip."""
     nodes = parse_forest(forest_raw)
-    elements = interactable_elements(nodes)
+    elements = interactable_elements(nodes, scroll=action.get("action_type") == "scroll")
     if not elements:
         raise UnmappedStep("no interactable elements in accessibility tree")
     target, cua_action, gold_text = map_action(action, elements)

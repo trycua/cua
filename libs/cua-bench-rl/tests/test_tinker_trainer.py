@@ -337,6 +337,30 @@ class TestRolloutTimeout:
         assert time.monotonic() - start < 15
         assert (tmp_path / "released").exists()
 
+    @pytest.mark.parametrize("status", ["queued", "completed"])
+    def test_run_is_over_once_cb_exited(self, cb, tmp_path, monkeypatch, status):
+        """A crashed cb leaves its sessions unfinished: nothing will ever finish them."""
+        from cua_bench.sessions import manager
+        from cua_bench_rl.trainer.off_policy.tinker import rollout
+
+        run_id = "0123abcd"
+        run_dir = tmp_path / "cua-bench" / "runs" / run_id
+        run_dir.mkdir(parents=True)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+        monkeypatch.setattr(
+            manager, "list_sessions", lambda: [{"run_id": run_id, "status": status}]
+        )
+        cb(f"import sys\nprint('Run ID:  {run_id}')\nsys.exit('no provider')\n")
+
+        def run():
+            return rollout.run_rollouts("tasks", "agent", "model", 5, timeout=5)
+
+        if status == "completed":  # cb also exits with 1 when a task failed
+            assert run() == [(run_id, run_dir)]
+        else:
+            with pytest.raises(RuntimeError, match="(?s)code 1 before run 0123abcd.*no provider"):
+                run()
+
     def test_cb_that_ignores_the_stop_is_killed(self, cb, monkeypatch):
         from cua_bench_rl.trainer.off_policy.tinker import rollout
 

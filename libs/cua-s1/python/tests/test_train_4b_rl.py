@@ -345,3 +345,22 @@ def test_training_keeps_screenshots_for_the_update_then_removes_them(tmp_path, m
     assert list(temp_root.glob("cua_s1_rl_*")) == []
     adapter = FourBModel(lora_adapter_path=tmp_path / "out")._resolve_adapter_path()
     assert adapter == tmp_path / "out"
+
+
+def test_live_values_reads_the_task_window(monkeypatch):
+    pytest.importorskip("cua_bench_s1")
+
+    class Session:
+        async def get_snapshot(self):
+            window = types.SimpleNamespace(pid="42")
+            return types.SimpleNamespace(windows=[types.SimpleNamespace(pid="-1"), window])
+
+        async def execute_javascript(self, pid, script):
+            assert pid == "42"
+            return [{"dom_id": "name", "value": "Ada", "checked": None}]
+
+    env = types.SimpleNamespace(_env=types.SimpleNamespace(session=Session()))
+
+    values = asyncio.run(train_4b_rl.live_values(env))
+
+    assert values == {"name": {"value": "Ada", "checked": None}}

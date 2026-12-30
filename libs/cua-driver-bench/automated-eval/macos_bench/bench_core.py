@@ -510,6 +510,7 @@ def latest_known_quota(latest_path: Path, ledger_path: Path) -> dict[str, Any] |
                     {
                         "ts": entry["ts"],
                         "seven_day": entry["seven_day_after"],
+                        "seven_day_resets_at": entry.get("seven_day_resets_at"),
                         "five_hour": None,
                         "source": f"ledger:{entry.get('purpose', '')[:40]}",
                     }

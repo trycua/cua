@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import logging
 import ntpath
 import os
 from pathlib import Path
@@ -19,6 +20,8 @@ from .driver import (
 from .pdf import PdfError, extract_entities
 from .planner import Planner, PlannerError, run_form
 from .schema import Entity
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SESSION = f"cua-s1-{os.getpid()}"
 
@@ -72,6 +75,15 @@ class RuntimeService:
         self.driver = driver
         self.allowed_pdf_roots = roots
         self.pdf_base_dir = Path(pdf_base_dir or roots[0]).expanduser().resolve()
+
+    def close(self) -> None:
+        """End the driver session and stop the driver process."""
+        try:
+            self.driver.end_session()
+        except DriverError as exc:
+            logger.warning("The driver session was not ended: %s", exc)
+        finally:
+            self.driver.close()
 
     @structured_errors
     def extract_pdf_entities(self, pdf_path: str) -> dict[str, Any]:
@@ -218,11 +230,15 @@ def create_service_from_environment() -> RuntimeService:
         transport=os.environ.get("CUA_S1_DRIVER_TRANSPORT", "auto"),  # type: ignore[arg-type]
         binary=os.environ.get("CUA_S1_DRIVER_BINARY"),
     )
-    driver.start_session()
-    return RuntimeService(planner, driver, allowed_pdf_roots=roots)
+    try:
+        driver.start_session()
+        return RuntimeService(planner, driver, allowed_pdf_roots=roots)
+    except BaseException:
+        driver.close()
+        raise
 
 
-def create_mcp_server(service: RuntimeService | None = None) -> Any:
+def create_mcp_server(runtime: RuntimeService) -> Any:
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError as exc:
@@ -231,7 +247,6 @@ def create_mcp_server(service: RuntimeService | None = None) -> Any:
             "The MCP server requires the optional 'mcp' dependency",
         ) from exc
 
-    runtime = service or create_service_from_environment()
     server = FastMCP(
         "cua-s1",
         instructions=(
@@ -247,8 +262,11 @@ def create_mcp_server(service: RuntimeService | None = None) -> Any:
 
 
 def main() -> None:
-    server = create_mcp_server()
-    server.run(transport="stdio")
+    service = create_service_from_environment()
+    try:
+        create_mcp_server(service).run(transport="stdio")
+    finally:
+        service.close()
 
 
 def _load_planner(spec: str) -> Planner:

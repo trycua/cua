@@ -96,7 +96,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from ..datagen.cua_bench_basic import scalar_reward
+from ..datagen.cua_bench_basic import first_window_pid, scalar_reward
 
 #: Hard per-episode step cap for agentic rollouts on this family.
 MAX_STEPS = 20
@@ -276,7 +276,7 @@ class CuaBenchBasicEnv:
                 # `cua_bench_s1.datagen.cua_bench_basic.fit_window_layout`.
                 from ..datagen.cua_bench_basic import fit_window_layout
 
-                pid = _first_window_pid(env.session)
+                pid = await first_window_pid(env.session)
                 if pid is not None:
                     await fit_window_layout(env.session, pid)
                     screenshot = await env.session.screenshot()
@@ -353,10 +353,10 @@ class CuaBenchBasicEnv:
         )
 
         session = self._env.session
-        pid = _first_window_pid(session)
-        if pid is None:
-            return []
         try:
+            pid = await first_window_pid(session)
+            if pid is None:
+                return []
             raw = await session.execute_javascript(pid, INTERACTIVE_ELEMENTS_JS)
             win = await session.get_element_rect(pid, "body", space="window")
             scr = await session.get_element_rect(pid, "body", space="screen")
@@ -399,14 +399,6 @@ class CuaBenchBasicEnv:
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
-
-
-def _first_window_pid(session: Any) -> str | None:
-    """The provider's own pid for the single task window these envs launch."""
-    mapping = getattr(session, "_pid_to_index", None)
-    if isinstance(mapping, dict) and mapping:
-        return str(next(iter(mapping)))
-    return None
 
 
 async def rollout(

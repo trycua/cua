@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -519,9 +520,10 @@ class McpDriver(BaseDriver):
                 "The MCP transport requires the optional 'mcp' dependency",
             ) from exc
 
-        read, write = await stack.enter_async_context(
-            stdio_client(StdioServerParameters(command=self.binary, args=["mcp"]))
-        )
+        # Without env, mcp passes on only a few variables: the driver would lose its
+        # own settings and, on Linux, the display it has to drive.
+        params = StdioServerParameters(command=self.binary, args=["mcp"], env=dict(os.environ))
+        read, write = await stack.enter_async_context(stdio_client(params))
         self._session = await stack.enter_async_context(ClientSession(read, write))
         await self._session.initialize()
         tools_result = await self._session.list_tools()

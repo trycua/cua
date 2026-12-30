@@ -743,7 +743,8 @@ impl ServiceManager {
                 tag: format!("{TAG_PREFIX}{}", spec.name),
                 ..Default::default()
             };
-            let entry = match self.processes.start(&request) {
+            let started = self.processes.start_off_worker(request, |s| s).await;
+            let entry = match started {
                 Ok(Started::New(e)) => e,
                 Ok(Started::Failed(end)) => {
                     {
@@ -1047,15 +1048,22 @@ async fn exec_probe(processes: &ProcessManager, cmd: &ProcessConfig) -> Result<(
         .resolve_spec(&request)
         .map_err(|e| e.message().to_owned())?;
     let failed = |e: io::Error| format!("{}: {e}", cmd.command);
-    let spawned = spawn::spawn_pipes(&spec).map_err(failed)?;
-    let mut child = ProbeChild(spawned.child);
+    // Off the workers, like the start of a service. In its guard at once: the
+    // check may be over by the time it has started.
+    let started = tokio::task::spawn_blocking(move || {
+        spawn::spawn_pipes(&spec).map(|s| (ProbeChild(s.child), s.stdout, s.stderr))
+    });
+    let (mut child, child_stdout, child_stderr) = started
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)))
+        .map_err(failed)?;
     // Read while it runs, or a full pipe would stop it.
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let status = {
         let output = async {
             tokio::join!(
-                read_last(spawned.stdout, 0, &mut stdout),
-                read_last(spawned.stderr, PROBE_STDERR_TAIL, &mut stderr),
+                read_last(child_stdout, 0, &mut stdout),
+                read_last(child_stderr, PROBE_STDERR_TAIL, &mut stderr),
             )
         };
         tokio::pin!(output);

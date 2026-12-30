@@ -83,6 +83,14 @@ pub(crate) mod testing {
     /// this runtime has run, which it cannot when arming holds its only
     /// worker. The task ends once it has.
     pub(crate) fn runs_while_arming(path: &Path) -> tokio::task::JoinHandle<()> {
+        works_while_arming(path, || ())
+    }
+
+    /// [`runs_while_arming`], for a task that does `work`.
+    pub(crate) fn works_while_arming(
+        path: &Path,
+        work: impl FnOnce() + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
         let (started, arming) = oneshot::channel();
         let (ran, wait) = mpsc::channel();
         ARMING
@@ -91,11 +99,12 @@ pub(crate) mod testing {
             .push((path.to_path_buf(), started, wait));
         tokio::spawn(async move {
             arming.await.expect("the watch is armed");
+            work();
             ran.send(()).expect("the watch is still being armed");
         })
     }
 
-    /// Called by what arms a watch of `path`.
+    /// Called by what arms a watch of `path`, or starts a process in it.
     pub(crate) fn arming(path: &Path) {
         let held = {
             let mut arming = ARMING.lock().unwrap();

@@ -287,6 +287,17 @@ fn drop_to(id: &user::Identity, name: Option<&CString>) -> io::Result<()> {
     Ok(())
 }
 
+/// The text of an account file, empty when the image has none. One entry may
+/// hold bytes that are not UTF-8 (a full name in Latin-1): it must not hide
+/// the others.
+fn read_accounts(path: &str) -> io::Result<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{path}: {e}"))),
+    }
+}
+
 fn spawn_workload(w: &Workload) -> io::Result<u32> {
     let mut cmd = Command::new(&w.argv[0]);
     cmd.args(&w.argv[1..]);
@@ -297,8 +308,8 @@ fn spawn_workload(w: &Workload) -> io::Result<u32> {
         cmd.current_dir(d);
     }
     if let Some(spec) = w.user.as_deref().filter(|u| !u.trim().is_empty()) {
-        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-        let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
+        let passwd = read_accounts("/etc/passwd")?;
+        let group = read_accounts("/etc/group")?;
         let id = user::resolve(spec, &passwd, &group)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let (uid, gid) = unsafe { (libc::geteuid() as u32, libc::getegid() as u32) };
@@ -528,6 +539,22 @@ mod tests {
     fn the_server_restart_backoff_grows_to_five_seconds() {
         let ms: Vec<u128> = (1..=7).map(|n| backoff(n).as_millis()).collect();
         assert_eq!(ms, [250, 500, 1000, 2000, 4000, 5000, 5000]);
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_does_not_hide_the_other_accounts() {
+        let name = format!("cua-supervise-passwd-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let passwd = b"jos:x:1000:1000:Jos\xe9:/home/jos:/bin/sh\n\
+            app:x:1001:1002::/srv/app:/bin/sh\n";
+        std::fs::write(&path, passwd).unwrap();
+        let read = read_accounts(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let id = user::resolve("app", &read.unwrap(), "").unwrap();
+        assert_eq!((id.uid, id.gid), (1001, 1002));
+        assert_eq!(id.home.as_deref(), Some("/srv/app"));
+        assert_eq!(read_accounts("/nonexistent/passwd").unwrap(), "");
+        assert!(read_accounts("/").is_err());
     }
 
     #[test]

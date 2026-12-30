@@ -116,16 +116,18 @@ impl ImportRegistry {
         };
         let mut registry = Self::new();
         registry.register(Box::new(ChromeImporter::new().with_host(host.clone())));
-        registry.register(Box::new(FirefoxImporter::new()));
+        registry.register(Box::new(FirefoxImporter::new().with_host(host.clone())));
         registry.register(Box::new(ElectronImporter::slack().with_host(host.clone())));
         registry.register(Box::new(
             ElectronImporter::discord().with_host(host.clone()),
         ));
         registry.register(Box::new(ElectronImporter::vscode().with_host(host.clone())));
         registry.register(Box::new(ElectronImporter::notion().with_host(host.clone())));
-        registry.register(Box::new(ElectronImporter::unity_hub().with_host(host)));
-        registry.register(Box::new(SteamImporter::new()));
-        registry.register(Box::new(WhatsAppImporter::new()));
+        registry.register(Box::new(
+            ElectronImporter::unity_hub().with_host(host.clone()),
+        ));
+        registry.register(Box::new(SteamImporter::new().with_host(host.clone())));
+        registry.register(Box::new(WhatsAppImporter::new().with_host(host)));
         registry.register(Box::new(ClaudeCodeImporter::new()));
         registry
     }

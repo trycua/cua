@@ -366,11 +366,16 @@ fn read_screen_locked_live() -> bool {
 /// confirmed lock (such as tool-entry refusal guards) should call
 /// [`lock_state`] instead so transient probe failures map to
 /// [`LockState::Unknown`] rather than `screen_locked`.
+/// Collapse a [`LockState`] into a fail-closed boolean: only confirmed
+/// [`LockState::Unlocked`] and [`LockState::Unavailable`] (no lock source)
+/// return `false`; [`LockState::Locked`] and indeterminate
+/// [`LockState::Unknown`] both return `true`.
+pub(crate) fn screen_locked_from_state(state: &LockState) -> bool {
+    !matches!(state, LockState::Unlocked | LockState::Unavailable(_))
+}
+
 pub fn screen_locked() -> bool {
-    !matches!(
-        lock_state(),
-        LockState::Unlocked | LockState::Unavailable(_)
-    )
+    screen_locked_from_state(&lock_state())
 }
 
 fn lock_state_from_probe(result: Result<bool, ScreenLockProbeError>) -> LockState {
@@ -427,18 +432,18 @@ pub fn lock_state() -> LockState {
 /// [`current_lock_state`] cannot answer from the observer-backed [`UNLOCKED`]
 /// cache.
 ///
-/// On a warm cache hit the tool-entry admission guard returns with zero IPCs,
-/// so this budget is only spent on startup before the first live probe
-/// completes, after TTL expiry, or after a session/lock notification
-/// invalidates [`UNLOCKED`] before the next live probe completes (including
-/// while a non-blocking background refresh triggered by `screenIsUnlocked` is
-/// still waiting on `WindowServer`). Keeping it tight prevents one busy
-/// `WindowServer` probe from blocking an input call past its deadline; the
-/// `LOCK_SIGNALS` + `UNLOCKED` fast paths make this the uncommon case.
-const CURRENT_LOCK_STATE_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+/// Because [`current_lock_state`] is cache-first, this budget is only spent on
+/// a cold miss: startup before pre-warm finishes, after TTL expiry, or after a
+/// session/lock notification invalidates [`UNLOCKED`] (including while a
+/// non-blocking background refresh triggered by `screenIsUnlocked` is still
+/// waiting on `WindowServer`). Using 2 s instead of a tight per-action timeout
+/// lets a single cold seed succeed when `WindowServer` is temporarily busy for
+/// hundreds of milliseconds, while still failing closed
+/// ([`LockState::Unknown`]) if `WindowServer` is genuinely wedged past 2 s.
+const CURRENT_LOCK_STATE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Admission guard for `key`, `click`, `scroll`, `type_text`, and capture
-/// publication.
+/// Admission guard for `key`, `click`, `scroll`, `type_text`, capture
+/// publication, and `Native::screen_locked` during partial accessibility walks.
 ///
 /// Cache-first by design, so under high-concurrency GUI load one stalled
 /// `CGSessionCopyCurrentDictionary` IPC never cascades into
@@ -561,55 +566,99 @@ struct ScreenLockFlightState {
     stalled: bool,
 }
 
+/// How long a single-flight screen-lock probe may run after earlier waiters
+/// time out before subsequent same-generation cold callers fail fast with
+/// [`ScreenLockProbeError::Stalled`] instead of coalescing onto it.
+///
+/// Matches [`SCREEN_LOCK_PREWARM_TIMEOUT`] so one tight-deadline caller timing
+/// out cannot poison the gate for follow-up cold callers while `WindowServer`
+/// is merely slow, while a genuinely wedged probe still fails fast past 5 s
+/// without spawning extra worker threads.
+const SCREEN_LOCK_STALL_PATIENCE: Duration = SCREEN_LOCK_PREWARM_TIMEOUT;
+
 struct ScreenLockFlight {
     generation: u64,
+    started_at: Instant,
     state: Mutex<ScreenLockFlightState>,
     done: Condvar,
     expired: Arc<AtomicBool>,
 }
 
-/// Single-slot, generation-fenced, 0-TTL gate for bounded screen-lock probes.
+/// Single-slot, generation-fenced gate for bounded screen-lock probes.
 ///
-/// Concurrent callers observing the same cache generation join a healthy
-/// in-flight probe (waiting up to their own `timeout`) instead of spawning a
-/// second thread or failing immediately. Once every waiter has timed out, the
-/// flight is marked `stalled` and `expired`: later callers fail fast until the
-/// worker finishes, and a late `false` result skips populating the cache.
+/// Concurrent callers observing the same cache generation join an in-flight
+/// probe (waiting up to their own `timeout`) instead of spawning a second
+/// thread. Once every waiter times out, `stalled` and `expired` are recorded;
+/// a subsequent same-generation caller arriving while the flight is still
+/// younger than `stall_patience` re-joins it (capped to the remaining patience)
+/// instead of failing fast with `Stalled`. Once `stall_patience` has elapsed
+/// with no active waiters, later callers fail fast with
+/// [`ScreenLockProbeError::Stalled`] until the worker exits. A completed
+/// unlocked probe still populates [`UNLOCKED`] when the generation fence and
+/// [`LOCK_SIGNALS`] remain clear (see [`refresh_unlocked_if_valid`]).
+///
 /// Lock order is strictly `current` -> `flight.state` (never reversed, and
 /// [`UNLOCKED`] is never held when acquiring either lock).
 struct ScreenLockGate {
     current: Mutex<Option<Arc<ScreenLockFlight>>>,
+    stall_patience: Duration,
 }
 
 impl ScreenLockGate {
     const fn new() -> Self {
+        Self::with_stall_patience(SCREEN_LOCK_STALL_PATIENCE)
+    }
+
+    const fn with_stall_patience(stall_patience: Duration) -> Self {
         Self {
             current: Mutex::new(None),
+            stall_patience,
         }
     }
 
     fn join_or_start<F>(
         self: &Arc<Self>,
         generation: u64,
+        timeout: Duration,
         probe: F,
-    ) -> Result<Arc<ScreenLockFlight>, ScreenLockProbeError>
+    ) -> Result<(Arc<ScreenLockFlight>, Duration), ScreenLockProbeError>
     where
         F: FnOnce(Arc<AtomicBool>) -> bool + Send + 'static,
     {
         let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(flight) = slot.as_ref() {
             let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.stalled {
-                return Err(ScreenLockProbeError::Stalled);
-            }
             if flight.generation != generation {
-                return Err(ScreenLockProbeError::Superseded);
+                return Err(
+                    if st.stalled && flight.started_at.elapsed() >= self.stall_patience {
+                        ScreenLockProbeError::Stalled
+                    } else {
+                        ScreenLockProbeError::Superseded
+                    },
+                );
             }
+            let wait_timeout = if st.stalled {
+                let remaining = self
+                    .stall_patience
+                    .checked_sub(flight.started_at.elapsed())
+                    .unwrap_or(Duration::ZERO);
+                if remaining.is_zero() {
+                    return Err(ScreenLockProbeError::Stalled);
+                }
+                // Re-admit the caller while the orphaned probe is still younger
+                // than `stall_patience` so a single tight-deadline caller cannot
+                // trigger immediate `Stalled` failures during a slow cold seed.
+                st.stalled = false;
+                timeout.min(remaining)
+            } else {
+                timeout
+            };
             st.waiters = st.waiters.saturating_add(1);
-            return Ok(Arc::clone(flight));
+            return Ok((Arc::clone(flight), wait_timeout));
         }
         let flight = Arc::new(ScreenLockFlight {
             generation,
+            started_at: Instant::now(),
             state: Mutex::new(ScreenLockFlightState {
                 result: None,
                 waiters: 1,
@@ -649,7 +698,7 @@ impl ScreenLockGate {
             })
             .map_err(|_| ScreenLockProbeError::Unavailable)?;
         *slot = Some(Arc::clone(&flight));
-        Ok(flight)
+        Ok((flight, timeout))
     }
 
     fn is_in_flight(&self) -> bool {
@@ -679,11 +728,11 @@ where
     if timeout.is_zero() {
         return Err(ScreenLockProbeError::ZeroTimeout);
     }
-    let flight = gate.join_or_start(generation, probe)?;
+    let (flight, wait_timeout) = gate.join_or_start(generation, timeout, probe)?;
     let st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
     let (mut st, _) = flight
         .done
-        .wait_timeout_while(st, timeout, |s| s.result.is_none())
+        .wait_timeout_while(st, wait_timeout, |s| s.result.is_none())
         .unwrap_or_else(|e| e.into_inner());
     st.waiters = st.waiters.saturating_sub(1);
     match st.result {
@@ -713,13 +762,27 @@ where
     screen_locked_fresh_result_with(gate, has_graphic, generation, timeout, probe).ok()
 }
 
-fn refresh_unlocked_if_in_time(
+/// Store an unlocked observation in `cache` whenever `signals` is still zero
+/// and `cache`'s generation has not advanced since the read began.
+///
+/// Does not discard the completed result merely because earlier waiters timed
+/// out (`expired`): dropping a cold-seed result that finished slightly past a
+/// caller's wait budget leaves `cache` cold and forces every subsequent caller
+/// to restart the same cold probe. Safety rests on three fences:
+/// - [`EventCache::refresh_if`] skips writeback if any lock, unlock,
+///   screen-saver, session-switch, or sleep/wake notification bumped the
+///   generation while the probe ran (or if observers are not installed).
+/// - `signals.load(Ordering::SeqCst) == 0` rejects writeback if a lock or
+///   screen-saver signal bit is active (even before `invalidate()` completes).
+/// - [`EventCache::refresh_if`] stamps the entry with the pre-probe start
+///   instant, so a probe stuck longer than the safety TTL is already expired on
+///   the next read.
+fn refresh_unlocked_if_valid(
     cache: &EventCache<()>,
     signals: &AtomicU8,
-    expired: &AtomicBool,
     read_unlocked_fn: impl FnOnce() -> Option<()>,
 ) -> bool {
-    let keep = || !expired.load(Ordering::Acquire) && signals.load(Ordering::SeqCst) == 0;
+    let keep = || signals.load(Ordering::SeqCst) == 0;
     cache.refresh_if(keep, read_unlocked_fn).is_none()
 }
 
@@ -728,8 +791,8 @@ fn screen_locked_fresh_result(timeout: Duration) -> Result<bool, ScreenLockProbe
         return Ok(false);
     }
     let generation = UNLOCKED.generation();
-    screen_locked_fresh_result_with(&SCREEN_LOCK_GATE, true, generation, timeout, |expired| {
-        refresh_unlocked_if_in_time(&UNLOCKED, &LOCK_SIGNALS, &expired, read_unlocked)
+    screen_locked_fresh_result_with(&SCREEN_LOCK_GATE, true, generation, timeout, |_expired| {
+        refresh_unlocked_if_valid(&UNLOCKED, &LOCK_SIGNALS, read_unlocked)
     })
 }
 
@@ -978,7 +1041,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::mpsc;
 
-        let gate = Arc::new(ScreenLockGate::new());
+        let gate = Arc::new(ScreenLockGate::with_stall_patience(Duration::ZERO));
         assert_eq!(
             screen_locked_fresh_bounded_with(&gate, false, 1, Duration::from_secs(1), |_| {
                 panic!("headless must not invoke probe");
@@ -1149,10 +1212,9 @@ mod tests {
             move |budget| {
                 let generation = cache.generation();
                 let worker_cache = Arc::clone(cache);
-                screen_locked_fresh_bounded_with(gate, true, generation, budget, move |expired| {
-                    let in_time = || !expired.load(Ordering::Acquire);
+                screen_locked_fresh_bounded_with(gate, true, generation, budget, move |_expired| {
                     worker_cache
-                        .refresh_if_with(now, in_time, move || (!probe()).then_some(()))
+                        .refresh_if_with(now, || true, move || (!probe()).then_some(()))
                         .is_none()
                 })
             },
@@ -1367,7 +1429,7 @@ mod tests {
 
         let cache = Arc::new(EventCache::new());
         cache.observe();
-        let gate = Arc::new(ScreenLockGate::new());
+        let gate = Arc::new(ScreenLockGate::with_stall_patience(Duration::ZERO));
         let t0 = Instant::now();
         let now = move || t0;
         let ttl = Duration::from_secs(300);
@@ -1428,8 +1490,9 @@ mod tests {
         assert_eq!(joiner.join().unwrap(), Some(false));
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
-        // Cold miss blocking past timeout returns None, fails fast while stalled,
-        // and does not write back stale `false`.
+        // Cold miss blocking past timeout returns None and fails fast while
+        // stalled; once it finishes with `false` while the generation is
+        // unchanged, it populates the cache so subsequent callers hit warm.
         cache.invalidate();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -1476,7 +1539,7 @@ mod tests {
             assert!(Instant::now() < deadline, "gate did not reopen");
             std::thread::yield_now();
         }
-        assert!(cache.kept().is_none());
+        assert!(cache.kept().is_some());
     }
 
     #[test]
@@ -1785,10 +1848,10 @@ mod tests {
             LockState::Locked(_)
         ));
 
-        // Indeterminate gate outcomes (timeout, stalled slot from a tight-deadline
-        // caller, generation mismatch from an in-flight notification, and worker
+        // Indeterminate gate outcomes (timeout, stalled slot once patience
+        // expires, generation mismatch from an in-flight notification, and worker
         // panic) all map to LockState::Unknown rather than LockState::Locked.
-        let gate = Arc::new(ScreenLockGate::new());
+        let gate = Arc::new(ScreenLockGate::with_stall_patience(Duration::ZERO));
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -1913,7 +1976,7 @@ mod tests {
         // with a finished-waiter-count-of-zero stalled flight. If the fix
         // regressed, the hot path would observe this stalled gate and return
         // `LockState::Unknown("an earlier screen-lock probe is still stalled")`.
-        let gate = Arc::new(ScreenLockGate::new());
+        let gate = Arc::new(ScreenLockGate::with_stall_patience(Duration::ZERO));
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -2465,17 +2528,12 @@ mod tests {
                                 true,
                                 generation,
                                 budget,
-                                move |expired| {
-                                    refresh_unlocked_if_in_time(
-                                        &cache_w,
-                                        &signals_w,
-                                        &expired,
-                                        move || {
-                                            let _ = entered_tx.send(());
-                                            let _ = release_rx.recv();
-                                            Some(())
-                                        },
-                                    )
+                                move |_expired| {
+                                    refresh_unlocked_if_valid(&cache_w, &signals_w, move || {
+                                        let _ = entered_tx.send(());
+                                        let _ = release_rx.recv();
+                                        Some(())
+                                    })
                                 },
                             )
                         },
@@ -2584,5 +2642,311 @@ mod tests {
         }
         flipper_stop.store(true, Ordering::Release);
         flipper.join().unwrap();
+    }
+
+    #[test]
+    fn screen_locked_from_state_fails_closed_and_current_lock_state_uses_cache() {
+        assert!(!screen_locked_from_state(&LockState::Unlocked));
+        assert!(!screen_locked_from_state(&LockState::Unavailable(
+            "no lock source".into()
+        )));
+        assert!(screen_locked_from_state(&LockState::Locked(
+            "screen locked".into()
+        )));
+        assert!(screen_locked_from_state(&LockState::Unknown(
+            "probe timed out".into()
+        )));
+
+        let t0 = Instant::now();
+        let cache = EventCache::new();
+        let signals = AtomicU8::new(0);
+        cache.seed_for_test(true, Some(((), t0)));
+
+        // Warm unlocked cache with no active signal returns false without probing.
+        let warm = screen_locked_from_state(&with_signals(&signals, || {
+            lock_state_with(
+                &cache,
+                SCREEN_LOCK_CACHE_TTL,
+                CURRENT_LOCK_STATE_PROBE_TIMEOUT,
+                || t0 + Duration::from_secs(5),
+                || panic!("warm cache hit must not call has_graphic"),
+                || panic!("warm cache hit must not install observer"),
+                |_| panic!("warm cache hit must not probe live"),
+            )
+        }));
+        assert!(!warm);
+
+        // Active lock or screen-saver signal overrides a warm cache without probing.
+        for bit in [LOCK_SIGNAL, SAVER_SIGNAL] {
+            signals.store(bit, Ordering::SeqCst);
+            let locked = screen_locked_from_state(&with_signals(&signals, || {
+                lock_state_with(
+                    &cache,
+                    SCREEN_LOCK_CACHE_TTL,
+                    CURRENT_LOCK_STATE_PROBE_TIMEOUT,
+                    || t0 + Duration::from_secs(5),
+                    || true,
+                    || true,
+                    |_| panic!("active signal must not probe live"),
+                )
+            }));
+            assert!(locked, "signal bit {bit} must fail closed");
+        }
+        signals.store(0, Ordering::SeqCst);
+
+        // Cold cache forwards CURRENT_LOCK_STATE_PROBE_TIMEOUT and fails closed on
+        // every indeterminate probe error.
+        cache.invalidate();
+        for err in [
+            ScreenLockProbeError::ZeroTimeout,
+            ScreenLockProbeError::Stalled,
+            ScreenLockProbeError::Superseded,
+            ScreenLockProbeError::TimedOut,
+            ScreenLockProbeError::Unavailable,
+        ] {
+            let mut seen_timeout = None;
+            let locked = screen_locked_from_state(&with_signals(&signals, || {
+                lock_state_with(
+                    &cache,
+                    SCREEN_LOCK_CACHE_TTL,
+                    CURRENT_LOCK_STATE_PROBE_TIMEOUT,
+                    || t0,
+                    || true,
+                    || true,
+                    |timeout| {
+                        seen_timeout = Some(timeout);
+                        Err(err)
+                    },
+                )
+            }));
+            assert_eq!(seen_timeout, Some(CURRENT_LOCK_STATE_PROBE_TIMEOUT));
+            assert!(locked, "probe error {err:?} must fail closed");
+        }
+
+        // Mid-probe lock signal overrides a benign Ok(false) probe.
+        let raced = screen_locked_from_state(&with_signals(&signals, || {
+            lock_state_with(
+                &cache,
+                SCREEN_LOCK_CACHE_TTL,
+                CURRENT_LOCK_STATE_PROBE_TIMEOUT,
+                || t0,
+                || true,
+                || true,
+                |_| {
+                    signals.fetch_or(LOCK_SIGNAL, Ordering::SeqCst);
+                    Ok(false)
+                },
+            )
+        }));
+        assert!(raced);
+        signals.store(0, Ordering::SeqCst);
+
+        // Cold cache without graphic access returns false without probing.
+        let headless = screen_locked_from_state(&with_signals(&signals, || {
+            lock_state_with(
+                &cache,
+                SCREEN_LOCK_CACHE_TTL,
+                CURRENT_LOCK_STATE_PROBE_TIMEOUT,
+                || t0,
+                || false,
+                || panic!("headless must not install observer"),
+                |_| panic!("headless must not probe live"),
+            )
+        }));
+        assert!(!headless);
+    }
+
+    #[test]
+    fn cold_seed_coalesces_within_stall_patience_and_populates_cache_after_timeout() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        assert_eq!(CURRENT_LOCK_STATE_PROBE_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(SCREEN_LOCK_STALL_PATIENCE, SCREEN_LOCK_PREWARM_TIMEOUT);
+
+        // 1. A tight-deadline caller timing out while a cold seed is still
+        //    younger than `stall_patience` lets the next same-generation caller
+        //    coalesce onto the same worker instead of failing with `Stalled`.
+        let cache = Arc::new(EventCache::new());
+        cache.observe();
+        let signals = Arc::new(AtomicU8::new(0));
+        let gate = Arc::new(ScreenLockGate::with_stall_patience(Duration::from_secs(2)));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let c1 = Arc::clone(&cache);
+        let s1 = Arc::clone(&signals);
+        let g1 = Arc::clone(&gate);
+        let sp1 = Arc::clone(&spawns);
+        let first = std::thread::spawn(move || {
+            let generation = c1.generation();
+            let cw = Arc::clone(&c1);
+            screen_locked_fresh_result_with(
+                &g1,
+                true,
+                generation,
+                Duration::from_millis(25),
+                move |_| {
+                    sp1.fetch_add(1, Ordering::SeqCst);
+                    refresh_unlocked_if_valid(&cw, &s1, move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Some(())
+                    })
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.join().unwrap(), Err(ScreenLockProbeError::TimedOut));
+
+        let c2 = Arc::clone(&cache);
+        let g2 = Arc::clone(&gate);
+        let second = std::thread::spawn(move || {
+            screen_locked_fresh_result_with(
+                &g2,
+                true,
+                c2.generation(),
+                Duration::from_secs(2),
+                |_| {
+                    panic!("follow-up cold caller within stall_patience must coalesce");
+                },
+            )
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let waiters = gate
+                .current
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |f| {
+                    f.state.lock().unwrap_or_else(|e| e.into_inner()).waiters
+                });
+            if waiters == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "second caller did not coalesce"
+            );
+            std::thread::yield_now();
+        }
+        let _ = release_tx.send(());
+        assert_eq!(second.join().unwrap(), Ok(false));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(
+            cache.kept().is_some(),
+            "completed probe must populate cache"
+        );
+
+        // 2. Once `stall_patience` elapses with no waiters, subsequent cold
+        //    callers fail fast with `Stalled`, yet when the worker later
+        //    finishes unlocked with unchanged generation and zero signals it
+        //    still warms the cache and reopens the gate.
+        cache.invalidate();
+        let gate_short = Arc::new(ScreenLockGate::with_stall_patience(Duration::from_millis(
+            80,
+        )));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let c3 = Arc::clone(&cache);
+        let s3 = Arc::clone(&signals);
+        let g3 = Arc::clone(&gate_short);
+        let timed_out = std::thread::spawn(move || {
+            let generation = c3.generation();
+            let cw = Arc::clone(&c3);
+            screen_locked_fresh_result_with(
+                &g3,
+                true,
+                generation,
+                Duration::from_millis(20),
+                move |_| {
+                    refresh_unlocked_if_valid(&cw, &s3, move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Some(())
+                    })
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            timed_out.join().unwrap(),
+            Err(ScreenLockProbeError::TimedOut)
+        );
+        if let Some(remaining) = Duration::from_millis(100).checked_sub(started.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+        assert_eq!(
+            screen_locked_fresh_result_with(
+                &gate_short,
+                true,
+                cache.generation(),
+                Duration::from_secs(2),
+                |_| panic!("probe past stall_patience must fail fast"),
+            ),
+            Err(ScreenLockProbeError::Stalled)
+        );
+        let _ = release_tx.send(());
+        let reopen_deadline = Instant::now() + Duration::from_secs(2);
+        while gate_short.is_in_flight() {
+            assert!(Instant::now() < reopen_deadline, "gate did not reopen");
+            std::thread::yield_now();
+        }
+        assert!(
+            cache.kept().is_some(),
+            "late unlocked probe must still warm cache"
+        );
+
+        // 3. A late unlocked probe must NOT populate the cache if a lock/session
+        //    notification invalidated the cache or raised a signal bit before it
+        //    completed.
+        for raise_signal_only in [false, true] {
+            cache.invalidate();
+            signals.store(0, Ordering::SeqCst);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let c4 = Arc::clone(&cache);
+            let s4 = Arc::clone(&signals);
+            let g4 = Arc::clone(&gate_short);
+            let invalidated = std::thread::spawn(move || {
+                let generation = c4.generation();
+                let cw = Arc::clone(&c4);
+                screen_locked_fresh_result_with(
+                    &g4,
+                    true,
+                    generation,
+                    Duration::from_millis(20),
+                    move |_| {
+                        refresh_unlocked_if_valid(&cw, &s4, move || {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
+                            Some(())
+                        })
+                    },
+                )
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                invalidated.join().unwrap(),
+                Err(ScreenLockProbeError::TimedOut)
+            );
+            if raise_signal_only {
+                note_signal(&signals, "com.apple.screenIsLocked");
+            } else {
+                cache.invalidate();
+            }
+            let _ = release_tx.send(());
+            let reopen_deadline = Instant::now() + Duration::from_secs(2);
+            while gate_short.is_in_flight() {
+                assert!(Instant::now() < reopen_deadline, "gate did not reopen");
+                std::thread::yield_now();
+            }
+            assert!(
+                cache.kept().is_none(),
+                "raise_signal_only={raise_signal_only}: fence must block late writeback"
+            );
+        }
     }
 }

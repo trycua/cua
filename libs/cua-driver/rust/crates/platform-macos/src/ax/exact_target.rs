@@ -2126,12 +2126,16 @@ fn gather_ax_background_facts_with<O: AxGatherOps>(
             !app_unresponsive && !ax_timed_out && (count_locked_siblings || target.is_none());
         false
     } else if count_locked_siblings {
-        if !app_unresponsive && target.is_some() && ops.screen_locked_if_cached() == Some(false) {
-            // Reuse a fresh, notification-backed unlocked observation when AX
-            // confirmed the target window is present and responsive, avoiding an
-            // uncached `CGSessionCopyCurrentDictionary` probe on a tight post-AX
+        let cached = (!app_unresponsive && target.is_some())
+            .then(|| ops.screen_locked_if_cached())
+            .flatten();
+        if let Some(locked) = cached {
+            // Reuse a fresh, notification-backed unlocked observation or an
+            // active lock/screen-saver signal when AX confirmed the target
+            // window is present and responsive, avoiding an uncached
+            // `CGSessionCopyCurrentDictionary` probe on a tight post-AX
             // deadline under WindowServer contention.
-            false
+            locked
         } else {
             let budget = remaining_for_lock(ops.now());
             if budget.is_zero() && ax_timed_out {
@@ -3328,6 +3332,7 @@ mod tests {
             lock_cached_calls: usize,
             last_lock_cached_timeout: Option<Duration>,
             lock_if_cached_calls: usize,
+            lock_if_cached_override: Option<Option<bool>>,
             lock_cache: crate::event_cache::EventCache<()>,
             sheets: Vec<(u32, Vec<u32>)>,
         }
@@ -3354,6 +3359,7 @@ mod tests {
                     lock_cached_calls: 0,
                     last_lock_cached_timeout: None,
                     lock_if_cached_calls: 0,
+                    lock_if_cached_override: None,
                     lock_cache: crate::event_cache::EventCache::new(),
                     sheets: Vec::new(),
                 }
@@ -3459,6 +3465,9 @@ mod tests {
             }
             fn screen_locked_if_cached(&mut self) -> Option<bool> {
                 self.lock_if_cached_calls += 1;
+                if let Some(override_value) = self.lock_if_cached_override {
+                    return override_value;
+                }
                 let now = self.now;
                 crate::session::screen_locked_if_cached_with(
                     &self.lock_cache,
@@ -3804,6 +3813,27 @@ mod tests {
         assert_eq!(ops.lock_if_cached_calls, 1);
         assert_eq!(ops.lock_fresh_calls, 0);
         assert!(!out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+
+        // Active lock/screen-saver signal (`Some(true)`) short-circuits without probing live.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_if_cached_override = Some(Some(true));
+        ops.lock_fresh = Some(false);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(ops.lock_if_cached_calls, 1);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert!(out.ax.screen_locked);
         assert!(!out.lock_probe_timed_out);
 
         // Invalidated / expired / unobserved / regressed cache must probe live.

@@ -52,6 +52,8 @@ def check_ocr_box(
         - Tuple of (text_list, bounding_boxes)
         - goal_filtering value
     """
+    if output_bb_format not in ("xywh", "xyxy"):
+        raise ValueError(f"output_bb_format must be 'xywh' or 'xyxy', not {output_bb_format!r}")
     logger.info("Starting OCR processing...")
     start_time = time.time()
 
@@ -131,7 +133,7 @@ def check_ocr_box(
 
     if output_bb_format == "xywh":
         bb = [get_xywh(item) for item in coord]
-    elif output_bb_format == "xyxy":
+    else:
         bb = [get_xyxy(item) for item in coord]
 
     # Cast the bounding boxes to the expected type

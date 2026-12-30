@@ -1418,10 +1418,12 @@ def _load_records() -> dict:
 
 def _write_records(path: str, records: dict) -> None:
     """Replaces the file in one step, on disk before it takes the old one's
-    place, so a crash leaves the old records or the new ones."""
+    place, so a crash leaves the old records or the new ones. Only the user can
+    read it: it holds the metadata and network rules of the callers."""
     tmp = f"{path}.tmp-{secrets.token_hex(4)}"
     try:
-        with open(tmp, "x", encoding="utf-8") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(fd, "w", encoding="utf-8") as f:
             json.dump(records, f)
             f.flush()
             os.fsync(f.fileno())

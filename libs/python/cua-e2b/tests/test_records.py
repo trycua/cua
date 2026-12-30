@@ -36,6 +36,21 @@ def test_a_field_set_to_none_is_dropped(tmp_path, monkeypatch):
     assert _backend._load_records()["e2b-a"] == {"metadata": {"a": "1"}}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+def test_the_records_are_private(tmp_path, monkeypatch):
+    """They hold the callers' metadata, and the network rules."""
+    monkeypatch.setenv("CUA_HOME", str(tmp_path))
+    path = tmp_path / "e2b-sandboxes.json"
+    path.write_text("{}")
+    path.chmod(0o644)  # as earlier versions made it
+    old = os.umask(0o022)
+    try:
+        _backend._update_record("e2b-a", metadata={"customer": "acme"})
+    finally:
+        os.umask(old)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
 def test_the_cua_backend_client_can_be_opened_from_two_event_loops(monkeypatch):
     """The sync API runs on its own loop thread; the backend is shared."""
     import asyncio

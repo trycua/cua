@@ -244,6 +244,15 @@ def _effective_egress(internet: bool, network) -> Optional[dict]:
     return {"allow": allow, "deny": deny}
 
 
+def _check_network_switches(schema: str, pointer: str, network) -> None:
+    """The on/off options of a network are booleans, as e2b's API requires:
+    `0` or `"false"` must not leave on what it was to turn off."""
+    for key in ("allow_internet_access", "allow_public_traffic"):
+        value = (network or {}).get(key)
+        if value is not None:
+            _wire.check_bool(schema, f"{pointer}/{key}", value)
+
+
 def _check_network_body(schema: str, pointer: str, body, domains: bool = True) -> None:
     """The checks e2b's API makes on the `allow_out`/`deny_out` of a request:
     lists of strings, every denied entry an address or CIDR block, and domains
@@ -487,6 +496,7 @@ class AsyncSandbox(SandboxApi):
             _wire.check_bool("NewSandbox", "/allow_internet_access", allow_internet_access)
         if mcp is not None and not isinstance(mcp, dict):
             raise _wire.invalid("NewSandbox", "/mcp", "value must be an object")
+        _check_network_switches("NewSandbox", "/network", network)
         _check_network_body("NewSandbox", "/network", net_body)
         _wire.template_ref(template)
         if iam_body:
@@ -882,7 +892,12 @@ class AsyncSandbox(SandboxApi):
                     get_backend().annotate(sb.sandbox_id, resume="cold")
                 await sb._set_lifetime(timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT)
             except BaseException:
-                await sb.kill()
+                try:
+                    await sb.kill()
+                except Exception as e:  # noqa: BLE001 - keep the first error
+                    logging.getLogger("e2b").warning(
+                        "could not delete %s after a failed fork: %s", sb.sandbox_id, e
+                    )
                 raise
             return sb
 
@@ -957,6 +972,7 @@ class AsyncSandbox(SandboxApi):
     @classmethod
     async def _cls_update_network(cls, sandbox_id: str, network, **opts) -> None:
         body = build_network_update_body(network)
+        _check_network_switches("SandboxNetworkUpdateConfig", "", body)
         _check_network_body("SandboxNetworkUpdateConfig", "", body, domains=False)
         sb, running = await cls._cls_peek(sandbox_id)
         if not running:
@@ -970,6 +986,7 @@ class AsyncSandbox(SandboxApi):
         `allow_internet_access` are enforced inside the Space by the core;
         `rules` and `egress_proxy` are refused (see `create`)."""
         body = build_network_update_body(network)
+        _check_network_switches("SandboxNetworkUpdateConfig", "", body)
         _check_network_body("SandboxNetworkUpdateConfig", "", body, domains=False)
         internet = body.get("allow_internet_access", True)
         egress = _effective_egress(

@@ -107,6 +107,7 @@ class AsyncVolume(ClientFactory):
         *,
         http_version: Optional[HttpVersion] = None,
     ):
+        _check_name(volume_id)
         self._volume_id = volume_id
         self._name = name
         self._token = token

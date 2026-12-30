@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import posixpath
 from typing import Dict, List, Literal, Optional, Union, overload
 
@@ -217,6 +218,11 @@ class Commands:
         except Exception:
             if not await handle.kill():
                 await handle.wait()  # it ended by itself: its own error says why
+            raise
+        except asyncio.CancelledError:
+            # The command would wait for the rest of its input.
+            with contextlib.suppress(Exception):
+                await handle.kill()
             raise
         return await handle.wait()
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -41,8 +40,8 @@ def _all_sessions_terminal(run_id: str) -> bool:
     return all(s.get("status") in _terminal_statuses() for s in sessions)
 
 
-def _run_cb(cmd: list[str], env: dict[str, str], timeout: float) -> tuple[str, str]:
-    """Run ``cb`` and return (stdout, stderr); stop it if it exceeds ``timeout``.
+def _run_cb(cmd: list[str], env: dict[str, str], timeout: float) -> tuple[str, str, int]:
+    """Run ``cb`` and return (stdout, stderr, exit code); stop it if it exceeds ``timeout``.
 
     ``cb`` runs the whole dataset in the foreground and releases its sandboxes on
     SIGTERM, so it gets time to do that before it is killed.
@@ -51,7 +50,8 @@ def _run_cb(cmd: list[str], env: dict[str, str], timeout: float) -> tuple[str, s
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env
     )
     try:
-        return proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return stdout, stderr, proc.returncode
     except BaseException as exc:
         proc.terminate()
         try:
@@ -74,7 +74,6 @@ def _run_single_rollout(
     max_steps: int,
     *,
     timeout: int = 3600,
-    poll_interval: int = 10,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[str, Path]:
     """Run a single ``cb run task`` invocation and block until it finishes."""
@@ -96,8 +95,7 @@ def _run_single_rollout(
     ]
 
     print(f"[rollout] Launching: {' '.join(cmd)}")
-    deadline = time.monotonic() + timeout
-    stdout, stderr = _run_cb(cmd, env, timeout)
+    stdout, stderr, returncode = _run_cb(cmd, env, timeout)
 
     run_id = _parse_run_id(stdout + stderr)
 
@@ -106,15 +104,12 @@ def _run_single_rollout(
             f"Could not parse run_id from cb output.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
 
-    print(f"[rollout] Run {run_id} launched. Waiting for sessions to complete...")
-
-    while not _all_sessions_terminal(run_id):
-        if time.monotonic() < deadline:
-            time.sleep(poll_interval)
-            continue
-        raise TimeoutError(
-            f"Run {run_id} did not complete within {timeout}s. "
-            "Consider increasing the timeout or checking for stuck containers."
+    # `cb` runs the sessions itself, so none of them can still finish once it has exited.
+    # Its exit code alone does not tell: it is also 1 when a task failed.
+    if not _all_sessions_terminal(run_id):
+        raise RuntimeError(
+            f"cb exited with code {returncode} before run {run_id} finished.\n"
+            f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
 
     print(f"[rollout] Run {run_id} complete.")
@@ -142,7 +137,6 @@ def run_rollouts(
     *,
     num_rollouts: int = 1,
     timeout: int = 3600,
-    poll_interval: int = 10,
     extra_env: dict[str, str] | None = None,
 ) -> list[tuple[str, Path]]:
     """Run cua-bench rollouts and block until all sessions finish."""
@@ -156,7 +150,6 @@ def run_rollouts(
             model=model,
             max_steps=max_steps,
             timeout=timeout,
-            poll_interval=poll_interval,
             extra_env=extra_env,
         )
         results.append((run_id, run_dir))

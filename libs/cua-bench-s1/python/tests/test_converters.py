@@ -6,7 +6,8 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from cua_bench_s1.datagen.androidcontrol import parse_forest
+from cua_bench_s1.datagen import androidcontrol
+from cua_bench_s1.datagen.androidcontrol import A11yNode, UnmappedStep, parse_forest
 from cua_bench_s1.datagen.gui360 import convert_episode
 from cua_bench_s1.datagen.vizdoom_gym import _pick_target
 
@@ -144,3 +145,82 @@ def test_android_forest_cut_anywhere_keeps_only_complete_nodes():
         assert kept == nodes[: len(kept)]
         assert len(kept) < 2
     assert parse_forest(whole[:-1]) == nodes[:1]
+
+
+def _android_node(unique_id: int, box: tuple[int, int, int, int], **flags) -> A11yNode:
+    left, top, right, bottom = box
+    names = ("checkable", "checked", "clickable", "editable", "focused", "scrollable")
+    return A11yNode(
+        unique_id=unique_id,
+        left=left,
+        top=top,
+        right=right,
+        bottom=bottom,
+        class_name="android.view.View",
+        content_description="",
+        hint_text="",
+        text=f"node {unique_id}",
+        view_id_resource_name="",
+        is_enabled=True,
+        is_visible_to_user=True,
+        **{f"is_{name}": flags.get(name, False) for name in names},
+    )
+
+
+def _convert_android(monkeypatch, tmp_path, nodes, action):
+    monkeypatch.setattr(androidcontrol, "parse_forest", lambda raw: nodes)
+    task = androidcontrol.convert_step(
+        episode_id=1,
+        step_idx=0,
+        goal="",
+        step_instruction="",
+        screenshot_png=b"",
+        forest_raw=b"",
+        action=action,
+        out_dir=tmp_path,
+        modality_available=("text",),
+    )
+    (gold,) = [eid for eid, wanted in task.expected.items() if wanted != "skip"]
+    labels = {element["id"]: element["label"] for element in task.elements}
+    return labels[gold], task.expected[gold], set(labels.values())
+
+
+SCREEN = (0, 0, 1000, 2000)
+
+
+def test_android_scroll_targets_the_largest_scrollable_node(monkeypatch, tmp_path):
+    page = _android_node(1, SCREEN, scrollable=True)
+    text_box = _android_node(2, (0, 0, 1000, 100), scrollable=True, editable=True)
+
+    target, action, _ = _convert_android(
+        monkeypatch, tmp_path, [page, text_box], {"action_type": "scroll", "direction": "down"}
+    )
+
+    assert (target, action) == ("node 1", "scroll")
+
+
+def test_android_click_never_targets_a_node_that_only_scrolls(monkeypatch, tmp_path):
+    nodes = [_android_node(1, SCREEN, scrollable=True), _android_node(2, (0, 0, 100, 100), clickable=True)]
+
+    target, action, labels = _convert_android(
+        monkeypatch, tmp_path, nodes, {"action_type": "click", "x": 50, "y": 50}
+    )
+    assert (target, action, labels) == ("node 2", "click", {"node 2"})
+    with pytest.raises(UnmappedStep):
+        _convert_android(
+            monkeypatch, tmp_path, nodes, {"action_type": "click", "x": 500, "y": 500}
+        )
+
+
+def test_android_click_snaps_to_the_nearest_edge(monkeypatch, tmp_path):
+    """The snap distance is to the bounding box, so it is the same for wide nodes."""
+    nodes = [_android_node(1, (0, 0, 1000, 100), clickable=True)]
+
+    target, _, _ = _convert_android(
+        monkeypatch, tmp_path, nodes, {"action_type": "click", "x": 500, "y": 110}
+    )
+    assert target == "node 1"
+    with pytest.raises(UnmappedStep):
+        _convert_android(
+            monkeypatch, tmp_path, nodes, {"action_type": "click", "x": 500, "y": 130}
+        )

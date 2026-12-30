@@ -292,7 +292,7 @@ async def _close_env_async(env: Any) -> None:
     try:
         await env.close()
     except Exception:
-        pass
+        logger.exception("Closing an environment failed; its sandbox may still be running")
 
 
 def _is_expired(state: EnvState, now: float) -> bool:

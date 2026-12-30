@@ -129,3 +129,41 @@ def test_a_failed_close_does_not_hide_the_first_error(make_env, tmp_path):
 
     assert not result.success
     assert result.error == "RuntimeError: grader failed; RuntimeError: sandbox is gone"
+
+
+class LiveSession:
+    """A session as `cua_bench` providers expose it: windows come from a snapshot."""
+
+    def __init__(self, *pids: str) -> None:
+        self.pids = pids
+
+    async def get_snapshot(self):
+        return SimpleNamespace(windows=[SimpleNamespace(pid=pid) for pid in self.pids])
+
+    async def execute_javascript(self, pid, script):
+        assert pid == "42"
+        return [
+            {"tag": "BUTTON", "text": "Save", "x": 1, "y": 2, "width": 30, "height": 40, "id": "s"}
+        ]
+
+    async def get_element_rect(self, pid, selector, *, space):
+        return {"x": 100, "y": 50} if space == "screen" else {"x": 0, "y": 0}
+
+
+@pytest.mark.parametrize(
+    "session, frames",
+    [
+        (LiveSession("-1", "42"), [[101, 52, 131, 92]]),
+        (LiveSession("-1"), []),
+        (object(), []),
+    ],
+)
+def test_elements_come_from_the_live_task_window(make_env, tmp_path, session, frames):
+    make_env().session = session
+
+    async def run():
+        async with CuaBenchBasicEnv("env", dataset_dir=tmp_path) as env:
+            await env.reset()
+            return await env.elements()
+
+    assert [element["frame"] for element in asyncio.run(run())] == frames

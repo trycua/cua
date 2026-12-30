@@ -1410,6 +1410,7 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
             ),
             "quota_five_hour_after": (quota_after or {}).get("five_hour"),
             "quota_seven_day_after": (quota_after or {}).get("seven_day"),
+            "quota_seven_day_resets_at": (quota_after or {}).get("seven_day_resets_at"),
             "quota_status": (quota_after or {}).get("status"),
             "disturbance": {
                 "available": bool(summary_sentinel.get("available")),
@@ -2011,6 +2012,7 @@ def append_row(ctx: Ctx, row: dict[str, Any]) -> None:
         run_id=ctx.run_dir.name,
         status=row.get("status"),
         seven_day_after=row.get("quota_seven_day_after"),
+        seven_day_resets_at=row.get("quota_seven_day_resets_at"),
     )
     with ctx.lock:
         ctx.state["spend_run"] = ctx.state.get("spend_run", 0.0) + cost

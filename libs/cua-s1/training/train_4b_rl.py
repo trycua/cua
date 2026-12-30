@@ -255,9 +255,9 @@ async def live_values(env) -> dict[str, dict]:
     if session is None:
         return {}
     try:
-        from cua_bench_s1.agentic.cua_bench_basic_env import _first_window_pid
+        from cua_bench_s1.datagen.cua_bench_basic import first_window_pid
 
-        pid = _first_window_pid(session)
+        pid = await first_window_pid(session)
         if pid is None:
             return {}
         raw = await session.execute_javascript(pid, LIVE_VALUES_JS)

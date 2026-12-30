@@ -439,3 +439,14 @@ assert not hasattr(worker_client, "DEBUG")
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
     )
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_that_fails_to_close_is_reported(caplog):
+    class StuckEnv:
+        async def close(self):
+            raise RuntimeError("provider refused the delete")
+
+    await worker_server._close_env_async(StuckEnv())
+
+    assert "provider refused the delete" in caplog.text

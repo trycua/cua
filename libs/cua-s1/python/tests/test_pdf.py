@@ -111,3 +111,9 @@ def test_derive_entities_adds_only_missing_name_variants():
 
     combined = derive_entities([Entity("First name", "Avery"), Entity("Last name", "Chen")])
     assert combined[-1] == Entity("Full name", "Avery Chen")
+
+
+def test_derive_entities_keeps_the_last_name_of_the_document():
+    given = [Entity("Full name", "Ana de la Cruz"), Entity("Last name", "Cruz")]
+
+    assert derive_entities(given) == [*given, Entity("First name", "Ana")]

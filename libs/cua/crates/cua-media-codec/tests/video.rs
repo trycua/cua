@@ -431,6 +431,29 @@ fn the_rate_can_change_before_the_first_frame() {
     assert!(enc.failed.is_empty(), "{:?}", enc.failed);
 }
 
+/// OpenH264 takes at most 3840x2160. A window dragged past that and back must
+/// not cost the stream its only encoder.
+#[test]
+fn a_size_the_only_encoder_refuses_does_not_end_it() {
+    let mut enc = openh264_only();
+    encode_one(&mut enc, 0);
+    let (width, height) = (3_842, 2_162);
+    let large = vec![0u8; width as usize * height as usize * 4];
+    let before = enc.config().clone();
+
+    let refused = enc.encode(&VideoFrame::bgra(width, height, 33_333, &large));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(encode_one(&mut enc, 2).codec_epoch, 1);
+
+    let mut next = before.clone();
+    (next.width, next.height) = (width, height);
+    let refused = enc.reconfigure(&next);
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(enc.config(), &before);
+    assert_eq!(encode_one(&mut enc, 3).codec_epoch, 1);
+    assert!(enc.failed.is_empty(), "{:?}", enc.failed);
+}
+
 /// Callers change the rate on a copy of `config()`.
 #[test]
 fn a_rate_change_after_a_resize_does_not_restart_the_encoder() {

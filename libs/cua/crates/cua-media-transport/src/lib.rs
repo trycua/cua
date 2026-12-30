@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const VIDEO_DATAGRAM_HEADER_BYTES: usize = 24;
+/// Longest wait for the next missing fragment of a video packet.
 pub const DEFAULT_VIDEO_REASSEMBLY_DEADLINE: Duration = Duration::from_millis(150);
 
 const VIDEO_DATAGRAM_MAGIC: [u8; 4] = *b"RVD1";
@@ -284,7 +285,8 @@ struct PendingVideoPacket {
     packet_id: u64,
     keyframe: bool,
     packet_len: u32,
-    started_at: Instant,
+    /// When its latest new fragment arrived.
+    progressed_at: Instant,
     remaining: usize,
     received_bytes: usize,
     fragments: Vec<Option<Vec<u8>>>,
@@ -312,11 +314,13 @@ impl VideoDatagramReassembler {
         }
     }
 
-    /// When the frame being reassembled is given up, if there is one.
+    /// When the frame being reassembled is given up, if there is one. Each new
+    /// fragment moves it: a large keyframe takes longer than the deadline to
+    /// cross a slow link, and so would every one sent to replace it.
     pub fn deadline(&self) -> Option<Instant> {
         self.pending
             .as_ref()
-            .map(|pending| pending.started_at + self.deadline)
+            .map(|pending| pending.progressed_at + self.deadline)
     }
 
     /// Gives up the frame being reassembled once its deadline passed. Call it
@@ -362,7 +366,7 @@ impl VideoDatagramReassembler {
                 packet_id: fragment.packet_id,
                 keyframe: fragment.keyframe,
                 packet_len: fragment.packet_len,
-                started_at: now,
+                progressed_at: now,
                 remaining: usize::from(fragment.fragment_count),
                 received_bytes: 0,
                 fragments: vec![None; usize::from(fragment.fragment_count)],
@@ -386,6 +390,7 @@ impl VideoDatagramReassembler {
                 return Err(DatagramError::InconsistentFrame);
             }
             *slot = Some(fragment.payload.to_vec());
+            pending.progressed_at = now;
             pending.remaining = pending.remaining.saturating_sub(1);
         }
         if pending.remaining != 0 {
@@ -669,6 +674,37 @@ mod tests {
         assert_eq!(update.dropped_incomplete, 1);
         assert!(!update.lost_keyframe);
         assert!(update.packet.is_none());
+    }
+
+    #[test]
+    fn a_keyframe_that_takes_longer_than_the_deadline_to_arrive_is_kept() {
+        // 300 kB at 8 Mbit/s: 300 ms from the first fragment to the last.
+        let packet = vec![5; 300_000];
+        let fragments = fragment_video_packet_v2(1, true, &packet, 1_024).unwrap();
+        let mut reassembler = VideoDatagramReassembler::default();
+        let mut now = Instant::now();
+        let mut completed = None;
+        for fragment in &fragments {
+            now += Duration::from_millis(1);
+            let update = reassembler.push(fragment, now).unwrap();
+            assert_eq!(update.dropped_incomplete, 0);
+            completed = completed.or(update.packet);
+        }
+        assert_eq!(completed, Some(packet));
+    }
+
+    #[test]
+    fn a_repeated_fragment_does_not_extend_the_deadline() {
+        let fragments = fragment_video_packet_v2(1, true, &[5; 3_000], 1_200).unwrap();
+        let start = Instant::now();
+        let mut reassembler = VideoDatagramReassembler::default();
+        reassembler.push(&fragments[0], start).unwrap();
+        let repeated = start + Duration::from_millis(100);
+        reassembler.push(&fragments[0], repeated).unwrap();
+        assert_eq!(
+            reassembler.deadline(),
+            Some(start + DEFAULT_VIDEO_REASSEMBLY_DEADLINE)
+        );
     }
 
     #[test]

@@ -410,6 +410,31 @@ async fn a_paused_host_switches_without_starting_the_helper() {
     assert_eq!(helper.calls(), ["install", "start"]);
 }
 
+/// A direct host whose owner stopped sharing: the app's login item, which
+/// would start it at the next login, waits until sharing starts again.
+#[tokio::test]
+async fn a_stopped_direct_host_switches_without_installing_the_helper() {
+    let old = old_install().await;
+    let host = Host::new(&old.home);
+    let mut config = host.config().unwrap().unwrap();
+    config.mode = "direct".into();
+    config.listen = Some("10.1.2.3:3211".into());
+    config.relay_url = None;
+    config.machine_id = None;
+    config.sharing = false;
+    std::fs::write(
+        host.paths().config(),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let helper = FakeHelper::new(Helper::Works, &old.relay);
+    let host = old.host(&helper);
+    let m = host.migrate_service(false, "0.10.0").await.unwrap();
+    assert_eq!(m.outcome, "switched", "{m:?}");
+    assert!(helper.calls().is_empty(), "{:?}", helper.calls());
+    assert!(!old.legacy.plist.exists(), "the old agent is gone too");
+}
+
 #[tokio::test]
 async fn leftovers_of_an_interrupted_move_are_removed() {
     let old = old_install().await;

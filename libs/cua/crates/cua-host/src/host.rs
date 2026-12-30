@@ -703,6 +703,15 @@ pub struct HostConfig {
 }
 
 impl HostConfig {
+    /// Whether the service belongs on this machine. An installed service
+    /// starts at every login, so it is uninstalled while the host is paused
+    /// signed out, and while a direct host is stopped: there only the
+    /// service being down keeps clients out (a stopped relay host stays
+    /// online, and its policy and the relay refuse them).
+    pub(crate) fn wants_service(&self) -> bool {
+        !self.paused_signed_out && (self.mode == "relay" || self.sharing)
+    }
+
     /// The ports the service listens on for a build of `channel`: the ones
     /// setup chose, else the channel's.
     pub fn service_ports(&self, channel: CuaChannel) -> cua_home::channel::Ports {
@@ -2559,14 +2568,14 @@ impl Host {
             &config.name,
             &settings_detail(desktop, provide),
         )?;
-        // Paused while signed out: the service stays uninstalled (a new
-        // plist would start it again at login); resuming installs it with
-        // these settings.
+        // Paused while signed out, or a stopped direct host: the service
+        // stays uninstalled (a new plist would start it again at login);
+        // resuming or starting installs it with these settings.
         let manager = self.manager_for_config(&config);
         // A service that should run but is down (a start that failed
         // before) starts again too, so trying the change again repairs it.
         let down = || config.sharing && !manager.state().running;
-        if !config.paused_signed_out && !nothing && (new_flags || down()) {
+        if config.wants_service() && !nothing && (new_flags || down()) {
             manager.install(&self.service_spec(&config))?;
             if config.sharing {
                 start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
@@ -2769,7 +2778,8 @@ impl Host {
 
     /// "Stop sharing": relay mode cuts every client at the relay and refuses
     /// new ones (and the driver's policy refuses them too); direct mode
-    /// stops the service.
+    /// stops the service and uninstalls it, so the next login does not
+    /// start it again.
     pub async fn stop_sharing(&self) -> Result<HostStatus> {
         let config = self.require_config()?;
         match (config.relay_url.clone(), config.machine_id.clone()) {
@@ -2784,8 +2794,16 @@ impl Host {
                 RelayClient::new(&url)?.stop_sharing(&token, &id).await?;
             }
             _ => {
-                self.manager_for_config(&config).stop()?;
+                // Stopped on its own first: uninstalling does not report a
+                // service that would not stop. One that is already gone is
+                // an error to stop (systemd, Windows).
+                let manager = self.manager_for_config(&config);
+                let state = manager.state();
+                if state.installed || state.running {
+                    manager.stop()?;
+                }
                 self.update_config(|c| c.sharing = false)?;
+                manager.uninstall()?;
             }
         }
         self.status().await
@@ -2840,7 +2858,20 @@ impl Host {
             }
             _ => {
                 let manager = self.manager_for_config(&config);
-                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
+                let result = match manager.install(&self.service_spec(&config)) {
+                    Ok(()) => {
+                        start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = result {
+                    // Still stopped: nothing may start it at login.
+                    if !config.sharing {
+                        let _ = manager.uninstall();
+                    }
+                    return Err(e);
+                }
             }
         }
         self.update_config(|c| {
@@ -3283,7 +3314,7 @@ impl Host {
             runner: config
                 .as_ref()
                 .and_then(|c| RunnerKind::parse(&c.runner).ok()),
-            paused: config.as_ref().is_some_and(|c| c.paused_signed_out),
+            paused: config.as_ref().is_some_and(|c| !c.wants_service()),
             legacy: legacy.found(),
             legacy_binary: self.paths.driver_bin().is_file(),
             last: read_json(&self.paths.dir.join(helper_migration::RECORD_FILE))
@@ -3351,8 +3382,6 @@ impl Host {
         let mut next = config.clone();
         next.runner = RunnerKind::AppHelper.as_str().into();
         next.driver_bin = service::app_helper_launcher(app);
-        // Direct mode with sharing stopped keeps the service stopped.
-        let run = config.mode == "relay" || config.sharing;
         let before = self.relay_session(&config).await;
         let found = legacy.found();
         self.record_migration("in-progress", app_version, None);
@@ -3371,9 +3400,9 @@ impl Host {
         // 2. The helper in, and proved.
         let mut result = helper.install(&self.service_spec(&next));
         if result.is_ok() {
-            result = if run { helper.start() } else { helper.stop() };
+            result = helper.start();
         }
-        if result.is_ok() && run {
+        if result.is_ok() {
             result = self.verify_helper(helper.as_ref(), &next, before).await;
         }
 
@@ -3443,11 +3472,15 @@ impl Host {
         }
         let manager = self.manager(runner);
         let retired = manager.retire_legacy_names();
+        // A stop by an older build left the service installed.
+        if !config.wants_service() && manager.state().installed {
+            manager.uninstall()?;
+        }
         if retired.is_empty() {
             return Ok(retired);
         }
         tracing::info!(?retired, "moved this home's host service to its own name");
-        if !config.paused_signed_out {
+        if config.wants_service() {
             manager.install(&self.service_spec(&config))?;
             manager.start()?;
         }
@@ -3538,6 +3571,9 @@ impl Host {
         let Ok(Some(config)) = default.config() else {
             return;
         };
+        if !config.wants_service() {
+            return;
+        }
         let runner = RunnerKind::parse(&config.runner).unwrap_or(RunnerKind::Auto);
         if runner == RunnerKind::AppHelper {
             return;

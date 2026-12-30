@@ -1,5 +1,10 @@
 import pytest
-from cua_bench.actions import parse_action_string, repr_to_action, snake_case_to_action
+from cua_bench.actions import (
+    dict_to_action,
+    parse_action_string,
+    repr_to_action,
+    snake_case_to_action,
+)
 from cua_bench.types import (
     ClickAction,
     DoneAction,
@@ -115,6 +120,29 @@ def test_invalid_keyboard_literals_are_rejected(action):
 
 class TestReprRoundTrip:
     """Test that repr -> parse -> repr produces consistent results."""
+
+    @pytest.mark.parametrize(
+        "action",
+        [
+            snake_case_to_action("click(0.5, 0.5)"),
+            snake_case_to_action("right_click(1, 2.25)"),
+            snake_case_to_action("double_click(0.75, 20)"),
+            snake_case_to_action("middle_click(0.125, 0.25)"),
+            snake_case_to_action("move_to(0.000001, 2)"),  # repr uses scientific notation
+            snake_case_to_action("drag(1, 0.5, 2.25, 3)"),
+            dict_to_action({"type": "scroll", "direction": "up", "x": 12.5, "y": 4}),
+        ],
+    )
+    def test_fractional_pointer_actions_survive_step_traces(self, action):
+        # Environment.step records repr(action) both before and after execution.
+        recorded = repr(action)
+        assert repr(repr_to_action(recorded)) == recorded
+        assert parse_action_string(recorded) == action
+
+    @pytest.mark.parametrize("value", ["0.5.2", "0.5 + 1", "nan", "inf", "1e999"])
+    def test_invalid_coordinate_repr_is_rejected(self, value):
+        with pytest.raises(ValueError):
+            repr_to_action(f"ClickAction(x={value}, y=2)")
 
     def test_all_actions_round_trip(self):
         """Test round-trip conversion for all action types."""

@@ -109,6 +109,8 @@ def _control_app(window: webview.Window, ready_event: threading.Event, token: st
         space = data.get("space", "window")
         if not isinstance(selector, str):
             return web.json_response({"error": "selector_required"}, status=400)
+        if space not in ("window", "screen"):
+            return web.json_response({"error": "unknown_space"}, status=400)
 
         # Ensure window content is loaded
         if not ready_event.is_set():
@@ -171,6 +173,10 @@ def _control_app(window: webview.Window, ready_event: threading.Event, token: st
         code = data.get("javascript") or data.get("code")
         if not isinstance(code, str):
             return web.json_response({"error": "javascript_required"}, status=400)
+        if not code.isascii():
+            # pywebview on GTK gives WebKit the script's length in characters,
+            # but WebKit counts UTF-8 bytes and would cut off the end.
+            code = f"eval({json.dumps(code)})"
 
         if not ready_event.is_set():
             await asyncio.to_thread(ready_event.wait, 2.0)
@@ -250,7 +256,7 @@ def _client_origin(window) -> Optional[tuple]:
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python -m bench_ui.child <config.json>", file=sys.stderr)
+        print("Usage: python child.py <config.json>", file=sys.stderr)
         sys.exit(2)
 
     cfg_path = Path(sys.argv[1])
@@ -326,9 +332,13 @@ def main():
 
     _serve(_control_app(window, window_ready, token), control_socket)
 
-    # Print startup info for parent to read
-    port = control_socket.getsockname()[1]
-    print(json.dumps({"pid": os.getpid(), "port": port}), flush=True)
+    def _on_shown():
+        # Startup info for the parent. Not earlier: without a display or a GUI
+        # toolkit, webview.start() fails and there is no window to report.
+        port = control_socket.getsockname()[1]
+        print(json.dumps({"pid": os.getpid(), "port": port}), flush=True)
+
+    window.events.shown += _on_shown  # type: ignore[attr-defined]
 
     # Start GUI (blocking)
     webview.start(debug=os.environ.get("CUA_BENCH_UI_DEBUG", "false").lower() in ("true", "1"))

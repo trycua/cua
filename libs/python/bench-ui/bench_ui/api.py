@@ -14,18 +14,17 @@ from urllib.error import HTTPError, URLError
 from . import _session
 from ._session import Session
 
-# Windows this process launched or has already looked up, by child PID
-_sessions: Dict[int, Session] = {}
-
 # Control calls stay on this host: a proxy from the environment must not see the token.
 _opener = request.build_opener(request.ProxyHandler({}))
 
 # How long a window may take to start, in seconds
 _LAUNCH_TIMEOUT = 60.0
 
+_CHILD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "child.py")
+
 
 def _read_startup_info(proc: subprocess.Popen) -> Dict[str, Any]:
-    """The line with the pid and port that the child prints once its servers run.
+    """The line with the pid and port that the child prints once its window is open.
 
     Its output can start with warnings of the GUI toolkit. ``RuntimeError``,
     with that output, when the child ends or the time is up before the line.
@@ -92,12 +91,6 @@ def _post_json(session: Session, path: str, payload: Dict[str, Any]) -> Dict[str
         return {"error": "no_answer", "reason": str(e) or type(e).__name__}
 
 
-def _session_for_pid(pid: int) -> Session:
-    if pid not in _sessions:
-        _sessions[pid] = _session.load(pid)
-    return _sessions[pid]
-
-
 def launch_window(
     url: Optional[str] = None,
     *,
@@ -118,7 +111,7 @@ def launch_window(
     To load inline HTML instead, pass `html=...`.
     To serve a static folder, pass `folder=...` (path to directory).
 
-    Spawns `python -m bench_ui.child` with a JSON config passed via a temp file.
+    Runs `child.py` with a JSON config passed via a temp file.
     The child prints a single JSON line: {"pid": <pid>, "port": <port>}.
     The port is that of the control server, which only answers requests with the
     token from the config. Port and token are recorded for this user, so later
@@ -152,9 +145,10 @@ def launch_window(
         with open(fd, "w", encoding="utf-8") as f:
             json.dump(config, f)
 
-        # Launch child process
+        # By path and with -P: "-m" puts the working directory first on the
+        # module path, so a json.py or webview.py in it would run instead.
         proc = subprocess.Popen(
-            [sys.executable, "-m", "bench_ui.child", cfg_path],
+            [sys.executable, "-P", _CHILD, cfg_path],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -163,14 +157,12 @@ def launch_window(
         try:
             info = _read_startup_info(proc)
             pid = int(info["pid"]) if "pid" in info else proc.pid
-            session = Session(int(info["port"]), token)
-            _session.save(pid, session)
+            _session.save(pid, Session(int(info["port"]), token))
         except BaseException:
             # Nobody learns the pid of this window, so nobody else can close it.
             proc.kill()
             proc.wait()
             raise
-        _sessions[pid] = session
         return pid
     finally:
         try:
@@ -183,9 +175,12 @@ def get_element_rect(pid: int, selector: str, *, space: str = "window"):
     """Ask the child process to compute element client rect via injected JS.
 
     Returns a dict like {"x": float, "y": float, "width": float, "height": float}, or None if no
-    element matches within about 3 s. ``RuntimeError`` when the window could not tell.
+    element matches within about 3 s. ``space`` is "window" or "screen".
+    ``RuntimeError`` when the window could not tell.
     """
-    session = _session_for_pid(pid)
+    if space not in ("window", "screen"):
+        raise ValueError(f'space must be "window" or "screen", not {space!r}')
+    session = _session.load(pid)
     last: Dict[str, Any] = {}
     for _ in range(30):  # ~3s total
         last = _post_json(session, "/rect", {"selector": selector, "space": space})
@@ -205,7 +200,7 @@ def execute_javascript(pid: int, javascript: str):
     Retries briefly while the window is still becoming ready. Code that has
     reached the window is never sent again, also not when it failed.
     """
-    session = _session_for_pid(pid)
+    session = _session.load(pid)
     last: Dict[str, Any] = {}
     for _ in range(30):  # ~3s total
         resp = _post_json(session, "/eval", {"javascript": javascript})

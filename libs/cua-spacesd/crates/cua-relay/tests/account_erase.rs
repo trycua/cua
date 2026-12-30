@@ -852,6 +852,85 @@ async fn a_failed_write_answers_500_and_the_same_call_again_finishes() {
 }
 
 #[tokio::test]
+async fn an_erase_finished_by_a_second_call_still_knows_the_accounts_email() {
+    let env = Env::start().await;
+    let (ada, bob) = (env.enroll(ADA).await, env.enroll(BOB).await);
+    // Only her own computer's record says what her address is.
+    env.machine(&ada, &[]).await;
+    env.machine(&bob, &[ADA_EMAIL]).await;
+    let audit = || async { bob.get(&env.base, "/v1/audit").await.1.to_string() };
+    assert!(audit().await.contains(ADA_EMAIL), "bob's log names her");
+
+    // The devices file can no longer be replaced (a directory sits there).
+    let devices = env.dir.path().join("machines.devices.json");
+    std::fs::remove_file(&devices).unwrap();
+    std::fs::create_dir(&devices).unwrap();
+    std::fs::write(devices.join("keep"), b"x").unwrap();
+    let (s, v) = env.erase(ADA, &[]).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert!(v["detail"].as_str().unwrap().starts_with("devices"), "{v}");
+
+    std::fs::remove_dir_all(&devices).unwrap();
+    let (s, v) = env.erase(ADA, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["complete"], true);
+    let log = audit().await;
+    assert!(!log.contains(ADA_EMAIL), "{log}");
+    let leftovers = files_with(env.dir.path(), ADA_EMAIL);
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    env.stop.cancel();
+}
+
+#[tokio::test]
+async fn a_demoted_admins_streams_on_team_machines_end() {
+    let env = Env::start().await;
+    let (ada, bob) = (env.enroll(ADA).await, env.enroll(BOB).await);
+    let (b, _) = env.machine(&bob, &[]).await;
+    let (s, team) = bob
+        .post(&env.base, "/v1/teams", json!({"name": "crew"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{team}");
+    let team = team["id"].as_str().unwrap().to_owned();
+    for (path, body) in [
+        ("machines", json!({"machine": b})),
+        ("invites", json!({"email": ADA_EMAIL, "role": "admin"})),
+    ] {
+        let (s, v) = bob
+            .post(&env.base, &format!("/v1/teams/{team}/{path}"), body)
+            .await;
+        assert!(s.is_success(), "{v}");
+    }
+    let (s, v) = ada
+        .post(&env.base, "/v1/teams/join", json!({"team": team}))
+        .await;
+    assert!(s.is_success(), "{v}");
+    // Her device is approved by her role.
+    assert_eq!(env.call(&b, &ada).await, StatusCode::OK);
+    assert_eq!(env.call(&b, &bob).await, StatusCode::OK);
+    let held = ticket(ADA, None);
+    let mut hers = env.media(&b, &held).await.expect("ada on B");
+    let mut his = env.media(&b, &ticket(BOB, None)).await.expect("bob on B");
+    assert!(alive(&mut hers).await);
+
+    let r = env
+        .http
+        .patch(format!("{}/v1/teams/{team}/members/{ADA}", env.base))
+        .bearer_auth(&bob.token)
+        .header(SESSION, &bob.session)
+        .json(&json!({"role": "member"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    assert!(closed(&mut hers, Duration::from_secs(3)).await, "ada cut");
+    assert_eq!(env.media(&b, &held).await.err(), Some(403), "held ticket");
+    assert_eq!(env.call(&b, &ada).await, StatusCode::FORBIDDEN);
+    assert!(alive(&mut his).await, "bob keeps his stream");
+    env.stop.cancel();
+}
+
+#[tokio::test]
 async fn internal_routes_refuse_requests_that_came_through_a_proxy() {
     let env = Env::start().await;
     let url = format!("{}/internal/v1/accounts/{ADA}", env.base);

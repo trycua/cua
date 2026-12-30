@@ -694,6 +694,7 @@ mod bulk {
     use cua_proto::bulk::{Header, SLOT_BYTES};
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// The lane's file with `header`, `slots` of content bytes `b'S'`.
     fn disk(dir: &std::path::Path, header: &Header, bytes: u64) -> std::path::PathBuf {
@@ -842,5 +843,56 @@ mod bulk {
         let e = error(env.download_with("/x", Default::default(), &mut sink)).await;
         assert!(e.to_string().contains("the sink is gone"), "{e:?}");
         assert!(sink.got.is_empty());
+    }
+
+    /// A guest that stored other bytes than it was sent: its answer names
+    /// them, over the lane and over the network alike.
+    #[tokio::test]
+    async fn an_upload_the_guest_stored_as_other_bytes_is_not_a_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = Header::new([9; 16]);
+        let path = disk(dir.path(), &header, header.disk_bytes());
+        let stored = hex::encode(Sha256::digest(b"other bytes"));
+        let (commits, aborts) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (committed, aborted) = (commits.clone(), aborts.clone());
+        let env = guest(
+            move |method, body| match method {
+                "GetCapabilities" => capabilities(&header),
+                "BeginUpload" => answer(&pb::BeginUploadResponse {
+                    upload_id: "u".into(),
+                    ..Default::default()
+                }),
+                "UploadChunk" => {
+                    let r: pb::UploadChunkRequest = prost::Message::decode(body).unwrap();
+                    answer(&pb::UploadChunkResponse {
+                        received_bytes: r.offset + r.bulk_len + r.data.len() as u64,
+                        ..Default::default()
+                    })
+                }
+                "CommitUpload" => {
+                    committed.fetch_add(1, Ordering::SeqCst);
+                    answer(&pb::CommitUploadResponse {
+                        sha256: stored.clone(),
+                        ..Default::default()
+                    })
+                }
+                "AbortUpload" => {
+                    aborted.fetch_add(1, Ordering::SeqCst);
+                    answer(&pb::AbortUploadResponse::default())
+                }
+                _ => answer(&pb::WriteFileResponse {
+                    sha256: stored.clone(),
+                    ..Default::default()
+                }),
+            },
+            same,
+        )
+        .await;
+        assert!(env.attach_bulk(&path).await);
+        let upload = env.upload("/x", vec![7u8; 9 << 20], UploadOptions::default());
+        let e = error(upload).await;
+        assert!(matches!(e, Error::ChecksumMismatch { .. }), "{e:?}");
+        assert_eq!(aborts.load(Ordering::SeqCst), 1, "the lane was used");
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
     }
 }

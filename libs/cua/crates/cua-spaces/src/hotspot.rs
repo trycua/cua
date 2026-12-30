@@ -481,21 +481,23 @@ impl crate::Spaces {
     }
 
     /// Stops the hotspot of one Space, or of every Space when `None`.
-    /// Returns the Spaces that were stopped.
+    /// Returns the Spaces that were stopped. A guest that does not answer
+    /// keeps none of the others going: every one is stopped, and the first
+    /// failure is returned after that.
     pub async fn hotspot_stop(&self, space: Option<&str>) -> Result<Vec<String>> {
         let mut map = self.inner.hotspots.lock().await;
         let keys: Vec<String> = match space {
             Some(s) => vec![self.resolve(s)?.to_string()],
             None => map.keys().cloned().collect(),
         };
-        let mut stopped = vec![];
-        for k in keys {
-            if let Some(h) = map.remove(&k) {
-                h.stop().await?;
-                stopped.push(k);
-            }
-        }
-        Ok(stopped)
+        let stops = keys.into_iter().filter_map(|k| {
+            let h = map.remove(&k)?;
+            Some(async move { h.stop().await.map(|()| k) })
+        });
+        futures_util::future::join_all(stops)
+            .await
+            .into_iter()
+            .collect()
     }
 
     /// Status of the hotspots this process serves (or of one Space).
@@ -574,5 +576,28 @@ mod tests {
             .reattach_hotspot(&key, own, HotspotOptions::default())
             .await;
         assert_eq!(r, Ok(Attempt::Unsupported));
+    }
+
+    #[tokio::test]
+    async fn stopping_every_hotspot_goes_on_past_a_guest_that_does_not_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::Spaces::builder().home(home.path()).build();
+        let mut guests = vec![];
+        for name in ["a", "b", "c"] {
+            // None of them knows StopHotspot.
+            let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+            let key = spaces
+                .add(&guest.url(), None, Some(name.into()))
+                .await
+                .unwrap()
+                .id;
+            let hotspot = Hotspot::fake(spaces.space(&key).await.unwrap(), name);
+            spaces.inner.hotspots.lock().await.insert(key, hotspot);
+            guests.push(guest);
+        }
+        // The failure is still told, and nothing is left sharing the network.
+        assert!(spaces.hotspot_stop(None).await.is_err());
+        let left = spaces.inner.hotspots.lock().await.len();
+        assert_eq!(left, 0, "{left} hotspots still share this network");
     }
 }

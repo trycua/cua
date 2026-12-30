@@ -1168,7 +1168,7 @@ pub(crate) async fn next_message<T>(
     }
 }
 
-fn verify(expected: &str, actual: &str) -> Result<()> {
+pub(crate) fn verify(expected: &str, actual: &str) -> Result<()> {
     if expected.eq_ignore_ascii_case(actual) {
         Ok(())
     } else {

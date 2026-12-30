@@ -557,6 +557,7 @@ impl SpacesdClient {
                     sha256: sha.to_string(),
                 }))
                 .await?;
+            crate::fs::verify(sha, &committed.sha256)?;
             Ok(committed)
         };
         match run.await {

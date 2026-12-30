@@ -143,6 +143,9 @@ impl Coordinator {
         if run.trim().is_empty() {
             return Err(CoordError::Invalid("a run needs an id".into()));
         }
+        if let Some(why) = cua_cluster::model::bad_run_id(run).or_else(|| spec.spec.unrunnable()) {
+            return Err(CoordError::Invalid(why));
+        }
         if spec.min == 0 || spec.max < spec.min || spec.max > gang::MAX_NODES {
             return Err(CoordError::Invalid(format!(
                 "nodes must be 1 <= min <= max <= {} (got {}:{})",
@@ -150,9 +153,6 @@ impl Coordinator {
                 spec.min,
                 spec.max
             )));
-        }
-        if spec.spec.argv.is_empty() || spec.spec.argv[0].trim().is_empty() {
-            return Err(CoordError::Invalid("a run needs a command".into()));
         }
         let outs = self
             .persist_ops(vec![Op::GangSubmit {

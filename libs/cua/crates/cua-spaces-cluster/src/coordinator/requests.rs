@@ -384,7 +384,7 @@ fn jobs_of(s: &mut Submit, run: &str, max_attempts: u32) -> Result<Vec<NewJob>, 
             )));
         }
         out.run_id = run.to_string();
-        check_kind_and_bundle(&out)?;
+        cua_cluster::model::JobKind::parse(&out.kind).map_err(invalid)?;
         Ok(out)
     };
     if !s.jobs.is_empty() {
@@ -474,20 +474,6 @@ fn template_of(s: &Submit) -> Result<JobSpec, CoordError> {
     })
 }
 
-/// A job's bundle is small, and its kind is one there is (the removed native
-/// kind is refused).
-fn check_kind_and_bundle(spec: &JobSpec) -> Result<(), CoordError> {
-    cua_cluster::model::JobKind::parse(&spec.kind).map_err(invalid)?;
-    if spec.bundle.len() > cua_cluster::model::MAX_BUNDLE {
-        return Err(invalid(format!(
-            "the bundle is {} bytes; at most {} (1 MiB): leave data out of it",
-            spec.bundle.len(),
-            cua_cluster::model::MAX_BUNDLE
-        )));
-    }
-    Ok(())
-}
-
 /// A gang submit: one command on `nodes` hosts at once.
 fn gang_of(s: &mut Submit, run: &str) -> Result<super::gang::GangSpec, CoordError> {
     if !s.jobs.is_empty() || s.count > 1 {
@@ -529,7 +515,7 @@ fn gang_of(s: &mut Submit, run: &str) -> Result<super::gang::GangSpec, CoordErro
     spec.arch = template.arch;
     spec.accelerator = template.accelerator;
     spec.run_id = run.to_string();
-    check_kind_and_bundle(&spec)?;
+    cua_cluster::model::JobKind::parse(&spec.kind).map_err(invalid)?;
     Ok(super::gang::GangSpec {
         min: nodes.min,
         max: nodes.max,

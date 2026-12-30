@@ -1332,9 +1332,12 @@ impl Coordinator {
         if run.trim().is_empty() {
             return Err(CoordError::Invalid("a run needs an id".into()));
         }
+        if let Some(why) = cua_cluster::model::bad_run_id(run) {
+            return Err(CoordError::Invalid(why));
+        }
         for j in &jobs {
-            if j.spec.argv.is_empty() {
-                return Err(CoordError::Invalid(format!("job {} has no command", j.key)));
+            if let Some(why) = j.spec.unrunnable() {
+                return Err(CoordError::Invalid(format!("job {:?}: {why}", j.key)));
             }
         }
         let n = jobs.len();
@@ -3864,6 +3867,63 @@ mod tests {
             let g = c.sched.lock().unwrap();
             assert_eq!(g.run_limits.get(run).copied().unwrap_or(0), own, "{run}");
         }
+    }
+
+    /// A job every host refuses is refused at the submit: a host's refusal
+    /// means "no room here", so it would be offered again for ever.
+    #[tokio::test]
+    async fn a_job_no_host_runs_is_refused_at_the_submit() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = coordinator(dir.path()).await;
+        let ok = || JobSpec {
+            argv: vec!["true".into()],
+            ..Default::default()
+        };
+        let blank = JobSpec {
+            argv: vec![" ".into()],
+            ..ok()
+        };
+        let large = JobSpec {
+            bundle: vec![0; cua_cluster::model::MAX_BUNDLE + 1],
+            ..ok()
+        };
+        let control = JobSpec {
+            run_id: "r\u{1}".into(),
+            ..ok()
+        };
+        for (run, spec) in [("r", blank), ("r", large), ("r", control), ("r\u{1}", ok())] {
+            let job = NewJob {
+                key: "k".into(),
+                spec: spec.clone(),
+                max_attempts: 1,
+            };
+            let e = c.submit(run, 1, vec![job]).await;
+            assert!(matches!(e, Err(CoordError::Invalid(_))), "{e:?}");
+            let gang = gang::GangSpec {
+                min: 1,
+                max: 1,
+                retries: 1,
+                spec,
+                policy: Default::default(),
+            };
+            let e = c.submit_gang(run, gang).await;
+            assert!(matches!(e, Err(CoordError::Invalid(_))), "{e:?}");
+        }
+        let rows: i64 = c
+            .store()
+            .call(|c| {
+                c.query_row(
+                    "SELECT (SELECT count(*) FROM jobs) + (SELECT count(*) FROM gangs)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "nothing was recorded");
+        assert!(c.sched.lock().unwrap().run_limits.is_empty());
+        c.stop();
     }
 
     /// A submit the pool log does not take leaves no limit behind either: the

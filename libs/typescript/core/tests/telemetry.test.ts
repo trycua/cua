@@ -81,6 +81,19 @@ describe('Telemetry', () => {
       expect(make({ CUA_TELEMETRY: v }).telemetry.enabled).toBe(false);
     });
 
+    it.each(['disabled', 'disable', 'never', 'n'])('CUA_TELEMETRY=%s is not a yes', (v) => {
+      expect(make({ CUA_TELEMETRY: v }).telemetry.enabled).toBe(false);
+    });
+
+    it('CUA_TELEMETRY=enabled turns it on, in CI too', () => {
+      expect(make({ CI: 'true', CUA_TELEMETRY: 'enabled' }).telemetry.enabled).toBe(true);
+    });
+
+    it('legacy switches accept disabled and enabled', () => {
+      expect(make({ CUA_TELEMETRY_ENABLED: 'disabled' }).telemetry.enabled).toBe(false);
+      expect(make({ CUA_TELEMETRY_DISABLED: 'enabled' }).telemetry.enabled).toBe(false);
+    });
+
     it('DO_NOT_TRACK disables, even with CUA_TELEMETRY=1', () => {
       expect(make({ DO_NOT_TRACK: '1' }).telemetry.enabled).toBe(false);
       expect(make({ DO_NOT_TRACK: 'true', CUA_TELEMETRY: '1' }).telemetry.enabled).toBe(false);
@@ -118,6 +131,11 @@ describe('Telemetry', () => {
       'telemetry . enabled = "off"',
       '"telemetry"."enabled" = 0',
       '[telemetry]\nenabled = "off"# machine',
+      'telemetry = "off"',
+      'telemetry = false # machine',
+      '[telemetry]\nenabled = "never"',
+      '[telemetry]\nenabled = 0.0',
+      'telemetry = { enabled = "never" }',
     ])('honors the machine setting written as %j', (toml) => {
       fs.mkdirSync(path.join(home, '.cua'));
       fs.writeFileSync(path.join(home, '.cua', 'config.toml'), `${toml}\n`);
@@ -131,6 +149,9 @@ describe('Telemetry', () => {
       '[telemetry]\n[[other]]\nenabled = "off"',
       '[other]\ntelemetry = { enabled = "off" }',
       '# telemetry.enabled = "off"',
+      'telemetry = "on"',
+      '[other]\ntelemetry = "off"',
+      'telemetry = { note = "off" }',
     ])('does not read an opt-out from %j', (toml) => {
       fs.mkdirSync(path.join(home, '.cua'));
       fs.writeFileSync(path.join(home, '.cua', 'config.toml'), `${toml}\n`);
@@ -144,7 +165,12 @@ describe('Telemetry', () => {
       expect(machineTelemetrySetting({ HOME: '', USERPROFILE: home })).toBe(false);
     });
 
-    it('an unrelated or unreadable config keeps the default', () => {
+    it('takes a config that exists but cannot be read as an opt-out', () => {
+      fs.mkdirSync(path.join(home, '.cua', 'config.toml'), { recursive: true });
+      expect(make().telemetry.enabled).toBe(false);
+    });
+
+    it('an unrelated or missing config keeps the default', () => {
       fs.mkdirSync(path.join(home, '.cua'));
       fs.writeFileSync(path.join(home, '.cua', 'config.toml'), '[other]\nenabled = "off"\n');
       expect(make().telemetry.enabled).toBe(true);
@@ -157,6 +183,18 @@ describe('Telemetry', () => {
 
     it.each([...CI_ENV_VARS])('is off by default in CI (%s)', (name) => {
       expect(isTelemetryEnabledFromEnv({ [name]: 'true' })).toBe(false);
+    });
+
+    it.each([
+      'TEAMCITY_VERSION',
+      'TRAVIS',
+      'APPVEYOR',
+      'BITBUCKET_BUILD_NUMBER',
+      'CODEBUILD_BUILD_ID',
+      'DRONE',
+      'HUDSON_URL',
+    ])('is off by default in CI systems that may not set CI (%s)', (name) => {
+      expect(make({ [name]: '2024.1' }).telemetry.enabled).toBe(false);
     });
 
     it('CUA_TELEMETRY=1 or on re-enables in CI', () => {
@@ -303,6 +341,61 @@ describe('Telemetry', () => {
       telemetry.recordEvent('evt');
       client.shutdown.mockRejectedValue('Timeout while shutting down PostHog');
       await expect(telemetry.shutdown()).resolves.toBeUndefined();
+    });
+
+    it('stops requests and retries when it gives up, so the program can exit', async () => {
+      const { telemetry, client, factory } = make();
+      const network = vi.fn(
+        (_url: string, init: RequestInit) =>
+          new Promise<Response>((_, reject) => {
+            init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+          })
+      );
+      vi.stubGlobal('fetch', network);
+      try {
+        const { fetch: send } = factory.mock.calls[0][1];
+        const settled = vi.fn();
+        void send('https://posthog.test', {}).then(settled);
+        client.shutdown.mockRejectedValue('Timeout while shutting down PostHog');
+        await telemetry.shutdown();
+        await vi.waitFor(() => expect(settled).toHaveBeenCalled(), { timeout: 200 });
+        // PostHog retries after any answer that is not a success
+        expect(settled.mock.calls[0][0].status).toBe(200);
+        expect((await send('https://posthog.test', {})).status).toBe(200);
+        expect(network).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("keeps PostHog's own request timeout", async () => {
+      const { factory } = make();
+      const network = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}'));
+      vi.stubGlobal('fetch', network);
+      try {
+        const timeout = new AbortController();
+        await factory.mock.calls[0][1].fetch('https://posthog.test', { signal: timeout.signal });
+        timeout.abort();
+        expect(network.mock.calls[0][1].signal?.aborted).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('waits for a shutdown that is already in progress', async () => {
+      const { telemetry, client } = make();
+      let finish!: () => void;
+      client.shutdown.mockReturnValueOnce(
+        new Promise((resolve) => (finish = () => resolve(undefined)))
+      );
+      void telemetry.shutdown();
+      const second = vi.fn();
+      const waiting = telemetry.shutdown().then(second);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(second).not.toHaveBeenCalled();
+      finish();
+      await waiting;
+      expect(client.shutdown).toHaveBeenCalledTimes(1);
     });
 
     it('is bounded and does not wait for a separate flush first', async () => {

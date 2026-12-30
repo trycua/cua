@@ -88,3 +88,12 @@ it('drops an event that PostHog is still preparing', async () => {
   await telemetry.shutdown();
   expect(send).not.toHaveBeenCalled();
 });
+
+it('drops events that shutdown() is still sending on disable(), even if enable() follows', async () => {
+  const telemetry = await start();
+  const closing = telemetry.shutdown();
+  void telemetry.disable();
+  telemetry.enable();
+  await closing;
+  expect(send).not.toHaveBeenCalled();
+});

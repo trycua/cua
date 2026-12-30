@@ -25,8 +25,8 @@ const CORE_VERSION = typeof __CUA_VERSION__ === 'string' ? __CUA_VERSION__ : 'un
 export const PUBLIC_POSTHOG_API_KEY = 'phc_eSkLnbLxsnYFaXksif1ksbrNzYlJShr35miFLDppF14';
 export const PUBLIC_POSTHOG_HOST = 'https://eu.i.posthog.com';
 
-const FALSY = new Set(['0', 'false', 'no', 'off']);
-const TRUTHY = new Set(['1', 'true', 'yes', 'on']);
+const FALSY = new Set(['0', 'false', 'no', 'off', 'disable', 'disabled']);
+const TRUTHY = new Set(['1', 'true', 'yes', 'on', 'enable', 'enabled']);
 
 export const CI_ENV_VARS = [
   'CI',
@@ -37,6 +37,13 @@ export const CI_ENV_VARS = [
   'JENKINS_URL',
   'TF_BUILD',
   'CONTINUOUS_INTEGRATION',
+  'TEAMCITY_VERSION',
+  'TRAVIS',
+  'APPVEYOR',
+  'BITBUCKET_BUILD_NUMBER',
+  'CODEBUILD_BUILD_ID',
+  'DRONE',
+  'HUDSON_URL',
 ] as const;
 
 type Env = Record<string, string | undefined>;
@@ -54,9 +61,9 @@ export function isCI(env: Env = process.env): boolean {
 /**
  * Shared Cua telemetry enablement rules.
  *
- * Off when DO_NOT_TRACK is non-empty and not "0", CUA_TELEMETRY is
- * 0/false/no/off, legacy CUA_TELEMETRY_ENABLED is 0/false/no/off, or legacy
- * CUA_TELEMETRY_DISABLED is truthy. Then the machine setting
+ * Off when DO_NOT_TRACK is non-empty and not "0", CUA_TELEMETRY is anything
+ * but empty or 1/true/yes/on/enabled, legacy CUA_TELEMETRY_ENABLED is
+ * 0/false/no/off/disabled, or legacy CUA_TELEMETRY_DISABLED is truthy. Then the machine setting
  * (`[telemetry] enabled` in `$CUA_HOME/config.toml`, default
  * `~/.cua/config.toml`, written by `cua telemetry off` and the Cua Spaces
  * app) decides; CUA_TELEMETRY=1 wins over it. Off by default in CI unless
@@ -81,9 +88,11 @@ function telemetryChoice(env: Env, homeDir?: string): boolean | undefined {
 
 function optedOutByEnv(env: Env): boolean {
   const dnt = norm(env.DO_NOT_TRACK);
+  const cua = norm(env.CUA_TELEMETRY);
   return (
     (dnt !== '' && dnt !== '0') ||
-    FALSY.has(norm(env.CUA_TELEMETRY)) ||
+    // Somebody set the switch, so a word it does not know is not a yes
+    (cua !== '' && !TRUTHY.has(cua)) ||
     FALSY.has(norm(env.CUA_TELEMETRY_ENABLED)) ||
     TRUTHY.has(norm(env.CUA_TELEMETRY_DISABLED))
   );
@@ -96,10 +105,13 @@ function parseSampleRate(value: string | undefined): number {
   return Number.isNaN(rate) ? 0 : rate;
 }
 
-/** The home directory, or '' for a user without one, for which Node throws. */
+/**
+ * The home directory, or '' for a user without one, for which Node throws. With HOME set to an
+ * empty string os.homedir() is empty too, but the account still has a home.
+ */
 function findHomeDir(): string {
   try {
-    return os.homedir();
+    return os.homedir() || os.userInfo().homedir;
   } catch {
     return '';
   }
@@ -122,19 +134,18 @@ function tomlKeyPath(key: string): string {
   return parts.map((part) => part.replace(/^(["'])(.*)\1$/, '$2')).join('.');
 }
 
-function parseSwitch(scalar: string): boolean | undefined {
+/** A value that is neither on nor off may be meant as an opt-out, so it is off. */
+function parseSwitch(scalar: string): boolean {
   const value = norm(scalar.replace(/^(["'])(.*)\1$/, '$2'));
-  if (FALSY.has(value) || value === 'disable' || value === 'disabled') return false;
-  if (TRUTHY.has(value) || value === 'enable' || value === 'enabled') return true;
-  if (/^[+-]?\d+$/.test(value)) return Number(value) !== 0;
-  return undefined;
+  return TRUTHY.has(value) || (/^[+-]?\d+$/.test(value) && Number(value) !== 0);
 }
 
 /**
  * The machine-wide switch, `[telemetry] enabled` in `$CUA_HOME/config.toml`
  * (default `~/.cua/config.toml`), if set. Reads the usual TOML spellings of that key,
  * as the other Cua programs do: the `[telemetry]` table the Cua CLI writes, a
- * root `telemetry.enabled` key and `telemetry = { enabled = ... }`.
+ * root `telemetry.enabled` key, `telemetry = { enabled = ... }` and `telemetry = "off"`.
+ * A file that exists but cannot be read may hold an opt-out, so it is off.
  */
 export function machineTelemetrySetting(
   env: Env = process.env,
@@ -148,8 +159,8 @@ export function machineTelemetrySetting(
   let text: string;
   try {
     text = fs.readFileSync(path.join(dir, 'config.toml'), 'utf-8');
-  } catch {
-    return undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : false;
   }
   let table = '';
   for (const raw of text.split(/\r?\n/)) {
@@ -163,7 +174,8 @@ export function machineTelemetrySetting(
     if (!pair) continue;
     const key = table + tomlKeyPath(pair[1]);
     if (key === 'telemetry.enabled') return parseSwitch(TOML_SCALAR.exec(pair[2])?.[0] ?? '');
-    if (key === 'telemetry' && pair[2].startsWith('{')) {
+    if (key === 'telemetry') {
+      if (!pair[2].startsWith('{')) return parseSwitch(TOML_SCALAR.exec(pair[2])?.[0] ?? '');
       for (const [, inlineKey, value] of pair[2].matchAll(TOML_INLINE_PAIR)) {
         if (tomlKeyPath(inlineKey) === 'enabled') return parseSwitch(value);
       }
@@ -224,6 +236,10 @@ export class PostHogTelemetryClient {
   private dropping = 0;
   private startTime: number; // seconds
   private posthogClient?: PostHogLike;
+  /** Aborting this stops the requests and retries of the current client. */
+  private stopSending = new AbortController();
+  /** Clients that shutdown() is still closing. */
+  private readonly closing = new Map<AbortController, Promise<void>>();
   private counters = emptyCounters();
   private readonly clientFactory: PostHogFactory;
   private readonly env: Env;
@@ -296,15 +312,15 @@ export class PostHogTelemetryClient {
       if (!this.installationId) {
         this.installationId = this._getOrCreateInstallationId();
       }
+      const stopSending = new AbortController();
       this.posthogClient = this.clientFactory(this.config.posthog.apiKey, {
         host: this.config.posthog.host,
         flushAt: 20,
         flushInterval: 30000,
         disableGeoip: true,
-        // PostHog holds events for up to 30 seconds and still sends them after an opt-out, so check
-        // again when they are sent. Answering for the server makes it drop them.
-        fetch: async (url, init) => (this._maySend() ? fetch(url, init) : new Response('{}')),
+        fetch: (url, init) => this._send(url, init, stopSending.signal),
       });
+      this.stopSending = stopSending;
       this.initialized = true;
       this.logger.debug('PostHog client initialized');
       return true;
@@ -313,6 +329,22 @@ export class PostHogTelemetryClient {
         `Failed to initialize PostHog client: ${(error as Error)?.name ?? 'Error'}`
       );
       return false;
+    }
+  }
+
+  /**
+   * PostHog holds events for up to 30 seconds and still sends them after an opt-out, so check again
+   * when they are sent. It also retries for most of a minute, even after its shutdown() gave up,
+   * which keeps the host program running. Answering for the server makes it drop the events.
+   */
+  private async _send(url: string, init: RequestInit, stopped: AbortSignal): Promise<Response> {
+    if (stopped.aborted || !this._maySend()) return new Response('{}');
+    const signal = init.signal ? AbortSignal.any([init.signal, stopped]) : stopped;
+    try {
+      return await fetch(url, { ...init, signal });
+    } catch (error) {
+      if (stopped.aborted) return new Response('{}');
+      throw error;
     }
   }
 
@@ -448,6 +480,7 @@ export class PostHogTelemetryClient {
 
   /** Stop collecting, and drop what was collected but not sent yet. */
   async disable(): Promise<void> {
+    for (const stopSending of this.closing.keys()) stopSending.abort();
     // shutdown() may let go of the client while its events are being dropped
     const client = this.posthogClient;
     this.config.enabled = false;
@@ -468,19 +501,34 @@ export class PostHogTelemetryClient {
     return this._isActive();
   }
 
-  /** Send what is pending and close the client. Never throws, and gives up after a few seconds. */
+  /**
+   * Send what is pending and close the client. Never throws, and gives up after a few seconds.
+   * Also waits for an earlier call that is still sending.
+   */
   async shutdown(): Promise<void> {
     const client = this.posthogClient;
-    if (!client) return;
-    if (this._isActive()) {
-      this._captureCounters();
+    if (client) {
+      if (this._isActive()) {
+        this._captureCounters();
+      }
+      this.initialized = false;
+      this.posthogClient = undefined;
+      const { stopSending } = this;
+      this.closing.set(
+        stopSending,
+        this._close(client, stopSending).finally(() => this.closing.delete(stopSending))
+      );
     }
-    this.initialized = false;
-    this.posthogClient = undefined;
+    await Promise.all(this.closing.values());
+  }
+
+  private async _close(client: PostHogLike, stopSending: AbortController): Promise<void> {
     try {
       await client.shutdown(SHUTDOWN_TIMEOUT_MS);
     } catch (error) {
       this.logger.debug(`Failed to shut down telemetry: ${(error as Error)?.name ?? 'Error'}`);
+    } finally {
+      stopSending.abort();
     }
   }
 }

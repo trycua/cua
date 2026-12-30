@@ -36,7 +36,7 @@ const TAU = 2 * Math.PI;
 export function wrapAngle(a: number): number {
   let r = a % TAU;
   if (r > Math.PI) r -= TAU;
-  if (r < -Math.PI) r += TAU;
+  if (r <= -Math.PI) r += TAU;
   return r;
 }
 

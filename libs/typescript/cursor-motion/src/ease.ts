@@ -1,4 +1,5 @@
 /** Speed curves: how far along the path the cursor is at each moment. */
+import { requireFinite } from './geom';
 
 export type EaseName =
   | 'linear'
@@ -65,6 +66,7 @@ export function easeFn(ease: Ease): (t: number) => number {
   if (typeof ease === 'string') return NAMED[ease];
   if (ease.type === 'cubic_bezier') {
     const { x1, y1, x2, y2 } = ease as Extract<Ease, { type: 'cubic_bezier' }>;
+    requireFinite('cubic_bezier', x1, y1, x2, y2);
     return (t) => cubicBezier(x1, y1, x2, y2, t);
   }
   return NAMED[ease.type];

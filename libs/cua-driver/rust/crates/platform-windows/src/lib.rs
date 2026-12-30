@@ -28,6 +28,8 @@
 use cua_driver_core::wire::Wire;
 
 #[cfg(any(target_os = "windows", test))]
+mod capture_order;
+#[cfg(any(target_os = "windows", test))]
 mod cmdline_quote;
 pub mod diagnostics;
 #[cfg(target_os = "windows")]

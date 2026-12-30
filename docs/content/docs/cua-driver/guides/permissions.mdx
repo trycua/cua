@@ -395,10 +395,12 @@ Both state capture tools accept `capture_filter`. Omit it for ordinary
 capture. Supply `exclude_bundle_ids` or `exclude_pids` to add exclusions, or
 a nonempty `include_window_ids` list to isolate specific windows. Exclusions
 always win. On macOS, ScreenCaptureKit can remove a surface before composition.
-When masking a composited frame, the driver blacks out overlapping rectangles,
-so an allowed window can lose part of its image. A backend that cannot
-establish safe geometry, including an unsupported Wayland desktop capture,
-refuses the filtered request.
+When masking a composited frame, the driver keeps the visible parts of selected
+windows and blacks out areas covered by unselected windows in front. Background
+content can show through a translucent selection. The driver blacks out the
+entire rectangle of each excluded window, even behind a selection. A backend
+that cannot establish safe geometry or stacking order, including an unsupported
+Wayland desktop capture, refuses the filtered request.
 
 ## Host authorization
 

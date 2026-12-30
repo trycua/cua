@@ -98,14 +98,15 @@ async fn x11_visibility() -> anyhow::Result<()> {
     assert_eq!(std::env::var("CUA_TEST_PRIVATE_X11").as_deref(), Ok("1"));
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let (_control, control_windows) = fixture("control", root);
+    let (control, control_windows) = fixture("control", root);
     let (private, windows) = fixture("private", root);
     let pid = private.0.id();
     let target = windows[1];
     let adapter = SdkAdapter::load(CuaDriver::create(None)?).await?;
     let read = |filter| adapter.capture_frame(None, filter);
     let frame = read(CaptureFilter::default()).await?;
-    assert!(counts("baseline", &frame).iter().all(|n| *n > 5000));
+    let baseline = counts("baseline", &frame);
+    assert!(baseline.iter().all(|n| *n > 5000));
     let filter = CaptureFilter {
         exclude_pids: vec![pid],
         ..Default::default()
@@ -120,8 +121,32 @@ async fn x11_visibility() -> anyhow::Result<()> {
     };
     let frame = read(include.clone()).await?;
     let [pink, green, blue] = counts("included window", &frame);
-    assert!(pink > 5000);
+    assert_eq!(pink, baseline[0]);
     assert_eq!((green, blue), (0, 0));
+
+    // The blue backdrop covers both windows. Green is above it and partly
+    // behind pink. The selected pixels should match the original composite.
+    let frame = read(CaptureFilter {
+        include_window_ids: vec![windows[0]],
+        ..Default::default()
+    })
+    .await?;
+    assert_eq!(counts("occluded sibling", &frame), [0, baseline[1], 0]);
+    let frame = read(CaptureFilter {
+        include_window_ids: vec![control_windows[1], target],
+        ..Default::default()
+    })
+    .await?;
+    let [pink, green, blue] = counts("interleaved windows", &frame);
+    assert_eq!((pink, green), (baseline[0], 0));
+    assert!(blue > 5000);
+    let frame = read(CaptureFilter {
+        exclude_pids: vec![control.0.id()],
+        ..include.clone()
+    })
+    .await?;
+    assert_eq!(counts("excluded backdrop", &frame), [0; 3]);
+    assert!(frame.pixels.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
 
     let mut probes = Vec::new();
     for _ in 0..21 {

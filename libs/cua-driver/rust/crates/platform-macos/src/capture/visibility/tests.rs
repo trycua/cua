@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Opt-in native proof on a temporary extended display. No desktop images are saved.
+//! Stacking tests and opt-in native checks on a temporary extended display.
+//! No desktop images are saved.
 
 use super::*;
-use crate::{capture, virtual_display};
+use crate::{
+    capture,
+    events::{AxSignal, AxWait},
+    virtual_display,
+};
+use core_graphics::display::CGDisplay;
 use cua_driver_core::{desktop_state::Dispatch, image_utils::RgbaFrame, Restrictions};
 use serde_json::json;
 use std::{
@@ -13,10 +19,77 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn window_server_order_controls_occlusion_but_never_overrides_exclusions() {
+    use crate::windows::fixture;
+    let stack = front_to_back(
+        vec![
+            fixture(40, 4, 3, [4., 0., 4., 1.]),
+            fixture(90, 9, 0, [3., 0., 3., 1.]),
+            fixture(20, 2, 0, [1., 0., 6., 1.]),
+            fixture(60, 6, 0, [0., 0., 8., 1.]),
+        ],
+        &CaptureFilter::default(),
+    );
+    let extent = Frame::Points([0., 0., 8., 1.]);
+    for (include_window_ids, exclude_pids, expected) in [
+        (vec![40], vec![], vec![4, 5, 6, 7]),
+        (vec![20], vec![], vec![1, 2]),
+        (vec![20, 40], vec![], vec![1, 2, 4, 5, 6, 7]),
+        // The middle window is behind 40 and in front of 20.
+        (vec![20, 40], vec![9], vec![1, 2, 6, 7]),
+        (vec![40], vec![6], vec![]),
+    ] {
+        let policy = CaptureFilter {
+            include_window_ids,
+            exclude_pids,
+            ..Default::default()
+        };
+        let mut image = RgbaFrame::from_bgra(vec![255; 32], 8, 1).unwrap();
+        policy
+            .mask_stable(&mut image, extent, &stack, &stack)
+            .unwrap();
+        let visible: Vec<_> = (0..8)
+            .filter(|&x| image.rgba_at(x, 0) == [255; 4])
+            .collect();
+        assert_eq!(visible, expected, "{policy:?}");
+    }
+}
+
 struct Display(u32);
+
+impl Display {
+    fn create(name: &str) -> anyhow::Result<Self> {
+        let info = virtual_display::create_fixture(900, 660, name).map_err(anyhow::Error::msg)?;
+        let id = info.display_id;
+        let display = Self(id);
+        // The mode can have bounds before the extended display is active.
+        // Check the uncached online and active lists before launching AppKit.
+        AxWait::for_displays()
+            .until(Duration::from_secs(5), |_| {
+                (id != capture::displays::main_id()
+                    && virtual_display::list().contains(&info)
+                    && CGDisplay::active_displays().ok()?.contains(&id)
+                    && !CGDisplay::new(id).is_in_mirror_set())
+                .then_some(())
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("test display {id} did not become active and extended")
+            })?;
+        capture::invalidate_active_display_cache();
+        Ok(display)
+    }
+}
+
 impl Drop for Display {
     fn drop(&mut self) {
         virtual_display::remove(self.0).expect("remove test display");
+        // The next test must not save this disappearing display in its layout.
+        assert!(
+            virtual_display::wait_for_offline(self.0),
+            "display {} stayed online",
+            self.0
+        );
     }
 }
 
@@ -48,23 +121,33 @@ fn fixture(display: u32, role: &str, rendering: Option<&std::path::Path>) -> (Fi
         .split_whitespace()
         .map(|s| s.parse().unwrap())
         .collect();
-    assert!(!windows.is_empty(), "no fixture on the temporary display");
+    assert_eq!(
+        windows.len(),
+        2,
+        "missing {role} fixture on display {display}"
+    );
     // Rendering the view can finish before WindowServer commits the window.
     // The mask's input must correspond to the actual visible inventory.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !surfaces(&CaptureFilter::default()).is_ok_and(|visible| {
-        windows.iter().all(|id| {
-            visible
+    let pid = child.0.id();
+    let wait = AxWait::arm(pid as i32, &[AxSignal::Activated, AxSignal::KeyWindow]);
+    assert!(
+        wait.until_held(Duration::from_secs(5), Duration::from_millis(40), || {
+            let Ok(visible) = surfaces(&CaptureFilter::default()) else {
+                return false;
+            };
+            let owned = visible
                 .iter()
-                .any(|w| w.id == *id && w.pid == Some(child.0.id()))
-        })
-    }) {
-        assert!(
-            Instant::now() < deadline,
-            "fixture not visible in CGWindowList"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+                .filter(|w| w.pid == Some(pid) && windows.contains(&w.id))
+                .map(|w| w.id);
+            if role == "private" {
+                crate::apps::frontmost_pid_fresh() == Some(pid as i32)
+                    && owned.eq(windows.iter().rev().copied())
+            } else {
+                owned.count() == windows.len()
+            }
+        }),
+        "{role} fixture did not settle on display {display}"
+    );
     (child, windows)
 }
 
@@ -87,7 +170,7 @@ fn verify_pixels(
     pid: u32,
     target: u64,
     read: impl Fn(Option<&CaptureFilter>) -> anyhow::Result<RawCapture>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(usize, usize)> {
     let exclude = CaptureFilter {
         exclude_pids: vec![pid],
         ..Default::default()
@@ -107,7 +190,7 @@ fn verify_pixels(
     let [pink, green, blue] = counts(&format!("{backend} included"), read(Some(&isolate))?.image);
     assert!(pink > 4000);
     assert_eq!((green, blue), (0, 0));
-    Ok(())
+    Ok((baseline[0], pink))
 }
 
 /// Exercise the fallback mask with real WindowServer coordinates even on a
@@ -116,17 +199,13 @@ fn verify_pixels(
 #[test]
 #[ignore = "requires a disposable macOS GUI session and the AppKit fixture"]
 fn native_appkit_masking() -> anyhow::Result<()> {
-    let display = Display(
-        virtual_display::create(900, 660, "AppKit masking test")
-            .map_err(anyhow::Error::msg)?
-            .display_id,
-    );
+    let display = Display::create("AppKit masking test")?;
     let id = display.0;
     assert_ne!(id, capture::displays::main_id());
     let dir = tempfile::tempdir()?;
     let public = dir.path().join("public.png");
     let sensitive = dir.path().join("sensitive.png");
-    let (_control, _) = fixture(id, "control", Some(&public));
+    let (control, _) = fixture(id, "control", Some(&public));
     let (private, windows) = fixture(id, "private", Some(&sensitive));
     let mut frame = RgbaFrame::from_png(&std::fs::read(public)?)?;
     let overlay = RgbaFrame::from_png(&std::fs::read(sensitive)?)?;
@@ -141,7 +220,7 @@ fn native_appkit_masking() -> anyhow::Result<()> {
         }
     }
     let read = || RawCapture::whole(frame.clone());
-    verify_pixels(
+    let (baseline, included) = verify_pixels(
         "AppKit + CGWindowList",
         private.0.id(),
         windows[1],
@@ -149,7 +228,18 @@ fn native_appkit_masking() -> anyhow::Result<()> {
             Some(filter) => masked(id, filter, read),
             None => read(),
         },
-    )
+    )?;
+    assert_eq!(included, baseline, "the backdrop erased target pixels");
+    // Prove the background covers the target. Once its owner is excluded,
+    // even the selected foreground rectangle must be completely black.
+    let policy = CaptureFilter {
+        exclude_pids: vec![control.0.id()],
+        include_window_ids: vec![windows[1]],
+        ..Default::default()
+    };
+    let image = masked(id, &policy, read)?.image;
+    assert!(image.pixels.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+    Ok(())
 }
 
 #[test]
@@ -164,18 +254,13 @@ fn native_display_visibility() -> anyhow::Result<()> {
         !capture::tool::disabled(),
         "the system capture fallback must be enabled"
     );
-    let display = Display(
-        virtual_display::create(900, 660, "Capture visibility test")
-            .map_err(anyhow::Error::msg)?
-            .display_id,
-    );
+    let display = Display::create("Capture visibility test")?;
     let id = display.0;
     assert_ne!(id, capture::displays::main_id());
     let (_control, _) = fixture(id, "control", None);
     let (private, windows) = fixture(id, "private", None);
     let pid = private.0.id();
     let target = windows[1];
-    std::thread::sleep(Duration::from_millis(500));
     for native in [true, false] {
         let backend = if native { "SCK" } else { "system tool" };
         let read = |filter: Option<&CaptureFilter>| {
@@ -197,14 +282,9 @@ fn native_display_visibility() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a disposable macOS GUI session and the AppKit fixture"]
 fn native_ambient_context() -> anyhow::Result<()> {
-    let display = Display(
-        virtual_display::create(900, 660, "Ambient context test")
-            .map_err(anyhow::Error::msg)?
-            .display_id,
-    );
+    let display = Display::create("Ambient context test")?;
     assert_ne!(display.0, capture::displays::main_id());
     let (private, windows) = fixture(display.0, "private", None);
-    std::thread::sleep(Duration::from_millis(500));
     verify_context(display.0, private.0.id(), windows[1], false)
 }
 

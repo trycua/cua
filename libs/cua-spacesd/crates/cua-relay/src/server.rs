@@ -1586,7 +1586,9 @@ impl Relay {
         }
     }
 
-    /// Serves on `listener` until the future `shutdown` resolves.
+    /// Serves on `listener` until the future `shutdown` resolves. What a client
+    /// may hold open without asking for anything is bounded, whatever the
+    /// relay's mode: see [`HEADER_READ_TIMEOUT`] and [`MAX_HEADER_BYTES`].
     pub async fn serve(
         self,
         listener: tokio::net::TcpListener,
@@ -1595,20 +1597,6 @@ impl Relay {
         if self.config.mesh.enabled {
             crate::mesh::spawn(&self);
         }
-        // Small frames (gRPC calls, yamux window updates, heartbeats) must
-        // not wait for Nagle: with delayed ACKs each relayed call took about
-        // 80 ms longer than the network round trip.
-        use axum::serve::ListenerExt as _;
-        let (listener, bounded) = if self.config.push.is_some() {
-            (None, Some(listener))
-        } else {
-            (
-                Some(listener.tap_io(|tcp| {
-                    let _ = tcp.set_nodelay(true);
-                })),
-                None,
-            )
-        };
         self.meter.spawn();
         {
             let relay = self.clone();
@@ -1626,45 +1614,9 @@ impl Relay {
         #[cfg(feature = "hosted")]
         crate::team_sharing::spawn(&self);
         crate::tcp_shares::spawn(&self);
-        let handle = self.clone();
-        // With phone support on, the relay bounds what a client may hold open
-        // before it has said anything: a header that does not finish, or one
-        // that is too large, costs the relay nothing for long.
-        if let Some(listener) = bounded {
-            return self.serve_bounded(listener, shutdown).await;
-        }
-        axum::serve(
-            listener.expect("the plain listener"),
-            self.router()
-                .into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            // Drain, then machines and mesh nodes reconnect at once, to the
-            // relay that replaces this one (CUA-1774).
-            handle.drain().await.log();
-            // Keep the last minutes of usage and of mesh `last_seen`
-            // across a restart.
-            handle.meter.persist(true);
-            handle.mesh.flush_last_seen();
-            handle.flush_state().await;
-        })
-        .await
-    }
-
-    /// [`Self::serve`] for a relay with phone support on: the same router, with a
-    /// time limit on a request's headers ([`HEADER_READ_TIMEOUT`]) and a bound on
-    /// their size ([`MAX_HEADER_BYTES`]).
-    async fn serve_bounded(
-        self,
-        listener: tokio::net::TcpListener,
-        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> std::io::Result<()> {
-        use hyper_util::rt::TokioTimer;
-        use hyper_util::server::conn::auto::Builder;
-        use tower::ServiceExt as _;
         let router = self.router();
         let tracker = tokio_util::task::TaskTracker::new();
+        let closing = CancellationToken::new();
         let stop = {
             let handle = self.clone();
             async move {
@@ -1693,27 +1645,17 @@ impl Relay {
                             continue;
                         }
                     };
+                    // Small frames (gRPC calls, yamux window updates,
+                    // heartbeats) must not wait for Nagle: with delayed ACKs
+                    // each relayed call took about 80 ms longer than the
+                    // network round trip.
                     let _ = tcp.set_nodelay(true);
-                    let router = router.clone();
-                    tracker.spawn(async move {
-                        let service = hyper::service::service_fn(move |mut request: http::Request<hyper::body::Incoming>| {
-                            request.extensions_mut().insert(axum::extract::ConnectInfo(remote));
-                            let router = router.clone();
-                            async move { router.oneshot(request.map(axum::body::Body::new)).await }
-                        });
-                        let mut builder = Builder::new(TokioExecutor::new());
-                        builder
-                            .http1()
-                            .timer(TokioTimer::new())
-                            .header_read_timeout(HEADER_READ_TIMEOUT)
-                            .max_buf_size(MAX_HEADER_BYTES);
-                        // Upgrades are needed for the machines' tunnels and WebSockets.
-                        let _ = builder.serve_connection_with_upgrades(TokioIo::new(tcp), service).await;
-                    });
+                    tracker.spawn(serve_connection(tcp, remote, router.clone(), closing.clone()));
                 }
             }
         }
         // Let requests in flight finish, for a moment.
+        closing.cancel();
         tracker.close();
         let _ = tokio::time::timeout(Duration::from_secs(10), tracker.wait()).await;
         Ok(())
@@ -1725,6 +1667,150 @@ impl Relay {
             use subtle::ConstantTimeEq as _;
             t.len() == presented.len() && bool::from(t.as_bytes().ct_eq(presented.as_bytes()))
         })
+    }
+}
+
+/// Serves one connection until it ends, `closing` is cancelled, or it has had
+/// no request open for [`HEADER_READ_TIMEOUT`].
+///
+/// hyper's own header timeout starts only once it knows the protocol, and it
+/// has none for HTTP/2: a client that sends nothing, part of an HTTP/2
+/// preface, or a preface and no request would hold its descriptor for good.
+async fn serve_connection(
+    tcp: tokio::net::TcpStream,
+    remote: SocketAddr,
+    router: Router,
+    closing: CancellationToken,
+) {
+    use tower::ServiceExt as _;
+    let (open, mut requests) = tokio::sync::watch::channel(0usize);
+    let open = Arc::new(open);
+    let service = {
+        let open = open.clone();
+        hyper::service::service_fn(move |mut request: http::Request<hyper::body::Incoming>| {
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(remote));
+            let answer = router.clone().oneshot(request.map(axum::body::Body::new));
+            let request = OpenRequest::new(&open);
+            async move {
+                let response = answer.await?;
+                Ok::<_, std::convert::Infallible>(response.map(|body| OpenBody {
+                    body,
+                    rest: bytes::Bytes::new(),
+                    _request: request,
+                }))
+            }
+        })
+    };
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .max_buf_size(MAX_HEADER_BYTES);
+    // Upgrades are needed for the machines' tunnels and WebSockets.
+    let connection = builder.serve_connection_with_upgrades(TokioIo::new(tcp), service);
+    tokio::pin!(connection);
+    let mut told = false;
+    loop {
+        tokio::select! {
+            _ = &mut connection => return,
+            () = idle(&mut requests) => {
+                // Told to go once already, and still here with nothing to do.
+                if told {
+                    return;
+                }
+            }
+            () = closing.cancelled(), if !told => {}
+        }
+        // Ends an idle connection; HTTP/2 announces it first, so a request
+        // already on its way is answered.
+        told = true;
+        connection.as_mut().graceful_shutdown();
+    }
+}
+
+/// Resolves once no request has been open for [`HEADER_READ_TIMEOUT`].
+/// The caller keeps a sender of `requests`.
+async fn idle(requests: &mut tokio::sync::watch::Receiver<usize>) {
+    loop {
+        let open = *requests.borrow_and_update() > 0;
+        if open {
+            let _ = requests.changed().await;
+        } else if tokio::time::timeout(HEADER_READ_TIMEOUT, requests.changed())
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Counts a request as open on its connection until this is dropped.
+struct OpenRequest(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl OpenRequest {
+    fn new(open: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+        open.send_modify(|n| *n += 1);
+        Self(open.clone())
+    }
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Most bytes of a response handed to the connection at once.
+const PIECE_BYTES: usize = 16 * 1024;
+
+/// A response body: its request is open until this is sent or given up. Handed
+/// over in pieces of [`PIECE_BYTES`], so that it is not done while a slow
+/// client still has much of it to read.
+struct OpenBody {
+    body: axum::body::Body,
+    /// What is left of the last frame.
+    rest: bytes::Bytes,
+    _request: OpenRequest,
+}
+
+impl http_body::Body for OpenBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+        if self.rest.is_empty() {
+            match std::task::ready!(std::pin::Pin::new(&mut self.body).poll_frame(cx)) {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) => self.rest = data,
+                    Err(trailers) => return Poll::Ready(Some(Ok(trailers))),
+                },
+                end => return Poll::Ready(end),
+            }
+        }
+        let len = self.rest.len().min(PIECE_BYTES);
+        let piece = self.rest.split_to(len);
+        Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty() && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let (body, rest) = (self.body.size_hint(), self.rest.len() as u64);
+        let mut hint = http_body::SizeHint::new();
+        hint.set_lower(body.lower().saturating_add(rest));
+        if let Some(upper) = body.upper().and_then(|n| n.checked_add(rest)) {
+            hint.set_upper(upper);
+        }
+        hint
     }
 }
 
@@ -3147,9 +3233,10 @@ fn has_forwardable_credential(
             .any(|p| crate::grants::subprotocol_ticket(p).is_some())
 }
 
-/// With phone support on: how long a client may take to send the headers of a request.
+/// How long a client may take to send the headers of a request, and how long a
+/// connection may stay open with no request on it.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// With phone support on: the most a request's headers may take (hyper's buffer for them).
+/// The most a request's headers may take (hyper's buffer for them).
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 
 /// The refusal of a client stream past what a computer's tunnel carries.
@@ -6319,5 +6406,114 @@ mod tests {
             lookalike.get(header::CONTENT_TYPE).unwrap(),
             "application/octet-stream"
         );
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use http_body_util::{BodyExt as _, Full};
+
+    /// Longer than an idle connection is kept.
+    const BUSY: Duration = Duration::from_secs(HEADER_READ_TIMEOUT.as_secs() * 2 + 2);
+
+    /// More than the sockets between a client and the relay hold.
+    const LARGE: usize = 64 << 20;
+
+    async fn listen() -> (SocketAddr, CancellationToken, tokio_util::task::TaskTracker) {
+        let router = Router::new()
+            .route(
+                "/late",
+                get(|| async {
+                    tokio::time::sleep(BUSY).await;
+                    "late"
+                }),
+            )
+            .route(
+                "/stream",
+                get(|| async {
+                    Body::from_stream(futures_util::stream::unfold(0, |n| async move {
+                        match n {
+                            0 => {}
+                            1 => tokio::time::sleep(BUSY).await,
+                            _ => return None,
+                        }
+                        Some((Ok::<_, std::convert::Infallible>("part"), n + 1))
+                    }))
+                }),
+            )
+            .route("/large", get(|| async { vec![b'x'; LARGE] }))
+            .route("/quick", get(|| async { "quick" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closing = CancellationToken::new();
+        let served = tokio_util::task::TaskTracker::new();
+        let (stop, tracker) = (closing.clone(), served.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, remote)) = listener.accept().await {
+                tracker.spawn(serve_connection(tcp, remote, router.clone(), stop.clone()));
+            }
+        });
+        (addr, closing, served)
+    }
+
+    fn ask(addr: SocketAddr, path: &str) -> http::Request<Full<bytes::Bytes>> {
+        http::Request::get(format!("http://{addr}{path}"))
+            .header(header::HOST, addr.to_string())
+            .body(Full::default())
+            .unwrap()
+    }
+
+    /// An answer that takes longer than an idle connection is kept, to begin
+    /// to end or to be read, arrives whole.
+    #[tokio::test]
+    async fn a_connection_with_a_request_open_is_not_idle() {
+        let (addr, _closing, _) = listen().await;
+        let get = |h2: bool, path: &'static str| async move {
+            let io = TokioIo::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+            let response = if h2 {
+                let (mut send, conn) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                        .await
+                        .unwrap();
+                tokio::spawn(conn);
+                send.send_request(ask(addr, path)).await.unwrap()
+            } else {
+                let (mut send, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+                tokio::spawn(conn);
+                send.send_request(ask(addr, path)).await.unwrap()
+            };
+            if path == "/large" {
+                tokio::time::sleep(BUSY).await;
+            }
+            response.into_body().collect().await.unwrap().to_bytes()
+        };
+        let (a, b, c, d, e, f) = tokio::join!(
+            get(false, "/late"),
+            get(true, "/late"),
+            get(false, "/stream"),
+            get(true, "/stream"),
+            get(false, "/large"),
+            get(true, "/large")
+        );
+        assert_eq!((e.len(), f.len()), (LARGE, LARGE));
+        assert_eq!((&a[..], &b[..]), (&b"late"[..], &b"late"[..]));
+        assert_eq!((&c[..], &d[..]), (&b"partpart"[..], &b"partpart"[..]));
+    }
+
+    /// A relay that stops does not wait for connections nobody is using.
+    #[tokio::test]
+    async fn idle_connections_end_at_once_when_the_relay_stops() {
+        let (addr, closing, served) = listen().await;
+        let io = TokioIo::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let (mut send, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+        tokio::spawn(conn);
+        let response = send.send_request(ask(addr, "/quick")).await.unwrap();
+        response.into_body().collect().await.unwrap();
+        closing.cancel();
+        served.close();
+        tokio::time::timeout(Duration::from_secs(3), served.wait())
+            .await
+            .expect("the idle connection ended");
     }
 }

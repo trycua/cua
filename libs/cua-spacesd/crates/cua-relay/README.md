@@ -918,8 +918,9 @@ Also required, and not something the relay can check: account mode with device e
 approval, `/metrics` and `/readyz` details off the public listener (they need the admin bearer; block them at the
 ingress too), and an identity provider where only those clients carry the relay's audience.
 
-- **Slow-header clients.** With phone support on, the relay drops a client that takes more than 10 seconds to send a
-  request's headers and refuses headers over 32 KiB (it serves through its own bounded listener).
+- **Slow and silent clients.** Every relay, with phone support or without, drops a client that takes more than 10
+  seconds to send a request's headers, closes a connection that has had no request open for 10 seconds (HTTP/1.1 and
+  HTTP/2), and refuses headers over 32 KiB. Streams and WebSockets in use are not idle.
 - **Computers that predate phones.** A computer says (`x-cua-phone-support`) that it serves phones when it connects.
   One that does not is sent nothing of a phone's; the phone is told to update that computer. For the ones that do,
   a phone's `CreateViewerTicket` is rewritten before it is forwarded: view only, five minutes at most, nothing else.

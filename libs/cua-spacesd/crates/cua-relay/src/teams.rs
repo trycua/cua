@@ -50,6 +50,8 @@ pub const MAX_OWNED_TEAMS: usize = 16;
 pub const MAX_MEMBERS: usize = 200;
 /// Machines per team.
 pub const MAX_TEAM_MACHINES: usize = 100;
+/// Longest operating system name kept with a team's machine.
+pub const MAX_OS_BYTES: usize = 64;
 /// Open invites per team.
 pub const MAX_INVITES: usize = 100;
 /// Device records (pending + approved + denied) per team.
@@ -1453,6 +1455,11 @@ impl Teams {
         _host: Option<&MachineRecord>,
         declared_os: Option<&str>,
     ) -> Result<Team, TeamError> {
+        if declared_os.is_some_and(|os| os.len() > MAX_OS_BYTES) {
+            return Err(TeamError::Invalid(format!(
+                "an operating system's name has at most {MAX_OS_BYTES} bytes"
+            )));
+        }
         self.change(id, |t| {
             Self::require_manager(t, &actor.who.account)?;
             if record.owner.id != actor.who.account {
@@ -1918,6 +1925,14 @@ mod tests {
             )
             .await
             .unwrap();
+        // What it says it runs is kept, so it is short.
+        let long = "x".repeat(MAX_OS_BYTES + 1);
+        assert!(matches!(
+            teams
+                .add_machine(&t.id, &a, &linux, None, Some(&long))
+                .await,
+            Err(TeamError::Invalid(_))
+        ));
         // A Space a Mac provides, and the whole Mac (a host).
         let mut on_mac = record("space-onmac0001", "ada");
         on_mac.host = Some("host-mac".into());

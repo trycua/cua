@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.3...cua-spacesd-v0.28.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-relay:** hold tickets to their account's access next to a sign-in ([#11474](https://github.com/trycua/cua/issues/11474)) ([860fce9](https://github.com/trycua/cua/commit/860fce94c40a18c0ed62771fa627201426be6718))
+
 ## [0.28.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.2...cua-spacesd-v0.28.3) (2026-12-30)
 
 

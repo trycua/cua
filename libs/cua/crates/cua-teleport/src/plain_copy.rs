@@ -37,21 +37,19 @@ fn copy_data_only(src: &Path, dst: &Path) -> io::Result<u64> {
     Ok(n)
 }
 
-/// [`copy_data_only`] with an error that names the file and, for a denied
-/// read, the permission that usually fixes it.
-fn copy_named(what: &str, src: &Path, dst: &Path) -> Result<u64, TeleportError> {
-    copy_data_only(src, dst).map_err(|e| {
-        let hint = if e.kind() == io::ErrorKind::PermissionDenied {
-            ". Cua could not read it: grant Full Disk Access to cua-spacesd \
-             (System Settings > Privacy & Security), then retry"
-        } else {
-            ""
-        };
-        TeleportError::Provider(format!(
-            "copying {what} failed: {e} ({}){hint}",
-            src.display()
-        ))
-    })
+/// A failed [`copy_data_only`], naming the file and, for a denied read, the
+/// permission that usually fixes it.
+fn copy_failed(what: &str, src: &Path, e: &io::Error) -> TeleportError {
+    let hint = if e.kind() == io::ErrorKind::PermissionDenied {
+        ". Cua could not read it: grant Full Disk Access to cua-spacesd \
+         (System Settings > Privacy & Security), then retry"
+    } else {
+        ""
+    };
+    TeleportError::Provider(format!(
+        "copying {what} failed: {e} ({}){hint}",
+        src.display()
+    ))
 }
 
 /// A new directory only this user can enter, removed with everything in it on
@@ -81,7 +79,9 @@ impl PrivateCopy {
     /// hot `-journal`; copying the main file alone would miss or tear them.
     /// SQLite replays or rolls back the sidecars on open, so the copy reads as
     /// a consistent snapshot while the original is never opened by SQLite,
-    /// locked or modified.
+    /// locked or modified. A sidecar that is there and cannot be copied is an
+    /// error: without it the copy reads as an older or torn database. Only
+    /// `-shm` may fail (Windows locks it): SQLite rebuilds it from `-wal`.
     pub(crate) fn of(what: &str, src: &Path) -> Result<Self, TeleportError> {
         let fail = |e: &dyn std::fmt::Display| {
             TeleportError::Provider(format!("private copy of {what}: {e}"))
@@ -99,10 +99,15 @@ impl PrivateCopy {
             };
             let from = with_suffix(src);
             if from.is_file() {
-                let _ = copy_data_only(&from, &with_suffix(&db));
+                match copy_data_only(&from, &with_suffix(&db)) {
+                    // Checkpointed or committed since: the main file has it.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) if suffix != "-shm" => return Err(copy_failed(what, &from, &e)),
+                    _ => {}
+                }
             }
         }
-        copy_named(what, src, &db)?;
+        copy_data_only(src, &db).map_err(|e| copy_failed(what, src, &e))?;
         Ok(Self { _dir: dir, db })
     }
 
@@ -129,6 +134,30 @@ mod tests {
         drop(copy);
         assert!(!dir.exists());
         assert!(PrivateCopy::of("Login Data", &d.path().join("absent")).is_err());
+    }
+
+    /// A database without its log is an older one, not a copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_cannot_be_copied_fails_the_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Cookies");
+        std::fs::write(&src, b"main").unwrap();
+        for (suffix, needed) in [("-wal", true), ("-journal", true), ("-shm", false)] {
+            let sidecar = d.path().join(format!("Cookies{suffix}"));
+            std::fs::write(&sidecar, b"newer").unwrap();
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if File::open(&sidecar).is_ok() {
+                return; // root reads everything
+            }
+            let copy = PrivateCopy::of("Cookies", &src);
+            assert_eq!(copy.is_err(), needed, "{suffix}");
+            if let Err(e) = copy {
+                assert!(e.to_string().contains(&format!("Cookies{suffix}")), "{e}");
+            }
+            std::fs::remove_file(&sidecar).unwrap();
+        }
     }
 
     #[cfg(unix)]

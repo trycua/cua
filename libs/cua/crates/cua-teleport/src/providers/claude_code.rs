@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bundle::{BundleWriter, DEFAULT_MAX_TOTAL_BYTES};
-use crate::host::{EffectKind, HostCommand, HostEffects, default_host};
+use crate::host::{HostEffects, default_host};
 use crate::layout::claude_code::{
     APP_IDS as CLAUDE_CODE_APP_IDS, CONFIG_FILE, CONFIG_REL, CRED_REL, CREDENTIALS_FILE,
     KEYCHAIN_SERVICE, PROJECTS_DIR, PROJECTS_PREFIX,
@@ -120,7 +120,9 @@ fn read_claude_credentials_inner(
     allow_keychain: bool,
     home: Option<PathBuf>,
 ) -> io::Result<Vec<u8>> {
-    if allow_keychain && let Some(bytes) = read_keychain_credentials(host) {
+    if allow_keychain
+        && let Some(bytes) = crate::keychain::read_secret(host, KEYCHAIN_SERVICE, None)
+    {
         return Ok(bytes);
     }
     let home = home.ok_or_else(|| {
@@ -132,29 +134,6 @@ fn read_claude_credentials_inner(
 /// `$HOME/.claude/.credentials.json` — the on-disk credential fallback.
 fn credentials_fallback_path(home: &Path) -> PathBuf {
     home.join(CREDENTIALS_FILE)
-}
-
-/// Read the OAuth blob from the macOS login Keychain, returning `None` on any
-/// failure (non-macOS, item absent, or a Keychain prompt that is denied or left
-/// unanswered). The `-w` flag
-/// prints only the secret to stdout; the trailing newline `security` appends is
-/// trimmed.
-fn read_keychain_credentials(host: &dyn HostEffects) -> Option<Vec<u8>> {
-    let output = host
-        .run(
-            &HostCommand::new(EffectKind::KeychainRead, "security")
-                .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
-                .timeout(crate::keychain::KEYCHAIN_PROMPT_BUDGET),
-        )
-        .ok()?;
-    if !output.success {
-        return None;
-    }
-    let mut bytes = output.stdout;
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-        bytes.pop();
-    }
-    (!bytes.is_empty()).then_some(bytes)
 }
 
 /// Count the immediate subdirectories of `$HOME/.claude/projects` — Claude Code
@@ -354,7 +333,7 @@ impl ExportProvider for ClaudeCodeProvider {
 mod tests {
     use super::*;
     use crate::bundle::BundleReader;
-    use crate::host::FakeHost;
+    use crate::host::{EffectKind, FakeHost};
     use std::io::Cursor;
 
     /// Build a fake `$HOME` with credentials, config, and two project dirs.
@@ -508,6 +487,28 @@ mod tests {
         assert_eq!(calls.len(), 1);
         // An unattended export does not wait for ever on the prompt.
         assert!(calls[0].timeout.is_some());
+    }
+
+    /// Credentials with an accent or a line break in them are printed as hex
+    /// by `security`: the bundle carries the JSON, not that text.
+    #[test]
+    fn keychain_credentials_printed_as_hex_arrive_as_json() {
+        use crate::host::HostOutput;
+        let host = FakeHost::new().with_responder(|c| {
+            Ok(if c.args.iter().any(|a| a == "-w") {
+                HostOutput::ok("7b226f7267223a224a6f73c3a9227d\n")
+            } else {
+                HostOutput {
+                    success: true,
+                    stdout: Vec::new(),
+                    stderr:
+                        br#"password: 0x7B226F7267223A224A6F73C3A9227D  "{"org":"Jos\303\251"}""#
+                            .to_vec(),
+                }
+            })
+        });
+        let bytes = read_claude_credentials_inner(&host, true, None).unwrap();
+        assert_eq!(bytes, "{\"org\":\"Jos\u{e9}\"}".as_bytes());
     }
 
     #[test]

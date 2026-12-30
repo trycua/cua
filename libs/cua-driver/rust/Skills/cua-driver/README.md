@@ -55,7 +55,9 @@ cua-driver skills install
 
 The direct installer keeps only the current host's platform guide by default.
 Use `--all-platforms` when the agent assists users across operating systems.
-`cua-driver skills update` refreshes the pack to match a later driver release.
+`cua-driver skills update` refreshes the pack to match a later driver release;
+driver upgrades run it for you when the pack is installed. A plain copy in an
+agent folder receives no updates: `--replace-copies` turns it into a link.
 
 ## Reading order
 

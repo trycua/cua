@@ -83,7 +83,35 @@ struct Pack {
     resources: Vec<Value>,
 }
 
+/// The version an installed `SKILL.md` declares, or `Err` when the text is not
+/// a cua-driver skill. Packs before 0.42 kept `version` at the top level, and
+/// the first ones were named `cua-driver-rs` and had none.
+pub fn installed_skill_version(source: &str) -> Result<Option<String>, String> {
+    let frontmatter = read_frontmatter(source)?;
+    if !matches!(
+        frontmatter.get("name").and_then(Value::as_str),
+        Some("cua-driver" | "cua-driver-rs")
+    ) {
+        return Err("skill frontmatter must describe cua-driver".into());
+    }
+    Ok(frontmatter
+        .pointer("/metadata/version")
+        .or_else(|| frontmatter.get("version"))
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
 fn parse_frontmatter(source: &str) -> Result<Value, String> {
+    let value = read_frontmatter(source)?;
+    if value.get("name").and_then(Value::as_str) != Some("cua-driver")
+        || value.get("description").and_then(Value::as_str).is_none()
+    {
+        return Err("skill frontmatter must describe cua-driver".into());
+    }
+    Ok(value)
+}
+
+fn read_frontmatter(source: &str) -> Result<Value, String> {
     let mut lines = source.lines();
     if lines.next() != Some("---") {
         return Err("skill must start with YAML frontmatter".into());
@@ -92,12 +120,6 @@ fn parse_frontmatter(source: &str) -> Result<Value, String> {
     for line in lines {
         if line == "---" {
             let value: Value = serde_yaml_ng::from_str(&yaml).map_err(|e| e.to_string())?;
-            if !value.is_object()
-                || value.get("name").and_then(Value::as_str) != Some("cua-driver")
-                || value.get("description").and_then(Value::as_str).is_none()
-            {
-                return Err("skill frontmatter must describe cua-driver".into());
-            }
             return Ok(value);
         }
         yaml.push_str(line);

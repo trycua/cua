@@ -212,7 +212,9 @@ cua-driver update --apply
 
 `check-update` only checks (`--json` for scripts, `--no-cache` to skip the
 1-hour cache). `update --apply` runs the canonical installer for the newest
-release of your channel and keeps your settings. 0.88.0 has neither command:
+release of your channel and keeps your settings. If the agent skill pack is
+installed, updating refreshes it too; the installer skips that with
+`--no-skills` or `CUA_DRIVER_NO_SKILLS=1`. 0.88.0 has neither command:
 run the installer yourself to leave it.
 
 <Tabs items={['macOS and Linux', 'Windows']}>

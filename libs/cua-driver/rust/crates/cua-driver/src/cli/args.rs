@@ -805,6 +805,10 @@ pub struct SkillsFetchArgs {
     /// Keep platform-specific skill files for every platform.
     #[arg(long)]
     pub all_platforms: bool,
+    /// Replace plain copies of the skill pack in agent folders with links, so
+    /// they receive updates. Each copy is moved to a backup folder first.
+    #[arg(long, alias = "migrate-copies")]
+    pub replace_copies: bool,
 }
 
 #[derive(Debug, Default, Subcommand)]
@@ -825,7 +829,7 @@ Examples:
     },
     /// Refresh the local skill pack and links.
     #[command(
-        after_help = "Examples:\n  # Refresh the skill pack and links\n  cua-driver skills update"
+        after_help = "Examples:\n  # Refresh the skill pack and links\n  cua-driver skills update\n  # Also turn old plain copies in agent folders into links\n  cua-driver skills update --replace-copies"
     )]
     Update(SkillsFetchArgs),
     /// Remove agent skill links.

@@ -21,14 +21,17 @@
 #   --no-connect         do not connect Claude Code, Codex and Cursor to Cua
 #                        Driver (and skip the permission guide); same as
 #                        CUA_DRIVER_NO_CONNECT=1
+#   --no-skills          do not refresh an agent skill pack that is already
+#                        installed; same as CUA_DRIVER_NO_SKILLS=1
 #   --no-permissions     do not open the macOS permission guide; same as
 #                        CUA_DRIVER_NO_PERMISSIONS=1
 #   --no-test            do not run `cua-driver test` at the end; same as
 #                        CUA_DRIVER_NO_TEST=1
 #
-# After installing, this script runs `cua-driver connect` (connects every
-# supported agent found on the computer, installs the skill pack), then on
-# macOS, when run from a terminal outside CI, `cua-driver permissions grant`
+# After installing, this script runs `cua-driver skills update` when the agent
+# skill pack is already installed, so it matches the new release. Then it runs
+# `cua-driver connect` (connects every supported agent found on the computer,
+# installs the skill pack), then on macOS, when run from a terminal outside CI, `cua-driver permissions grant`
 # (opens the permission guide and waits), then `cua-driver test`. Each step
 # is skipped when the installed binary does not have it yet, and a failing
 # step never fails the install. Run it as
@@ -153,6 +156,7 @@ HOME_DIR="${CUA_DRIVER_RS_HOME:-$HOME/.cua-driver}"
 LEGACY_HOME_DIR="$HOME/.cua-driver-rs"
 NO_MODIFY_PATH="${CUA_DRIVER_RS_NO_MODIFY_PATH:-0}"
 NO_CONNECT="${CUA_DRIVER_NO_CONNECT:-0}"
+NO_SKILLS="${CUA_DRIVER_NO_SKILLS:-0}"
 NO_PERMISSIONS="${CUA_DRIVER_NO_PERMISSIONS:-0}"
 NO_TEST="${CUA_DRIVER_NO_TEST:-0}"
 # Post-install GC: how many per-version release dirs to retain. Validated
@@ -191,6 +195,7 @@ while [[ $# -gt 0 ]]; do
         --channel=*) CHANNEL_ARG="${1#*=}"; CHANNEL_EXPLICIT=1; shift ;;
         --require-signature) REQUIRE_SIGNATURE=1; shift ;;
         --no-connect) NO_CONNECT=1; shift ;;
+        --no-skills) NO_SKILLS=1; shift ;;
         --no-permissions) NO_PERMISSIONS=1; shift ;;
         --no-test) NO_TEST=1; shift ;;
         --) shift ;;
@@ -1705,11 +1710,10 @@ if [[ "$DAEMONS_STOPPED_BEFORE_SWAP" != "1" ]]; then
     show_cua_driver_daemon_survivors
 fi
 
-# Agent skill pack: NOT auto-linked. The install script never touches
-# ~/.claude/skills/, ~/.agents/skills/, etc. Run `cua-driver skills
-# install` after install to fetch + symlink the skill pack from the
-# matching GitHub release. The post-install hint below points at the
-# verb.
+# Agent skill pack: never installed here for someone who has none. Run
+# `cua-driver skills install` to fetch + symlink it; the post-install hint
+# below points at the verb. A pack that is already installed is refreshed
+# further down, so agents do not keep reading the previous release's skill.
 
 # --- Record consent-aware install telemetry -----------------------------
 #
@@ -1790,6 +1794,16 @@ driver_has_command() {
     # exit 0 for any argument, so the exit code says nothing).
     "$BIN_LINK" --help 2>&1 | grep -E "^Subcommands:.*(: |, )$1(,|\$)|^  $1( |\$)" >/dev/null 2>&1
 }
+
+# Keep an installed agent skill pack on the release just installed. Runs before
+# `connect`, which may install the pack for the agents it connects: that is not
+# a pack this user had. Offline, the installed pack stays as it is.
+if [[ "$NO_SKILLS" != "1" && -d "$HOME_DIR/skills/cua-driver" ]]; then
+    echo "Refreshing the installed agent skill pack..."
+    "$BIN_LINK" skills update </dev/null \
+        || echo "Warning: the agent skill pack was not refreshed. Run it again later: $BIN_LINK skills update"
+    echo ""
+fi
 
 CONNECTED_AGENT=""
 if [[ "$NO_CONNECT" != "1" ]] && driver_has_command connect; then

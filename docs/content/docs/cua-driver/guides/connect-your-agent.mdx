@@ -103,7 +103,10 @@ cua connect setup --cua-driver --skills-only
 ```
 
 `cua-driver skills install` does the same without the Cua CLI, and
-`cua-driver skills status` shows where it is linked. For any other agent, copy
+`cua-driver skills status` shows where it is linked. If an agent's folder holds
+a plain copy of the skill instead of a link, it does not receive updates:
+`cua-driver skills update --replace-copies` turns it into a link and keeps the
+old copy in `~/.cua-driver/skill-backups`. For any other agent, copy
 [`Skills/cua-driver`](https://github.com/trycua/cua/tree/main/libs/cua-driver/rust/Skills/cua-driver)
 into its skills folder.
 OpenClaw can use ClawHub instead: `clawhub install @cua/driver`. Cua Driver

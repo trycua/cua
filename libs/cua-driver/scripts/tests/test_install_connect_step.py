@@ -32,7 +32,9 @@ def _post_install_block() -> str:
     return source[start:end]
 
 
-def _fake_driver(tmp_path: Path, help_text: str, connect_out: str, connect_rc: int = 0) -> Path:
+def _fake_driver(
+    tmp_path: Path, help_text: str, connect_out: str, connect_rc: int = 0, skills_rc: int = 0
+) -> Path:
     fake = tmp_path / "cua-driver"
     log = tmp_path / "calls.log"
     help_file = tmp_path / "help.txt"
@@ -44,6 +46,7 @@ def _fake_driver(tmp_path: Path, help_text: str, connect_out: str, connect_rc: i
             case "$1" in
               --help) cat '{help_file}' ;;
               connect) printf '%s\\n' '{connect_out}'; exit {connect_rc} ;;
+              skills) exit {skills_rc} ;;
               test) echo "Cua Driver works." ;;
               permissions) echo "grant ran" ;;
             esac
@@ -62,6 +65,7 @@ def _run(tmp_path: Path, fake: Path, flags: str = "", env: dict[str, str] | None
         f'BIN_LINK="{fake}"\n'
         f"NO_CONNECT=\"${{CUA_DRIVER_NO_CONNECT:-0}}\"\nNO_TEST=\"${{CUA_DRIVER_NO_TEST:-0}}\"\n"
         "NO_PERMISSIONS=0\n"
+        f'NO_SKILLS="${{CUA_DRIVER_NO_SKILLS:-0}}"\nHOME_DIR="{tmp_path}/driver-home"\n'
         f"{flags}\n"
         + _post_install_block()
         + '\necho "FELL_THROUGH_TO_HINTS"\n',
@@ -166,6 +170,63 @@ def test_no_test_skips_the_self_test(tmp_path: Path, flags: str, env: dict[str, 
     assert "test" not in calls
     assert "connect" in calls
     assert "Done. Ask Claude Code" in result.stdout
+
+
+def _install_skill_pack(tmp_path: Path) -> None:
+    (tmp_path / "driver-home/skills/cua-driver").mkdir(parents=True)
+
+
+@requires_posix_bash
+def test_an_installed_skill_pack_is_refreshed_before_connect(tmp_path: Path) -> None:
+    _install_skill_pack(tmp_path)
+    fake = _fake_driver(tmp_path, NEW, "Claude Code: connected")
+    result, calls = _run(tmp_path, fake)
+    assert result.returncode == 0, result.stderr
+    assert calls.count("skills update") == 1
+    assert calls.index("skills update") < calls.index("connect")
+    assert "Warning" not in result.stdout
+
+
+@requires_posix_bash
+def test_a_failed_skill_refresh_warns_and_the_install_goes_on(tmp_path: Path) -> None:
+    _install_skill_pack(tmp_path)
+    fake = _fake_driver(tmp_path, NEW, "Claude Code: connected", skills_rc=1)
+    result, calls = _run(tmp_path, fake)
+    assert result.returncode == 0, result.stderr
+    assert "Warning: the agent skill pack was not refreshed" in result.stdout
+    assert f"{fake} skills update" in result.stdout
+    assert "connect" in calls and "Done. Ask Claude Code" in result.stdout
+
+
+@requires_posix_bash
+def test_an_upgrade_never_installs_a_skill_pack(tmp_path: Path) -> None:
+    fake = _fake_driver(tmp_path, NEW, "Claude Code: connected")
+    result, calls = _run(tmp_path, fake)
+    assert result.returncode == 0, result.stderr
+    assert "skills update" not in calls
+
+
+@requires_posix_bash
+@pytest.mark.parametrize(
+    ("flags", "env"),
+    [("NO_SKILLS=1", {}), ("", {"CUA_DRIVER_NO_SKILLS": "1"})],
+)
+def test_no_skills_skips_the_refresh(tmp_path: Path, flags: str, env: dict[str, str]) -> None:
+    _install_skill_pack(tmp_path)
+    fake = _fake_driver(tmp_path, NEW, "Claude Code: connected")
+    result, calls = _run(tmp_path, fake, flags, env)
+    assert result.returncode == 0, result.stderr
+    assert "skills update" not in calls
+
+
+def test_both_installers_take_the_no_skills_switch() -> None:
+    assert "--no-skills) NO_SKILLS=1" in INSTALLER.read_text(encoding="utf-8")
+    windows = (SCRIPTS / "install.ps1").read_text(encoding="utf-8-sig")
+    assert "[switch]$NoSkills" in windows and "CUA_DRIVER_NO_SKILLS" in windows
+    # Same gate and order as the Unix installer.
+    refresh = windows.index("& $installedBinary skills update")
+    assert windows.index("if (-not $NoSkills -and (Test-Path") < refresh
+    assert refresh < windows.index("& $installedBinary connect")
 
 
 def test_permission_guide_needs_a_macos_terminal_outside_ci() -> None:

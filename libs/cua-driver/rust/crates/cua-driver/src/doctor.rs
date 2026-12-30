@@ -18,7 +18,9 @@
 //!
 //! - **Cross-platform**: version + arch, install layout, home dir, daemon,
 //!   telemetry state, read-only browser readiness (existing-profile grant,
-//!   detected Chromium binaries, `DevToolsActivePort` presence/readability).
+//!   detected Chromium binaries, `DevToolsActivePort` presence/readability),
+//!   and, when the agent skill pack is installed, its version and the agent
+//!   folders that hold a stale copy of it.
 //! - **Windows**: interactive desktop session detection (Session 0 warning),
 //!   UI Automation COM availability, top-level window enumeration count.
 //! - **Linux**: the session as the driver routes it (X11, Wayland through
@@ -268,6 +270,85 @@ fn probe_home_dir(cua_home: Option<&Path>, config_home: Option<&Path>) -> Probe 
             if release_count == 1 { "" } else { "s" },
         ),
     ))
+}
+
+/// Probe the installed agent skill pack: whether it matches this binary, and
+/// whether an agent still reads a plain copy that `skills update` cannot reach.
+/// Nobody has to use the skill pack, so an absent one adds no probe and drift
+/// only warns.
+fn append_skill_pack_probes(report: &mut Report, pack: Option<&crate::skills::InstalledPack>) {
+    let Some(pack) = pack else { return };
+    let driver = env!("CARGO_PKG_VERSION");
+    // A nightly binary may embed the pack under its base version; the pack a
+    // binary carries always matches it.
+    let embedded = cua_driver_core::mcp_skills::embedded_file("SKILL.md")
+        .and_then(|text| cua_driver_core::mcp_skills::installed_skill_version(text).ok())
+        .flatten();
+    let current = |version: Option<&str>| {
+        version.is_some_and(|v| v == driver || Some(v) == embedded.as_deref())
+    };
+    let cli = crate::bundle::cli_name();
+    let shown = |version: Option<&str>| version.unwrap_or("unknown version").to_owned();
+
+    let path = pack.path.display();
+    let version = pack.version.as_deref();
+    let up_to_date = current(version);
+    let mut probe = if up_to_date {
+        Probe::ok("skill pack", format!("{} at {path}", shown(version)))
+    } else {
+        Probe::warn(
+            "skill pack",
+            format!(
+                "{} at {path} does not match cua-driver {driver}",
+                shown(version)
+            ),
+        )
+        .with_detail(match &pack.linked_to {
+            Some(target) => format!(
+                "It is a link to {}, which `{cli} skills update` leaves alone. Update that folder.",
+                target.display()
+            ),
+            None => format!("Refresh it: {cli} skills update"),
+        })
+    };
+    probe.data = Some(serde_json::json!({
+        "path": pack.path,
+        "version": pack.version,
+        "driver_version": driver,
+        "up_to_date": up_to_date,
+    }));
+    report.push(probe);
+
+    let mut stale = Vec::new();
+    let mut notes = Vec::new();
+    for link in &pack.links {
+        if let crate::skills::LinkState::Copy { version } = &link.state {
+            if !current(version.as_deref()) {
+                stale.push(serde_json::json!({
+                    "agents": link.labels,
+                    "path": link.path,
+                    "version": version,
+                }));
+            }
+        }
+        // An outdated pack is itself about to become this driver's version.
+        notes.extend(link.problem(if up_to_date { version } else { Some(driver) }));
+    }
+    let mut probe = match stale.len() {
+        0 => Probe::ok("agent skills", "no stale skill copies in agent folders"),
+        count => Probe::warn(
+            "agent skills",
+            format!(
+                "{count} agent folder{} a stale skill copy that will not receive updates",
+                if count == 1 { " holds" } else { "s hold" }
+            ),
+        ),
+    };
+    if !notes.is_empty() {
+        probe = probe.with_detail(notes.join("\n"));
+    }
+    probe.data = Some(serde_json::json!({ "stale_copies": stale }));
+    report.push(probe);
 }
 
 fn probe_daemon(socket: &str, presence: DaemonPresence) -> Probe {
@@ -1522,6 +1603,7 @@ pub fn run(fix: bool) -> Report {
         append_platform_probes,
     );
     append_browser_probes(&mut report);
+    append_skill_pack_probes(&mut report, crate::skills::installed_pack().as_ref());
     #[cfg(target_os = "macos")]
     append_install_hygiene_probes(&mut report, fix);
     #[cfg(not(target_os = "macos"))]

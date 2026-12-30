@@ -26,18 +26,16 @@ private func makeStateTestDirectory() throws -> (URL, VMDirContext) {
   )
 }
 
+/// Checks `condition` a number of times instead of until a deadline: tests that run
+/// at the same time can hold the main actor for longer than any deadline, and the
+/// condition cannot become true meanwhile.
 @MainActor
 private func waitFor(_ condition: @escaping @MainActor () -> Bool) async throws {
-  let clock = ContinuousClock()
-  // Generous: tests that run at the same time can hold the main actor for long.
-  let deadline = clock.now.advanced(by: .seconds(30))
-  while !condition() {
-    guard clock.now < deadline else {
-      Issue.record("Timed out waiting for asynchronous VM state")
-      return
-    }
+  for _ in 0..<3000 {
+    if condition() { return }
     try await Task.sleep(for: .milliseconds(10))
   }
+  Issue.record("Timed out waiting for asynchronous VM state")
 }
 
 @MainActor

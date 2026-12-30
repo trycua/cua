@@ -33,7 +33,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
 
 #[path = "support/pixels.rs"]
 mod pixels;
@@ -917,6 +917,24 @@ fn harness_winui3_text_drag_select() {
     });
 }
 
+/// UIA frames are already in screen pixels, regardless of screenshot scaling.
+fn desktop_element_point(snap: &ToolResponse, id: &str, shift: f64) -> (f64, f64) {
+    let index = element_index_by_id(snap.tree_text(), id)
+        .unwrap_or_else(|| panic!("missing WinUI3 element {id:?}: {}", snap.tree_text()));
+    let frame = &snap.element(index)["frame"];
+    let field = |name: &str| {
+        frame[name]
+            .as_f64()
+            .unwrap_or_else(|| panic!("missing {name} in {id} frame: {frame}"))
+    };
+    let (w, h) = (field("w"), field("h"));
+    assert!(w > 0.0 && h > 0.0, "empty {id} frame: {frame}");
+    (
+        (field("x") + w / 2.0 + shift).round(),
+        (field("y") + h / 2.0 + shift).round(),
+    )
+}
+
 /// One foreground click must run a MenuFlyout item in every opening of the
 /// menu. WinUI shows the same popup window again, and a press that follows a
 /// SetCursorPos move ran the item only in the first opening (#11230). The app
@@ -939,7 +957,7 @@ fn run_reopened_menu_case(case: CaseSpec) {
         let window = serde_json::json!({"pid": pid as i64, "window_id": wid});
         let front = driver.call("bring_to_front", window.clone());
         assert!(!front.is_error(), "bring_to_front: {}", front.text());
-        let bounds = window_bounds(&mut driver, pid, wid);
+        let bounds = (!desktop).then(|| window_bounds(&mut driver, pid, wid));
         driver.start_behavior_recording();
 
         // Exactly one click near the center of the control, once it is shown
@@ -947,8 +965,11 @@ fn run_reopened_menu_case(case: CaseSpec) {
         // another pixel: at some, a rounding error of the old move hid the bug.
         let mut click_once = |id: &str, opening: usize| {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while element_index_by_id(driver.call("get_window_state", window.clone()).text(), id)
-                .is_none()
+            while element_index_by_id(
+                driver.call("get_window_state", window.clone()).tree_text(),
+                id,
+            )
+            .is_none()
             {
                 assert!(
                     Instant::now() < deadline,
@@ -958,22 +979,28 @@ fn run_reopened_menu_case(case: CaseSpec) {
             }
             std::thread::sleep(Duration::from_millis(400));
             let snap = driver.call("get_window_state", window.clone());
-            let (x, y, w, h) = pixel_frame(&snap, id, bounds);
             let shift = opening as f64;
-            let (x, y) = (x + w / 2.0 + shift, y + h / 2.0 + shift);
-            let response = if desktop {
-                let (left, top, ..) = bounds;
-                let point = serde_json::json!({
-                    "scope": "desktop", "x": (left + x).round(), "y": (top + y).round()
-                });
-                driver.call("click", point)
-            } else {
+            let point = if let Some(bounds) = bounds {
+                let (x, y, w, h) = pixel_frame(&snap, id, bounds);
                 let mut point = window.clone();
-                point["x"] = x.into();
-                point["y"] = y.into();
+                point["x"] = (x + w / 2.0 + shift).into();
+                point["y"] = (y + h / 2.0 + shift).into();
                 point["delivery_mode"] = "foreground".into();
-                driver.call("click", point)
+                point
+            } else {
+                let (x, y) = desktop_element_point(&snap, id, shift);
+                let point = serde_json::json!({"scope": "desktop", "x": x, "y": y});
+                if opening == 3 && id == "menu-item-run" {
+                    let hover = driver.call("hover", point.clone());
+                    assert!(
+                        !hover.is_error(),
+                        "hover on {id}, opening {opening}: {}",
+                        hover.text()
+                    );
+                }
+                point
             };
+            let response = driver.call("click", point);
             assert!(
                 !response.is_error(),
                 "click on {id}, opening {opening}: {}",

@@ -979,8 +979,12 @@ pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result
     // Windows can clamp a successful move if the clip changes. Check before
     // pressing any modifiers. A displaced pointer may now belong to the user,
     // so it stays when the check fails.
-    let _ = unsafe { SetCursorPos(at.0, at.1) };
-    if pointer_position() != Some(at) {
+    // The move is a SendInput event for the reason given in `drag_along`:
+    // after SetCursorPos, a WinUI 3 menu that was opened before ignores the
+    // press (#11230).
+    Dispatch::current().admit()?;
+    let moved = insert(&[at_point(at, MOUSEEVENTF_MOVE)]);
+    if !moved || pointer_position() != Some(at) {
         return Err(refused(format!("Windows did not place the pointer at {at:?}")).into());
     }
     if let Err(err) = click_hit_result(front, at, probe_click_point(front, at)) {
@@ -1006,7 +1010,10 @@ pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result
 /// for a physical click, and the pointer stays where it clicked.
 pub(crate) fn click_desktop(hwnd: u64, at: (i32, i32), press: Press<'_>) -> Result<()> {
     refuse_uipi(hwnd)?;
-    let _ = unsafe { SetCursorPos(at.0, at.1) };
+    // The press lands wherever the pointer is, so `press_at` cannot rely on its
+    // own move: a hook that swallows only injected moves would leave the
+    // pointer on another target.
+    move_cursor_desktop(at.0, at.1)?;
     press_at(at, press)
 }
 
@@ -1184,8 +1191,15 @@ pub fn hover_dwell() -> Duration {
     Duration::from_millis(if result.is_ok() { u64::from(ms) } else { 400 })
 }
 
-/// Move the real OS pointer to a desktop coordinate.
+/// Move the real OS pointer to a desktop coordinate, through the pointer input
+/// stack so that a click there later reaches a WinUI 3 menu (see `click`).
+/// SetCursorPos remains for a move that Windows did not place, such as one
+/// that UIPI or a hook blocked.
 pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
+    Dispatch::current().admit()?;
+    if insert(&[at_point((x, y), MOUSEEVENTF_MOVE)]) && pointer_position() == Some((x, y)) {
+        return Ok(());
+    }
     unsafe { SetCursorPos(x, y) }
         .map_err(|error| anyhow::anyhow!("SetCursorPos({x}, {y}) failed: {error}"))
 }

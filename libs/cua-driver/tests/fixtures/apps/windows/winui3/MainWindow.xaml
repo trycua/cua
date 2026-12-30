@@ -25,6 +25,20 @@
                        Text="counter=0"/>
         </StackPanel>
 
+        <!-- MenuFlyout in its own popup window, which every opening shows
+             again. The fixture state publishes how often its item ran. -->
+        <Button x:Name="BtnOpenMenu"
+                auto:AutomationProperties.AutomationId="btn-open-menu"
+                Content="Open MenuFlyout" Width="180">
+            <Button.Flyout>
+                <MenuFlyout ShouldConstrainToRootBounds="False">
+                    <MenuFlyoutItem Text="Run menu item"
+                                    auto:AutomationProperties.AutomationId="menu-item-run"
+                                    Click="OnMenuItemClick"/>
+                </MenuFlyout>
+            </Button.Flyout>
+        </Button>
+
         <!-- Click target — records left / right / double clicks. Mirrors the
              WPF harness (same AutomationIds + label format) so the shared
              modality recorder resolves it identically. WinUI3 Button raises

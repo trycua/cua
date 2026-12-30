@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 use cua_driver_testkit::ax::element_index_by_id;
 use cua_driver_testkit::e2e::{
     execute_case, native_background_case, native_foreground_case, native_readonly_case,
-    recording_evidence, DriverRoute, Evidence, Observation, OracleKind, Targeting,
+    recording_evidence, CaseSpec, Delivery, DriverRoute, Evidence, Observation, OracleKind, Scope,
+    Targeting,
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
@@ -914,4 +915,109 @@ fn harness_winui3_text_drag_select() {
         drop(driver);
         Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
     });
+}
+
+/// One foreground click must run a MenuFlyout item in every opening of the
+/// menu. WinUI shows the same popup window again, and a press that follows a
+/// SetCursorPos move ran the item only in the first opening (#11230). The app
+/// counts the runs itself, because the driver reports the lost click as sent.
+fn run_reopened_menu_case(case: CaseSpec) {
+    let cell_id = case.cell_id.clone();
+    let desktop = case.scope == Scope::Desktop;
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named(&cell_id)
+            .expect("required source-built Windows driver did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+        let pid = launch_winui3_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WinUI3 harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WinUI3")
+            .expect("WinUI3 main window not found");
+        wait_for_winui3_ready(&mut driver, pid, wid);
+        let window = serde_json::json!({"pid": pid as i64, "window_id": wid});
+        let front = driver.call("bring_to_front", window.clone());
+        assert!(!front.is_error(), "bring_to_front: {}", front.text());
+        let bounds = window_bounds(&mut driver, pid, wid);
+        driver.start_behavior_recording();
+
+        // Exactly one click near the center of the control, once it is shown
+        // and has had time to finish its opening animation. Each opening uses
+        // another pixel: at some, a rounding error of the old move hid the bug.
+        let mut click_once = |id: &str, opening: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while element_index_by_id(driver.call("get_window_state", window.clone()).text(), id)
+                .is_none()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{id} is not shown, opening {opening}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            let snap = driver.call("get_window_state", window.clone());
+            let (x, y, w, h) = pixel_frame(&snap, id, bounds);
+            let shift = opening as f64;
+            let (x, y) = (x + w / 2.0 + shift, y + h / 2.0 + shift);
+            let response = if desktop {
+                let (left, top, ..) = bounds;
+                let point = serde_json::json!({
+                    "scope": "desktop", "x": (left + x).round(), "y": (top + y).round()
+                });
+                driver.call("click", point)
+            } else {
+                let mut point = window.clone();
+                point["x"] = x.into();
+                point["y"] = y.into();
+                point["delivery_mode"] = "foreground".into();
+                driver.call("click", point)
+            };
+            assert!(
+                !response.is_error(),
+                "click on {id}, opening {opening}: {}",
+                response.text()
+            );
+        };
+        for opening in 1..=4 {
+            click_once("btn-open-menu", opening);
+            click_once("menu-item-run", opening);
+            assert_eq!(
+                stable_text(&state_path, "menu-item-run"),
+                opening.to_string(),
+                "one click did not run the menu item in opening {opening}"
+            );
+        }
+
+        drop(driver);
+        Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_winui3_reopened_menu_window_click() {
+    run_reopened_menu_case(native_foreground_case(
+        "winui3",
+        "reopened_menu_click",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+    ));
+}
+
+#[test]
+#[ignore]
+fn harness_winui3_reopened_menu_desktop_click() {
+    run_reopened_menu_case(CaseSpec::delivered(
+        "windows-winui3-desktop-reopened-menu-click-px-foreground",
+        "winui3",
+        "winui3",
+        "reopened_menu_click",
+        Targeting::Px,
+        Delivery::Foreground,
+        Scope::Desktop,
+        DriverRoute::WindowsSendInput,
+        vec![OracleKind::FixtureState],
+    ));
 }

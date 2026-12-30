@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import tarfile
@@ -169,6 +170,40 @@ class EntrypointTest(ScriptTest):
                 self.wait_for_output(self.READY)
                 self.assertIn("--max-time 10", self.curl_log.read_text())
 
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    def test_the_answer_of_a_proxy_is_not_the_vm(self):
+        # A proxy answers 502 for a VM that does not listen yet.
+        asked = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                self.send_error(502)
+
+            def log_message(self, *args):
+                pass
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        # Bound but not listening: connections are refused.
+        closed = socket.socket()
+        self.addCleanup(closed.close)
+        closed.bind(("127.0.0.1", 0))
+        env = {
+            "http_proxy": f"http://127.0.0.1:{proxy.server_port}",
+            "CUA_ENV_PORT": str(closed.getsockname()[1]),
+        }
+        for flavor in ("linux", "windows"):
+            with self.subTest(flavor):
+                script = self.entrypoint(flavor)
+                self.stub("grep", 'case "$1" in -oP) echo 127.0.0.1 ;; *) cat ;; esac')
+                (self.tmp / "bin" / "curl").unlink()
+                self.start(script, **env)
+                self.wait_for_output("Waiting for cua-spacesd to be ready")
+                self.assertEqual(asked, [])
+
     def start_android(self, adb="", **env):
         runner = self.tmp / "vm"
         runner.write_text(VM.format(tmp=self.tmp))
@@ -219,6 +254,19 @@ class EntrypointTest(ScriptTest):
         )
         self.assertIn("already installed", self.log.read_text(encoding="utf-8"))
 
+    def test_the_wallpaper_app_may_read_the_images_it_is_given(self):
+        # Android 11 gives an app no storage access until someone grants it.
+        calls = self.tmp / "adb.log"
+        for state, adb in (("new", "*packages) ;;"), ("already installed", "")):
+            with self.subTest(state):
+                calls.unlink(missing_ok=True)
+                self.android(f'log) ;; esac; echo "$*" >>"{calls}"; case "$*" in {adb}')
+                self.assertIn(
+                    "shell pm grant com.example.cua.wallpaper"
+                    " android.permission.READ_EXTERNAL_STORAGE",
+                    calls.read_text().splitlines()[-1],
+                )
+
     def test_an_adb_call_that_hangs_while_booting_is_repeated(self):
         for call in ("devices", "*getprop*"):
             with self.subTest(call):
@@ -247,6 +295,7 @@ class EntrypointTest(ScriptTest):
             ("devices", True),
             ("*getprop*", True),
             ("*packages", True),
+            ("*grant*", True),
         ):
             with self.subTest(call):
                 (self.tmp / "vm.stopped").unlink(missing_ok=True)

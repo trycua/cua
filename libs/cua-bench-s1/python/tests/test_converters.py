@@ -24,21 +24,23 @@ def test_pick_target_is_the_hostile_nearest_the_crosshair_not_the_leftmost():
         _label("Demon", 170),
         _label("Demon", 300),
     ]
-    assert _pick_target(labels, None, 160.0) == 175.0
-    assert _pick_target([_label("DoomPlayer", 155)], None, 160.0) is None
+    assert _pick_target(labels, ("Demon",), 160.0) == 175.0
+    assert _pick_target([_label("DoomPlayer", 155)], ("Demon",), 160.0) is None
 
 
 class _FakeDoom:
-    """A game whose episodes last ``length`` frames, each with one target."""
+    """A game whose episodes last ``length`` frames, each showing ``labels``."""
 
-    def __init__(self, length: int) -> None:
+    def __init__(self, length: int, *labels: SimpleNamespace) -> None:
         self.length = length
+        self.labels = list(labels)
 
     def __getattr__(self, name):  # the setters, init, close, ...
         return lambda *args: None
 
     def get_available_buttons(self):
-        return [SimpleNamespace(name=name) for name in ("MOVE_LEFT", "MOVE_RIGHT", "ATTACK")]
+        names = ("MOVE_LEFT", "MOVE_RIGHT", "TURN_LEFT", "TURN_RIGHT", "ATTACK")
+        return [SimpleNamespace(name=name) for name in names]
 
     def get_screen_width(self):
         return 320
@@ -51,7 +53,7 @@ class _FakeDoom:
 
     def get_state(self):
         return SimpleNamespace(
-            labels=[_label("Demon", 155)],
+            labels=self.labels,
             screen_buffer=SimpleNamespace(shape=(240, 320, 3)),
             game_variables=[],
         )
@@ -60,14 +62,48 @@ class _FakeDoom:
         self.frame += 1
 
 
-def test_run_episodes_samples_every_episode_up_to_the_frame_limit(monkeypatch, tmp_path):
+def _use_doom(monkeypatch, game: _FakeDoom) -> None:
     fake = SimpleNamespace(
-        DoomGame=lambda: _FakeDoom(length=10),
+        DoomGame=lambda: game,
         scenarios_path="scenarios",
         ScreenFormat=SimpleNamespace(RGB24=0),
     )
     monkeypatch.setitem(sys.modules, "vizdoom", fake)
     monkeypatch.setattr(vizdoom_gym, "_save_png", lambda rgb, path: None)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "enemies", "debris"),
+    [
+        ("basic", ["Cacodemon"], ["BulletPuff", "Blood", "DeadCacodemon"]),
+        (
+            "defend_the_center",
+            ["Demon", "MarineChainsawVzd"],
+            ["BulletPuff", "Blood", "DeadDemon", "DeadMarineChainsawVzd"],
+        ),
+    ],
+)
+def test_only_a_living_enemy_is_a_target(monkeypatch, tmp_path, scenario, enemies, debris):
+    """The labels buffer also names bullet puffs, blood and corpses. One in the
+    crosshair made ATTACK the gold answer with nothing there to shoot at."""
+    in_crosshair = [_label(name, 155) for name in debris]
+
+    def gold(*labels):
+        _use_doom(monkeypatch, _FakeDoom(1, *labels))
+        tasks = vizdoom_gym.run_episodes(
+            scenario, n_episodes=1, max_frames_per_episode=1, out_dir=tmp_path
+        )
+        return [t.provenance["gold_button"] for t in tasks]
+
+    right = vizdoom_gym.SCENARIOS[scenario]["right"]
+    for enemy in enemies:
+        assert gold(*in_crosshair, _label(enemy, 280)) == [right]
+        assert gold(_label(enemy, 155)) == ["ATTACK"]
+    assert gold(*in_crosshair) == []
+
+
+def test_run_episodes_samples_every_episode_up_to_the_frame_limit(monkeypatch, tmp_path):
+    _use_doom(monkeypatch, _FakeDoom(10, _label("Cacodemon", 155)))
     tasks = vizdoom_gym.run_episodes(
         "basic", n_episodes=3, max_frames_per_episode=2, out_dir=tmp_path
     )

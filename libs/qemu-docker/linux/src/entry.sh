@@ -53,8 +53,9 @@ while true; do
   fi
 
   # Ready once cua-spacesd answers HTTP on its port (any status, e.g. 401
-  # without a token, means the daemon is up).
-  if interruptible curl --connect-timeout 5 --max-time 10 --silent --output /dev/null "http://$VM_IP:${CUA_ENV_PORT:-3211}/health"; then
+  # without a token, means the daemon is up). Asked directly: a proxy answers
+  # for a VM that is still down.
+  if interruptible curl --noproxy '*' --connect-timeout 5 --max-time 10 --silent --output /dev/null "http://$VM_IP:${CUA_ENV_PORT:-3211}/health"; then
     break
   fi
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from datetime import datetime, timedelta
 
 import e2b
 import pytest
@@ -450,9 +452,48 @@ async def test_pause_lifetime_then_auto_resume(backend):
     await asyncio.sleep(0.08)
     m = backend.machines[sb.sandbox_id]
     assert m.suspended and not m.deleted
-    sb._paused = True  # what get_info would report after the daemon paused it
+    # the daemon paused it: nothing told this handle
     assert (await sb.commands.run("echo back")).stdout == "back\n"
     assert not m.suspended
+
+
+async def test_a_naive_metrics_end_is_local_time(backend, monkeypatch):
+    # as the check that the window is a valid one reads it
+    monkeypatch.setenv("TZ", "UTC-9")  # nine hours ahead of UTC
+    time.tzset()
+    try:
+        sb = await _sandbox(backend)
+        now = datetime.now()
+        assert len(await sb.get_metrics(end=now + timedelta(minutes=1))) == 1
+        assert await sb.get_metrics(end=now - timedelta(hours=1)) == []
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@pytest.mark.parametrize("call", ["send", "close", "send-pid", "close-pid", "pty", "resize"])
+async def test_request_timeout_bounds_the_input_of_a_command(backend, call):
+    sb = await _sandbox(backend)
+    h = await sb.commands.run("forever", background=True, stdin=True, timeout=0)
+    pty = await sb.pty.create(e2b.PtySize(24, 80), on_data=lambda _: None)
+
+    async def stalled(*_):
+        await asyncio.sleep(3600)
+
+    for pid in (h.pid, pty.pid):
+        p = backend.machines[sb.sandbox_id].procs[pid]
+        p.write_stdin = p.write_pty = p.close_stdin = p.resize = stalled
+    t = {"request_timeout": 0.01}
+    stuck = {
+        "send": lambda: h.send_stdin("x", **t),
+        "close": lambda: h.close_stdin(**t),
+        "send-pid": lambda: sb.commands.send_stdin(h.pid, "x", **t),
+        "close-pid": lambda: sb.commands.close_stdin(h.pid, **t),
+        "pty": lambda: sb.pty.send_stdin(pty.pid, b"x", **t),
+        "resize": lambda: sb.pty.resize(pty.pid, e2b.PtySize(1, 1), **t),
+    }[call]
+    with pytest.raises(TimeoutException, match="Request timed out"):
+        await asyncio.wait_for(stuck(), 1)
 
 
 async def test_bad_lifecycle_is_refused(backend):
@@ -794,7 +835,7 @@ async def test_git_runs_git_commands(backend):
     with pytest.raises(CommandExitException):  # the fake has no git
         await sb.git.init("/r", initial_branch="main")
     argv = backend.machines[sb.sandbox_id].spawned[-1]["argv"]
-    assert argv[-1] == "git init --initial-branch main /r"
+    assert argv[-1] == "git init --initial-branch main -- /r"
     assert backend.machines[sb.sandbox_id].spawned[-1]["env"]["GIT_TERMINAL_PROMPT"] == "0"
 
 

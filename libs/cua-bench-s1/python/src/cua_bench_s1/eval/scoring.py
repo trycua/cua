@@ -73,9 +73,30 @@ def validate_distribution(task: CuaTask, probs: dict[str, float]) -> tuple[bool,
     return True, None
 
 
+def _check_task(task: CuaTask, by_element: dict[str, list[str]]) -> None:
+    """Raises for a task no answer to which can be scored: that is a datagen
+    bug, not a model that got an element wrong or right, and any score for it
+    would silently corrupt the accuracy numbers. `task.expected` is documented
+    (task.py) to cover every element in `task.options`."""
+    if not by_element:
+        raise ValueError(f"task {task.id!r} has no options -- malformed task")
+    for eid, actions in by_element.items():
+        if eid not in task.expected:
+            raise KeyError(
+                f"task {task.id!r} has no expected answer for element {eid!r} "
+                f"(task.expected keys: {sorted(task.expected)}) -- malformed task"
+            )
+        if task.expected[eid] not in actions:
+            raise ValueError(
+                f"task {task.id!r}: the expected action {task.expected[eid]!r} of element "
+                f"{eid!r} is none of its options {actions} -- malformed task"
+            )
+
+
 def score_task(task: CuaTask, probs: dict[str, float], latency_s: float | None = None) -> TaskResult:
-    valid, reason = validate_distribution(task, probs)
     by_element = _elements_and_actions(task)
+    _check_task(task, by_element)
+    valid, reason = validate_distribution(task, probs)
     if not valid:
         return TaskResult(task.id, False, False, {eid: False for eid in by_element}, 0.0, latency_s, reason)
 
@@ -91,24 +112,13 @@ def score_task(task: CuaTask, probs: dict[str, float], latency_s: float | None =
         # adapter that says nothing (uniform output), because generators often
         # list the gold action first.
         argmax_action = top[0] if len(top) == 1 else TIE
-        if eid not in task.expected:
-            # `task.expected` is documented (task.py) to cover every element
-            # in `task.options` -- a missing entry means the task itself is
-            # malformed (a datagen bug), not that the model happened to get
-            # this element wrong. Silently treating it as `gold=None` would
-            # score it as simply "incorrect" instead of surfacing the real
-            # upstream bug, and would silently corrupt accuracy numbers.
-            raise KeyError(
-                f"task {task.id!r} has no expected answer for element {eid!r} "
-                f"(task.expected keys: {sorted(task.expected)}) -- malformed task"
-            )
         gold = task.expected[eid]
         per_element_correct[eid] = argmax_action == gold
         per_element_predicted[eid] = argmax_action
         per_element_gold[eid] = gold
         confidences.append(confidence)
     correct = all(per_element_correct.values())
-    confidence = sum(confidences) / len(confidences) if confidences else 0.0
+    confidence = sum(confidences) / len(confidences)
     return TaskResult(task.id, True, correct, per_element_correct, confidence, latency_s, None,
                       per_element_predicted, per_element_gold)
 

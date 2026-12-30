@@ -469,6 +469,10 @@ def _drag_distractors(gold: ActionRecord, elements: list[DomElement]) -> list[Ac
     return out
 
 
+#: Roles whose clicks differ by where in the element they land.
+_POSITION_ROLES = ("Slider", "Generic")
+
+
 def build_candidates(
     *,
     gold: ActionRecord,
@@ -481,6 +485,10 @@ def build_candidates(
     distractors, in priority order (cross-parameterization oracle actions
     first -- the hardest -- then same-target type confusions, then real
     alternative on-page targets), deterministically shuffled and capped.
+
+    A peer action that does what `gold` does is left out: the same kind of
+    action on the same element, some pixels away, is a correct answer too, and
+    as an option it would carry a wrong label.
 
     Returns a list whose first-and-only gold entry is `gold` itself; ordering
     of the returned list is already shuffled, so gold's position carries no
@@ -497,7 +505,15 @@ def build_candidates(
                 seen.add(k)
                 ordered.append(r)
 
-    add([p for p in peer_actions if p.kind == gold.kind])
+    def is_gold(p: ActionRecord) -> bool:
+        return (
+            gold_target is not None
+            and gold_target.role not in _POSITION_ROLES
+            and gold.kind in ("ClickAction", "RightClickAction", "DoubleClickAction")
+            and target_element(p, elements) is gold_target
+        )
+
+    add([p for p in peer_actions if p.kind == gold.kind and not is_gold(p)])
     add([p for p in peer_actions if p.kind != gold.kind])
     add(_same_target_variants(gold))
     if gold.kind == "DragAction":

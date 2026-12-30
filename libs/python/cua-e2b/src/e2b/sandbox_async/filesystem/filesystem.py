@@ -435,7 +435,12 @@ class Filesystem:
         import json
 
         if await self._m.xattr_native():
-            return (await self._m.stat(path, None, follow=True)).metadata or None
+            try:
+                return (await self._m.stat(path, None, follow=True)).metadata or None
+            except Exception as e:  # noqa: BLE001
+                if _missing(e):  # a link to nothing
+                    return None
+                raise
 
         out = await self._py(
             "import json,os,sys\n"

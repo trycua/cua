@@ -26,9 +26,15 @@ async fn native_tab_inspection_and_selection_respect_window_privacy() {
     let other = BrowserFixtureServer::start("<title>Another window</title>");
     let root = tempfile::tempdir().unwrap();
     let driver = CuaDriver::create(None).unwrap();
-    for (index, mode) in [None, Some("--incognito"), Some("--guest")]
-        .into_iter()
-        .enumerate()
+    for (index, (mode, locale)) in [
+        (None, "en-US"),
+        (Some("--incognito"), "en-US"),
+        (Some("--guest"), "en-US"),
+        (Some("--incognito"), "pt-BR"),
+        (Some("--guest"), "pt-BR"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let mut reaper = ChildReaper::new();
         let chrome = || {
@@ -38,6 +44,8 @@ async fn native_tab_inspection_and_selection_respect_window_privacy() {
                 .env("XDG_CACHE_HOME", root.path().join("cache"))
                 .env("ACCESSIBILITY_ENABLED", "1")
                 .env("NO_AT_BRIDGE", "0")
+                .env("LANGUAGE", locale.replace('-', "_"))
+                .arg(format!("--lang={locale}"))
                 .args([
                     "--no-first-run",
                     "--no-default-browser-check",
@@ -86,7 +94,10 @@ async fn native_tab_inspection_and_selection_respect_window_privacy() {
                     break (native.xid, result);
                 }
             }
-            assert!(Instant::now() < until, "no native tab strip for {mode:?}");
+            assert!(
+                Instant::now() < until,
+                "no native tab strip for {mode:?} in {locale}"
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         assert_eq!(report.product.as_deref(), Some("google_chrome"));

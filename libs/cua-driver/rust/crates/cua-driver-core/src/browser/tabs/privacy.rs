@@ -24,6 +24,11 @@ pub(super) fn private_marker(label: &str) -> bool {
         "navigation privée",
         "navegación privada",
         "navegação privada",
+        "janela privativa",
+        "modo anônimo",
+        "navegação anônima",
+        "التصفح المتخفي",
+        "गुप्त",
         "privates fenster",
         "privater modus",
         "im gastmodus",
@@ -59,8 +64,28 @@ pub(super) fn private_marker(label: &str) -> bool {
                     | "invité"
                     | "invitado"
                     | "ospite"
+                    | "anônimo"
+                    | "anônima"
+                    | "visitante"
+                    | "convidado"
+                    | "ضيف"
             )
         })
+}
+
+/// Chromium can append a localized mode after the browser name only on
+/// the accessibility frame. A mode we don't recognize cannot prove a
+/// regular window. Parentheses in the page title alone are unremarkable.
+pub(super) fn qualified_window(label: &str) -> bool {
+    let label = label.trim_end_matches([' ', '\u{200e}', '\u{200f}', '\u{2069}']);
+    let Some(prefix) = label.strip_suffix([')', '）', ']', '】']) else {
+        return false;
+    };
+    let Some((base, _)) = prefix.rsplit_once(['(', '（', '[', '【']) else {
+        return false;
+    };
+    let app = base.rsplit(['-', '–', '—', '|']).next().unwrap_or(base);
+    crate::browser::BrowserProduct::identify(app).is_some()
 }
 
 pub fn address_field(name: &str) -> bool {
@@ -81,6 +106,7 @@ pub fn address_field(name: &str) -> bool {
         "location bar",
         "adresse und suche",
         "barra de direcciones",
+        "barra de endereços",
         "barre d’adresse",
         "アドレスバー",
         "地址栏",
@@ -231,6 +257,15 @@ mod tests {
     }
 
     #[test]
+    fn unknown_window_modes_are_distinct_from_parentheses_in_a_page_title() {
+        assert!(qualified_window("Page - Google Chrome (Mode)"));
+        assert!(qualified_window("Page - Chrome（Mode）"));
+        assert!(qualified_window("\u{200f}Page — Brave [Mode]\u{200f}"));
+        assert!(!qualified_window("Page (3) - Google Chrome"));
+        assert!(!qualified_window("Inbox (5)"));
+    }
+
+    #[test]
     fn privacy_markers_include_titles_and_native_identifiers() {
         for label in [
             "Guest",
@@ -239,6 +274,10 @@ mod tests {
             "Private Browsing",
             "privateBrowsingIndicator",
             "Navigation privée",
+            "Page - Google Chrome (Modo anônimo)",
+            "Page - Google Chrome (visitante)",
+            "Page - Google Chrome (गुप्त)",
+            "Page - Google Chrome (التصفح المتخفي)",
             "guestProfileButton",
             "シークレット ウィンドウ",
         ] {

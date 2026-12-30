@@ -195,8 +195,9 @@ window ID. The full MCP registry and CLI accept the same snake_case names.
 
 The report identifies the product and engine family. Only `available`
 reports can include tabs or an active page. Private, incognito and guest
-windows return `private` with no tab references, titles or page. A browser
-that hides its controls or exceeds the walk limits returns `unknown`.
+windows return `private` with no tab references, titles or page. An
+unrecognized window mode, hidden controls or an incomplete walk returns
+`unknown` and withholds the same data.
 Other applications return `not_browser`. An excluded app refuses the whole
 operation. Tab state, titles, host and HTTP(S) origin are optional. A
 title containing URL syntax is withheld and the URL never includes a path,

@@ -53,6 +53,7 @@ pub struct BrowserQuery<'a> {
 /// Only a completed scan may be passed to BrowserQuery::resolve.
 pub struct TabStrip<T> {
     private: bool,
+    qualified_window: bool,
     tabs: Vec<(BrowserTab, T)>,
     address: Option<String>,
     document: Option<String>,
@@ -77,6 +78,7 @@ impl<T> TabStrip<T> {
         }
         Some(Self {
             private: privacy::private_marker(window_label),
+            qualified_window: privacy::qualified_window(window_label),
             tabs: Vec::new(),
             address: None,
             document: None,
@@ -214,7 +216,8 @@ impl BrowserQuery<'_> {
             ))));
         }
         let mut refs = HashSet::new();
-        if self.remaining().is_zero()
+        if strip.qualified_window
+            || self.remaining().is_zero()
             || strip.tabs.is_empty()
             || strip.tabs.iter().any(|(t, _)| !refs.insert(&t.tab_ref))
             || strip

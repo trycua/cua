@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 #[derive(Default)]
 pub(super) struct Fixture {
     private: AtomicBool,
+    unknown_mode: AtomicBool,
     duplicate: AtomicBool,
     unconfirmed: AtomicBool,
     replaced: AtomicBool,
@@ -52,7 +53,12 @@ impl Fixture {
 
     pub(super) fn inspect(&self, query: &BrowserQuery<'_>) -> Result<BrowserReport, Refusal> {
         self.scans.fetch_add(1, SeqCst);
-        let mut strip = TabStrip::new("Editing").unwrap();
+        let window = if self.unknown_mode.load(SeqCst) {
+            "Editing - Helium (Unrecognized)"
+        } else {
+            "Editing"
+        };
+        let mut strip = TabStrip::new(window).unwrap();
         strip.tab(query, &1, Some("Editing"), Some(true), 1);
         let id = if self.duplicate.load(SeqCst) { 1 } else { 2 };
         strip.tab(
@@ -244,27 +250,38 @@ async fn private_and_ambiguous_strips_publish_no_metadata_and_cannot_be_pressed(
         .unwrap()
         .active_tab_ref
         .unwrap();
-    for (private, expected, refusal) in [
-        (true, BrowserTabsStatus::Private, "private_browser_window"),
+    for (flag, expected, refusal) in [
         (
-            false,
+            &fixture.private,
+            BrowserTabsStatus::Private,
+            "private_browser_window",
+        ),
+        (
+            &fixture.unknown_mode,
+            BrowserTabsStatus::Unknown,
+            "browser_tabs_unavailable",
+        ),
+        (
+            &fixture.duplicate,
             BrowserTabsStatus::Unknown,
             "browser_tabs_unavailable",
         ),
     ] {
-        fixture.private.store(private, SeqCst);
-        fixture.duplicate.store(!private, SeqCst);
+        flag.store(true, SeqCst);
         let report = s.browser_window_tabs(4, 9).await.unwrap();
         assert_eq!(report.status, expected);
-        assert_eq!(report.is_private, private.then_some(true));
+        assert_eq!(
+            report.is_private,
+            (expected == BrowserTabsStatus::Private).then_some(true)
+        );
         assert!(report.tabs.is_empty() && report.active_tab_ref.is_none() && report.page.is_none());
         reason(
             s.select_browser_tab(4, 9, tab.clone()).await.unwrap_err(),
             refusal,
         );
+        flag.store(false, SeqCst);
     }
     assert_eq!(fixture.presses.load(SeqCst), 0);
-    fixture.duplicate.store(false, SeqCst);
     fixture.unconfirmed.store(true, SeqCst);
     reason(
         s.select_browser_tab(4, 9, tab).await.unwrap_err(),

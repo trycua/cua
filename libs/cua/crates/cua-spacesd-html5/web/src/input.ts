@@ -207,9 +207,16 @@ export interface InputControllerOptions {
   onAction?: (event: InteractiveInputEvent) => void;
 }
 
-interface PendingPaste {
-  resolve: () => void;
-  cancel: () => void;
+/** How long input after a paste waits for the guest to have the clipboard. */
+const PASTE_HOLD_MS = 2_000;
+/** How long a paste shortcut waits for the browser's `paste` event. */
+const PASTE_EVENT_MS = 300;
+
+/** A paste on its way: its place among the held input, and what it sends. */
+interface Paste {
+  events: InteractiveInputEvent[];
+  /** The guest has the clipboard: `events` can go when its turn comes. */
+  ready: boolean;
   timer: number;
 }
 
@@ -221,8 +228,12 @@ export class InputController {
   private readonly touches = new Map<number, Touch>();
   private longPress: number | null = null;
   private touchMode: "none" | "pointer" | "scroll" | "longpress" = "none";
-  private pendingPaste: PendingPaste | null = null;
-  private pasteEpoch = 0;
+  /** The paste shortcut whose `paste` event has not come yet. */
+  private pendingPaste: Paste | null = null;
+  /** Every paste not sent or dropped yet. */
+  private readonly pastes = new Set<Paste>();
+  /** Input in the order it was made, from the first paste still waiting. */
+  private readonly held: Array<{ event: InteractiveInputEvent } | { paste: Paste }> = [];
   private readonly heldKeys = new Map<string, InteractiveInputEvent>();
   private readonly commandSides = new CommandSides();
   /** Mouse and pen buttons; touches are tracked by `touchMode`. */
@@ -260,8 +271,7 @@ export class InputController {
 
   /** Releases every key still held down (focus loss). */
   releaseAll(): void {
-    this.pasteEpoch += 1;
-    this.pendingPaste?.cancel();
+    for (const paste of [...this.pastes]) this.settlePaste(paste, false);
     for (const event of this.heldKeys.values()) {
       if (event.kind === "key") this.send({ ...event, state: "up", repeat: false });
     }
@@ -283,10 +293,30 @@ export class InputController {
     for (const event of events) this.send(event);
   }
 
+  /** Sends `event`, after any paste made before it. */
   private send(event: InteractiveInputEvent): void {
     if (!this.enabled) return;
+    if (this.held.length > 0) this.held.push({ event });
+    else this.deliver(event);
+  }
+
+  private deliver(event: InteractiveInputEvent): void {
     this.options.emit(event);
     this.options.onAction?.(event);
+  }
+
+  /** Sends the held input up to the next paste still waiting. */
+  private flushHeld(): void {
+    for (let head = this.held[0]; head; head = this.held[0]) {
+      if ("event" in head) {
+        this.held.shift();
+        this.deliver(head.event);
+        continue;
+      }
+      if (!head.paste.ready) return;
+      this.held.shift();
+      for (const event of head.paste.events) this.deliver(event);
+    }
   }
 
   private on<K extends keyof HTMLElementEventMap>(
@@ -447,57 +477,64 @@ export class InputController {
     );
   }
 
+  /** Takes the paste's place in the input: what comes after it waits. */
+  private holdPaste(events: InteractiveInputEvent[]): Paste {
+    const paste: Paste = { events, ready: false, timer: 0 };
+    this.pastes.add(paste);
+    this.held.push({ paste });
+    return paste;
+  }
+
+  /** Sends a paste in its turn, or drops it; the input behind it follows. */
+  private settlePaste(paste: Paste, ok: boolean): void {
+    if (!this.pastes.delete(paste)) return;
+    window.clearTimeout(paste.timer);
+    if (this.pendingPaste === paste) this.pendingPaste = null;
+    paste.ready = ok;
+    const at = this.held.findIndex((entry) => "paste" in entry && entry.paste === paste);
+    if (at >= 0) {
+      if (!ok) this.held.splice(at, 1);
+      this.flushHeld();
+    } else if (ok) {
+      // It outlasted `PASTE_HOLD_MS` and lost its place.
+      for (const event of paste.events) this.send(event);
+    }
+  }
+
   private holdForPaste(keyEvent: InteractiveInputEvent): void {
-    // Up to 300 ms for the `paste` event (none comes when the host clipboard
-    // is empty or the engine withholds it); the keys go out either way.
-    this.pendingPaste?.cancel();
-    const epoch = this.pasteEpoch;
-    let settled = false;
-    const entry: PendingPaste = {
-      timer: 0,
-      cancel: () => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(entry.timer);
-        if (this.pendingPaste === entry) this.pendingPaste = null;
-      },
-      resolve: () => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(entry.timer);
-        if (this.pendingPaste === entry) this.pendingPaste = null;
-        if (epoch !== this.pasteEpoch || keyEvent.kind !== "key") return;
-        this.send(keyEvent);
-        this.send({ ...keyEvent, state: "up", repeat: false });
-      },
-    };
-    entry.timer = window.setTimeout(entry.resolve, 300);
-    this.pendingPaste = entry;
+    // The `paste` event may not come (the host clipboard is empty or the
+    // engine withholds it); the keys go out either way.
+    if (this.pendingPaste) this.settlePaste(this.pendingPaste, false);
+    if (keyEvent.kind !== "key") return;
+    const paste = this.holdPaste([keyEvent, { ...keyEvent, state: "up", repeat: false }]);
+    paste.timer = window.setTimeout(() => this.settlePaste(paste, true), PASTE_EVENT_MS);
+    this.pendingPaste = paste;
   }
 
   private async pasted(event: ClipboardEvent): Promise<void> {
-    const pending = this.pendingPaste;
-    if (pending) {
-      window.clearTimeout(pending.timer);
-      this.pendingPaste = null;
+    let paste = this.pendingPaste;
+    this.pendingPaste = null;
+    if (!paste) {
+      // A paste without the shortcut (context menu, mobile): type the text.
+      // The event's data can be read only now, not once the guest answers.
+      const text = event.clipboardData?.getData("text/plain");
+      paste = this.holdPaste(text ? [{ kind: "text_commit", text }] : []);
     }
-    const epoch = this.pasteEpoch;
+    const current = paste;
+    window.clearTimeout(current.timer);
+    // A guest that does not answer must not hold the keyboard and the mouse.
+    current.timer = window.setTimeout(() => {
+      const at = this.held.findIndex((entry) => "paste" in entry && entry.paste === current);
+      if (at >= 0) this.held.splice(at, 1);
+      this.flushHeld();
+    }, PASTE_HOLD_MS);
     let ok = true;
     try {
       ok = (await this.options.onPaste?.(event)) !== false;
     } catch {
       ok = false;
     }
-    if (!ok) {
-      pending?.cancel();
-      return;
-    }
-    if (pending) pending.resolve();
-    else if (epoch === this.pasteEpoch) {
-      // A paste without the shortcut (context menu, mobile): type the text.
-      const text = event.clipboardData?.getData("text/plain");
-      if (text) this.send({ kind: "text_commit", text });
-    }
+    this.settlePaste(current, ok);
   }
 
   // ------------------------------------------------------------ touch

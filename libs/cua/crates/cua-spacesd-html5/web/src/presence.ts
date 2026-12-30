@@ -10,6 +10,7 @@
  */
 
 import { timestampMs } from "@bufbuild/protobuf/wkt";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { HEARTBEAT_INTERVAL_MS, PresenceView, type PresenceEvent, type PresenceParticipant } from "@trycua/cua/spaces/presence";
 
 import type { Api } from "./api";
@@ -122,6 +123,16 @@ export function presenceEvents(message: JoinResponse, receivedMs: number): Prese
   }
 }
 
+/** The first wait before joining again after the Join stream is lost. */
+const REJOIN_MS = 1_500;
+/** The longest one: each try that fails doubles the wait. */
+const REJOIN_MAX_MS = 30_000;
+
+/** Whether joining again cannot help: the Space has no presence, or refuses this viewer. */
+function refused(error: unknown): boolean {
+  return [Code.Unimplemented, Code.PermissionDenied, Code.Unauthenticated].includes(ConnectError.from(error).code);
+}
+
 /** A joined viewer: the model plus its drawing layer. */
 export class ViewerPresence {
   private readonly abort = new AbortController();
@@ -141,27 +152,67 @@ export class ViewerPresence {
     private readonly live: () => boolean = () => true,
   ) {}
 
-  /** Joins and pumps events until `stop`; resolves false when the Space has no presence. */
+  /** Joins and pumps events until `stop`, joining again when the stream is
+   * lost; resolves false when the Space has no presence. */
   async start(): Promise<boolean> {
+    let joined = false;
+    let wait = REJOIN_MS;
+    while (!this.stopped) {
+      let final = false;
+      try {
+        await this.pump();
+      } catch (error) {
+        final = refused(error);
+      }
+      if (this.stopped) return joined || this.view !== null;
+      if (this.view) {
+        joined = true;
+        wait = REJOIN_MS;
+        this.lost();
+      }
+      if (final) break;
+      await this.pause(wait);
+      wait = Math.min(wait * 2, REJOIN_MAX_MS);
+    }
+    return joined;
+  }
+
+  /** One Join stream, to its end. */
+  private async pump(): Promise<void> {
     const stream = this.api.presence.join(
       { cursorShapes: true, cursorBatches: true, rosterInterval: { seconds: BigInt(HEARTBEAT_INTERVAL_MS / 1000), nanos: 0 } },
       { signal: this.abort.signal },
     );
-    try {
-      for await (const message of stream) {
-        if (this.stopped) break;
-        if (!this.view) {
-          if (message.event.case !== "joined") continue;
-          this.onJoined(message);
-          continue;
-        }
-        const t = this.now();
-        for (const e of presenceEvents(message, t)) this.view.apply(e, t);
+    for await (const message of stream) {
+      if (this.stopped) return;
+      if (!this.view) {
+        this.onJoined(message);
+        continue;
       }
-    } catch {
-      // Aborted, or the Space has no presence: the viewer streams without it.
+      const t = this.now();
+      for (const e of presenceEvents(message, t)) this.view.apply(e, t);
     }
-    return this.view !== null;
+  }
+
+  /** The stream is gone, and with it this participant and everyone's cursor. */
+  private lost(): void {
+    this.me = null;
+    this.view = null;
+    this.layer?.destroy();
+    this.layer = null;
+  }
+
+  /** Waits `ms`, or until `stop`. */
+  private pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.abort.signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this.abort.signal.addEventListener("abort", done);
+    });
   }
 
   private onJoined(message: JoinResponse): void {

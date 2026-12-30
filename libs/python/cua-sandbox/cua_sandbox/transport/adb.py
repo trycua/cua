@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import subprocess
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
-from cua_sandbox.transport._adb import AdbForwards, screen_size, with_image_env
+from cua_sandbox.transport._adb import (
+    AdbForwards,
+    find_adb,
+    run_adb,
+    screen_size,
+    with_image_env,
+)
 from cua_sandbox.transport.base import Transport
 
 #: Seconds starting the adb server may take.
@@ -33,14 +37,7 @@ class ADBTransport(Transport):
         self._forwards = AdbForwards(self._adb_cmd)
 
     def _find_adb(self) -> str:
-        if self._sdk_root:
-            candidate = Path(self._sdk_root) / "platform-tools" / "adb"
-            if candidate.exists():
-                return str(candidate)
-        found = shutil.which("adb")
-        if found:
-            return found
-        raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
+        return find_adb(self._sdk_root)
 
     async def connect(self) -> None:
         self._adb = self._find_adb()
@@ -71,12 +68,7 @@ class ADBTransport(Transport):
 
     def _adb_cmd(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
         assert self._adb is not None, "Transport not connected"
-        return subprocess.run(
-            [self._adb, "-s", self._serial, *args],
-            capture_output=True,
-            env=self._env(),
-            timeout=timeout,
-        )
+        return run_adb([self._adb, "-s", self._serial, *args], timeout=timeout, env=self._env())
 
     async def _adb_cmd_async(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
         """Run _adb_cmd in a thread executor so the event loop stays responsive."""
@@ -175,7 +167,8 @@ class ADBTransport(Transport):
             cmds += [se(EV_ABS, SLOT, idx), se(EV_ABS, TID, TID_NONE)]
         cmds += [se(EV_KEY, BTN_TOUCH, 0), se(EV_SYN, SYN_REPORT, 0)]
 
-        result = self._adb_cmd("shell", " && ".join(cmds), timeout=60)
+        # Cut short, the gesture would leave its fingers on the screen.
+        result = self._adb_cmd("shell", " && ".join(cmds), timeout=60 + duration_ms / 1000)
         return {
             "stdout": result.stdout.decode(errors="replace"),
             "stderr": result.stderr.decode(errors="replace"),

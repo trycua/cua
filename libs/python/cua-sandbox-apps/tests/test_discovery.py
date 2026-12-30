@@ -363,3 +363,24 @@ def test_a_search_result_without_a_text_does_not_stop_the_batch():
     )
     prompt = record["modelInput"]["messages"][0]["content"]
     assert "Site: About" in prompt and "None" not in prompt
+
+
+def test_an_entry_without_a_name_does_not_stop_the_next_step(tmp_path, monkeypatch):
+    from cua_sandbox_apps.discovery import enrich
+
+    raw = tmp_path / "raw.jsonl"
+    raw.write_text('{"name": null}\n{"website": "x"}\n{"name": "App"}\n', encoding="utf-8")
+    enriched = []
+
+    async def enrich_app(entry, output_path, model):
+        enriched.append(entry)
+
+    monkeypatch.setattr(enrich, "enrich_app", enrich_app)
+    asyncio.run(enrich.run_enrichment(raw, tmp_path / "enriched.jsonl"))
+    assert enriched == [{"name": "App"}]
+
+
+def test_a_catalog_entry_without_a_name_does_not_stop_a_submission(tmp_path):
+    catalog = tmp_path / "raw.jsonl"
+    catalog.write_text('{"name": null}\n{"name": "App"}\n', encoding="utf-8")
+    assert "1 new, 1 duplicates, 1 invalid" in _submit(catalog, "app", "Other", None)

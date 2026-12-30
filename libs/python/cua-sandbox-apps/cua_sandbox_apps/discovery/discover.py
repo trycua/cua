@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from ..agent_options import web_agent_options
+from .batch_enrich import _name_key
 from .file_lock import file_lock
-from .onet import write_jsonl
+from .onet import read_jsonl, write_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -56,19 +57,7 @@ def _count_catalog(catalog_path: Path) -> int:
 
 
 def _existing_names(catalog_path: Path) -> set[str]:
-    names = set()
-    if not catalog_path.exists():
-        return names
-    with open(catalog_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                names.add(json.loads(line).get("name", "").lower().strip())
-            except json.JSONDecodeError:
-                continue
-    return names
+    return {_name_key(entry) for entry in read_jsonl(catalog_path)} - {""}
 
 
 def _make_ingress_tool(catalog_path: Path, added: list[dict] | None = None):
@@ -120,14 +109,14 @@ def _make_ingress_tool(catalog_path: Path, added: list[dict] | None = None):
         with file_lock(catalog_path):
             existing = _existing_names(catalog_path)
             for entry in apps:
-                name = entry.get("name", "").strip()
+                name = _name_key(entry)
                 if not name:
                     invalid += 1
                     continue
-                if name.lower() in existing:
+                if name in existing:
                     dupes += 1
                     continue
-                existing.add(name.lower())
+                existing.add(name)
                 new_entries.append(entry)
 
             if new_entries:

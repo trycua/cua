@@ -580,3 +580,38 @@ def test_a_file_copied_to_a_windows_directory_keeps_its_name(source):
     guest = Recorder("windows")
     assert _copy(guest, source, "C:\\app\\")["success"]
     assert list(guest.files) == ["C:\\app\\" + source.name]
+
+
+def _powershell(command: str) -> str:
+    return base64.b64decode(command.split()[-1]).decode("utf-16-le")
+
+
+@pytest.mark.parametrize(
+    "dst, directory",
+    [
+        ("C:\\app\\config.json", "C:\\app"),
+        ("C:\\app/sub/config.json", "C:\\app/sub"),
+        ('C:\\a" & calc & "%TEMP%\\x', 'C:\\a" & calc & "%TEMP%'),
+        ("config.json", None),
+    ],
+)
+def test_a_windows_copy_makes_only_the_directory_of_its_file(source, dst, directory):
+    guest = Recorder("windows")
+    assert _copy(guest, source, dst)["success"]
+    assert list(guest.files) == [dst]
+    if directory is None:
+        assert guest.commands == []
+    else:
+        [command] = guest.commands
+        assert f"CreateDirectory('{directory}')" in _powershell(command)
+
+
+def test_a_windows_copy_that_cannot_make_its_directory_says_so(source):
+    class Full(Recorder):
+        async def run_command(self, command, timeout=None):
+            return {"success": False, "return_code": 1, "stderr": "disk full"}
+
+    guest = Full("windows")
+    result = _copy(guest, source, "C:\\app\\config.json")
+    assert not result["success"] and result["stderr"] == "disk full"
+    assert guest.files == {}

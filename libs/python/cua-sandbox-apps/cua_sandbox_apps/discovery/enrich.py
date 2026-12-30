@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..agent_options import web_agent_options
-from .batch_enrich import _already_enriched
+from .batch_enrich import _already_enriched, _name_key
 from .file_lock import file_lock
 from .onet import write_jsonl
 
@@ -158,7 +158,7 @@ async def run_enrichment(
     raw_entries = read_jsonl(input_path)
     already_done = _already_enriched(output_path)
 
-    remaining = [e for e in raw_entries if e.get("name", "").lower().strip() not in already_done]
+    remaining = [e for e in raw_entries if _name_key(e) and _name_key(e) not in already_done]
     random.shuffle(remaining)
 
     if not remaining:

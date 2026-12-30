@@ -170,9 +170,7 @@ fn show_in_file_manager(target: &Path) -> Result<(), String> {
         c.arg(folder);
         c
     };
-    command
-        .spawn()
-        .map(|_| ())
+    crate::spawn_and_reap(&mut command)
         .map_err(|e| format!("could not show {}: {e}", target.display()))
 }
 

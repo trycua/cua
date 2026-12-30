@@ -141,7 +141,7 @@ public final class SpaceThumbnails {
         requests += 1
         let request = requests
         inFlight[id] = request
-        let ms = maxAge.map { UInt64(max(0, $0) * 1000) }
+        let ms = maxAge.map { UInt64(exactly: (max(0, $0) * 1000).rounded(.down)) ?? .max }
         let answer = await fetch(id, ms)
         guard inFlight[id] == request else { return self[id] }
         inFlight[id] = nil

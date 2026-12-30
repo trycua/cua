@@ -165,6 +165,19 @@ struct DesktopCoverTests {
         #expect(store.entries.isEmpty)
     }
 
+    /// The page's `maxAgeMs` is any number: one past what the SDK takes is
+    /// the most it takes, not a crash.
+    @Test func anAgeOfAnySizeIsAsked() async {
+        let store = SpaceThumbnails()
+        var asked: [UInt64?] = []
+        store.fetch = { _, ms in
+            asked.append(ms)
+            return nil
+        }
+        for age in [1.5, -3, 1e300, .infinity] { await store.refresh("s1", maxAge: age) }
+        #expect(asked == [1500, 0, .max, .max])
+    }
+
     @Test func aSpaceMadeAgainIsWarmedAgain() async {
         let store = SpaceThumbnails()
         var asked: [String] = []

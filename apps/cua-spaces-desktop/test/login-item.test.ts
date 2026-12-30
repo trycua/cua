@@ -45,6 +45,33 @@ describe("launch at login on Linux", () => {
   });
 });
 
+/** A desktop entry's `Exec` or `TryExec` as a desktop reads it (Desktop Entry spec): the string's escapes, then for `Exec` the quotes and field codes. */
+function desktopReads(text: string, key: string): string[] {
+  const line = text.split("\n").find((l) => l.startsWith(`${key}=`))!;
+  const value = line.slice(key.length + 1).replace(/\\(.)/g, (_, c: string) => ({ s: " ", n: "\n", t: "\t", r: "\r", "\\": "\\" })[c] ?? `<bad escape ${c}>`);
+  if (key === "TryExec") return [value];
+  return [...value.matchAll(/"((?:[^"\\`$]|\\["\\`$])*)"|([^\s"'\\><~|&;$*?#()`]+)/g)].map(([, quoted, plain]) =>
+    (quoted !== undefined ? quoted.replace(/\\(.)/g, "$1") : plain!).replace(/%(.)/g, (_, c: string) => (c === "%" ? "%" : `<field ${c}>`)),
+  );
+}
+
+describe("the autostart entry's paths", () => {
+  it.each([
+    "/opt/Cua Spaces/app",
+    "/opt/100%free/app",
+    "/opt/a$HOME/app",
+    "/opt/back`tick/app",
+    '/opt/"q"/app',
+    "/opt/back\\slash/app",
+    "/opt/a(1)&b;c/app",
+    "/opt/it's/app",
+  ])("start the app at %s", (exec) => {
+    const text = LinuxAutostart.entry(exec);
+    expect(desktopReads(text, "Exec")).toEqual([exec, "--hidden"]);
+    expect(desktopReads(text, "TryExec")).toEqual([exec]);
+  });
+});
+
 describe("the machine line for an issue report", () => {
   it("names the system as the Swift app does", () => {
     expect(osLine("darwin", "25.0.0", "arm64")).toBe("macOS 26.0 (arm64)");

@@ -57,6 +57,9 @@ struct CrashReportingTests {
         #expect(CrashReporting.scrub("/home/bob/a", home: home) == "~/a")
         #expect(CrashReporting.scrub("C:\\Users\\Cy\\a", home: home) == "~\\a")
         #expect(CrashReporting.scrub("/Volumes/Data/ada/f", home: home) == "~/f")
+        // No part of a name that starts like this user's.
+        #expect(CrashReporting.scrub("/home/adam/f", home: "/home/ada") == "~/f")
+        #expect(CrashReporting.scrub("/Volumes/Data/ada-old/f and /Volumes/Data/ada", home: home) == "~/f and ~")
         #expect(CrashReporting.scrub("mail ada@example.com now", home: home) == "mail [email] now")
         #expect(CrashReporting.scrubURL("https://x.test/a?token=1#frag", home: home) == "https://x.test/a")
     }
@@ -80,6 +83,7 @@ struct CrashReportingTests {
         frame.function = "crash()"
         let trace = SentryStacktrace(frames: [frame], registers: [:])
         let ex = Exception(value: "Space 'ada@example.com' in /Users/ada/x failed", type: "NSInvalidArgumentException")
+        ex.module = "/home/bob/plugin"
         ex.stacktrace = trace
         e.exceptions = [ex]
         e.message = SentryMessage(formatted: "boom ada@example.com")
@@ -107,6 +111,7 @@ struct CrashReportingTests {
         let ex = try #require(e.exceptions?.first)
         #expect(ex.value == "")
         #expect(ex.type == "NSInvalidArgumentException")
+        #expect(ex.module == "~/plugin")
         #expect(ex.stacktrace?.frames.first?.fileName == "~/src/App.swift")
         #expect(ex.stacktrace?.frames.first?.function == "crash()")
         #expect(e.message == nil)

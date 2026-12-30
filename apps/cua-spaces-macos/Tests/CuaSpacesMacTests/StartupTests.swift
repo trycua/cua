@@ -365,6 +365,50 @@ import Testing
         #expect(log.split(separator: "\n").map(String.init) == ["interactive", "interactive", "1"], "\(log)")
     }
 
+    /// A `cua` whose prompt ignores SIGTERM (blocked on SecurityAgent), logs
+    /// each start and ends by itself after 4 s; `started` counts them.
+    private nonisolated func stuckPrompt() async throws -> (BundledCuaKeychain, @Sendable () -> Int) {
+        let cua = try await fakeCua("trap '' TERM; echo \"$*\" >> \"$0.log\"; exec sleep 4")
+        let started: @Sendable () -> Int = {
+            ((try? String(contentsOfFile: cua + ".log", encoding: .utf8)) ?? "").split(separator: "\n").count
+        }
+        return (BundledCuaKeychain(cua: cua, quietTimeout: 15, killAfter: 0.5), started)
+    }
+
+    private nonisolated func reaches(_ n: Int, _ started: () -> Int) async -> Bool {
+        for _ in 0..<300 where started() < n { try? await Task.sleep(for: .milliseconds(20)) }
+        return started() >= n
+    }
+
+    /// Try again pressed twice while the old prompt is still going away: only
+    /// the last press shows a prompt, which cancel can still stop.
+    @Test nonisolated func overlappingChecksShowOnePrompt() async throws {
+        let (keychain, started) = try await stuckPrompt()
+        async let first = keychain.check(prompt: true)
+        #expect(await reaches(1, started))
+        async let second = keychain.check(prompt: true)
+        async let third = keychain.check(prompt: true)
+        #expect(await first == .failed("stopped"))
+        #expect(await reaches(2, started))
+        keychain.cancel()
+        #expect(await second == .failed("stopped"))
+        #expect(await third == .failed("stopped"))
+        #expect(started() == 2)
+    }
+
+    @Test nonisolated func aCancelledCheckNeverStarts() async throws {
+        let (keychain, started) = try await stuckPrompt()
+        async let first = keychain.check(prompt: true)
+        #expect(await reaches(1, started))
+        async let second = keychain.check(prompt: true)
+        // Let it ask (it waits for the first to go, 0.5 s at least), then cancel.
+        try await Task.sleep(for: .milliseconds(200))
+        keychain.cancel()
+        #expect(await first == .failed("stopped"))
+        #expect(await second == .failed("stopped"))
+        #expect(started() == 1)
+    }
+
     @Test nonisolated func theSupervisorFindsTheDaemonsToRestart() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("cua-pids-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)

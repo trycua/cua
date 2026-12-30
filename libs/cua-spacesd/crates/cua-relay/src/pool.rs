@@ -731,6 +731,30 @@ fn truncate(path: &Path, len: u64) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// A snapshot written but not yet the pool's: `lease.json` says which one is.
+fn staged_snapshot(dir: &Path, seq: u64) -> PathBuf {
+    dir.join(format!("snapshot-{seq}.bin"))
+}
+
+/// Makes the staged snapshot of `seq`, the one `lease.json` names, the pool's
+/// `snapshot.bin`, and removes any other: its lease was never saved.
+fn settle_snapshot(dir: &Path, seq: u64) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let staged = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("snapshot-")?.strip_suffix(".bin"))
+            .and_then(|n| n.parse::<u64>().ok());
+        match staged {
+            Some(n) if n == seq => std::fs::rename(entry.path(), dir.join("snapshot.bin"))?,
+            Some(_) => std::fs::remove_file(entry.path())?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 impl Account {
     fn open(
         dir: Option<PathBuf>,
@@ -835,6 +859,7 @@ impl Account {
             }
             a.log_file_bytes = good;
         }
+        settle_snapshot(&dir, a.lease.snapshot_seq)?;
         a.snapshot = if_present(std::fs::read(dir.join("snapshot.bin")))?;
         if let Some(raw) = if_present(std::fs::read(dir.join("keys.json")))? {
             a.keys = serde_json::from_slice(&raw)
@@ -1478,12 +1503,13 @@ async fn release(
     };
     let mut a = pool.lock().await;
     let mine = a.lease.holder.as_ref().is_some_and(|h| h.device == device);
-    if mine && a.lease.epoch == body.epoch {
+    let released = mine && a.lease.epoch == body.epoch;
+    if released {
         a.expires = Instant::now();
         a.contenders.remove(&device);
         a.mailbox.holder_changed();
     }
-    Json(json!({"released": mine})).into_response()
+    Json(json!({"released": released})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1574,6 +1600,14 @@ fn append_now(
             StatusCode::BAD_REQUEST,
             "invalid",
             format!("job key of {} bytes (at most {JOB_MAX})", e.job.len()),
+        );
+    }
+    // `terminal.txt` holds one key per line.
+    if body.entries.iter().any(|e| e.job.contains(['\n', '\r'])) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "job key with a line break",
         );
     }
     let members = a.members(devices);
@@ -1690,8 +1724,7 @@ async fn read_log(
             .into_response();
     }
     let limit = q.limit.unwrap_or(5000).clamp(1, 20_000);
-    let first = a.lease.snapshot_seq + 1;
-    let skip = (q.after + 1).saturating_sub(first) as usize;
+    let skip = (q.after - a.lease.snapshot_seq) as usize;
     let entries: Vec<&Entry> = a.entries.iter().skip(skip).take(limit).collect();
     Json(
         json!({"entries": entries, "head": a.head, "epoch": a.lease.epoch,
@@ -1761,7 +1794,7 @@ async fn put_snapshot(
                 return refused(&r);
             }
             let written = a.record(crate::assertion::write_private(
-                &dir.join("snapshot.bin"),
+                &staged_snapshot(&dir, body.seq),
                 &bytes,
             ));
             if let Err(e) = written {
@@ -1774,6 +1807,11 @@ async fn put_snapshot(
         if let Err(e) = a.save_lease() {
             a.lease = old;
             return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+        }
+        if let Some(dir) = &a.dir {
+            // The snapshot is stored: what fails here is done at the next one,
+            // or when the pool is opened.
+            let _ = a.record(settle_snapshot(dir, body.seq));
         }
         a.snapshot = Some(bytes);
         a.entries.drain(..cut);

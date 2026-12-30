@@ -1888,7 +1888,7 @@
       "type": "integer"
      },
      "query": {
-      "description": "Filter accessible roles and names by case-insensitive text. Separate alternatives with |. Implies include_snapshot.",
+      "description": "Filter accessible roles, names and descriptions by case-insensitive text. Separate alternatives with |. Implies include_snapshot.",
       "maxLength": 256,
       "type": "string"
      },

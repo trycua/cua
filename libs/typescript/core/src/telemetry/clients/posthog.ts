@@ -9,12 +9,13 @@ import { setImmediate } from 'node:timers/promises';
 import { pino } from 'pino';
 import { PostHog, type PostHogOptions } from 'posthog-node';
 import { v4 as uuidv4 } from 'uuid';
+import { parseToml, type TomlValue } from './toml';
 
 // Controls how frequently telemetry will be sent (percentage)
 export const TELEMETRY_SAMPLE_RATE = 100; // 100% sampling rate
 
-// Longest shutdown() may hold up the host program, e.g. when it is offline
-const SHUTDOWN_TIMEOUT_MS = 5000;
+// Longest flush() or shutdown() may hold up the host program, e.g. when it is offline
+const SEND_TIMEOUT_MS = 5000;
 
 // Injected at build time
 const CORE_VERSION = typeof __CUA_VERSION__ === 'string' ? __CUA_VERSION__ : 'unknown';
@@ -117,35 +118,16 @@ function findHomeDir(): string {
   }
 }
 
-const TOML_STRING = String.raw`"(?:[^"\\]|\\.)*"|'[^']*'`;
-const TOML_KEY = String.raw`(?:${TOML_STRING}|[A-Za-z0-9_-]+)`;
-const TOML_KEY_PATH = String.raw`${TOML_KEY}(?:\s*\.\s*${TOML_KEY})*`;
-const TOML_HEADER = new RegExp(String.raw`^\[{1,2}\s*(${TOML_KEY_PATH})\s*\]{1,2}\s*(?:#.*)?$`);
-const TOML_PAIR = new RegExp(String.raw`^(${TOML_KEY_PATH})\s*=\s*(.*)$`);
-const TOML_INLINE_PAIR = new RegExp(
-  String.raw`(${TOML_KEY_PATH})\s*=\s*(${TOML_STRING}|[^,{}\s]+)`,
-  'g'
-);
-const TOML_SCALAR = new RegExp(String.raw`^(?:${TOML_STRING}|[^#\s]+)`);
-
-/** `"telemetry" . enabled` and `telemetry.enabled` are the same key. */
-function tomlKeyPath(key: string): string {
-  const parts = key.match(new RegExp(TOML_KEY, 'g')) ?? [];
-  return parts.map((part) => part.replace(/^(["'])(.*)\1$/, '$2')).join('.');
-}
-
 /** A value that is neither on nor off may be meant as an opt-out, so it is off. */
-function parseSwitch(scalar: string): boolean {
-  const value = norm(scalar.replace(/^(["'])(.*)\1$/, '$2'));
-  return TRUTHY.has(value) || (/^[+-]?\d+$/.test(value) && Number(value) !== 0);
+function parseSwitch(value: TomlValue): boolean {
+  if (typeof value === 'string') return TRUTHY.has(norm(value));
+  return typeof value === 'number' ? value !== 0 : value === true;
 }
 
 /**
  * The machine-wide switch, `[telemetry] enabled` in `$CUA_HOME/config.toml`
- * (default `~/.cua/config.toml`), if set. Reads the usual TOML spellings of that key,
- * as the other Cua programs do: the `[telemetry]` table the Cua CLI writes, a
- * root `telemetry.enabled` key, `telemetry = { enabled = ... }` and `telemetry = "off"`.
- * A file that exists but cannot be read may hold an opt-out, so it is off.
+ * (default `~/.cua/config.toml`), if set; `telemetry = "off"` works too. The file may hold an
+ * opt-out, so one that exists but cannot be read or parsed is off, as in the other Cua programs.
  */
 export function machineTelemetrySetting(
   env: Env = process.env,
@@ -156,32 +138,47 @@ export function machineTelemetrySetting(
     [env.HOME, env.USERPROFILE, homeDir].map((dir) => (dir ?? '').trim()).find(Boolean) ?? '';
   const dir = cuaHome !== '' ? cuaHome : userHome !== '' ? path.join(userHome, '.cua') : '';
   if (dir === '') return undefined;
-  let text: string;
+  let telemetry: TomlValue | undefined;
   try {
-    text = fs.readFileSync(path.join(dir, 'config.toml'), 'utf-8');
+    const file = fs.readFileSync(path.join(dir, 'config.toml'));
+    telemetry = parseToml(new TextDecoder('utf-8', { fatal: true }).decode(file)).get('telemetry');
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : false;
   }
-  let table = '';
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    const header = TOML_HEADER.exec(line);
-    if (header) {
-      table = `${tomlKeyPath(header[1])}.`;
-      continue;
-    }
-    const pair = TOML_PAIR.exec(line);
-    if (!pair) continue;
-    const key = table + tomlKeyPath(pair[1]);
-    if (key === 'telemetry.enabled') return parseSwitch(TOML_SCALAR.exec(pair[2])?.[0] ?? '');
-    if (key === 'telemetry') {
-      if (!pair[2].startsWith('{')) return parseSwitch(TOML_SCALAR.exec(pair[2])?.[0] ?? '');
-      for (const [, inlineKey, value] of pair[2].matchAll(TOML_INLINE_PAIR)) {
-        if (tomlKeyPath(inlineKey) === 'enabled') return parseSwitch(value);
-      }
-    }
+  const value = telemetry instanceof Map ? telemetry.get('enabled') : telemetry;
+  return value === undefined ? undefined : parseSwitch(value);
+}
+
+/** The installation id in `file`, if there is one to read. */
+function readId(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, 'utf-8').trim() || undefined;
+  } catch {
+    return undefined;
   }
-  return undefined;
+}
+
+/**
+ * Write `newId` to `file` and return the id that the file holds. Programs that start together all
+ * find no file: the first complete id stays, and the others use it. A file without an id is replaced.
+ */
+function publishId(file: string, newId: string): string {
+  const temp = path.join(path.dirname(file), `.installation_id.${uuidv4()}`);
+  try {
+    fs.writeFileSync(temp, newId, { flag: 'wx' });
+    try {
+      fs.linkSync(temp, file);
+      return newId;
+    } catch {
+      // It exists, or the file system has no hard links
+      const stored = readId(file);
+      if (stored) return stored;
+    }
+    fs.renameSync(temp, file);
+    return newId;
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
 /** Minimal surface of the posthog-node client used here (injectable for tests). */
@@ -238,6 +235,8 @@ export class PostHogTelemetryClient {
   private posthogClient?: PostHogLike;
   /** Aborting this stops the requests and retries of the current client. */
   private stopSending = new AbortController();
+  /** Aborting this stops the requests in progress, not later ones. */
+  private requests = new AbortController();
   /** Clients that shutdown() is still closing. */
   private readonly closing = new Map<AbortController, Promise<void>>();
   private counters = emptyCounters();
@@ -279,25 +278,17 @@ export class PostHogTelemetryClient {
     const idFile = path.join(this.homeDir, '.config', 'cua', 'installation_id');
     const legacyFile = path.join(this.homeDir, '.cua', 'installation_id');
 
-    for (const file of [idFile, legacyFile]) {
-      try {
-        if (fs.existsSync(file)) {
-          const stored = fs.readFileSync(file, 'utf-8').trim();
-          if (stored) return stored;
-        }
-      } catch {
-        this.logger.debug('Failed to read installation id');
-      }
-    }
+    const stored = readId(idFile) ?? readId(legacyFile);
+    if (stored) return stored;
 
     const newId = uuidv4();
     try {
       fs.mkdirSync(path.dirname(idFile), { recursive: true });
-      fs.writeFileSync(idFile, newId);
+      return publishId(idFile, newId);
     } catch {
       this.logger.debug('Failed to write installation id');
+      return newId;
     }
-    return newId;
   }
 
   private _initializePosthog(): boolean {
@@ -339,11 +330,12 @@ export class PostHogTelemetryClient {
    */
   private async _send(url: string, init: RequestInit, stopped: AbortSignal): Promise<Response> {
     if (stopped.aborted || !this._maySend()) return new Response('{}');
-    const signal = init.signal ? AbortSignal.any([init.signal, stopped]) : stopped;
+    const { signal: dropped } = this.requests;
+    const signal = AbortSignal.any([stopped, dropped, ...(init.signal ? [init.signal] : [])]);
     try {
       return await fetch(url, { ...init, signal });
     } catch (error) {
-      if (stopped.aborted) return new Response('{}');
+      if (stopped.aborted || dropped.aborted) return new Response('{}');
       throw error;
     }
   }
@@ -361,7 +353,7 @@ export class PostHogTelemetryClient {
         version: CORE_VERSION,
         platform: process.platform,
         node_version: process.versions.node.split('.')[0],
-        is_ci: isCI(),
+        is_ci: isCI(this.env),
         $process_person_profile: false,
         $geoip_disable: true,
       };
@@ -400,7 +392,8 @@ export class PostHogTelemetryClient {
   }
 
   increment(counterName: string, value = 1) {
-    if (!this._isActive()) {
+    // One NaN would turn the whole count into NaN, which is sent as null
+    if (!this._isActive() || !Number.isFinite(value)) {
       return;
     }
     if (!(counterName in this.counters)) {
@@ -425,12 +418,17 @@ export class PostHogTelemetryClient {
     }
   }
 
-  /** Hand the counters to PostHog, which queues them until they are sent, and start again at zero. */
+  /**
+   * Hand the counters to PostHog, which queues them until they are sent, and start again at zero.
+   * Like recordEvent(), this opens a new client after shutdown().
+   */
   private _captureCounters(): void {
-    const counters = this.counters;
+    const { counters } = this;
+    if (Object.keys(counters).length === 0) return;
+    const sampled = this.config.sampleRate > 0;
+    if (sampled && !this._initializePosthog()) return;
     this.counters = emptyCounters();
-    if (this.config.sampleRate <= 0) return;
-    if (Object.keys(counters).length > 0) {
+    if (sampled) {
       this._captureEvent('telemetry_counters', {
         counters,
         duration: Date.now() / 1000 - this.startTime,
@@ -439,24 +437,36 @@ export class PostHogTelemetryClient {
   }
 
   /**
-   * Flush any pending events to PostHog.
+   * Flush any pending events to PostHog. Whether they were sent: false when telemetry is or gets
+   * turned off, on an error, and after a few seconds, when PostHog goes on in the background.
    */
   async flush(): Promise<boolean> {
+    if (!this._isActive()) {
+      return false;
+    }
+    this._captureCounters();
     const client = this.posthogClient;
-    if (!this._isActive() || !client) {
+    if (!client) {
       return false;
     }
 
+    let timer: NodeJS.Timeout | undefined;
     try {
-      this._captureCounters();
       // PostHog queues an event a few promise callbacks after capture(), and flush() sends only
       // what is queued.
       await setImmediate();
-      await client.flush();
-      return true;
+      const sent = await Promise.race([
+        client.flush().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(resolve, SEND_TIMEOUT_MS, false);
+        }),
+      ]);
+      return sent && this.config.enabled;
     } catch (error) {
       this.logger.debug(`Failed to flush telemetry: ${(error as Error)?.name ?? 'Error'}`);
       return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -481,6 +491,8 @@ export class PostHogTelemetryClient {
   /** Stop collecting, and drop what was collected but not sent yet. */
   async disable(): Promise<void> {
     for (const stopSending of this.closing.keys()) stopSending.abort();
+    this.requests.abort();
+    this.requests = new AbortController();
     // shutdown() may let go of the client while its events are being dropped
     const client = this.posthogClient;
     this.config.enabled = false;
@@ -506,11 +518,11 @@ export class PostHogTelemetryClient {
    * Also waits for an earlier call that is still sending.
    */
   async shutdown(): Promise<void> {
+    if (this._isActive()) {
+      this._captureCounters();
+    }
     const client = this.posthogClient;
     if (client) {
-      if (this._isActive()) {
-        this._captureCounters();
-      }
       this.initialized = false;
       this.posthogClient = undefined;
       const { stopSending } = this;
@@ -524,7 +536,7 @@ export class PostHogTelemetryClient {
 
   private async _close(client: PostHogLike, stopSending: AbortController): Promise<void> {
     try {
-      await client.shutdown(SHUTDOWN_TIMEOUT_MS);
+      await client.shutdown(SEND_TIMEOUT_MS);
     } catch (error) {
       this.logger.debug(`Failed to shut down telemetry: ${(error as Error)?.name ?? 'Error'}`);
     } finally {

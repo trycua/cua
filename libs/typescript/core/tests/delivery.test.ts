@@ -88,3 +88,10 @@ it.each([
   await sampled.shutdown();
   expect(names()).toEqual(expected);
 });
+
+it('sends what is counted after shutdown()', async () => {
+  await telemetry.shutdown();
+  telemetry.increment('clicks');
+  await telemetry.shutdown();
+  expect(sent.map((e) => e.properties.counters)).toEqual([{ clicks: 1 }]);
+});

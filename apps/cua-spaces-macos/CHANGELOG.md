@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.46.46](https://github.com/trycua/cua/compare/cua-spaces-v0.46.45...cua-spaces-v0.46.46) (2026-12-30)
+
+
+### Bug Fixes
+
+* **core-crates:** close opt-out, crash scrubbing, start-up and cache cleanup gaps ([#11359](https://github.com/trycua/cua/issues/11359)) ([6fa3ea0](https://github.com/trycua/cua/commit/6fa3ea0aff7ac02bb18a502c1372949a00689f94))
+* **cua-byoc:** keep each region's shared cloud parts and never redirect sign-in tokens ([#11365](https://github.com/trycua/cua/issues/11365)) ([953627c](https://github.com/trycua/cua/commit/953627c4d52769e49346bf0f118f789f3aeab169))
+* **cua-image,cua-vmm,cua-snapshot-sync:** unpack image layers whole and keep build env values out of logs ([#11362](https://github.com/trycua/cua/issues/11362)) ([bc9f140](https://github.com/trycua/cua/commit/bc9f14055594bd2ff34d1546b0cc2912de405c3c))
+* **transcript:** make the Rust and Swift renderers follow the terminal and agree ([#11356](https://github.com/trycua/cua/issues/11356)) ([e94174e](https://github.com/trycua/cua/commit/e94174ef89e118bf0681e81c8e2cd23991c34863))
+
 ## [0.46.45](https://github.com/trycua/cua/compare/cua-spaces-v0.46.44...cua-spaces-v0.46.45) (2026-12-30)
 
 

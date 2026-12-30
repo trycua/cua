@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.56](https://github.com/trycua/cua/compare/cua-spaces-v0.46.55...cua-spaces-v0.46.56) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-spaces-app-core:** keep names and hosts out of reports and respect cancelled steps ([#11463](https://github.com/trycua/cua/issues/11463)) ([4269da8](https://github.com/trycua/cua/commit/4269da829f7f055f4ad1dc428ab6dee8232e4799))
+* **cua-spaces:** tell the page every change, keep unseen messages unread ([#11469](https://github.com/trycua/cua/issues/11469)) ([097d5c9](https://github.com/trycua/cua/commit/097d5c91401b571c80dfc6b5624b204ad235d089))
+* **cua-vmm:** keep a Space's network settings, pending forks and tree address ([#11461](https://github.com/trycua/cua/issues/11461)) ([dbb7ba2](https://github.com/trycua/cua/commit/dbb7ba28b065361fc632233f033b5603dd0210d9))
+
 ## [0.46.55](https://github.com/trycua/cua/compare/cua-spaces-v0.46.54...cua-spaces-v0.46.55) (2026-12-30)
 
 

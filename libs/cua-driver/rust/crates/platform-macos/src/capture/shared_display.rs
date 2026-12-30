@@ -33,9 +33,9 @@ use crate::{
     event_cache::{jittered_observer_ttl, Bounded, KeyedSingleFlight},
     permissions::dock::Screen,
     windows::{
-        all_descriptions, executable_for_pid, is_description_indicator_shaped, is_open_save_panel,
-        is_visible_window, on_screen_descriptions_since_within, window_sharing_indicator_ids_in,
-        WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
+        all_descriptions, executable_for_pid, is_description_indicator_shaped,
+        is_open_save_panel_within, is_visible_window, on_screen_descriptions_since_within,
+        window_sharing_indicator_ids_in, WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
     },
 };
 use cua_driver_core::{
@@ -535,7 +535,7 @@ pub(super) fn try_crop_window(
                         all_windows,
                     )
                 },
-                is_open_save_panel,
+                |window, d| is_open_save_panel_within(window, Some(d)),
             )
         },
     );
@@ -720,7 +720,7 @@ where
         &[WindowDescription],
         Instant,
     ) -> Result<(), SkipReason>,
-    FPanel: FnOnce(&WindowDescription) -> bool,
+    FPanel: FnOnce(&WindowDescription, Instant) -> Bounded<bool>,
 {
     check_deadline(now(), deadline)?;
     check_crop_candidate(seen, off_space)?;
@@ -774,7 +774,12 @@ where
         check_occlusion(seen, &display.frame, &front_to_back, deadline)
     })?;
     check_deadline(now(), deadline)?;
-    if time_step(tracker, CropStep::Panel, &now, || is_panel(seen)) {
+    let Bounded::Ready(is_panel) =
+        time_step(tracker, CropStep::Panel, &now, || is_panel(seen, deadline))
+    else {
+        return Err(SkipReason::TimedOut);
+    };
+    if is_panel {
         return Err(SkipReason::OpenSavePanel);
     }
     check_deadline(now(), deadline)?;
@@ -3360,7 +3365,7 @@ mod tests {
                 || panic!("must not read PNG after deadline"),
                 |_| panic!("must not query on-screen windows after deadline"),
                 |_, _, _, _| panic!("must not check occlusion after deadline"),
-                |_| panic!("must not check open/save panel after deadline"),
+                |_, _| panic!("must not check open/save panel after deadline"),
             )
             .err(),
             Some(SkipReason::TimedOut)
@@ -3410,10 +3415,10 @@ mod tests {
                     }
                     Ok(())
                 },
-                |_| {
+                |_, _| {
                     assert!(expire_stage > 5, "panel called after occlusion expiry");
                     clock.set(deadline);
-                    false
+                    Bounded::Ready(false)
                 },
             );
             assert_eq!(
@@ -3499,7 +3504,7 @@ mod tests {
             || unreachable!(),
             |_| unreachable!(),
             |_, _, _, _| unreachable!("must not consult the main visible frame"),
-            |_| unreachable!(),
+            |_, _| unreachable!(),
         );
         assert!(matches!(result, Err(SkipReason::NotMainDisplay)));
     }
@@ -3564,10 +3569,11 @@ mod tests {
                     snapshot_ptr.set(front_to_back.as_ptr());
                     Ok(())
                 },
-                |seen| {
+                |seen, passed_deadline| {
                     assert_eq!(seen, &target);
+                    assert_eq!(passed_deadline, deadline);
                     assert!(!snapshot_ptr.get().is_null(), "panel runs after occlusion");
-                    false
+                    Bounded::Ready(false)
                 },
             )
             .expect("crop succeeds");
@@ -3601,7 +3607,7 @@ mod tests {
                     || Some(png.clone()),
                     |_| Bounded::Ready(stale_list),
                     |_, _, _, _| panic!("must not check occlusion for a drifted window"),
-                    |_| panic!("must not check panel for a drifted window"),
+                    |_, _| panic!("must not check panel for a drifted window"),
                 )
                 .err(),
                 Some(SkipReason::Stale)
@@ -3623,7 +3629,7 @@ mod tests {
                 || Some(png.clone()),
                 |_| Bounded::Ready(Arc::from([faded])),
                 |_, _, _, _| panic!("must not check occlusion for a transparent window"),
-                |_| panic!("must not check panel for a transparent window"),
+                |_, _| panic!("must not check panel for a transparent window"),
             )
             .err(),
             Some(SkipReason::Transparent)
@@ -3649,7 +3655,7 @@ mod tests {
                     || Some(png.clone()),
                     |_| Bounded::Ready(Arc::from([target.clone()])),
                     |_, _, _, _| Err(refusal),
-                    |_| panic!("must not check panel for an occluded window"),
+                    |_, _| panic!("must not check panel for an occluded window"),
                 )
                 .err(),
                 Some(refusal)
@@ -3669,10 +3675,27 @@ mod tests {
                 || Some(png.clone()),
                 |_| Bounded::Ready(Arc::from([target.clone()])),
                 |_, _, _, _| Ok(()),
-                |_| true,
+                |_, _| Bounded::Ready(true),
             )
             .err(),
             Some(SkipReason::OpenSavePanel)
+        );
+        assert_eq!(
+            try_crop_window_with(
+                &target,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                |_| Bounded::Ready(vec![main_display.clone()]),
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                |_| Bounded::Ready(Arc::from([target.clone()])),
+                |_, _, _, _| Ok(()),
+                |_, _| Bounded::TimedOut,
+            )
+            .err(),
+            Some(SkipReason::TimedOut)
         );
 
         // Parented, unknown-parent, off-main and timed-out lookups fail closed
@@ -3694,7 +3717,7 @@ mod tests {
                     || panic!("must not read PNG"),
                     |_| panic!("must not list windows"),
                     |_, _, _, _| panic!("must not check occlusion"),
-                    |_| panic!("must not check panel"),
+                    |_, _| panic!("must not check panel"),
                 )
                 .err(),
                 Some(expected)
@@ -3716,7 +3739,7 @@ mod tests {
                 || panic!("must not read PNG"),
                 |_| panic!("must not list windows"),
                 |_, _, _, _| panic!("must not check occlusion"),
-                |_| panic!("must not check panel"),
+                |_, _| panic!("must not check panel"),
             )
             .err(),
             Some(SkipReason::NotMainDisplay)
@@ -3735,7 +3758,7 @@ mod tests {
                 || Some(png.clone()),
                 |_| Bounded::TimedOut,
                 |_, _, _, _| panic!("must not check occlusion"),
-                |_| panic!("must not check panel"),
+                |_, _| panic!("must not check panel"),
             )
             .err(),
             Some(SkipReason::TimedOut)
@@ -3764,7 +3787,7 @@ mod tests {
                     || panic!("must not read PNG"),
                     |_| panic!("must not list windows"),
                     |_, _, _, _| panic!("must not check occlusion"),
-                    |_| panic!("must not check panel"),
+                    |_, _| panic!("must not check panel"),
                 )
                 .err(),
                 Some(expected)
@@ -3952,9 +3975,9 @@ mod tests {
                 advance(55);
                 Ok(())
             },
-            |_| {
+            |_, _| {
                 advance(33);
-                false
+                Bounded::Ready(false)
             },
         )
         .expect("crop succeeds");
@@ -4466,7 +4489,7 @@ mod tests {
                 || Some(png.clone()),
                 |_| Bounded::Ready(Arc::clone(&live_list)),
                 check(true),
-                |_| false,
+                |_, _| Bounded::Ready(false),
             )
             .expect("live crop succeeds");
 
@@ -4491,7 +4514,7 @@ mod tests {
                 || Some(png.clone()),
                 sources.on_screen,
                 check(sources.names_listed),
-                |_| false,
+                |_, _| Bounded::Ready(false),
             )
             .expect("metadata crop succeeds");
 
@@ -4540,7 +4563,7 @@ mod tests {
                         || Bounded::Ready(HashSet::new()),
                     )
                 },
-                |_| false,
+                |_, _| Bounded::Ready(false),
             )
             .map(|(_, now)| now)
         };

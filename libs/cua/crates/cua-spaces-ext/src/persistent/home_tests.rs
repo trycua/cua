@@ -97,14 +97,25 @@ fn an_empty_home_lists_nothing_and_a_missing_one_is_an_error() {
 #[test]
 fn a_restored_list_answers_only_for_its_own_run() {
     let dir = tempfile::tempdir().unwrap();
-    let files: BTreeSet<String> = ["a.md".to_string()].into();
-    Restored::write(dir.path(), "ada", "one", files.clone()).unwrap();
+    let files: Held = [("a.md".to_string(), "00".to_string())].into();
+    Restored::write(dir.path(), "ada", "one", "local:room", files.clone()).unwrap();
+    let in_space = |space| Restored::in_space(dir.path(), "ada", space);
+    assert_eq!(in_space("local:room"), Some(files.clone()));
+    assert_eq!(in_space("local:other"), None);
     assert_eq!(Restored::files(dir.path(), "ada", "one"), files);
     assert!(Restored::files(dir.path(), "ada", "two").is_empty());
     assert!(Restored::files(dir.path(), "bob", "one").is_empty());
     Restored::forget(dir.path(), "ada").unwrap();
     assert!(Restored::files(dir.path(), "ada", "one").is_empty());
     Restored::forget(dir.path(), "ada").unwrap();
+    assert_eq!(in_space("local:room"), None);
+    // A list from before the hashes and the Space were kept still says what
+    // a save may delete, and nothing about unsaved work.
+    let old = r#"{"id":"one","files":["a.md"]}"#;
+    std::fs::write(Restored::path(dir.path(), "ada"), old).unwrap();
+    let names = Restored::files(dir.path(), "ada", "one");
+    assert_eq!(names.keys().collect::<Vec<_>>(), ["a.md"]);
+    assert_eq!(in_space("local:room"), None);
 }
 
 #[test]

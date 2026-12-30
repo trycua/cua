@@ -2352,6 +2352,10 @@ fn daemon_local(info: &SandboxInfo, op: &str) -> Result<cua_daemon_core::local::
     Ok(cua_daemon_core::local::VmmLocal::default())
 }
 
+/// The most output `Sandbox.guest_sh` keeps in memory: a guest is not
+/// trusted, and could otherwise exhaust the host's.
+const MAX_GUEST_OUTPUT: usize = 64 << 20;
+
 /// Agentless access for sandboxes without cua-spacesd (Rust hosts; the
 /// exported methods are below).
 impl Sandbox {
@@ -2399,7 +2403,8 @@ impl Sandbox {
     /// Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
     /// completion (default timeout 120 s). Local macOS Lume sandboxes only:
     /// over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-    /// with `Unsupported`.
+    /// with `Unsupported`. More than 64 MiB of output ends the command with
+    /// an error.
     #[uniffi::method(default(timeout_ms = None))]
     pub async fn guest_sh(&self, line: String, timeout_ms: Option<u32>) -> Result<ProcessOutput> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -2407,15 +2412,19 @@ impl Sandbox {
         let collect = async {
             let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
             while let Some(c) = rx.recv().await {
-                match c {
-                    cua_sandbox_core::GuestOutput::Stdout(b) => stdout.extend(b),
-                    cua_sandbox_core::GuestOutput::Stderr(b) => stderr.extend(b),
+                let (to, b) = match c {
+                    cua_sandbox_core::GuestOutput::Stdout(b) => (&mut stdout, b),
+                    cua_sandbox_core::GuestOutput::Stderr(b) => (&mut stderr, b),
+                };
+                to.extend(b);
+                if stdout.len() + stderr.len() > MAX_GUEST_OUTPUT {
+                    return Err(CuaError::Env("process output exceeds 64 MiB".into()));
                 }
             }
-            (stdout, stderr)
+            Ok((stdout, stderr))
         };
-        let (code, (stdout, stderr)) = tokio::join!(run, collect);
-        let code = code?;
+        // Too much output ends the command: with `rx` gone, nobody reads it.
+        let (code, (stdout, stderr)) = tokio::try_join!(run, collect)?;
         Ok(ProcessOutput {
             exit: ExitInfo {
                 success: code == 0,

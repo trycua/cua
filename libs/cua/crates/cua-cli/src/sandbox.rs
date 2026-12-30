@@ -2076,6 +2076,9 @@ async fn create(
                 "--on {label} connects to an existing computer: IMAGE does not apply"
             )));
         }
+        // Tokens that can't be read can't be added to: said before anything
+        // is registered.
+        read_tokens()?;
         o.token = a.token.clone();
     } else {
         let image = a
@@ -2221,8 +2224,7 @@ async fn create(
     let sb = created.map_err(|e| in_a_space(on_backend(e, &label)))?;
     let i = sb.info();
     if i.location == "direct" {
-        save_env_token(&i.name, token.as_deref())?;
-        save_env_token(&i.id, token.as_deref())?;
+        save_direct_token(&i, token.as_deref())?;
     }
     let overlays = if a.overlays.is_empty() {
         None
@@ -2937,8 +2939,7 @@ pub fn run<'a>(
             // A direct sandbox's remembered token (saved under its name and
             // its `direct:<host:port>` ref at create) goes with it.
             if let Some(i) = info.filter(|i| i.location == "direct") {
-                save_env_token(&i.name, None)?;
-                save_env_token(&i.id, None)?;
+                save_direct_token(&i, None)?;
             }
             print(
                 out,
@@ -3017,7 +3018,7 @@ pub fn run<'a>(
             }
             let o = env
                 .run(shell::with_opts(
-                    shell::command_of(&guest_argv(&env, &name, exec_line(&command)).await),
+                    shell::command_of(&guest_argv(&env, &name, &command).await),
                     flags.opts(Some(120_000)),
                 ))
                 .await?;
@@ -3059,13 +3060,13 @@ pub fn run<'a>(
             let name = at.apply(&name)?;
             let env = env_of(cua, &name).await?;
             if !command.is_empty() && !util::interactive() {
-                let argv = guest_argv(&env, &name, exec_line(&command)).await;
+                let argv = guest_argv(&env, &name, &command).await;
                 return shell::exec(&env, &argv, out).await;
             }
             let cmd = if command.is_empty() {
                 None
             } else {
-                Some(guest_argv(&env, &name, exec_line(&command)).await)
+                Some(guest_argv(&env, &name, &command).await)
             };
             shell::interactive(&env, cmd, cols, rows).await
         }),
@@ -3130,32 +3131,103 @@ fn tokens_path() -> PathBuf {
     util::cua_home().join("env-tokens.json")
 }
 
-fn load_tokens() -> serde_json::Map<String, serde_json::Value> {
-    std::fs::read_to_string(tokens_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// The remembered tokens; none when there is no file. A file that cannot be
+/// read is an error, never "no tokens": saving over it would lose them all.
+pub(crate) fn read_tokens() -> Result<serde_json::Map<String, serde_json::Value>, CuaError> {
+    let path = tokens_path();
+    match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+            // Where, not what: serde's message can quote the value (a token).
+            CuaError::Internal(format!(
+                "{} can't be read (not valid at line {}, column {}); fix or remove it",
+                path.display(),
+                e.line(),
+                e.column()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(CuaError::Internal(format!(
+            "{} can't be read: {e}",
+            path.display()
+        ))),
+    }
 }
 
-/// Remembers the spacesd token of a named direct sandbox (the SDK keeps
-/// it in memory only; each CLI invocation is a new process). Stored 0600 in
-/// `~/.cua/env-tokens.json`.
-pub fn save_env_token(name: &str, token: Option<&str>) -> Result<(), CuaError> {
-    let mut t = load_tokens();
-    match token {
-        Some(v) => {
-            t.insert(name.into(), serde_json::Value::String(v.into()));
-        }
-        None => {
-            if t.remove(name).is_none() {
-                return Ok(());
-            }
-        }
+/// The exclusive right to change the tokens, across processes and threads,
+/// until the returned file is dropped. Readers need none: the file is
+/// replaced whole.
+fn lock_tokens() -> Result<std::fs::File, CuaError> {
+    let path = tokens_path().with_extension("lock");
+    cua_home::guard_write(&path).map_err(util::internal)?;
+    if let Some(dir) = path.parent() {
+        cua_home::create_private_dirs(dir).map_err(util::internal)?;
+    }
+    let file = cua_home::open_private(
+        &path,
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true),
+    )
+    .map_err(util::internal)?;
+    file.lock().map_err(util::internal)?;
+    Ok(file)
+}
+
+/// Changes the remembered tokens, one process at a time.
+fn change_tokens(
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<(), CuaError> {
+    let _lock = lock_tokens()?;
+    let before = read_tokens()?;
+    let mut tokens = before.clone();
+    change(&mut tokens);
+    if tokens == before {
+        return Ok(());
     }
     util::write_private(
         &tokens_path(),
-        serde_json::Value::Object(t).to_string().as_bytes(),
+        serde_json::Value::Object(tokens).to_string().as_bytes(),
     )
+}
+
+/// Remembers the spacesd token of a direct sandbox (the SDK keeps it in
+/// memory only; each CLI invocation is a new process) under its name and its
+/// `direct:<host:port>` ref, or forgets both (`None`). Stored 0600 in
+/// `~/.cua/env-tokens.json`.
+pub(crate) fn save_direct_token(info: &SandboxInfo, token: Option<&str>) -> Result<(), CuaError> {
+    change_tokens(|tokens| {
+        for key in [&info.name, &info.id] {
+            match token {
+                Some(t) => tokens.insert(key.clone(), t.into()),
+                None => tokens.remove(key),
+            };
+        }
+    })
+}
+
+/// [`save_direct_token`] for `info` registered in place of `old`: the token
+/// of an address it left is forgotten. Without a new token, one remembered
+/// for the address it has now still applies.
+pub(crate) fn replace_direct_token(
+    old: Option<&SandboxInfo>,
+    info: &SandboxInfo,
+    token: Option<&str>,
+) -> Result<(), CuaError> {
+    change_tokens(|tokens| {
+        if let Some(old) = old.filter(|o| o.id != info.id) {
+            tokens.remove(&old.id);
+        }
+        match token {
+            Some(t) => {
+                tokens.insert(info.name.clone(), t.into());
+                tokens.insert(info.id.clone(), t.into());
+            }
+            None => {
+                tokens.remove(&info.name);
+            }
+        }
+    })
 }
 
 /// Canonical `relay:<machine-id>` when `name` is a relay Space, including
@@ -3279,7 +3351,7 @@ pub async fn env_of(cua: &Cua, name: &str) -> Result<Arc<cua_sdk::SpacesdClient>
     if info.location == "direct"
         && let Some(url) = info.endpoints.get("env")
     {
-        return cua.spacesd(url.clone(), direct_token(&info)).await;
+        return cua.spacesd(url.clone(), direct_token(&info)?).await;
     }
     sbx.connect(info.id.clone()).await?.spacesd(None).await
 }
@@ -3339,9 +3411,9 @@ async fn space_for(cua: &Cua, name: &str) -> Result<Option<Arc<cua_sdk::Space>>,
 
 /// The remembered spacesd token of a direct sandbox (saved under its name
 /// and its `direct:<host:port>` ref), `CUA_ENV_TOKEN`, or the local host's token.
-fn direct_token(info: &SandboxInfo) -> Option<String> {
-    let tokens = load_tokens();
-    [&info.id, &info.name]
+fn direct_token(info: &SandboxInfo) -> Result<Option<String>, CuaError> {
+    let tokens = read_tokens()?;
+    Ok([&info.id, &info.name]
         .iter()
         .find_map(|k| tokens.get(k.as_str()).and_then(|v| v.as_str()))
         .map(str::to_string)
@@ -3371,7 +3443,7 @@ fn direct_token(info: &SandboxInfo) -> Option<String> {
                 .ok()
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty())
-        })
+        }))
 }
 
 /// A handle for `name` that carries its spacesd token: direct sandboxes
@@ -3386,29 +3458,50 @@ pub(crate) async fn sandbox_with_token(
         && let Some(url) = info.endpoints.get("env")
     {
         return sbx
-            .connect_url(url.clone(), direct_token(&info), Some(info.name.clone()))
+            .connect_url(url.clone(), direct_token(&info)?, Some(info.name.clone()))
             .await;
     }
     sbx.connect(info.id).await
 }
 
+/// Shell operators that stay operators when passed as their own words.
+const OPERATORS: [&str; 12] = [
+    "|",
+    "||",
+    "&",
+    "&&",
+    ";",
+    ">",
+    ">>",
+    "<",
+    "2>&1",
+    "1>&2",
+    ">/dev/null",
+    "2>/dev/null",
+];
+
 /// The shell line for `cua sb exec NAME ARG...`. One argument is a shell
 /// line as typed (`'ls /tmp | wc -l'`). Several are an argv the shell on this
-/// side already split, so a word with spaces or quotes in it (`bash -c 'echo
-/// "a b"'`) is quoted again to arrive whole; shell operators passed as their
-/// own words (`'|'`, `'&&'`) stay operators.
+/// side already split, so a word with spaces, quotes or shell syntax in it
+/// (`bash -c 'echo "a b"'`, `https://host/?a=1&b=2`) is quoted again to arrive
+/// whole; [`OPERATORS`] passed as their own words (`'|'`, `'&&'`) stay
+/// operators. Globs and `~` are the guest shell's to expand.
 fn exec_line(args: &[String]) -> String {
-    const OPERATORS: [&str; 9] = ["|", "||", "&", "&&", ";", ">", ">>", "<", "2>&1"];
-    if args.len() < 2 {
-        return args.join(" ");
+    if let [line] = args {
+        return line.clone();
     }
     args.iter()
         .map(|a| {
-            let needs = a.is_empty()
-                || (!OPERATORS.contains(&a.as_str())
-                    && a.chars()
-                        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`')));
-            if needs {
+            let syntax = |c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+                    )
+            };
+            if !OPERATORS.contains(&a.as_str())
+                && (a.is_empty() || a.starts_with('#') || a.contains(syntax))
+            {
                 format!("'{}'", a.replace('\'', "'\\''"))
             } else {
                 a.clone()
@@ -3418,12 +3511,40 @@ fn exec_line(args: &[String]) -> String {
         .join(" ")
 }
 
-/// The argv that runs `line` in `env`'s guest.
-async fn guest_argv(env: &cua_sdk::SpacesdClient, name: &str, line: String) -> Vec<String> {
+/// [`exec_line`] for a Windows guest. `cmd.exe` knows no single quotes: the
+/// characters it acts on are escaped with `^`, except between double quotes,
+/// where it takes both them and `^` as they are.
+fn cmd_line(args: &[String]) -> String {
+    if let [line] = args {
+        return line.clone();
+    }
+    let mut line = String::new();
+    let mut quoted = false;
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            line.push(' ');
+        }
+        if OPERATORS.contains(&a.as_str()) {
+            line.push_str(a);
+            continue;
+        }
+        for c in a.chars() {
+            quoted ^= c == '"';
+            if !quoted && matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^') {
+                line.push('^');
+            }
+            line.push(c);
+        }
+    }
+    line
+}
+
+/// The argv that runs the words of `command` in `env`'s guest.
+async fn guest_argv(env: &cua_sdk::SpacesdClient, name: &str, command: &[String]) -> Vec<String> {
     if shell::is_windows(env).await {
-        shell::windows_argv(&line)
+        shell::windows_argv(&cmd_line(command))
     } else {
-        shell::sh_argv(&image_defaults(name, line))
+        shell::sh_argv(&image_defaults(name, exec_line(command)))
     }
 }
 
@@ -3836,14 +3957,26 @@ async fn exec_agentless(
     if !json && std::io::stderr().is_terminal() {
         crate::errln!("{name}: no cua-spacesd; running via SSH (lume ssh)");
     }
+    if json {
+        let o = sb.guest_sh(script.to_string(), Some(120_000)).await?;
+        let code = o.exit.code.unwrap_or(1);
+        line(
+            out,
+            serde_json::json!({
+                "stdout": String::from_utf8_lossy(&o.stdout),
+                "stderr": String::from_utf8_lossy(&o.stderr),
+                "returncode": code,
+                "via": "ssh",
+            })
+            .to_string(),
+        );
+        return Ok(code);
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let run = sb.guest_sh_streaming(script.to_string(), Some(120_000), tx);
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let forward = async {
         while let Some(c) = rx.recv().await {
             match c {
-                cua_sandbox_core::GuestOutput::Stdout(b) if json => stdout.extend(b),
-                cua_sandbox_core::GuestOutput::Stderr(b) if json => stderr.extend(b),
                 cua_sandbox_core::GuestOutput::Stdout(b) => shell::write_through(out, &b)?,
                 cua_sandbox_core::GuestOutput::Stderr(b) => {
                     shell::write_through(&mut std::io::stderr(), &b)?;
@@ -3853,23 +3986,10 @@ async fn exec_agentless(
         Ok(())
     };
     // Output that cannot be written ends the command: dropping `run` does.
-    let code = match tokio::try_join!(async { Ok(run.await) }, forward) {
-        Ok((code, ())) => i32::try_from(code?).unwrap_or(1),
-        Err(e) => return shell::output_failed(e),
-    };
-    if json {
-        line(
-            out,
-            serde_json::json!({
-                "stdout": String::from_utf8_lossy(&stdout),
-                "stderr": String::from_utf8_lossy(&stderr),
-                "returncode": code,
-                "via": "ssh",
-            })
-            .to_string(),
-        );
+    match tokio::try_join!(async { Ok(run.await) }, forward) {
+        Ok((code, ())) => Ok(i32::try_from(code?).unwrap_or(1)),
+        Err(e) => shell::output_failed(e),
     }
-    Ok(code)
 }
 
 /// `cua sb view` without cua-spacesd: the VM's own display over VNC,
@@ -4260,6 +4380,138 @@ mod tests {
         // A backslash path survives.
         assert_eq!(exec_line(&v(&["cmd", r"C:\x y"])), r"cmd 'C:\x y'");
         assert_eq!(exec_line(&v(&["echo", ""])), "echo ''");
+    }
+
+    /// The words a real shell sees: `exec NAME rm 'a;b'` must not run `b`.
+    #[cfg(unix)]
+    #[test]
+    fn exec_words_with_shell_syntax_arrive_whole() {
+        let words = [
+            "a;touch pwned",
+            "a;b",
+            "https://h/?a=1&b=2",
+            "x|y",
+            "a>b",
+            ">b",
+            "<b",
+            "(",
+            "f(1).txt",
+            "#5",
+            "$(id)",
+            "last",
+        ];
+        let mut args = vec!["printf".to_string(), "%s\\n".into()];
+        args.extend(words.map(String::from));
+        let dir = tempfile::tempdir().unwrap();
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", &exec_line(&args)])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(
+            String::from_utf8(o.stdout).unwrap(),
+            words.map(|w| format!("{w}\n")).concat()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // Operators as their own words still are.
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            exec_line(&v(&["ls", "x", "2>/dev/null", "||", "echo", "a;b"])),
+            "ls x 2>/dev/null || echo 'a;b'"
+        );
+    }
+
+    #[test]
+    fn exec_words_with_cmd_syntax_are_escaped_for_a_windows_guest() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(cmd_line(&v(&["echo hi & ver"])), "echo hi & ver");
+        assert_eq!(
+            cmd_line(&v(&["type", r"C:\a&calc", "|", "find", "x"])),
+            r"type C:\a^&calc | find x"
+        );
+        assert_eq!(
+            cmd_line(&v(&["echo", "a|b>c", "(1)", "2^3"])),
+            "echo a^|b^>c ^(1^) 2^^3"
+        );
+        // Between double quotes cmd takes them literally, `^` too.
+        assert_eq!(cmd_line(&v(&["echo", r#""a&b"&c"#])), r#"echo "a&b"^&c"#);
+    }
+
+    fn direct_info(name: &str, id: &str) -> SandboxInfo {
+        SandboxInfo {
+            name: name.into(),
+            kind: String::new(),
+            runtime: String::new(),
+            runtime_type: "direct".into(),
+            status: cua_sdk::SandboxStatus::Running,
+            status_detail: None,
+            ephemeral: false,
+            services: HashMap::new(),
+            endpoints: HashMap::new(),
+            image: None,
+            id: id.into(),
+            phase: cua_sdk::SandboxPhase::Ready,
+            location: "direct".into(),
+            expires_at_unix: None,
+            provider_details: HashMap::new(),
+            image_info: None,
+            stop_reason: None,
+        }
+    }
+
+    #[test]
+    fn a_damaged_token_file_is_an_error_and_is_left_alone() {
+        let _env = util::test_env::isolated();
+        let a = direct_info("a", "direct:127.0.0.1:1");
+        assert_eq!(direct_token(&a).unwrap(), None);
+        let damaged = br#"{"b":"s3cret","c":"#;
+        std::fs::write(tokens_path(), damaged).unwrap();
+        for e in [
+            save_direct_token(&a, Some("t")).unwrap_err(),
+            save_direct_token(&a, None).unwrap_err(),
+            direct_token(&a).unwrap_err(),
+        ] {
+            let e = e.to_string();
+            assert!(e.contains("env-tokens.json"), "{e}");
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+        assert_eq!(std::fs::read(tokens_path()).unwrap(), damaged);
+        // A token where the map should be is not quoted either.
+        std::fs::write(tokens_path(), br#""s3cret""#).unwrap();
+        let e = direct_token(&a).unwrap_err().to_string();
+        assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    #[test]
+    fn saving_a_token_waits_for_another_process_and_keeps_its_token() {
+        let _env = util::test_env::isolated();
+        let a = direct_info("a", "direct:127.0.0.1:1");
+        let other = lock_tokens().unwrap();
+        std::thread::scope(|s| {
+            let ours = s.spawn(|| save_direct_token(&a, Some("t")));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!ours.is_finished(), "it did not wait for the other process");
+            std::fs::write(tokens_path(), br#"{"b":"theirs"}"#).unwrap();
+            drop(other);
+            ours.join().unwrap().unwrap();
+        });
+        let all = serde_json::Value::Object(read_tokens().unwrap());
+        assert_eq!(
+            all,
+            serde_json::json!({"a": "t", "direct:127.0.0.1:1": "t", "b": "theirs"})
+        );
+        #[cfg(unix)]
+        for f in [tokens_path(), tokens_path().with_extension("lock")] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&f).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", f.display());
+        }
+        save_direct_token(&a, None).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(read_tokens().unwrap()),
+            serde_json::json!({"b": "theirs"})
+        );
     }
 
     #[test]

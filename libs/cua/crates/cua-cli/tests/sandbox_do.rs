@@ -617,6 +617,62 @@ async fn sandbox_mcp_sends_the_direct_token() {
     assert!(o.stderr.contains("401"), "{o:?}");
 }
 
+/// `do switch URL --token NEW` replaces every copy of the old token: the one
+/// kept under the address is looked up first and used to win.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_switch_with_a_new_token_replaces_the_old_one() {
+    use cua_sandbox_core::testing::McpTestServer;
+    let server = McpTestServer::start_with_token("new").await.unwrap();
+    let h = Home::new();
+    direct_with(&h, &server.url, "box", "old").await;
+    h.run(&[
+        "--embedded",
+        "do",
+        "switch",
+        "url",
+        &server.url,
+        "--as",
+        "box",
+        "--token",
+        "new",
+    ])
+    .await
+    .ok();
+    // Again without a token: the one remembered for the address applies.
+    h.run(&[
+        "--embedded",
+        "do",
+        "switch",
+        "url",
+        &server.url,
+        "--as",
+        "box",
+    ])
+    .await
+    .ok();
+    h.run(&["--embedded", "sb", "mcp", "box", "env", "tools"])
+        .await
+        .ok();
+    // Moved to another address: the token of the old one is forgotten.
+    h.run(&[
+        "--embedded",
+        "do",
+        "switch",
+        "url",
+        "http://127.0.0.1:9",
+        "--as",
+        "box",
+        "--token",
+        "moved",
+    ])
+    .await
+    .ok();
+    let saved = read_json(&h.cua_home().join("env-tokens.json"));
+    let saved = saved.as_object().unwrap();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    assert!(saved.values().all(|t| t == "moved"), "{saved:?}");
+}
+
 const SPACE_TOKEN: &str = "registry-only-5073-tok";
 
 async fn spacesd_with_token() -> (cua_spacesd_client::testing::MockServer, String) {

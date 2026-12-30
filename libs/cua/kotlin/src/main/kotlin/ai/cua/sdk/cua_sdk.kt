@@ -3841,7 +3841,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_cua_sdk_checksum_method_sandbox_guest_screenshot() != 32967.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_cua_sdk_checksum_method_sandbox_guest_sh() != 60564.toShort()) {
+    if (lib.uniffi_cua_sdk_checksum_method_sandbox_guest_sh() != 32819.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cua_sdk_checksum_method_sandbox_id() != 11596.toShort()) {
@@ -15379,7 +15379,8 @@ public interface SandboxInterface {
      * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
      * completion (default timeout 120 s). Local macOS Lume sandboxes only:
      * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-     * with `Unsupported`.
+     * with `Unsupported`. More than 64 MiB of output ends the command with
+     * an error.
      */
     suspend fun `guestSh`(`line`: kotlin.String, `timeoutMs`: kotlin.UInt? = null): ProcessOutput
 
@@ -15840,7 +15841,8 @@ open class Sandbox: Disposable, AutoCloseable, SandboxInterface
      * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
      * completion (default timeout 120 s). Local macOS Lume sandboxes only:
      * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-     * with `Unsupported`.
+     * with `Unsupported`. More than 64 MiB of output ends the command with
+     * an error.
      */
     @Throws(CuaException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")

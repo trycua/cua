@@ -178,7 +178,11 @@ async fn space_volumes(spaces: &cua_spaces::Spaces, ctx: &Context) -> Result<(Va
         .map(|e| e.runtime.unavailable())
         .unwrap_or_default();
     if ctx.principal != Principal::User {
-        let own = |space: &str| ctx.space.as_deref() == Some(space);
+        let own = |space: &str| {
+            ctx.space
+                .as_deref()
+                .is_some_and(|mine| same_space(mine, space))
+        };
         volumes.retain(|v| own(&v.space));
         unavailable.retain(|(space, _)| own(space));
     }
@@ -200,9 +204,20 @@ fn str_arg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
     a.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+/// Refuses an identity that is no text: left out it would be the user's.
+fn check_identity_words(a: &Value) -> Result<()> {
+    for k in ["as_agent", "in_space"] {
+        if a.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) {
+            return Err(Error::invalid(format!("{k} must be a string")));
+        }
+    }
+    Ok(())
+}
+
 /// The context a host MCP caller acts in: the user, or the agent named by
 /// `as_agent` (in `in_space`).
 pub fn host_context(arguments: &Value) -> Result<Context> {
+    check_identity_words(arguments)?;
     match str_arg(arguments, "as_agent") {
         None => Ok(Context::user()),
         Some(a) => {
@@ -305,7 +320,7 @@ fn mode(s: &str) -> Result<Mode> {
 }
 
 fn expires(secs: Option<u64>) -> Option<u64> {
-    secs.map(|s| cua_volume::now_ms() + s.saturating_mul(1000))
+    secs.map(|s| cua_volume::now_ms().saturating_add(s.saturating_mul(1000)))
 }
 
 /// Runs a blocking drive call (a presence prompt, a locked JSON file) off
@@ -317,6 +332,39 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| crate::drive_err(cua_volume::Error::Backend(format!("drive task: {e}"))))?
         .drive()
+}
+
+fn check_read_size(path: &str, size: u64) -> Result<()> {
+    if size > MAX_TOOL_BYTES as u64 {
+        return Err(Error::invalid(format!(
+            "{path} is {size} bytes; volume_read returns at most {MAX_TOOL_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+/// The size of the file `session` is about to read, when it may read it and
+/// the store has it (the read itself says what is wrong otherwise).
+async fn size_of(
+    session: &cua_volume::Session,
+    path: &str,
+    version: Option<&str>,
+) -> Result<Option<u64>> {
+    if session.mode(path).drive()?.is_none() {
+        return Ok(None);
+    }
+    let key = cua_volume::path::normalize(path).drive()?;
+    let backend = session.drive().backend();
+    Ok(match version {
+        None => backend.head(&key).await.drive()?.map(|m| m.size),
+        Some(v) => backend
+            .versions(&key)
+            .await
+            .drive()?
+            .into_iter()
+            .find(|x| x.version == v)
+            .map(|x| x.size),
+    })
 }
 
 /// Runs drive tool `tool` as `ctx`.
@@ -363,14 +411,12 @@ pub async fn drive_tool_synced(
         }
         "volume_read" => {
             let x: i::DriveRead = args(tool, a)?;
-            let (bytes, meta) = session.read(&x.path, x.version.as_deref()).await.drive()?;
-            if bytes.len() > MAX_TOOL_BYTES {
-                return Err(Error::invalid(format!(
-                    "{} is {} bytes; volume_read returns at most {MAX_TOOL_BYTES}",
-                    x.path,
-                    bytes.len()
-                )));
+            // Before the read, which holds the whole file in memory.
+            if let Some(size) = size_of(&session, &x.path, x.version.as_deref()).await? {
+                check_read_size(&x.path, size)?;
             }
+            let (bytes, meta) = session.read(&x.path, x.version.as_deref()).await.drive()?;
+            check_read_size(&x.path, bytes.len() as u64)?;
             let (encoding, content) = match String::from_utf8(bytes) {
                 Ok(text) => ("utf8", text),
                 Err(e) => (
@@ -680,6 +726,136 @@ mod tests {
         assert!(err, "{v}");
         let d = spaces.drive_service().await.unwrap();
         d.shutdown().await;
+    }
+
+    /// An agent in a Space is told of its own Space's Volume (the Volume names
+    /// the Space with its uid), and of no other.
+    #[tokio::test]
+    async fn an_agent_sees_why_its_own_space_has_no_volume() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::register(
+            cua_spaces::Spaces::builder().home(home.path()),
+            cua_volume::Drive::open_local(home.path()),
+            None,
+        )
+        .build();
+        let rt = &spaces.drive_extension().unwrap().runtime;
+        rt.note_unavailable("local:work", Some("no /dev/fuse".into()));
+        rt.note_unavailable("local:other", Some("offline".into()));
+        for mine in ["local:work--0a1b2c3d", "local:work"] {
+            let ada = Context::agent("ada", Some(mine));
+            let (_, errors) = space_volumes(&spaces, &ada).await.unwrap();
+            assert_eq!(
+                errors,
+                json!([{"space": "local:work", "error": "no /dev/fuse"}]),
+                "{mine}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_identity_that_is_no_text_is_not_the_user() {
+        for a in [
+            json!({"as_agent": 7}),
+            json!({"as_agent": ["ada"]}),
+            json!({"as_agent": "ada", "in_space": 7}),
+        ] {
+            assert!(host_context(&a).is_err(), "{a}");
+        }
+        for a in [
+            json!({}),
+            json!({"as_agent": null}),
+            json!({"as_agent": ""}),
+        ] {
+            assert_eq!(host_context(&a).unwrap(), Context::user(), "{a}");
+        }
+    }
+
+    #[test]
+    fn the_longest_expiry_is_in_the_future() {
+        assert!(expires(Some(u64::MAX)).unwrap() > cua_volume::now_ms());
+        assert_eq!(expires(None), None);
+    }
+
+    /// A store of one file far over what a tool returns, which it must not
+    /// be asked to read.
+    struct Huge(std::sync::atomic::AtomicUsize);
+
+    impl Huge {
+        const SIZE: u64 = 1 << 40;
+        fn meta(key: &str) -> cua_volume::ObjectMeta {
+            cua_volume::ObjectMeta {
+                key: key.into(),
+                size: Self::SIZE,
+                etag: "e".into(),
+                version: "v1".into(),
+                modified_ms: 1,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl cua_volume::Backend for Huge {
+        fn kind(&self) -> &'static str {
+            "fs"
+        }
+        async fn put(
+            &self,
+            key: &str,
+            _: Vec<u8>,
+            _: Condition,
+        ) -> cua_volume::Result<cua_volume::ObjectMeta> {
+            Ok(Self::meta(key))
+        }
+        async fn get(
+            &self,
+            key: &str,
+            _: Option<&str>,
+        ) -> cua_volume::Result<(Vec<u8>, cua_volume::ObjectMeta)> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok((vec![0; MAX_TOOL_BYTES + 1], Self::meta(key)))
+        }
+        async fn head(&self, key: &str) -> cua_volume::Result<Option<cua_volume::ObjectMeta>> {
+            Ok(Some(Self::meta(key)))
+        }
+        async fn list(&self, _: &str) -> cua_volume::Result<Vec<cua_volume::ObjectMeta>> {
+            Ok(vec![])
+        }
+        async fn delete(&self, _: &str, _: Condition) -> cua_volume::Result<()> {
+            Ok(())
+        }
+        async fn versions(&self, _: &str) -> cua_volume::Result<Vec<cua_volume::VersionInfo>> {
+            Ok(vec![cua_volume::VersionInfo {
+                version: "v1".into(),
+                size: Self::SIZE,
+                modified_ms: 1,
+                deleted: false,
+                latest: true,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_too_large_to_return_is_not_read() {
+        let state = tempfile::tempdir().unwrap();
+        let store = Arc::new(Huge(Default::default()));
+        let d = Drive::new(store.clone(), state.path());
+        for a in [
+            json!({"path": "big.bin"}),
+            json!({"path": "big.bin", "version": "v1"}),
+        ] {
+            let e = call(&d, Context::user(), "volume_read", a)
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("at most"), "{e}");
+        }
+        assert_eq!(store.0.load(Ordering::SeqCst), 0);
+        // Who may not read it learns no size.
+        let ada = Context::agent("ada", None);
+        let e = call(&d, ada, "volume_read", json!({"path": "big.bin"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.tag(), "forbidden");
     }
 
     #[tokio::test]

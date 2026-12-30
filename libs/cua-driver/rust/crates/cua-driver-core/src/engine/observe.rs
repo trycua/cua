@@ -169,10 +169,17 @@ pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome,
                     display.height = frame.screen.1.into();
                     display.scale = frame.scale;
                     if let Some(monitors) = &mut display.monitors {
-                        monitors.origin = frame.origin;
-                        monitors.outputs.retain(|m| m.name == call.display_id());
-                        for monitor in &mut monitors.outputs {
-                            monitor.frame_origin = Some((0, 0));
+                        let from = std::mem::replace(&mut monitors.origin, frame.origin);
+                        if call.display_id() != "all" {
+                            monitors.outputs.retain(|m| m.name == call.display_id());
+                        }
+                        for at in monitors
+                            .outputs
+                            .iter_mut()
+                            .filter_map(|m| m.frame_origin.as_mut())
+                        {
+                            at.0 += from.0 - frame.origin.0;
+                            at.1 += from.1 - frame.origin.1;
                         }
                     }
                 }

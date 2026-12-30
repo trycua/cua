@@ -121,6 +121,35 @@ pub(crate) async fn list<B: Os>(os: &B) -> Result<crate::os::AppList, ToolResult
     Ok(apps)
 }
 
+pub(crate) async fn discover<B: Os>(
+    os: &B,
+    session: Option<&crate::Session<B>>,
+    input: cua_driver_contract::AppDiscoveryInput,
+) -> Result<ToolResult, ToolResult> {
+    let os = os.clone();
+    let policy = session.and_then(|s| s.exclusions.clone());
+    crate::desktop_state::spawn_blocking(move || {
+        let mut apps = (input.defaults_only != Some(true)).then(|| os.applications());
+        let candidates = os.preferred_app_candidates();
+        let defaults = if let Some(policy) = policy {
+            if let Some(apps) = apps.as_mut() {
+                policy.filter_apps(&os, apps);
+            }
+            let defaults =
+                crate::default_apps::select_checked(&candidates, &policy.filter, |pid| {
+                    policy.filter.excludes_target(&os, pid, None)
+                });
+            policy.verify()?;
+            defaults
+        } else {
+            crate::default_apps::select(&candidates, &Default::default())
+        };
+        Ok(crate::wire::app_discovery(apps, defaults))
+    })
+    .await
+    .map_err(Refusal::task)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

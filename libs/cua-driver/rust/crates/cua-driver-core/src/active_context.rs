@@ -216,6 +216,19 @@ impl<B: Os> Request<B> for ActiveContextInput {
     }
 }
 
+impl<B: Os> Request<B> for cua_driver_contract::AppDiscoveryInput {
+    type Output = cua_driver_contract::AppDiscoveryOutput;
+    fn command(self) -> Command<B> {
+        command(
+            &self,
+            Body::Native(crate::engine::NativeCommand::DiscoverApps(self.clone())),
+        )
+    }
+    fn output(value: Outcome, _: &Session<B>) -> Result<Self::Output, driver::Refusal> {
+        output(value)
+    }
+}
+
 impl<B: Os> Request<B> for ScreenLockInput {
     type Output = ScreenLockStatus;
     fn command(self) -> Command<B> {

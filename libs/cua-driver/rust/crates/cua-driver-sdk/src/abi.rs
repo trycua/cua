@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
 
 pub const CUA_DRIVER_ABI_MAJOR: u16 = 1;
-pub const CUA_DRIVER_ABI_MINOR: u16 = 1;
+pub const CUA_DRIVER_ABI_MINOR: u16 = 2;
 pub const CUA_DRIVER_ABI_PATCH: u16 = 0;
 
 #[repr(C)]
@@ -893,6 +893,28 @@ pub unsafe extern "C" fn cua_driver_invoke_v1(
 }
 
 #[no_mangle]
+/// Read the permitted default_apps summary in the list_apps result envelope.
+/// Uses the completion and buffer ownership rules of cua_driver_invoke_v1.
+pub unsafe extern "C" fn cua_driver_default_apps_v1(
+    handle: *mut CuaDriverHandle,
+    callback: Option<CuaDriverCompletionV1>,
+    context: *mut c_void,
+    out_operation: *mut *mut CuaDriverOperation,
+    out_error: *mut CuaDriverBuffer,
+) -> CuaDriverStatus {
+    let arguments = br#"{"defaults_only":true}"#;
+    invoke_abi(
+        handle,
+        AbiTool::Defaults,
+        (arguments.as_ptr(), arguments.len()),
+        callback,
+        context,
+        out_operation,
+        out_error,
+    )
+}
+
+#[no_mangle]
 /// Read the foreground context. Uses the same completion and ownership
 /// rules as cua_driver_invoke_v1. Protected titles and documents are null.
 pub unsafe extern "C" fn cua_driver_active_context_v1(
@@ -962,6 +984,7 @@ pub unsafe extern "C" fn cua_driver_capture_filtered_v1(
 #[derive(Clone, Copy)]
 enum AbiTool {
     Named(*const u8, usize),
+    Defaults,
     Context,
     Lock,
     Filtered,
@@ -992,6 +1015,7 @@ unsafe fn invoke_abi(
         })?;
         *out_operation = ptr::null_mut();
         let name = match tool {
+            AbiTool::Defaults => "list_apps",
             AbiTool::Context => "active_context",
             AbiTool::Lock => "screen_lock",
             AbiTool::Filtered => "get_desktop_state",
@@ -1968,7 +1992,8 @@ mod tests {
         assert_eq!(CuaDriverStatus::RuntimeConflict as i32, 8);
         assert!(cua_driver_abi_is_compatible_v1(1, 0));
         assert!(cua_driver_abi_is_compatible_v1(1, 1));
-        assert!(!cua_driver_abi_is_compatible_v1(1, 2));
+        assert!(cua_driver_abi_is_compatible_v1(1, 2));
+        assert!(!cua_driver_abi_is_compatible_v1(1, 3));
         assert!(!cua_driver_abi_is_compatible_v1(2, 0));
     }
 
@@ -2018,7 +2043,7 @@ mod tests {
         assert!(header.contains("Do not edit"));
         for declaration in [
             "#define CUA_DRIVER_ABI_MAJOR 1",
-            "#define CUA_DRIVER_ABI_MINOR 1",
+            "#define CUA_DRIVER_ABI_MINOR 2",
             "#define CUA_DRIVER_ABI_PATCH 0",
             "CUA_DRIVER_STATUS_OK = 0",
             "CUA_DRIVER_STATUS_INVALID_ARGUMENT = 1",
@@ -2040,6 +2065,7 @@ mod tests {
             "cua_driver_invoke_v1",
             "cua_driver_capture_filtered_v1",
             "cua_driver_active_context_v1",
+            "cua_driver_default_apps_v1",
             "cua_driver_screen_lock_v1",
             "cua_driver_session_create_v1",
             "cua_driver_session_destroy_v1",

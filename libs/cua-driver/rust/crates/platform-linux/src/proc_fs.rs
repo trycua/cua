@@ -343,6 +343,17 @@ pub(crate) fn list_same_uid_process_candidates(
     expected_uid: u32,
     self_pid: u32,
 ) -> Vec<crate::foreign_toplevel_pid::ProcessCandidate> {
+    matching_process_candidates(expected_uid, self_pid, |_| true)
+}
+
+/// App discovery can discard unrelated images before reading status, command
+/// lines or cgroups. Keep the same UID, liveness and helper checks as the
+/// full inventory for images that pass the initial test.
+pub(crate) fn matching_process_candidates(
+    expected_uid: u32,
+    self_pid: u32,
+    accept: impl Fn(u32) -> bool,
+) -> Vec<crate::foreign_toplevel_pid::ProcessCandidate> {
     use crate::foreign_toplevel_pid::{
         parse_proc_status, parse_systemd_app_unit, ProcessCandidate,
     };
@@ -359,7 +370,7 @@ pub(crate) fn list_same_uid_process_candidates(
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if pid <= 1 || pid == self_pid {
+        if pid <= 1 || pid == self_pid || !accept(pid) {
             continue;
         }
         let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {

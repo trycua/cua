@@ -318,6 +318,12 @@ test(
     const policy = sdk.ExcludedAppsPolicy.new({ passwordManagers: true })
     const driver = sdk.CuaDriver.createWithExcludedApps(policy)
     try {
+      const defaults = await driver.defaultApps()
+      assert.ok(Object.hasOwn(defaults, "browser"))
+      if (defaults.browser) {
+        assert.ok(defaults.browser.identifier)
+        assert.ok(Object.values(sdk.PreferredAppSource).includes(defaults.browser.source))
+      }
       const status = await driver.screenLock()
       assert.equal(status.screenLocked, status.state === sdk.ScreenLockState.Locked)
       const context = await driver.activeContext()

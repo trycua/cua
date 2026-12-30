@@ -356,7 +356,8 @@ except FileNotFoundError:
 
     def test_embedded_exclusion_and_lock_surface(self) -> None:
         from cua_driver import (
-            ActiveContext, CaptureFilter, CuaDriver, ExcludedAppsPolicy,
+            ActiveContext, CaptureFilter, CuaDriver, DefaultApps, ExcludedAppsPolicy,
+            PreferredApp, PreferredAppSource,
             ScreenLockState, ScreenLockStatus,
         )
 
@@ -365,6 +366,11 @@ except FileNotFoundError:
             policy = ExcludedAppsPolicy(password_managers=True)
             driver = CuaDriver.create_with_excluded_apps(policy)
             try:
+                defaults = await driver.default_apps()
+                self.assertIsInstance(defaults, DefaultApps)
+                if defaults.browser is not None:
+                    self.assertIsInstance(defaults.browser, PreferredApp)
+                    self.assertIsInstance(defaults.browser.source, PreferredAppSource)
                 state = await driver.screen_lock()
                 self.assertIsInstance(state, ScreenLockStatus)
                 self.assertEqual(state.screen_locked, state.state == ScreenLockState.LOCKED)

@@ -11,6 +11,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod defaults;
+
 /// Parsed metadata for an installed application's `.desktop` launcher.
 #[derive(Debug, Clone)]
 pub struct InstalledApp {
@@ -105,24 +108,31 @@ fn parse_desktop_entry_info(
     }
     let text = fs::read_to_string(path).ok()?;
     let entry = extract_desktop_entry_section(&text)?;
-    if bool_key(&entry, "Hidden") {
+    desktop_entry_info(&entry, bundle_id)
+}
+
+fn desktop_entry_info(
+    entry: &str,
+    bundle_id: &str,
+) -> Option<crate::foreign_toplevel_pid::DesktopEntryInfo> {
+    if bool_key(entry, "Hidden") {
         return None;
     }
-    let type_ = string_key(&entry, "Type").unwrap_or_default();
+    let type_ = string_key(entry, "Type").unwrap_or_default();
     if !type_.is_empty() && type_ != "Application" {
         return None;
     }
-    let exec = match string_key(&entry, "Exec") {
+    let exec = match string_key(entry, "Exec") {
         Some(exec_raw) => crate::foreign_toplevel_pid::parse_desktop_exec(&exec_raw),
-        None if bool_key(&entry, "DBusActivatable") => {
+        None if bool_key(entry, "DBusActivatable") => {
             crate::foreign_toplevel_pid::ParsedDesktopExec::default()
         }
         None => return None,
     };
     Some(crate::foreign_toplevel_pid::DesktopEntryInfo {
         desktop_id: bundle_id.to_owned(),
-        name: string_key(&entry, "Name").unwrap_or_default(),
-        startup_wm_class: string_key(&entry, "StartupWMClass").filter(|c| !c.is_empty()),
+        name: string_key(entry, "Name").unwrap_or_default(),
+        startup_wm_class: string_key(entry, "StartupWMClass").filter(|c| !c.is_empty()),
         exec,
     })
 }
@@ -203,18 +213,23 @@ pub(crate) fn lookup_desktop_entries_for_app_ids(
 fn xdg_application_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let home = std::env::var("HOME").unwrap_or_default();
-    let xdg_data_home = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
-        if home.is_empty() {
-            String::new()
-        } else {
-            format!("{home}/.local/share")
-        }
-    });
+    let xdg_data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if home.is_empty() {
+                String::new()
+            } else {
+                format!("{home}/.local/share")
+            }
+        });
     if !xdg_data_home.is_empty() {
         out.push(PathBuf::from(format!("{xdg_data_home}/applications")));
     }
-    let xdg_data_dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
+    let xdg_data_dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
     for d in xdg_data_dirs.split(':').filter(|s| !s.is_empty()) {
         out.push(PathBuf::from(format!("{d}/applications")));
     }

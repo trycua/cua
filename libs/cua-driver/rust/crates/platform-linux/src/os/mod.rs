@@ -300,6 +300,9 @@ impl Os for Native {
     fn applications(&self) -> AppList {
         apps::applications()
     }
+    fn preferred_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        crate::installed_apps::defaults::candidates()
+    }
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
         launch::launch(launch).await
     }

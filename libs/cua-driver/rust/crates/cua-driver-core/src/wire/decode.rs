@@ -80,7 +80,7 @@ pub(crate) fn decode<B: Os>(
             a.call = call;
             N::Activate(a)
         }
-        ListApps => N::Apps,
+        ListApps => N::DiscoverApps(parse_typed_projection("list_apps", &args)?),
         ListWindows => N::Windows(WindowFilter::parse(&args)?),
         Launch => N::Launch(launch::Launch::parse(&args)?),
         Kill => N::Kill(

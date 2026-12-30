@@ -113,6 +113,20 @@ impl ToolInput for ListAppsInput {
     const TOOL_NAME: &'static str = "list_apps";
 }
 
+// Keep the original empty ListAppsInput constructible by existing SDK clients.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppDiscoveryInput {
+    /// Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub defaults_only: Option<bool>,
+}
+
+impl ToolInput for AppDiscoveryInput {
+    const TOOL_NAME: &'static str = ListAppsInput::TOOL_NAME;
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct ListWindowsInput {
@@ -271,6 +285,66 @@ pub struct ListAppsOutput {
 }
 
 impl ToolOutput for ListAppsOutput {}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferredAppSource {
+    OsDefault,
+    Running,
+    Installed,
+}
+
+/// An application identity, without command lines, file paths or window titles.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct PreferredApp {
+    pub name: String,
+    pub identifier: String,
+    pub source: PreferredAppSource,
+}
+
+/// Each category is omitted when no permitted candidate is known.
+#[derive(
+    Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record,
+)]
+pub struct DefaultApps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub browser: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub mail: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub editor: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub pdf: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub terminal: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub music: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub chat: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub notes: Option<PreferredApp>,
+}
+
+/// The extended wire response. Older daemons can omit the summary and older
+/// clients can still read the original ListAppsOutput projection.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AppDiscoveryOutput {
+    #[serde(flatten)]
+    pub inventory: ListAppsOutput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DefaultApps")]
+    pub default_apps: Option<DefaultApps>,
+}
+
+impl ToolOutput for AppDiscoveryOutput {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct WindowBounds {
@@ -585,6 +659,37 @@ impl ToolOutput for WindowStateOutput {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn list_apps_summary_is_optional_and_keeps_the_inventory_projection() {
+        let mut reply = json!({"apps":[], "processes":[]});
+        assert_eq!(
+            crate::validate_success_output("list_apps", reply.clone()),
+            Ok(true)
+        );
+        let legacy: AppDiscoveryOutput = serde_json::from_value(reply.clone()).unwrap();
+        assert!(legacy.default_apps.is_none());
+        reply["default_apps"] = json!({
+            "browser":{"name":"Custom Browser","identifier":"custom.browser","source":"os_default"}
+        });
+        let output: AppDiscoveryOutput = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(
+            output.default_apps.unwrap().browser.unwrap().source,
+            PreferredAppSource::OsDefault
+        );
+        let original: ListAppsOutput = serde_json::from_value(reply.clone()).unwrap();
+        assert!(original.apps.is_empty());
+        assert_eq!(
+            crate::validate_success_output("list_apps", reply.clone()),
+            Ok(true)
+        );
+        reply["default_apps"]["browser"]["source"] = json!("guess");
+        assert!(crate::validate_success_output("list_apps", reply).is_err());
+        assert_eq!(
+            serde_json::to_value(DefaultApps::default()).unwrap(),
+            json!({})
+        );
+    }
 
     #[test]
     fn native_app_success_shapes_allow_unavailable_metadata() {

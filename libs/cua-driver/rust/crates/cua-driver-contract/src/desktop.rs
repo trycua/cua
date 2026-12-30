@@ -8,12 +8,12 @@
 //! do not replace the richer platform-owned runtime schemas.
 
 use crate::{
-    outputs::DesktopObservation, ActionResult, ClickInput, ClipboardReadInput, ClipboardReadOutput,
-    ClipboardWriteInput, ClipboardWriteOutput, CursorAction, CursorSemantics, DragInput,
-    GetDesktopStateInput, GetWindowStateInput, HoverInput, InvokeMenuInput, ListAppsInput,
-    ListAppsOutput, ListWindowsInput, ListWindowsOutput, Platform, PressKeyInput, SchemaMode,
-    ScrollInput, SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput, ToolOutput,
-    TypeTextInput, WindowStateOutput,
+    outputs::DesktopObservation, ActionResult, AppDiscoveryInput, AppDiscoveryOutput, ClickInput,
+    ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput, ClipboardWriteOutput,
+    CursorAction, CursorSemantics, DragInput, GetDesktopStateInput, GetWindowStateInput,
+    HoverInput, InvokeMenuInput, ListWindowsInput, ListWindowsOutput, Platform, PressKeyInput,
+    SchemaMode, ScrollInput, SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput,
+    ToolOutput, TypeTextInput, WindowStateOutput,
 };
 
 const ALL_PLATFORMS: [Platform; 3] = [Platform::Macos, Platform::Windows, Platform::Linux];
@@ -63,9 +63,9 @@ fn ambient<I: ToolInput, O: ToolOutput>(description: &str, capability: &str) -> 
 }
 
 fn list_apps() -> ToolContract {
-    contract::<ListAppsInput, ListAppsOutput>(
+    contract::<AppDiscoveryInput, AppDiscoveryOutput>(
         "list_apps",
-        "Discover installed and running native applications.",
+        "Discover installed and running applications and the user's default or preferred apps.",
         &["app.list"],
         ToolAnnotations {
             read_only: true,

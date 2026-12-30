@@ -63,7 +63,7 @@ pub struct InstalledApp {
 pub fn list_installed_apps() -> Vec<InstalledApp> {
     let mut out = Vec::new();
     let t0 = std::time::Instant::now();
-    let sm = scan_start_menu();
+    let sm = scan_start_menu(None);
     tracing::debug!(target: "installed_apps", "scan_start_menu: {} entries ({}ms)", sm.len(), t0.elapsed().as_millis());
     out.extend(sm);
     let t1 = std::time::Instant::now();
@@ -94,15 +94,19 @@ fn app_sort_key(a: &InstalledApp, b: &InstalledApp) -> std::cmp::Ordering {
 
 // ── Start Menu (.lnk) scan ───────────────────────────────────────────────────
 
-fn scan_start_menu() -> Vec<InstalledApp> {
+/// Filter shortcut names before asking the shell to resolve their targets.
+pub(crate) fn scan_start_menu(accept: Option<fn(&str) -> bool>) -> Vec<InstalledApp> {
     let mut out = Vec::new();
     let roots = start_menu_roots();
     // COM init for IShellLinkW. Best-effort — if Apartment-threaded init
     // fails (already-initialized as MTA on this thread), the calls below
     // still succeed because IShellLinkW is registered for both apartments.
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // Bound only the preferred-app probe. Keep the existing inventory walk
+    // and its traversal of linked folders for ordinary list_apps calls.
+    let mut remaining = if accept.is_some() { 4096 } else { usize::MAX };
     for root in roots {
-        let _ = walk_for_lnks(&root, &mut out);
+        let _ = walk_for_lnks(&root, &mut out, accept, &mut remaining, 0);
     }
     if init.is_ok() {
         unsafe { CoUninitialize() };
@@ -127,12 +131,24 @@ fn start_menu_roots() -> Vec<PathBuf> {
     out
 }
 
-fn walk_for_lnks(dir: &Path, sink: &mut Vec<InstalledApp>) -> std::io::Result<()> {
+fn walk_for_lnks(
+    dir: &Path,
+    sink: &mut Vec<InstalledApp>,
+    accept: Option<fn(&str) -> bool>,
+    remaining: &mut usize,
+    depth: usize,
+) -> std::io::Result<()> {
     let entries = std::fs::read_dir(dir)?;
     for entry in entries.flatten() {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
         let path = entry.path();
         if path.is_dir() {
-            let _ = walk_for_lnks(&path, sink);
+            if accept.is_none() || depth < 4 {
+                let _ = walk_for_lnks(&path, sink, accept, remaining, depth + 1);
+            }
             continue;
         }
         if path
@@ -141,6 +157,14 @@ fn walk_for_lnks(dir: &Path, sink: &mut Vec<InstalledApp>) -> std::io::Result<()
             .map(|s| s.eq_ignore_ascii_case("lnk"))
             != Some(true)
         {
+            continue;
+        }
+        if accept.is_some_and(|accept| {
+            !path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(accept)
+        }) {
             continue;
         }
         if let Some(app) = resolve_lnk(&path) {

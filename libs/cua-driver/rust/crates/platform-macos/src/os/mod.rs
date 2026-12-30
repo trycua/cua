@@ -418,6 +418,9 @@ impl Os for Native {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         foreground::acquire(front)
     }
+    fn preferred_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        crate::apps::defaults::candidates()
+    }
     fn applications(&self) -> AppList {
         crate::apps::list_all_apps()
             .into_iter()

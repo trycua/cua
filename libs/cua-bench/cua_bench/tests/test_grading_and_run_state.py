@@ -19,6 +19,7 @@ from cua_bench.netlist_compare import (
     compare_schematic_to_netlist,
     parse_kicad_netlist,
 )
+from cua_bench.results import build_atif
 from cua_bench.retention import Retention
 from cua_bench.runner import AgentOptions, BatchRunner, Job
 from cua_bench.runner.episode import EpisodeError, run_episode
@@ -151,7 +152,7 @@ def _call(name, **args):
     return types.SimpleNamespace(function_call=types.SimpleNamespace(name=name, args=args))
 
 
-async def _gemini(monkeypatch, *turns):
+async def _gemini(monkeypatch, *turns, tracer=None):
     replies = iter(turns)
 
     async def generate_content(**_):
@@ -176,7 +177,32 @@ async def _gemini(monkeypatch, *turns):
     session = types.SimpleNamespace(
         screenshot=screenshot, execute_action=execute_action, width=20, height=10
     )
-    return await agent.perform_task("find the price", session), session
+    return await agent.perform_task("find the price", session, tracer=tracer), session
+
+
+async def test_gemini_action_without_narration_is_an_atif_tool_call(monkeypatch, tmp_path):
+    tracer = Tracing(None)
+    tracer.start("s")
+    tracer.record("reset", {})
+    await _gemini(monkeypatch, [_call("click", x=10, y=9)], [_call("done")], tracer=tracer)
+
+    doc = build_atif(
+        tracer._rows,
+        tmp_path,
+        session_id="s",
+        agent_name="gemini",
+        model_name=None,
+        description="find the price",
+    )
+    assert doc["final_metrics"]["total_steps"] == 1
+    _, step = doc["steps"]
+    assert step["source"] == "agent"
+    assert step["model_name"] == json.loads(tracer._rows[-1]["data_json"])["model"]
+    (call,) = step["tool_calls"]
+    assert call["function_name"] == "click"
+    assert call["arguments"] == {"x": 10, "y": 9}
+    image = step["observation"]["results"][0]["content"][0]
+    assert (tmp_path / image["source"]["path"]).is_file()
 
 
 async def test_gemini_leaves_its_answer_and_actions_for_the_grader(monkeypatch):

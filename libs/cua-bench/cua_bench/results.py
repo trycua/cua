@@ -246,8 +246,18 @@ def build_atif(
         images = _image_parts(row.get("data_images") or [], img_dir, f"atif_{index}")
         if name == "reset":
             add("user", [{"type": "text", "text": description}, *images], stamp)
-        elif name in ("agent_step", "agent_thinking"):
-            calls, text = _tool_calls(data.get("output"), index)
+        elif name in ("agent_step", "agent_thinking", "agent_action"):
+            output = data.get("output")
+            if name == "agent_action" and data.get("action"):
+                # Gemini records each executed function directly, with a post-action screenshot.
+                output = [
+                    {
+                        "type": "function_call",
+                        "name": data["action"],
+                        "arguments": data.get("args") or {},
+                    }
+                ]
+            calls, text = _tool_calls(output, index)
             usage = data.get("usage") or {}
             metrics = {}
             if isinstance(usage, dict) and usage:

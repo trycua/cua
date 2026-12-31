@@ -96,10 +96,17 @@ pub fn app_bundle_path() -> String {
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn resolve_app_bundle_path(
     installed: &Path,
-    _executable: Option<&Path>,
-    _app_name: &str,
+    executable: Option<&Path>,
+    app_name: &str,
 ) -> std::path::PathBuf {
-    installed.to_owned()
+    // Keep even broken symlinks visible to doctor's app bundle probe.
+    let fallback = match (installed.symlink_metadata(), executable) {
+        (Err(err), Some(exe)) if err.kind() == std::io::ErrorKind::NotFound => {
+            crate::duplicate_copies::enclosing_app_bundle(exe, app_name)
+        }
+        _ => None,
+    };
+    fallback.unwrap_or_else(|| installed.to_owned())
 }
 
 #[cfg(target_os = "macos")]

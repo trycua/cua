@@ -46,6 +46,9 @@ const DIRECT_UI: &str = "DirectUI";
 pub(crate) struct Client {
     pub(crate) automation: IUIAutomation,
     pub(super) walker: IUIAutomationTreeWalker,
+    /// What the walker visits, see [`view`]. A cache request that the walker
+    /// fills needs it as its tree filter.
+    pub(super) view: IUIAutomationCondition,
     /// Fetches one element with every property the node projection reads.
     pub(super) one: IUIAutomationCacheRequest,
     /// The same, for an element and everything below it.
@@ -59,13 +62,28 @@ pub(crate) struct Client {
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
 
+/// The control view, plus every element that can scroll. Chromium leaves a
+/// scroll box with no role, name, focus or click handler out of the control
+/// view, although it is the only element that scrolls its content.
+unsafe fn view(automation: &IUIAutomation) -> Result<IUIAutomationCondition> {
+    let can_scroll = |property| automation.CreatePropertyCondition(property, &true.into());
+    automation.CreateOrCondition(
+        &automation.ControlViewCondition()?,
+        &automation.CreateOrCondition(
+            &can_scroll(UIA_ScrollVerticallyScrollablePropertyId)?,
+            &can_scroll(UIA_ScrollHorizontallyScrollablePropertyId)?,
+        )?,
+    )
+}
+
 impl Client {
     unsafe fn new() -> Result<Self> {
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let view = view(&automation)?;
         let one = automation.CreateCacheRequest()?;
         one.SetTreeScope(TreeScope_Element)?;
-        one.SetTreeFilter(&automation.ControlViewCondition()?)?;
+        one.SetTreeFilter(&view)?;
         let mut complete = true;
         for &property in super::NODE_PROPERTIES
             .iter()
@@ -78,7 +96,8 @@ impl Client {
         let subtree = one.Clone()?;
         subtree.SetTreeScope(TreeScope_Subtree)?;
         Ok(Self {
-            walker: automation.ControlViewWalker()?,
+            walker: automation.CreateTreeWalker(&view)?,
+            view,
             automation,
             one,
             subtree,
@@ -86,7 +105,7 @@ impl Client {
         })
     }
 
-    /// Visit `element`'s control-view children in order until `visit` returns
+    /// Visit `element`'s children in the [`view`] in order until `visit` returns
     /// `false`. `loaded` says `element` was fetched with its descendants, and
     /// is passed on for each child. `Err` means a sibling could not be fetched.
     pub(super) unsafe fn visit_children(

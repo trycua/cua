@@ -91,6 +91,23 @@ pub fn parse_typed_projection<T: cua_driver_contract::ToolInput>(
     parse_typed_input(tool_name, Value::Object(projected))
 }
 
+/// Resolve `click`'s `count` / `click_count` alias from an argument object,
+/// refusing conflicting non-null values.
+pub(crate) fn resolve_click_count_value<'a>(
+    object: &'a serde_json::Map<String, Value>,
+) -> Result<Option<&'a Value>, &'static str> {
+    let count = object.get("count").filter(|v| !v.is_null());
+    let alias = object.get("click_count").filter(|v| !v.is_null());
+    match (count, alias) {
+        (Some(c), Some(a)) if c != a => {
+            Err("click accepts either `count` or `click_count` (1-3), not conflicting values.")
+        }
+        (Some(c), _) => Ok(Some(c)),
+        (None, Some(a)) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+
 /// Keep the released desktop-coordinate wire parser independent of the SDK's
 /// explicit addressing API. Native handlers still accept legacy scope/defaults.
 pub fn parse_legacy_click_input(
@@ -100,11 +117,22 @@ pub fn parse_legacy_click_input(
     let Some(source) = args.as_object() else {
         return parse_typed_input("click", args.clone());
     };
-    let projected = source
+    let mut projected: serde_json::Map<String, Value> = source
         .iter()
         .filter(|(name, _)| FIELDS.contains(&name.as_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    if source.contains_key("click_count") {
+        let resolved = resolve_click_count_value(source)
+            .map_err(|msg| {
+                ToolResult::error(msg)
+                    .with_structured(serde_json::json!({"code": "invalid_arguments"}))
+            })?
+            .cloned();
+        if let Some(count) = resolved {
+            projected.insert("count".to_owned(), count);
+        }
+    }
     parse_typed_input("click", Value::Object(projected))
 }
 
@@ -114,6 +142,7 @@ pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
     let y = args.require_f64("y")?;
     if [
         "count",
+        "click_count",
         "modifier",
         "modifiers",
         "element_token",

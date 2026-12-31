@@ -10,6 +10,7 @@
 use anyhow::{bail, Result};
 use image::{ImageBuffer, ImageFormat};
 mod export;
+mod png_bands;
 pub use export::*;
 
 /// Byte order of a packed pixel. X is unused padding, never alpha.
@@ -407,12 +408,47 @@ fn build_lanczos3_weights(src_len: usize, dst_len: usize) -> FilterWeights {
     FilterWeights { bounds, values }
 }
 
-/// Most threads one resize uses, the calling thread included.
-#[cfg(any(not(debug_assertions), test))]
-const RESIZE_MAX_WORKERS: usize = 4;
+/// Most threads one frame is processed on, the calling thread included.
+const MAX_WORKERS: usize = 4;
 /// Source pixels that keep one thread busy for well over the cost of starting it.
-#[cfg(any(not(debug_assertions), test))]
-const RESIZE_PIXELS_PER_WORKER: usize = 1 << 18;
+const PIXELS_PER_WORKER: usize = 1 << 18;
+
+/// The threads worth using to resize or encode a frame of this many pixels.
+fn workers_for(pixels: usize) -> usize {
+    let workers = (pixels / PIXELS_PER_WORKER).min(MAX_WORKERS);
+    if workers > 1 {
+        workers.min(std::thread::available_parallelism().map_or(1, usize::from))
+    } else {
+        1
+    }
+}
+
+/// Run `work` on every item, on the calling thread and `workers - 1` helpers.
+///
+/// Items are taken on demand, so a slow core does not hold up the rest, and
+/// the calling thread finishes alone if no helper could start.
+fn on_threads<T>(
+    workers: usize,
+    name: &str,
+    items: impl Iterator<Item = T> + Send,
+    work: impl Fn(T) + Sync,
+) {
+    let items = std::sync::Mutex::new(items);
+    let run = || loop {
+        let next = items.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some(item) = next else { break };
+        work(item);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let helper = std::thread::Builder::new().name(name.into());
+            if helper.spawn_scoped(scope, run).is_err() {
+                break;
+            }
+        }
+        run();
+    });
+}
 
 /// Safe, fused row-by-row separable Lanczos3 resizer for RGBA8 buffers.
 ///
@@ -426,12 +462,7 @@ fn resize_rgba8_lanczos3_fixed(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    let workers = (src.len() / 4 / RESIZE_PIXELS_PER_WORKER).min(RESIZE_MAX_WORKERS);
-    let workers = if workers > 1 {
-        workers.min(std::thread::available_parallelism().map_or(1, usize::from))
-    } else {
-        1
-    };
+    let workers = workers_for(src.len() / 4);
     resize_rgba8_lanczos3_on(workers, src, (src_w, src_h), (dst_w, dst_h))
 }
 
@@ -452,24 +483,11 @@ fn resize_rgba8_lanczos3_on(
         return dst;
     }
 
-    // Bands are small and taken on demand, so a slow core does not hold up the
-    // rest, and the calling thread finishes alone if no helper could start.
     let band_rows = (dst_h as usize).div_ceil(workers * 4);
-    let bands = std::sync::Mutex::new(dst.chunks_mut(dst_stride * band_rows).enumerate());
-    let work = || loop {
-        let next = bands.lock().unwrap_or_else(|e| e.into_inner()).next();
-        let Some((band, rows)) = next else { break };
+    let bands = dst.chunks_mut(dst_stride * band_rows).enumerate();
+    on_threads(workers, "cua-resize", bands, |(band, rows)| {
         let first = band * band_rows;
         resize_rows(src, src_stride, &vertical, &horizontal, first, rows);
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            let helper = std::thread::Builder::new().name("cua-resize".into());
-            if helper.spawn_scoped(scope, work).is_err() {
-                break;
-            }
-        }
-        work();
     });
     dst
 }

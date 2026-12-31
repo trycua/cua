@@ -121,3 +121,22 @@ def test_dataset_build_does_not_hold_a_file_open_per_screenshot(tmp_path, mode):
     from datasets import load_from_disk
 
     assert load_from_disk(str(saved))[0]["images"][0].size == (200, 100)
+
+
+def test_dataset_build_parses_each_snapshot_once(tmp_path, monkeypatch):
+    """Parsing takes most of a build, and every extractor reads the same page."""
+    from cua_bench.processors import aguvis_stage_1
+    from cua_bench.processors.base import ProcessorArgs
+
+    parsed = []
+    parse = aguvis_stage_1.BeautifulSoup
+
+    def counting_parse(html, parser):
+        parsed.append(html)
+        return parse(html, parser)
+
+    monkeypatch.setattr(aguvis_stage_1, "BeautifulSoup", counting_parse)
+    outputs = _synthetic_outputs(tmp_path)
+    (row,) = aguvis_stage_1.AgUVisStage1Processor(ProcessorArgs(outputs_path=outputs)).process()
+    assert row["texts"]
+    assert parsed == [SNAPSHOT_HTML]

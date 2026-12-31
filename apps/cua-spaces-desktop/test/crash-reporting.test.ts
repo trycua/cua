@@ -141,6 +141,25 @@ describe("consent", () => {
     expect(crashConsent(machine(NOTICE, { CUA_TELEMETRY_ENABLED: "false" })).reason).toBe("legacy_env");
   });
 
+  // As config.rs `decide`: a switch somebody set is an opt-out unless it plainly says otherwise.
+  it("takes a switch set to a word it does not know as off", () => {
+    const on = { ...NOTICE, "/Users/jane/.cua/config.toml": '[telemetry]\nenabled = "on"\n' };
+    for (const word of ["never", "none", "n", "2", "nope"]) {
+      expect(crashConsent(machine(on, { CUA_TELEMETRY: word })), word).toEqual({ allowed: false, reason: "env" });
+      expect(crashConsent(machine(on, { CUA_TELEMETRY_ENABLED: word })), word).toEqual({ allowed: false, reason: "legacy_env" });
+      expect(crashConsent(machine(on, { CUA_TELEMETRY_DISABLED: word })), word).toEqual({ allowed: false, reason: "legacy_env" });
+    }
+  });
+
+  it("passes over a blank switch and a legacy one that leaves usage data on", () => {
+    for (const blank of ["", "  "]) {
+      const env = { CUA_TELEMETRY: blank, CUA_TELEMETRY_ENABLED: blank, CUA_TELEMETRY_DISABLED: blank };
+      expect(crashConsent(machine(NOTICE, env))).toEqual({ allowed: true, reason: "default" });
+    }
+    expect(crashConsent(machine(NOTICE, { CUA_TELEMETRY_ENABLED: " Yes ", CUA_TELEMETRY_DISABLED: "0" }))).toEqual({ allowed: true, reason: "default" });
+    expect(crashConsent(machine(NOTICE, { CUA_TELEMETRY: "1", CUA_TELEMETRY_DISABLED: "never" }))).toEqual({ allowed: true, reason: "env" });
+  });
+
   it("is off in CI unless the file or CUA_TELEMETRY says on", () => {
     expect(crashConsent(machine(NOTICE, { GITHUB_ACTIONS: "true" }))).toEqual({ allowed: false, reason: "ci" });
     expect(crashConsent(machine(NOTICE, { CI: "false" })).allowed).toBe(true);

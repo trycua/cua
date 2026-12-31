@@ -180,6 +180,12 @@ pub(super) trait WaylandCompositor: Sync {
 
     // ── Layout ───────────────────────────────────────────────────────────
 
+    /// Preferred enabled output name for single-output recording: focused,
+    /// else primary or active, else the first enabled output.
+    fn preferred_output(&self) -> Option<String> {
+        None
+    }
+
     /// The desktop frame and the pointer layout from one snapshot.
     fn desktop_snapshot(&self) -> Result<DesktopSnapshot> {
         anyhow::bail!("this compositor reports no desktop layout")
@@ -528,6 +534,11 @@ pub(crate) fn page_detents() -> usize {
 
 pub(crate) fn pointer_probe() -> Option<&'static dyn PointerProbe> {
     owner()?.pointer_probe()
+}
+
+/// Preferred enabled output name from the session's owning compositor, if any.
+pub(crate) fn preferred_output() -> Option<String> {
+    owner()?.preferred_output()
 }
 
 /// See [`WaylandCompositor::records_desktop`].

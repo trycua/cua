@@ -31,6 +31,7 @@ pub(super) struct OutputRect {
     pub(super) height: i32,
     mode_width: i32,
     mode_height: i32,
+    has_mode: bool,
     pub(super) transform: u32,
 }
 
@@ -192,9 +193,12 @@ where
                 height,
                 ..
             } => {
-                if super::connection::is_current_output_mode(flags) && width > 0 && height > 0 {
-                    rect.mode_width = width;
-                    rect.mode_height = height;
+                if width > 0 && height > 0 {
+                    rect.has_mode = true;
+                    if super::connection::is_current_output_mode(flags) {
+                        rect.mode_width = width;
+                        rect.mode_height = height;
+                    }
                 }
             }
             wl_output::Event::Name { name } => rect.name = name,
@@ -507,6 +511,50 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
     Ok(Some(frame.screen_report()))
 }
 
+fn preferred_output_from_rects(outputs: &[OutputRect]) -> Option<String> {
+    let valid_name = |output: &OutputRect| {
+        let name = output.name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    outputs
+        .iter()
+        .filter(|output| output.mode_width > 0 && output.mode_height > 0)
+        .find_map(valid_name)
+        .or_else(|| {
+            outputs
+                .iter()
+                .filter(|output| output.has_mode)
+                .find_map(valid_name)
+        })
+        .or_else(|| outputs.iter().find_map(valid_name))
+}
+
+fn preferred_output_on(
+    connection: Connection,
+    deadline: Option<std::time::Instant>,
+) -> Option<String> {
+    let mut client = Client::open(connection, Report::default(), deadline).ok()?;
+    let qh = client.qh();
+    client.state.outputs.ask_logical(&qh);
+    client.roundtrip(deadline).ok()?;
+    let outputs: Vec<_> = client
+        .state
+        .outputs
+        .all
+        .into_iter()
+        .map(|output| output.rect)
+        .collect();
+    preferred_output_from_rects(&outputs)
+}
+
+/// Probe advertised `wl_output`s and return the first enabled output's
+/// `wl_output` v4 or `xdg_output` name, if available.
+pub(crate) fn preferred_output_name() -> Option<String> {
+    let conn = super::connection::wayland_connection(super::connection::attested()).ok()?;
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    preferred_output_on(conn, deadline)
+}
+
 const UNASKED: &str =
     "the Wayland compositor could not be asked whether it is KWin or GNOME Mutter";
 
@@ -576,6 +624,7 @@ mod tests {
             height,
             mode_width: mode.0,
             mode_height: mode.1,
+            has_mode: mode.0 > 0 && mode.1 > 0,
             transform: 0,
         }
     }
@@ -1131,5 +1180,34 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.to_string(), UNASKED);
+    }
+
+    #[test]
+    fn preferred_output_prefers_current_mode_then_any_mode_and_non_empty_names() {
+        let mut blank = output(0, 0, 0, 0, (1920, 1080));
+        blank.name = "   ".to_owned();
+
+        let mut any_mode = output(0, 0, 0, 0, (0, 0));
+        any_mode.name = "DP-1".to_owned();
+        any_mode.has_mode = true;
+
+        let mut current = output(0, 0, 0, 0, (2560, 1440));
+        current.name = "DP-2".to_owned();
+
+        assert_eq!(
+            preferred_output_from_rects(&[blank, any_mode, current]),
+            Some("DP-2".to_owned())
+        );
+
+        let mut unnamed = output(0, 0, 0, 0, (1920, 1080));
+        unnamed.name = String::new();
+
+        let mut named_no_mode = output(0, 0, 0, 0, (0, 0));
+        named_no_mode.name = "HEADLESS-1".to_owned();
+
+        assert_eq!(
+            preferred_output_from_rects(&[unnamed, named_no_mode]),
+            Some("HEADLESS-1".to_owned())
+        );
     }
 }

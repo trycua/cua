@@ -173,8 +173,8 @@ export class GroupChatStore {
   lastError: string | undefined
   /** Bots producing output right now, per chat. */
   readonly working = new Map<string, Set<string>>()
-  /** chat -> bot -> the last reply already folded in, so a re-poll cannot duplicate it. */
-  private readonly consumed = new Map<string, Map<string, string>>()
+  /** chat -> bot -> the last reply already folded in, so a re-poll cannot duplicate it. A new object for every line. */
+  private readonly consumed = new Map<string, Map<string, { text: string }>>()
   private readonly listeners = new Set<() => void>()
 
   constructor(private messenger?: GroupMessenger) {}
@@ -291,16 +291,21 @@ export class GroupChatStore {
     const added: GroupMessage[] = []
     const failures: unknown[] = []
     for (const botID of [...chat.memberIDs]) {
+      if (!this.isMember(botID, chat)) continue
+      const before = this.consumed.get(chatID)?.get(botID)
       let reply: string | undefined
       try {
         reply = (await this.messenger.latestReply(botID))?.trim()
       } catch (error) {
         failures.push(error)
       }
-      if (!reply) continue
-      const seen = this.consumed.get(chatID) ?? new Map<string, string>()
-      if (seen.get(botID) === reply) continue
-      seen.set(botID, reply)
+      if (!reply || !this.isMember(botID, chat)) continue
+      const seen = this.consumed.get(chatID) ?? new Map<string, { text: string }>()
+      const last = seen.get(botID)
+      // An overlapping poll added a line during this read, which may be older
+      // than that line: leave it to the next poll.
+      if (last !== before || last?.text === reply) continue
+      seen.set(botID, { text: reply })
       this.consumed.set(chatID, seen)
       this.line(chat, { kind: "bot", botID }, reply)
       added.push(chat.messages[chat.messages.length - 1] as GroupMessage)
@@ -309,6 +314,11 @@ export class GroupChatStore {
     if (added.length) this.changed()
     if (failures.length) throw failures[0]
     return added
+  }
+
+  /** Whether the Bot is in the chat now: that can change while a reply is read. */
+  private isMember(botID: string, chat: GroupChat): boolean {
+    return this.chat(chat.id) === chat && chat.memberIDs.includes(botID)
   }
 
   /** Attaches a reaction to the last line. */

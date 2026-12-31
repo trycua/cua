@@ -23,7 +23,7 @@ import {
   whereOn,
   type PoolComputer,
 } from "./pool";
-import type { TreeNode } from "./spaces-tree";
+import { buildSpacesTree, type TreeNode } from "./spaces-tree";
 
 const GB = 1024 ** 3;
 
@@ -110,7 +110,7 @@ describe("pool words and places", () => {
     ({
       space: space as Space | null,
       online: true,
-      children: children.map((id) => ({ space: { id } })),
+      children: children.map((id) => ({ space: { id }, children: [] })),
     }) as unknown as TreeNode;
   const machine = (id: string, extra: Partial<Machine> = {}): Machine => ({ id, name: id, current: false, ...extra }) as Machine;
 
@@ -127,6 +127,28 @@ describe("pool words and places", () => {
     );
     expect(jobs.get("mini")!.map((c) => c.key)).toEqual(["a"]);
     expect(jobs.get("me")!.map((c) => c.key)).toEqual(["b"]);
+  });
+
+  it("counts an agent in a Space that another Space made, however deep, on the computer they run on", () => {
+    const row = (id: string, host?: string) => ({ id, name: id, os: "linux", status: "running", provider: "relay", ...(host ? { host } : {}) }) as Space;
+    const online = (id: string) => machine(id, { os: "linux", online: true, connection: "relay" });
+    const tree = buildSpacesTree({
+      spaces: [row("relay:mini/lead", "mini"), row("relay:mini/worker", "mini"), row("relay:mini/helper", "mini"), row("relay:box/qa", "box")],
+      machines: [online("mini"), online("box")],
+      defaultSpace: null,
+      parents: new Map([
+        ["relay:mini/worker", "relay:mini/lead"],
+        ["relay:mini/helper", "relay:mini/worker"],
+      ]),
+    });
+    const computers = tree.roots.map((n) => ({ machine: n.machine!, ids: computerSpaceIds(n, n.machine!) }));
+    const chat = (key: string, spaceId: string) => ({ key, tone: "working", places: [{ spaceId, spaceName: spaceId }] }) as AgentChat;
+    const jobs = jobsByComputer(
+      [chat("lead", "relay:mini/lead"), chat("worker", "relay:mini/worker"), chat("helper", "relay:mini/helper"), chat("qa", "relay:box/qa")],
+      computers,
+    );
+    expect(jobs.get("mini")!.map((c) => c.key)).toEqual(["lead", "worker", "helper"]);
+    expect(jobs.get("box")!.map((c) => c.key)).toEqual(["qa"]);
   });
 
   it("runs on this computer itself, another's shared desktop, or a new Linux Space made on it", () => {

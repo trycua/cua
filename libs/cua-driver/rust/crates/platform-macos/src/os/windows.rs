@@ -41,6 +41,8 @@ pub(crate) fn list(scope: WindowScope<'_>) -> WindowInventory {
     let pid = scope.pid.map(|pid| pid as i32);
     if let Some(target_pid) = pid {
         crate::windows::prewarm_panel_service_for_pid(target_pid);
+    } else {
+        crate::windows::prewarm_panel_service_if_single();
     }
     let found = crate::windows::listed_windows(pid, scope.on_screen_only);
     let mut windows = found.windows;

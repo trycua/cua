@@ -316,8 +316,8 @@ fn route_recording<T>(
 /// metadata lookups in time. Starting cold ScreenCaptureKit and SkyLight
 /// captures against that saturated WindowServer adds load and fails too, so
 /// the capture ends there. Clean refusals (covered, off screen, stale, panel,
-/// invalid frame, ...), a wedged worker (`Stalled`) and worker start failures
-/// hand off.
+/// bounded panel-check timeout while capture budget remains, invalid frame,
+/// ...), a wedged worker (`Stalled`) and worker start failures hand off.
 fn shared_display_hands_off(skip: &ShotAttempt) -> bool {
     skip.outcome != AttemptOutcome::SkippedBudget
 }

@@ -38,8 +38,8 @@ pub(crate) use services::{
     invalidate_panel_negative_cache, invalidate_panel_negative_for_pid,
     invalidate_panel_negative_window, is_description_indicator_shaped, is_indicator_shaped,
     is_open_save_panel_within, panel_key_recipient, prewarm_panel_service_cache,
-    prewarm_panel_service_for_pid, window_sharing_indicator_ids, window_sharing_indicator_ids_in,
-    PanelRoute,
+    prewarm_panel_service_for_pid, prewarm_panel_service_if_single, window_sharing_indicator_ids,
+    window_sharing_indicator_ids_in, PanelRoute,
 };
 
 use crate::input::skylight::SpaceQuery;

@@ -178,10 +178,22 @@ struct WfRecorder {
 
 impl WfRecorder {
     fn start(output_path: &Path) -> Video {
-        let started_at = Instant::now();
-        let selected_output = resolve_recording_output();
-        let mut command = Command::new("wf-recorder");
+        Self::start_with(
+            output_path,
+            OsStr::new("wf-recorder"),
+            resolve_recording_output,
+        )
+    }
+
+    fn start_with(
+        output_path: &Path,
+        program: &OsStr,
+        resolve_output: impl FnOnce() -> Option<OsString>,
+    ) -> Video {
+        let selected_output = resolve_output();
+        let mut command = Command::new(program);
         configure_wf_recorder_command(&mut command, output_path, selected_output.as_deref());
+        let started_at = Instant::now();
         let mut recorder = Recorder::spawn("wf-recorder", &mut command)?;
         recorder.probe()?;
         Ok(Box::new(Self {
@@ -472,6 +484,52 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(!args.iter().any(|arg| arg == "-o"), "{args:?}");
+    }
+
+    #[test]
+    fn wf_recorder_duration_excludes_output_discovery_delay() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-wf-recorder");
+        let args_log = dir.path().join("args.txt");
+        let output_path = dir.path().join("recording.mp4");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ntrap 'kill $child 2>/dev/null; exit 0' INT\nsleep 10 &\nchild=$!\nwait $child\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let before_discovery = Instant::now();
+        let mut after_discovery = None;
+        let video = WfRecorder::start_with(&output_path, script.as_os_str(), || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            after_discovery = Some(Instant::now());
+            Some(OsString::from("DP-2"))
+        })
+        .unwrap();
+        let metadata = video.stop().unwrap();
+        let total_ms = before_discovery.elapsed().as_millis() as u64;
+        let recorder_window_ms = after_discovery.unwrap().elapsed().as_millis() as u64;
+
+        assert!(
+            metadata.duration_ms <= recorder_window_ms + 50,
+            "duration_ms={} exceeded post-discovery window {}ms",
+            metadata.duration_ms,
+            recorder_window_ms
+        );
+        assert!(
+            metadata.duration_ms + 250 <= total_ms,
+            "duration_ms={} appears to include discovery delay (total={}ms)",
+            metadata.duration_ms,
+            total_ms
+        );
+        let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(recorded_args.contains("-o\nDP-2\n"), "{recorded_args:?}");
     }
 
     #[cfg(not(feature = "portal-capture"))]

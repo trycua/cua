@@ -550,9 +550,15 @@ fn preferred_output_on(
 /// Probe advertised `wl_output`s and return the first enabled output's
 /// `wl_output` v4 or `xdg_output` name, if available.
 pub(crate) fn preferred_output_name() -> Option<String> {
-    let conn = super::connection::wayland_connection(super::connection::attested()).ok()?;
-    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
-    preferred_output_on(conn, deadline)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let conn = match super::connection::attested() {
+        Some(compositor) => compositor.connect().ok()?,
+        None => super::compositor_peer::wayland_connection_with_timeout(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        )
+        .ok()?,
+    };
+    preferred_output_on(conn, Some(deadline))
 }
 
 const UNASKED: &str =
@@ -1233,5 +1239,47 @@ mod tests {
             with_compositor(wl_only, |conn| preferred_output_on(conn, None)),
             Some("HEADLESS-1".to_owned())
         );
+    }
+
+    #[test]
+    fn preferred_output_probe_stays_bounded_when_compositor_stalls() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_backend(Backend::connect(client).unwrap());
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(150);
+        assert_eq!(preferred_output_on(connection, Some(deadline)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // A listening socket with a full backlog must also fail or time out
+        // within the caller's deadline rather than blocking indefinitely.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wayland-stalled");
+        let listener =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&socket2::SockAddr::unix(&path).unwrap())
+            .unwrap();
+        listener.listen(1).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            match super::super::compositor_peer::connect_unix(
+                &path,
+                std::time::Duration::from_millis(50),
+            ) {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+        let connect_start = std::time::Instant::now();
+        let result = super::super::compositor_peer::connect_unix(
+            &path,
+            std::time::Duration::from_millis(150),
+        );
+        assert!(
+            result.is_err(),
+            "full backlog should not succeed immediately"
+        );
+        assert!(connect_start.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
     }
 }

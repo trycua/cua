@@ -115,6 +115,8 @@ pub(crate) enum Backend {
     Injected,
     /// zwlr_screencopy for outputs, verified IPC geometry for a crop.
     Wlr,
+    /// COSMIC's zcosmic_toplevel_manager_v1 activation.
+    Cosmic,
     /// ext-foreign-toplevel-list and ext-image-copy-capture.
     Ext,
     Portal,
@@ -137,17 +139,17 @@ pub(crate) const LISTING_ROUTES: [Backend; 8] = {
 /// Activation before focus-bound input. A KWin handle is recognised by the
 /// handle itself. The Shell helper is last: it may hold ids that a wlroots
 /// session's title match also reaches.
-pub(crate) const ACTIVATION_ROUTES: [Backend; 7] = {
+pub(crate) const ACTIVATION_ROUTES: [Backend; 8] = {
     use Backend::*;
-    [KWin, Niri, Hyprland, Umbriel, Injected, Wlr, Gnome]
+    [KWin, Niri, Hyprland, Umbriel, Injected, Cosmic, Wlr, Gnome]
 };
 
 /// Foreground transactions with a confirmed target. Hyprland and the nested
 /// compositor have none; they are asked so that the generic protocol never
 /// acts in their session.
-pub(crate) const FOREGROUND_ROUTES: [Backend; 7] = {
+pub(crate) const FOREGROUND_ROUTES: [Backend; 8] = {
     use Backend::*;
-    [Niri, Sway, Umbriel, KWin, Gnome, Hyprland, Injected]
+    [Niri, Sway, Umbriel, KWin, Gnome, Cosmic, Hyprland, Injected]
 };
 
 /// The owning process of a window, and of the keyboard, without AT-SPI.
@@ -464,11 +466,11 @@ mod tests {
         );
         assert_eq!(
             ACTIVATION_ROUTES,
-            [KWin, Niri, Hyprland, Umbriel, Injected, Wlr, Gnome]
+            [KWin, Niri, Hyprland, Umbriel, Injected, Cosmic, Wlr, Gnome]
         );
         // The generic protocol runs a foreground transaction only once none
         // of these runs the session, so it is no entry of its own.
-        for dedicated in [Niri, Sway, Umbriel, KWin, Gnome, Hyprland, Injected] {
+        for dedicated in [Niri, Sway, Umbriel, KWin, Gnome, Hyprland, Cosmic, Injected] {
             assert!(FOREGROUND_ROUTES.contains(&dedicated), "{dedicated:?}");
         }
         assert!(!FOREGROUND_ROUTES.contains(&Wlr));

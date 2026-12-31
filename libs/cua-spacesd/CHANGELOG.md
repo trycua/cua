@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.13...cua-spacesd-v0.28.14) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-spacesd:** encode Space screenshots 3 to 7 times faster ([#11621](https://github.com/trycua/cua/issues/11621)) ([68437ab](https://github.com/trycua/cua/commit/68437ab543327afe1d1b53ca4ef67c7d8cf3d9ed))
+
 ## [0.28.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.12...cua-spacesd-v0.28.13) (2026-12-31)
 
 

@@ -244,13 +244,159 @@ pub(crate) fn open_application_until(
     cfg: &OpenConfig,
     deadline: Instant,
 ) -> Result<i32, LaunchError> {
+    open_application_outcome_until(app_url, cfg, deadline).map(|outcome| outcome.pid)
+}
+
+/// Outcome of [`open_application_outcome_until`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OpenOutcome {
+    pub(crate) pid: i32,
+    /// `true` when an already-running process with at least one visible layer-0
+    /// window was reused directly without spawning `cua-launch-helper` or
+    /// invoking `NSWorkspace.openApplicationAtURL:`.
+    pub(crate) reused_running: bool,
+    /// `true` when the returned process was not already running before the
+    /// launch request (or a new instance was requested).
+    pub(crate) cold_launched: bool,
+}
+
+fn can_reuse_running_without_handoff(cfg: &OpenConfig) -> Option<&str> {
+    if !cfg.arguments.is_empty() || !cfg.environment.is_empty() || cfg.creates_new_instance {
+        return None;
+    }
+    cfg.apple_event_bundle_id
+        .as_deref()
+        .filter(|bundle_id| !bundle_id.is_empty())
+}
+
+pub(crate) fn is_visible_layer0_window(window: &crate::windows::WindowDescription) -> bool {
+    window.layer == 0
+        && window.is_on_screen
+        && window.bounds.width > 1.0
+        && window.bounds.height > 1.0
+}
+
+fn select_reusable_running_pid(
+    sorted_pids: &[i32],
+    windows: &[crate::windows::WindowDescription],
+) -> Option<i32> {
+    sorted_pids.iter().copied().find(|&pid| {
+        windows
+            .iter()
+            .any(|window| window.pid == pid && is_visible_layer0_window(window))
+    })
+}
+
+fn try_reuse_running_with(
+    sorted_pids: &[i32],
+    windows_for_pids: impl FnOnce(&[i32]) -> Vec<crate::windows::WindowDescription>,
+    is_still_alive: impl FnOnce(i32) -> bool,
+    unhide: impl FnOnce(i32),
+) -> Option<i32> {
+    if sorted_pids.is_empty() {
+        return None;
+    }
+    let windows = windows_for_pids(sorted_pids);
+    let pid = select_reusable_running_pid(sorted_pids, &windows)?;
+    if !is_still_alive(pid) {
+        return None;
+    }
+    unhide(pid);
+    Some(pid)
+}
+
+fn open_application_outcome_with(
+    app_url: &str,
+    cfg: &OpenConfig,
+    running_pids: impl FnOnce(&str) -> Vec<i32>,
+    try_reuse: impl FnOnce(&[i32]) -> Option<i32>,
+    fallback_pre_pids: impl FnOnce() -> HashSet<i32>,
+    launch_via_helper: impl FnOnce(&LaunchRequest) -> Result<i32, LaunchError>,
+) -> Result<OpenOutcome, LaunchError> {
+    let mut pre_pids = None;
+    if let Some(bundle_id) = can_reuse_running_without_handoff(cfg) {
+        let mut sorted_pids = running_pids(bundle_id);
+        sorted_pids.sort_unstable();
+        sorted_pids.dedup();
+        if let Some(pid) = try_reuse(&sorted_pids) {
+            return Ok(OpenOutcome {
+                pid,
+                reused_running: true,
+                cold_launched: false,
+            });
+        }
+        pre_pids = Some(sorted_pids.into_iter().collect::<HashSet<i32>>());
+    } else if !cfg.creates_new_instance {
+        let existing = fallback_pre_pids();
+        if !existing.is_empty() {
+            pre_pids = Some(existing);
+        }
+    }
+    let pid = launch_via_helper(&LaunchRequest::new(app_url, &[], cfg))?;
+    let cold_launched =
+        cfg.creates_new_instance || pre_pids.is_none_or(|existing| !existing.contains(&pid));
+    Ok(OpenOutcome {
+        pid,
+        reused_running: false,
+        cold_launched,
+    })
+}
+
+/// Open `app_url`, reusing a running instance that already shows a window when
+/// `cfg` asks for nothing more, and bound every phase by `deadline`.
+pub(crate) fn open_application_outcome_until(
+    app_url: &str,
+    cfg: &OpenConfig,
+    deadline: Instant,
+) -> Result<OpenOutcome, LaunchError> {
     let now = Instant::now();
     let deadline = deadline.min(launch_deadline(now, None));
     if remaining_budget(deadline, now).is_zero() {
         return Err(LaunchError::Timeout);
     }
-    let request = LaunchRequest::new(app_url, &[], cfg);
-    super::launch_helper::launch_until(&request, deadline)
+    let apps = std::cell::RefCell::new(Vec::<(i32, Retained<NSRunningApplication>)>::new());
+    open_application_outcome_with(
+        app_url,
+        cfg,
+        |bundle_id| {
+            let found = running_apps_for_bundle(bundle_id);
+            let pids = found.iter().map(|(pid, _)| *pid).collect();
+            *apps.borrow_mut() = found;
+            pids
+        },
+        |sorted_pids| {
+            let found = apps.borrow();
+            let reused = try_reuse_running_with(
+                sorted_pids,
+                // Single on-screen CGWindowList read with zero Spaces IPC or
+                // z-order pass.
+                |_| crate::windows::on_screen_descriptions(),
+                |pid| {
+                    found
+                        .iter()
+                        .find(|(candidate, _)| *candidate == pid)
+                        .is_some_and(|(_, app)| unsafe { !app.isTerminated() })
+                        && crate::apps::process_exists(pid).is_ok()
+                },
+                |pid| {
+                    if let Some((_, app)) = found.iter().find(|(candidate, _)| *candidate == pid) {
+                        unhide_without_activating(app);
+                    }
+                },
+            );
+            if let Some(pid) = reused {
+                tracing::debug!(
+                    target: "platform_macos::apps::nsworkspace",
+                    pid,
+                    ?app_url,
+                    "reusing already-running app with visible layer-0 window"
+                );
+            }
+            reused
+        },
+        || crate::apps::all_pids().into_iter().collect(),
+        |request| super::launch_helper::launch_until(request, deadline),
+    )
 }
 
 /// Make the LaunchServices call for `request` from this process.
@@ -876,21 +1022,37 @@ fn reconciliation_grace(target_already_running: bool, require_new_pid: bool) -> 
     }
 }
 
-pub(crate) fn running_pids_for_bundle(bundle_id: &str) -> HashSet<i32> {
+fn running_apps_for_bundle(bundle_id: &str) -> Vec<(i32, Retained<NSRunningApplication>)> {
+    if bundle_id.is_empty() {
+        return Vec::new();
+    }
     let bundle_id = NSString::from_str(bundle_id);
     let running =
         unsafe { NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id) };
-    let mut pids = HashSet::new();
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
     unsafe {
         for index in 0..running.count() {
             let app = running.objectAtIndex(index);
             let pid = app.processIdentifier();
-            if pid > 0 && !app.isTerminated() {
-                pids.insert(pid);
+            if pid > 0
+                && !app.isTerminated()
+                && crate::apps::process_exists(pid).is_ok()
+                && seen.insert(pid)
+            {
+                apps.push((pid, app));
             }
         }
     }
-    pids
+    apps.sort_unstable_by_key(|(pid, _)| *pid);
+    apps
+}
+
+pub(crate) fn running_pids_for_bundle(bundle_id: &str) -> HashSet<i32> {
+    running_apps_for_bundle(bundle_id)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
 }
 
 fn running_application_for_bundle(
@@ -1739,6 +1901,262 @@ mod tests {
         assert!(reopen_budget_seen <= reopen_limit);
         assert!(elapsed >= settle);
         assert!(elapsed < Duration::from_secs(2));
+    }
+
+    fn test_window(
+        pid: i32,
+        layer: i32,
+        is_on_screen: bool,
+        width: f64,
+        height: f64,
+    ) -> crate::windows::WindowDescription {
+        let mut window =
+            crate::windows::fixture((pid as u32) * 10 + 1, pid, layer, [0.0, 0.0, width, height]);
+        window.is_on_screen = is_on_screen;
+        window
+    }
+
+    #[test]
+    fn visible_layer0_window_predicate_filters_offscreen_tiny_and_non_layer0() {
+        assert!(super::is_visible_layer0_window(&test_window(
+            10, 0, true, 800.0, 600.0
+        )));
+        assert!(!super::is_visible_layer0_window(&test_window(
+            10, 0, false, 800.0, 600.0
+        )));
+        assert!(!super::is_visible_layer0_window(&test_window(
+            10, 8, true, 800.0, 600.0
+        )));
+        assert!(!super::is_visible_layer0_window(&test_window(
+            10, 0, true, 1.0, 600.0
+        )));
+        assert!(!super::is_visible_layer0_window(&test_window(
+            10, 0, true, 800.0, 1.0
+        )));
+    }
+
+    #[test]
+    fn already_running_visible_window_no_handoff_reuses_without_spawning_helper() {
+        let cfg = super::OpenConfig {
+            apple_event_bundle_id: Some("com.example.App".to_owned()),
+            ..Default::default()
+        };
+        let mut probed_windows = 0;
+        let mut unhidden = Vec::new();
+        let mut helper_calls = 0;
+        let started = Instant::now();
+        let outcome = super::open_application_outcome_with(
+            "com.example.App",
+            &cfg,
+            |_| vec![300, 100, 200],
+            |sorted| {
+                // Sorted ascending, deduplicated; skips windowless 100 and picks 200.
+                assert_eq!(sorted, &[100, 200, 300]);
+                super::try_reuse_running_with(
+                    sorted,
+                    |_| {
+                        probed_windows += 1;
+                        vec![
+                            test_window(100, 0, false, 800.0, 600.0),
+                            test_window(200, 0, true, 640.0, 480.0),
+                            test_window(300, 0, true, 640.0, 480.0),
+                        ]
+                    },
+                    |pid| pid == 200,
+                    |pid| unhidden.push(pid),
+                )
+            },
+            || panic!("fallback_pre_pids should not run on bundle fast path"),
+            |_| {
+                helper_calls += 1;
+                Ok(999)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            super::OpenOutcome {
+                pid: 200,
+                reused_running: true,
+                cold_launched: false,
+            }
+        );
+        assert_eq!(probed_windows, 1);
+        assert_eq!(unhidden, vec![200]);
+        assert_eq!(helper_calls, 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn already_running_windowless_or_offscreen_app_falls_back_to_helper_reopen() {
+        let cfg = super::OpenConfig {
+            apple_event_bundle_id: Some("com.example.App".to_owned()),
+            ..Default::default()
+        };
+        let mut helper_requests = Vec::new();
+        let outcome = super::open_application_outcome_with(
+            "com.example.App",
+            &cfg,
+            |_| vec![100],
+            |sorted| {
+                super::try_reuse_running_with(
+                    sorted,
+                    |_| vec![test_window(100, 0, false, 800.0, 600.0)],
+                    |_| true,
+                    |_| panic!("must not unhide without a visible layer-0 window"),
+                )
+            },
+            || panic!("fallback_pre_pids should not run"),
+            |req| {
+                helper_requests.push(req.clone());
+                Ok(100)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            super::OpenOutcome {
+                pid: 100,
+                reused_running: false,
+                cold_launched: false,
+            }
+        );
+        assert_eq!(helper_requests.len(), 1);
+        assert_eq!(
+            helper_requests[0].apple_event_bundle_id.as_deref(),
+            Some("com.example.App")
+        );
+        assert_eq!(application_event(true, false), ApplicationEvent::Reopen);
+    }
+
+    #[test]
+    fn cold_launch_skips_window_probe_spawns_helper_and_strips_driver_env() {
+        let cfg = super::OpenConfig {
+            apple_event_bundle_id: Some("com.example.Cold".to_owned()),
+            ..Default::default()
+        };
+        let mut captured = None;
+        let outcome = super::open_application_outcome_with(
+            "com.example.Cold",
+            &cfg,
+            |_| Vec::new(),
+            |sorted| {
+                super::try_reuse_running_with(
+                    sorted,
+                    |_| panic!("must not query windows when no process is running"),
+                    |_| panic!("must not check liveness when no process is running"),
+                    |_| panic!("must not unhide when no process is running"),
+                )
+            },
+            || panic!("fallback_pre_pids should not run"),
+            |req| {
+                captured = Some(req.clone());
+                Ok(4242)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            super::OpenOutcome {
+                pid: 4242,
+                reused_running: false,
+                cold_launched: true,
+            }
+        );
+        let req = captured.expect("helper must be called on cold launch");
+        // LaunchRequest carries only the clean user account environment (no
+        // driver/CI secrets leaked from the parent process).
+        let expected: std::collections::BTreeMap<String, String> =
+            super::super::launch_env::current_user_launch_environment(&cfg.environment)
+                .into_iter()
+                .collect();
+        assert_eq!(req.environment, expected);
+        if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+            assert!(!req.environment.contains_key("CARGO_MANIFEST_DIR"));
+        }
+        assert_eq!(application_event(false, false), ApplicationEvent::Open);
+    }
+
+    #[test]
+    fn handoff_options_or_exiting_pid_bypass_reuse_fast_path() {
+        let with_args = super::OpenConfig {
+            arguments: vec!["--flag".to_owned()],
+            apple_event_bundle_id: Some("com.example.App".to_owned()),
+            ..Default::default()
+        };
+        let mut with_env = super::OpenConfig {
+            apple_event_bundle_id: Some("com.example.App".to_owned()),
+            ..Default::default()
+        };
+        with_env.environment.insert("K".to_owned(), "V".to_owned());
+        let new_instance = super::OpenConfig {
+            creates_new_instance: true,
+            apple_event_bundle_id: Some("com.example.App".to_owned()),
+            ..Default::default()
+        };
+        let no_bundle = super::OpenConfig::default();
+
+        for (cfg, expected_cold) in [
+            (with_args, false),
+            (with_env, false),
+            (new_instance, true),
+            (no_bundle, false),
+        ] {
+            let mut helper_calls = 0;
+            let outcome = super::open_application_outcome_with(
+                "com.example.App",
+                &cfg,
+                |_| panic!("must not probe running bundle pids when fast path is ineligible"),
+                |_| panic!("must not reuse when fast path is ineligible"),
+                || HashSet::from([100]),
+                |_| {
+                    helper_calls += 1;
+                    Ok(100)
+                },
+            )
+            .unwrap();
+            assert_eq!(helper_calls, 1);
+            assert!(!outcome.reused_running);
+            assert_eq!(outcome.cold_launched, expected_cold);
+        }
+
+        // A candidate that exits between window lookup and reuse falls back to the helper.
+        let cfg = super::OpenConfig {
+            apple_event_bundle_id: Some("com.example.App".to_owned()),
+            ..Default::default()
+        };
+        let mut helper_calls = 0;
+        let outcome = super::open_application_outcome_with(
+            "com.example.App",
+            &cfg,
+            |_| vec![100],
+            |sorted| {
+                super::try_reuse_running_with(
+                    sorted,
+                    |_| vec![test_window(100, 0, true, 800.0, 600.0)],
+                    |_| false,
+                    |_| panic!("must not unhide an exited process"),
+                )
+            },
+            HashSet::new,
+            |_| {
+                helper_calls += 1;
+                Ok(200)
+            },
+        )
+        .unwrap();
+        assert_eq!(helper_calls, 1);
+        assert_eq!(
+            outcome,
+            super::OpenOutcome {
+                pid: 200,
+                reused_running: false,
+                cold_launched: true,
+            }
+        );
     }
 }
 

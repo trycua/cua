@@ -37,6 +37,7 @@ use super::{focus_state, FocusState};
 use cua_driver_core::desktop_state::{
     desktop, spawn_blocking, DesktopMode, DesktopState, Event, UndoWatch, Undone, Window,
 };
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How long a guarded target's listener hides the driver's own theft after an
@@ -51,6 +52,8 @@ const MENU_WAIT: Duration = Duration::from_millis(150);
 const MENU_POLL: Duration = Duration::from_millis(5);
 /// Late activations by the target still answer the action this long after it.
 const ACTIVATION_TAIL: Duration = Duration::from_millis(50);
+/// Number of recent activation notices retained for [`KeyFocus::saw_activation_since`].
+const RECENT_ACTIVATIONS_CAP: usize = 256;
 
 /// One window on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +143,10 @@ pub(super) struct Keys {
     /// End of the window in which listeners drop the driver's own theft.
     lookup_until: Option<Instant>,
     undone: Undone,
+    /// Monotonic sequence bumped on every [`KeyFocus::activated`] notice.
+    activation_seq: u64,
+    /// Bounded ring of recent `(activation_seq, pid)` notices (newest last).
+    recent_activations: VecDeque<(u64, i32)>,
 }
 
 /// Release the newest live theft older than `own`, trying [`ID_SLACK`] older
@@ -183,6 +190,30 @@ impl KeyFocus {
 
     pub fn undone(self) -> Undone {
         self.with_keys(|keys| keys.undone)
+    }
+
+    /// Ensure the native activation observer is installed and return the
+    /// current activation-notice cursor for [`Self::saw_activation_since`].
+    pub fn activation_cursor(self) -> u64 {
+        self.native.observe();
+        self.with_keys(|keys| keys.activation_seq)
+    }
+
+    /// Whether `pid` was observed activating strictly after `since_cursor`.
+    /// Returns `true` conservatively if more than [`RECENT_ACTIVATIONS_CAP`]
+    /// activation notices arrived since `since_cursor`.
+    pub fn saw_activation_since(self, pid: i32, since_cursor: u64) -> bool {
+        self.with_keys(|keys| {
+            if keys.activation_seq.wrapping_sub(since_cursor) > keys.recent_activations.len() as u64
+            {
+                return true;
+            }
+            keys.recent_activations
+                .iter()
+                .rev()
+                .take_while(|&&(seq, _)| seq != since_cursor)
+                .any(|&(_, activated_pid)| activated_pid == pid)
+        })
     }
 
     /// Whether an ordinary window of `target` sits above the topmost one of
@@ -459,7 +490,17 @@ impl KeyFocus {
         (true, None)
     }
 
+    /// The shell reported that `pid` was activated. Returns the undo to run,
+    /// if a lease asks for one.
     pub fn activated(self, pid: i32) -> Option<impl Fn() + Send + Sync + 'static> {
+        self.with_keys(|keys| {
+            keys.activation_seq = keys.activation_seq.wrapping_add(1);
+            if keys.recent_activations.len() >= RECENT_ACTIVATIONS_CAP {
+                keys.recent_activations.pop_front();
+            }
+            keys.recent_activations
+                .push_back((keys.activation_seq, pid));
+        });
         self.desktop().publish(Event::Focus(Window {
             pid: pid as u32,
             id: 0,
@@ -1187,5 +1228,29 @@ pub(super) mod tests {
         );
         focus_guard.finish_async().await;
         assert!(fake.called(&format!("raise {USER}")) >= 1);
+    }
+
+    #[test]
+    fn activation_cursor_tracks_target_pid_and_fails_closed_on_overflow() {
+        let (_fake, guard) = desk();
+        let c0 = guard.activation_cursor();
+        assert!(!guard.saw_activation_since(TARGET, c0));
+
+        // Unrelated PID does not trigger target activation.
+        guard.activated(USER);
+        assert!(!guard.saw_activation_since(TARGET, c0));
+        assert!(guard.saw_activation_since(USER, c0));
+
+        // Target PID activation is visible against earlier cursors, not newer ones.
+        guard.activated(TARGET);
+        assert!(guard.saw_activation_since(TARGET, c0));
+        let c1 = guard.activation_cursor();
+        assert!(!guard.saw_activation_since(TARGET, c1));
+
+        // Overflowing the bounded ring fails closed (`true`) for stale cursors.
+        for _ in 0..=RECENT_ACTIVATIONS_CAP {
+            guard.activated(USER);
+        }
+        assert!(guard.saw_activation_since(TARGET, c1));
     }
 }

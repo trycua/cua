@@ -94,7 +94,7 @@ On Linux, ordinary `hover({x,y})` moves only this synthetic cursor. The explicit
 
 A pixel click already animates the cursor. Use `hover` to indicate a location without pressing a button.
 
-The cursor is a session-colored arrow. It glides straight to each target in about 140 ms, shows a ring where it clicks, and fades out after a while without activity. Actions never wait for the glide. Named sessions have stable palette colors, and cursor state is scoped to the private lifecycle.
+The cursor is a dark arrow whose rim shows what the session does: ice white at rest, cyan while it acts, white to cyan while it types. It glides straight to each target in about 140 ms, flashes for 260 ms when it clicks, and fades out after a while without activity. Actions never wait for the glide. Named sessions have stable palette colors on their labels, and cursor state is scoped to the private lifecycle.
 
 Use `set_agent_cursor` with a session label to change `enabled`, `badge` or both. For example, `{"session":"run-1","enabled":true,"badge":{"show_session_label":false}}`. Read the result with `get_agent_cursor_state`.
 

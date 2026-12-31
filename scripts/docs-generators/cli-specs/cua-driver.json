@@ -149,7 +149,7 @@
     },
     {
      "default_value": null,
-     "help": "on moves the agent cursor without gliding; auto and off glide",
+     "help": "on moves the agent cursor without gliding and lights only its rim for a click; off always animates. auto (default) follows the system setting on macOS and Windows, and animates on Linux",
      "hidden": false,
      "is_optional": true,
      "name": "cursor-reduced-motion",
@@ -303,7 +303,7 @@
     },
     {
      "default_value": null,
-     "help": "on moves the agent cursor without gliding; auto and off glide",
+     "help": "on moves the agent cursor without gliding and lights only its rim for a click; off always animates. auto (default) follows the system setting on macOS and Windows, and animates on Linux",
      "hidden": false,
      "is_optional": true,
      "name": "cursor-reduced-motion",
@@ -469,7 +469,7 @@
     },
     {
      "default_value": null,
-     "help": "on moves the agent cursor without gliding; auto and off glide",
+     "help": "on moves the agent cursor without gliding and lights only its rim for a click; off always animates. auto (default) follows the system setting on macOS and Windows, and animates on Linux",
      "hidden": false,
      "is_optional": true,
      "name": "cursor-reduced-motion",

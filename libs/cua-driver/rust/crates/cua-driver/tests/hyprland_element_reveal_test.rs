@@ -7,7 +7,7 @@
 //! The failure this guards against: window-local accessibility bounds being
 //! used as output-space coordinates, which draws the agent cursor near the
 //! output origin instead of over the target control. The check captures the
-//! desktop through the driver, locates the cursor by its session colour, and
+//! desktop through the driver, locates the cursor by its body colour, and
 //! asserts it lands on the element's absolute frame center reported by the
 //! same snapshot.
 //!
@@ -33,20 +33,19 @@ const CELL: &str = "hyprland-element-reveal";
 /// points off.
 const TOLERANCE_POINTS: f64 = 32.0;
 
-/// Center of the session cursor's fill, in capture pixels.
+/// Center of the cursor's dark body, in capture pixels.
 fn cursor_centroid(image: &RgbaImage) -> Option<(f64, f64)> {
-    let fill = cursor_overlay::session_fill(SESSION);
     let mut xs = 0f64;
     let mut ys = 0f64;
     let mut count = 0u32;
     for (x, y, pixel) in image.enumerate_pixels() {
-        if (0..3).all(|channel| pixel.0[channel].abs_diff(fill[channel]) <= 6) {
+        if cursor_overlay::is_body_color([pixel.0[0], pixel.0[1], pixel.0[2]]) {
             xs += f64::from(x);
             ys += f64::from(y);
             count += 1;
         }
     }
-    // The filled arrow covers about 200 points; stray pixels do not count.
+    // The body covers about 200 points; stray pixels do not count.
     (count >= 50).then(|| (xs / f64::from(count), ys / f64::from(count)))
 }
 

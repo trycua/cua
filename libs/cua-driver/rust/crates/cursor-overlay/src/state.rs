@@ -14,7 +14,15 @@ use cua_driver_core::agent_cursor::{AgentCursorVisibility, AGENT_CURSOR_HIDDEN_A
 use crate::{OverlayCommand, SessionKey, DEFAULT_CURSOR_KEY};
 
 pub const GLIDE_SECS: f64 = 0.14;
-pub const RIPPLE_SECS: f64 = 0.25;
+/// How long the cursor lights up for a click.
+pub const CLICK_SECS: f64 = 0.26;
+/// How long a cursor keeps its working look after an action, so that it does
+/// not flicker between the steps of one task.
+pub const SETTLE_SECS: f64 = 0.6;
+/// Clicks whose light can overlap.
+const MAX_BREATHS: usize = 3;
+/// How far a press shrinks the cursor.
+const PRESS: f64 = 0.09;
 
 type Point = (f64, f64);
 
@@ -28,6 +36,135 @@ pub enum Activity {
 /// Cubic ease-out over `0..=1`.
 pub fn ease_out(t: f64) -> f64 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// What the agent behind a cursor is doing, shown by the cursor's rim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AgentCursorState {
+    /// At rest. Ice white.
+    #[default]
+    Idle,
+    /// At work. Cyan.
+    Active,
+    /// Entering text or keys. White at the tip, cyan at the tail.
+    Typing,
+    /// Waiting for a person to allow something. Amber.
+    Approval,
+    /// Cannot go on. Slate and see-through.
+    Blocked,
+}
+
+impl AgentCursorState {
+    pub const ALL: [Self; 5] = [
+        Self::Idle,
+        Self::Active,
+        Self::Typing,
+        Self::Approval,
+        Self::Blocked,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Active => "active",
+            Self::Typing => "typing",
+            Self::Approval => "approval",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// How bright each light of the cursor is, and how far it is pressed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Light {
+    /// How much smaller the cursor is, as a part of its size.
+    pub press: f32,
+    /// The wide cyan glow.
+    pub bloom: f32,
+    /// The rim of [`AgentCursorState::Active`].
+    pub lit: f32,
+    /// The ice-white rim.
+    pub flash: f32,
+    /// The rim that lights up in place when motion is reduced.
+    pub still: f32,
+}
+
+impl Light {
+    /// Two presses add up. Of two lights the brighter one shows.
+    fn with(self, other: Self) -> Self {
+        Self {
+            press: self.press + other.press,
+            bloom: self.bloom.max(other.bloom),
+            lit: self.lit.max(other.lit),
+            flash: self.flash.max(other.flash),
+            still: self.still.max(other.still),
+        }
+    }
+}
+
+/// Ease out to 1 at `peak`, then smoothly back to 0 at `end`.
+fn bump(ms: f64, peak: f64, end: f64) -> f64 {
+    if ms < peak {
+        ease_out(ms / peak)
+    } else {
+        1.0 - smooth((ms - peak) / (end - peak))
+    }
+}
+
+fn smooth(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The cursor `ms` after a click: a flash that is white-hot by the first frame
+/// and until 55 ms, then cools through cyan.
+pub(crate) fn breath(ms: f64) -> Light {
+    const END: f64 = CLICK_SECS * 1000.0;
+    if !(0.0..END).contains(&ms) {
+        return Light::default();
+    }
+    let flare = if ms < 20.0 {
+        ease_out(ms / 20.0)
+    } else {
+        (1.0 - (ms - 20.0) / (END - 20.0)).powf(1.7)
+    };
+    let flash = if ms < 16.0 {
+        ease_out(ms / 16.0)
+    } else {
+        1.0 - smooth((ms - 55.0) / 75.0)
+    };
+    Light {
+        press: (PRESS * bump(ms, 45.0, 240.0)) as f32,
+        bloom: flare as f32,
+        lit: flare as f32,
+        flash: flash as f32,
+        still: 0.0,
+    }
+}
+
+/// The same click with reduced motion: the rim fades in and out in place.
+pub(crate) fn still_breath(ms: f64) -> Light {
+    Light {
+        still: bump(ms.max(0.0), 40.0, 240.0) as f32,
+        ..Light::default()
+    }
+}
+
+/// The cursor while its button is held, as in a drag.
+fn held(reduced_motion: bool) -> Light {
+    if reduced_motion {
+        Light {
+            still: 1.0,
+            ..Light::default()
+        }
+    } else {
+        Light {
+            press: PRESS as f32,
+            bloom: 0.5,
+            lit: 1.0,
+            ..Light::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,11 +183,17 @@ pub struct CursorState {
     /// `None` until the session first points somewhere.
     target: Option<Point>,
     glide: Option<Glide>,
-    /// Age of the click ripple. It starts once the cursor has arrived.
-    ripple: Option<f64>,
+    /// A click that lights up once the cursor has arrived.
+    arriving_click: bool,
+    /// Ages of the clicks that are lit now, oldest first.
+    breaths: Vec<f64>,
     pub(crate) clicks: u64,
     pub pressed: bool,
     pub enabled: bool,
+    /// The state its host set, which wins over `work`.
+    set_state: Option<AgentCursorState>,
+    /// What its actions show, and how long ago the last one ended.
+    work: Option<(AgentCursorState, Option<f64>)>,
     pub label: Option<String>,
     pub show_label: bool,
     /// The window the cursor acts on, to be stacked directly above.
@@ -65,10 +208,13 @@ impl CursorState {
             acted: 0,
             target: None,
             glide: None,
-            ripple: None,
+            arriving_click: false,
+            breaths: Vec::new(),
             clicks: 0,
             pressed: false,
             enabled: true,
+            set_state: None,
+            work: None,
             label: None,
             show_label: true,
             pin: None,
@@ -94,11 +240,43 @@ impl CursorState {
         self.target
     }
 
-    /// Ripple progress, `0..1`.
-    pub fn ripple(&self) -> Option<f64> {
-        self.ripple
-            .filter(|_| self.glide.is_none())
-            .map(|age| age / RIPPLE_SECS)
+    pub fn state(&self) -> AgentCursorState {
+        let work = self.work.map(|(state, _)| state);
+        self.set_state.or(work).unwrap_or_default()
+    }
+
+    /// The light of its clicks and of a held button.
+    pub fn light(&self, reduced_motion: bool) -> Light {
+        let breath = if reduced_motion { still_breath } else { breath };
+        let clicks = self
+            .breaths
+            .iter()
+            .map(|age| breath(age * 1000.0))
+            .fold(Light::default(), Light::with);
+        if self.pressed {
+            let held = held(reduced_motion);
+            Light {
+                press: clicks.press.max(held.press),
+                ..clicks.with(held)
+            }
+        } else {
+            clicks
+        }
+    }
+
+    fn breathe(&mut self, age: f64) {
+        if age < CLICK_SECS {
+            if self.breaths.len() == MAX_BREATHS {
+                self.breaths.remove(0);
+            }
+            self.breaths.push(age);
+        }
+    }
+
+    /// Seconds until its working look ends.
+    fn settles_in(&self) -> Option<f64> {
+        let (_, ended) = self.work.filter(|_| self.set_state.is_none())?;
+        Some((SETTLE_SECS - ended?).max(0.0))
     }
 
     fn move_to(&mut self, to: Point, glide: bool) {
@@ -113,6 +291,16 @@ impl CursorState {
     }
 
     fn step(&mut self, dt: f64) {
+        for age in &mut self.breaths {
+            *age += dt;
+        }
+        self.breaths.retain(|age| *age < CLICK_SECS);
+        if let Some((_, Some(ended))) = &mut self.work {
+            *ended += dt;
+            if *ended >= SETTLE_SECS {
+                self.work = None;
+            }
+        }
         let mut left = dt;
         if let Some(glide) = &mut self.glide {
             glide.age += left;
@@ -121,17 +309,14 @@ impl CursorState {
                 self.glide = None;
             }
         }
-        if self.glide.is_none() {
-            self.ripple = self
-                .ripple
-                .map(|age| age + left)
-                .filter(|age| *age < RIPPLE_SECS);
+        if self.glide.is_none() && std::mem::take(&mut self.arriving_click) {
+            self.breathe(left);
         }
         self.idle.tick(dt, self.moving() || self.pressed);
     }
 
     fn moving(&self) -> bool {
-        self.glide.is_some() || self.ripple.is_some()
+        self.glide.is_some() || self.arriving_click || !self.breaths.is_empty()
     }
 
     fn alpha(&self, idle_hide_ms: f64) -> f64 {
@@ -151,7 +336,7 @@ pub struct Cursors {
     map: HashMap<SessionKey, CursorState>,
     created: u64,
     acted: u64,
-    /// Snap instead of gliding.
+    /// Snap instead of gliding, and show a click as a still rim.
     pub reduced_motion: bool,
     /// Rest this long before fading out; 0 never fades.
     pub idle_hide_ms: f64,
@@ -191,7 +376,11 @@ impl Cursors {
                 if cursor.target != Some((x, y)) {
                     cursor.move_to((x, y), false);
                 }
-                cursor.ripple = Some(0.0);
+                if cursor.glide.is_some() {
+                    cursor.arriving_click = true;
+                } else {
+                    cursor.breathe(0.0);
+                }
                 cursor.clicks += 1;
                 true
             }
@@ -200,6 +389,20 @@ impl Cursors {
                 true
             }
             OverlayCommand::Touch => true,
+            OverlayCommand::BeginWork(state) => {
+                cursor.work = Some((state, None));
+                true
+            }
+            OverlayCommand::EndWork => {
+                if let Some((_, ended)) = &mut cursor.work {
+                    *ended = Some(0.0);
+                }
+                true
+            }
+            OverlayCommand::SetState(state) => {
+                cursor.set_state = state;
+                state.is_some()
+            }
             OverlayCommand::SetEnabled(enabled) => {
                 cursor.enabled = enabled;
                 enabled
@@ -251,15 +454,20 @@ impl Cursors {
         }
     }
 
-    /// Seconds until the first resting cursor starts to fade. `None` when no
-    /// cursor will change by itself, so the host needs no timer at all.
-    pub fn next_fade(&self) -> Option<f64> {
+    /// Seconds until the first resting cursor starts to fade or loses its
+    /// working look. `None` when no cursor will change by itself, so the host
+    /// needs no timer at all.
+    pub fn next_change(&self) -> Option<f64> {
+        let fades = self.idle_hide_ms > 0.0;
         self.map
             .values()
-            .filter(|cursor| {
-                self.idle_hide_ms > 0.0 && cursor.alpha(self.idle_hide_ms) > 0.0 && !cursor.pressed
+            .filter(|cursor| cursor.alpha(self.idle_hide_ms) > 0.0)
+            .flat_map(|cursor| {
+                let left = (self.idle_hide_ms / 1000.0 - cursor.idle.idle_secs()).max(0.0);
+                let fade = (fades && !cursor.pressed).then_some(left);
+                [fade, cursor.settles_in()]
             })
-            .map(|cursor| (self.idle_hide_ms / 1000.0 - cursor.idle.idle_secs()).max(0.0))
+            .flatten()
             .min_by(f64::total_cmp)
     }
 
@@ -289,6 +497,10 @@ mod tests {
 
     fn at(cursors: &Cursors, key: &str) -> Point {
         cursors.get(key).unwrap().position().unwrap()
+    }
+
+    fn light(cursors: &Cursors, key: &str) -> Light {
+        cursors.get(key).unwrap().light(cursors.reduced_motion)
     }
 
     #[test]
@@ -325,17 +537,169 @@ mod tests {
     }
 
     #[test]
-    fn a_click_ripples_after_its_glide_and_then_rests() {
+    fn a_click_lights_up_after_its_glide_and_then_rests() {
         let mut cursors = cursors();
         cursors.apply("a", SnapTo { x: 0.0, y: 0.0 });
         cursors.apply("a", MoveTo { x: 100.0, y: 0.0 });
         cursors.apply("a", ClickPulse { x: 100.0, y: 0.0 });
         assert_eq!(cursors.step(GLIDE_SECS / 2.0), Activity::Animating);
-        assert!(cursors.get("a").unwrap().ripple().is_none());
+        assert_eq!(light(&cursors, "a"), Light::default());
         assert_eq!(cursors.step(GLIDE_SECS / 2.0), Activity::Animating);
-        assert_eq!(cursors.get("a").unwrap().ripple(), Some(0.0));
-        assert_eq!(cursors.step(RIPPLE_SECS), Activity::Idle);
-        assert!(cursors.get("a").unwrap().ripple().is_none());
+        assert_eq!(cursors.step(0.035), Activity::Animating);
+        assert_eq!(light(&cursors, "a"), breath(35.0));
+        // The light belongs to the cursor, so it goes along with the next move.
+        cursors.apply("a", MoveTo { x: 0.0, y: 0.0 });
+        cursors.step(0.035);
+        assert!(light(&cursors, "a").lit > 0.0);
+        assert_eq!(cursors.step(CLICK_SECS), Activity::Idle);
+        assert_eq!(light(&cursors, "a"), Light::default());
+    }
+
+    #[test]
+    fn a_click_flashes_white_by_35_ms_and_is_over_at_260_ms() {
+        assert_eq!(breath(0.0), Light::default());
+        let first_frame = breath(1000.0 / 60.0);
+        assert_eq!(first_frame.flash, 1.0);
+
+        let peak = breath(35.0);
+        assert_eq!(peak.flash, 1.0);
+        assert!((peak.bloom - 0.895).abs() < 0.002, "{peak:?}");
+        assert_eq!(peak.lit, peak.bloom);
+        assert!((peak.press - 0.089).abs() < 0.001, "{peak:?}");
+
+        // Half way it has cooled to cyan and grows back.
+        let cooling = breath(130.0);
+        assert_eq!(cooling.flash, 0.0);
+        assert!((cooling.bloom - 0.352).abs() < 0.002, "{cooling:?}");
+        assert!(cooling.press > 0.04 && cooling.press < peak.press);
+
+        for (from, to) in (55..260).map(|ms| (breath(ms.into()), breath((ms + 1).into()))) {
+            assert!(to.flash <= from.flash && to.bloom <= from.bloom && to.press <= from.press);
+        }
+        assert!(breath(259.0).bloom < 0.001);
+        for after in [260.0, 1000.0, -1.0, f64::NAN] {
+            assert_eq!(breath(after), Light::default());
+        }
+    }
+
+    #[test]
+    fn reduced_motion_fades_the_rim_in_place() {
+        for ms in 0..=260 {
+            let light = still_breath(ms.into());
+            let only_rim = Light {
+                still: light.still,
+                ..Light::default()
+            };
+            assert_eq!(light, only_rim, "no press, glow or flash at {ms} ms");
+        }
+        assert_eq!(still_breath(0.0).still, 0.0);
+        assert_eq!(still_breath(40.0).still, 1.0);
+        assert!(still_breath(140.0).still > 0.4 && still_breath(140.0).still < 0.6);
+        assert_eq!(still_breath(240.0).still, 0.0);
+
+        let mut cursors = Cursors::new(true, HIDE_MS);
+        cursors.apply("a", ClickPulse { x: 1.0, y: 1.0 });
+        assert_eq!(cursors.step(0.04), Activity::Animating);
+        assert_eq!(light(&cursors, "a"), still_breath(40.0));
+        cursors.apply("a", SetPressed(true));
+        assert_eq!(light(&cursors, "a").press, 0.0);
+    }
+
+    #[test]
+    fn a_double_click_never_dims_and_many_clicks_stay_bounded() {
+        let mut cursors = cursors();
+        cursors.apply("a", ClickPulse { x: 1.0, y: 1.0 });
+        cursors.step(0.14);
+        let before = light(&cursors, "a");
+        cursors.apply("a", ClickPulse { x: 1.0, y: 1.0 });
+        assert_eq!(light(&cursors, "a"), before, "the first one goes on");
+        cursors.step(0.035);
+        assert_eq!(light(&cursors, "a").flash, 1.0);
+        for _ in 0..100 {
+            cursors.apply("a", ClickPulse { x: 1.0, y: 1.0 });
+        }
+        cursors.step(0.045);
+        assert!(f64::from(light(&cursors, "a").press) <= PRESS * MAX_BREATHS as f64 + 1e-6);
+        assert_eq!(cursors.step(CLICK_SECS), Activity::Idle);
+    }
+
+    #[test]
+    fn a_cursor_is_idle_until_something_says_otherwise() {
+        let mut cursors = cursors();
+        let state = |cursors: &Cursors| cursors.get("a").unwrap().state();
+        for command in [
+            SnapTo { x: 1.0, y: 1.0 },
+            MoveTo { x: 9.0, y: 1.0 },
+            ClickPulse { x: 9.0, y: 1.0 },
+            SetPressed(true),
+            SetPressed(false),
+            Touch,
+            EndWork,
+        ] {
+            cursors.apply("a", command);
+            assert_eq!(state(&cursors), AgentCursorState::Idle);
+        }
+        for wanted in AgentCursorState::ALL {
+            cursors.apply("a", SetState(Some(wanted)));
+            assert_eq!(state(&cursors), wanted);
+        }
+        // A state that was set stays through the session's own actions.
+        cursors.apply("a", BeginWork(AgentCursorState::Typing));
+        assert_eq!(state(&cursors), AgentCursorState::Blocked);
+        cursors.apply("a", SetState(None));
+        assert_eq!(state(&cursors), AgentCursorState::Typing);
+        let names = AgentCursorState::ALL.map(AgentCursorState::as_str);
+        assert_eq!(names, ["idle", "active", "typing", "approval", "blocked"]);
+    }
+
+    #[test]
+    fn a_working_look_outlasts_its_action_for_a_moment() {
+        let mut cursors = cursors();
+        cursors.apply("a", SnapTo { x: 1.0, y: 1.0 });
+        cursors.apply("a", BeginWork(AgentCursorState::Active));
+        cursors.step(5.0);
+        assert_eq!(cursors.next_change(), Some(10.0), "still at work");
+        cursors.apply("a", EndWork);
+        assert_eq!(cursors.next_change(), Some(SETTLE_SECS));
+        cursors.step(SETTLE_SECS / 2.0);
+        assert_eq!(cursors.get("a").unwrap().state(), AgentCursorState::Active);
+        // The next step of the task starts before the look ends.
+        cursors.apply("a", BeginWork(AgentCursorState::Typing));
+        cursors.step(1.0);
+        assert_eq!(cursors.get("a").unwrap().state(), AgentCursorState::Typing);
+        cursors.apply("a", EndWork);
+        assert_eq!(cursors.step(SETTLE_SECS), Activity::Idle);
+        assert_eq!(cursors.get("a").unwrap().state(), AgentCursorState::Idle);
+        assert!(
+            cursors.next_change().unwrap() > SETTLE_SECS,
+            "only the fade"
+        );
+    }
+
+    #[test]
+    fn a_touch_during_settle_does_not_restart_it() {
+        let mut cursors = cursors();
+        cursors.apply("a", SnapTo { x: 1.0, y: 1.0 });
+        cursors.apply("a", PinAbove(42));
+        cursors.apply("a", BeginWork(AgentCursorState::Active));
+        cursors.apply("a", EndWork);
+        cursors.step(SETTLE_SECS / 2.0);
+        assert_eq!(cursors.get("a").unwrap().state(), AgentCursorState::Active);
+        assert_eq!(cursors.get("a").unwrap().pin, Some(42));
+        cursors.apply("a", Touch);
+        assert_eq!(
+            cursors.get("a").unwrap().state(),
+            AgentCursorState::Active,
+            "Touch must not reset the settle timer"
+        );
+        assert_eq!(cursors.get("a").unwrap().pin, Some(42));
+        cursors.step(SETTLE_SECS / 2.0);
+        assert_eq!(
+            cursors.get("a").unwrap().state(),
+            AgentCursorState::Idle,
+            "settle should finish on schedule despite the Touch"
+        );
+        assert_eq!(cursors.get("a").unwrap().pin, Some(42));
     }
 
     #[test]
@@ -361,14 +725,18 @@ mod tests {
         let mut cursors = cursors();
         cursors.apply("a", SnapTo { x: 1.0, y: 1.0 });
         cursors.step(5.0);
-        assert_eq!(cursors.next_fade(), Some(10.0));
+        assert_eq!(cursors.next_change(), Some(10.0));
         cursors.step(10.0);
         assert_eq!(cursors.step(0.09), Activity::Animating);
         let alpha = cursors.visible()[0].2;
         assert!(alpha > 0.4 && alpha < 0.6, "{alpha}");
         assert_eq!(cursors.step(0.2), Activity::Idle);
         assert!(cursors.visible().is_empty());
-        assert_eq!(cursors.next_fade(), None, "a hidden cursor needs no timer");
+        assert_eq!(
+            cursors.next_change(),
+            None,
+            "a hidden cursor needs no timer"
+        );
         cursors.apply("a", Touch);
         assert_eq!(cursors.visible()[0].2, 1.0);
     }
@@ -379,13 +747,13 @@ mod tests {
         cursors.apply("a", SnapTo { x: 1.0, y: 1.0 });
         cursors.apply("a", SetPressed(true));
         assert_eq!(cursors.step(60.0), Activity::Idle);
-        assert_eq!(cursors.next_fade(), None);
+        assert_eq!(cursors.next_change(), None);
         assert_eq!(cursors.visible().len(), 1);
 
         let mut cursors = Cursors::new(false, 0.0);
         cursors.apply("a", SnapTo { x: 1.0, y: 1.0 });
         assert_eq!(cursors.step(3600.0), Activity::Idle);
-        assert_eq!((cursors.next_fade(), cursors.visible().len()), (None, 1));
+        assert_eq!((cursors.next_change(), cursors.visible().len()), (None, 1));
     }
 
     #[test]
@@ -399,7 +767,8 @@ mod tests {
         cursors.apply("a", PinAbove(9));
         let b = cursors.get("b").unwrap();
         assert_eq!((b.position(), b.pin), (Some((2.0, 2.0)), None));
-        assert!(b.label.is_none() && b.show_label && b.ripple().is_none());
+        assert!(b.label.is_none() && b.show_label);
+        assert_eq!(b.light(false), Light::default());
 
         cursors.apply("a", SetEnabled(false));
         assert_eq!(cursors.visible().len(), 1);

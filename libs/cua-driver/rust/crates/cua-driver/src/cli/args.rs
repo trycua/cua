@@ -10,7 +10,7 @@ use clap::error::{ContextKind, ContextValue};
 use clap::{value_parser, Args, Parser, Subcommand};
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
 use cua_driver_core::ipc::lanes::LiveGrant as Grant;
-use cursor_overlay::CursorConfig;
+use cursor_overlay::{CursorConfig, ReducedMotion};
 use std::path::PathBuf;
 
 /// Cross-platform computer-use automation driver.
@@ -514,7 +514,9 @@ pub struct CursorArgs {
     /// hides it.
     #[arg(long, value_name = "MS", allow_negative_numbers = true)]
     pub idle_hide_ms: Option<f64>,
-    /// on moves the agent cursor without gliding; auto and off glide.
+    /// on moves the agent cursor without gliding and lights only its rim for a
+    /// click; off always animates. auto (default) follows the system setting on
+    /// macOS and Windows, and animates on Linux.
     #[arg(long, value_name = "MODE", value_parser = ["auto", "on", "off"])]
     pub cursor_reduced_motion: Option<String>,
 }
@@ -525,7 +527,11 @@ impl CursorArgs {
         cursor_overlay::settings::load();
         let mut config = CursorConfig {
             enabled: !self.no_overlay,
-            reduced_motion: self.cursor_reduced_motion.as_deref() == Some("on"),
+            reduced_motion: match self.cursor_reduced_motion.as_deref() {
+                Some("on") => ReducedMotion::On,
+                Some("off") => ReducedMotion::Off,
+                _ => ReducedMotion::Auto,
+            },
             ..CursorConfig::default()
         };
         if let Some(ms) = self.idle_hide_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {

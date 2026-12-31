@@ -6,7 +6,7 @@
 //! Events follow authorization and scope validation. Failures and a missing
 //! subscriber are intentionally invisible to the tool result.
 
-use cua_driver_contract::{classify_cursor_semantics, CursorBadgeSelection};
+use cua_driver_contract::{classify_cursor_semantics, CursorAction, CursorBadgeSelection};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -25,6 +25,8 @@ pub enum CursorEvent {
     /// The session began or finished an action, so its cursor is not idle.
     Action {
         session: String,
+        /// What the session began to do. `None` when it finished.
+        doing: Option<CursorAction>,
     },
 }
 
@@ -79,7 +81,7 @@ fn begin_tool_with(name: &str, args: &Value, mut emit: impl FnMut(CursorEvent)) 
 
 #[derive(Clone, Copy)]
 pub(crate) struct Activity {
-    active: bool,
+    doing: Option<CursorAction>,
     show_label: Option<bool>,
 }
 
@@ -87,7 +89,7 @@ impl Activity {
     /// Direct inventory, permission and process operations are all cursor
     /// actions. Only a wire start_session can set an initial badge.
     pub(crate) const ACTION: Self = Self {
-        active: true,
+        doing: Some(CursorAction::App),
         show_label: None,
     };
 
@@ -101,7 +103,7 @@ impl Activity {
             None
         };
         Self {
-            active: classify_cursor_semantics(name, args).is_some(),
+            doing: classify_cursor_semantics(name, args).map(|cue| cue.action),
             show_label,
         }
     }
@@ -129,11 +131,10 @@ impl Activity {
                 visible,
             });
         }
-        if !self.active {
-            return None;
-        }
+        self.doing?;
         emit(CursorEvent::Action {
             session: session.clone(),
+            doing: self.doing,
         });
         Some(session)
     }
@@ -142,7 +143,20 @@ impl Activity {
 /// Finish the action [`begin_tool`] named.
 pub fn end_tool(active: Option<String>) {
     if let Some(session) = active {
-        emit(CursorEvent::Action { session });
+        emit(CursorEvent::Action {
+            session,
+            doing: None,
+        });
+    }
+}
+
+/// Finishes an action when it is dropped, so that one whose caller went away
+/// ends too.
+pub(crate) struct Ending(pub Option<String>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        end_tool(self.0.take());
     }
 }
 
@@ -176,7 +190,8 @@ mod tests {
         let active = begin_tool_with("click", &args, |e| events.push(e));
         assert_eq!(active.as_deref(), Some("run"));
         let session = "run".into();
-        assert_eq!(events, [CursorEvent::Action { session }]);
+        let doing = Some(CursorAction::Click);
+        assert_eq!(events, [CursorEvent::Action { session, doing }]);
     }
 
     #[test]
@@ -235,7 +250,7 @@ mod tests {
         ));
         assert!(matches!(
             &events[1],
-            CursorEvent::Action { session }
+            CursorEvent::Action { session, .. }
                 if session == "__cua_runtime_private:research"
         ));
     }

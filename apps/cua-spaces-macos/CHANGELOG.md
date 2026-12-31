@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.46.68](https://github.com/trycua/cua/compare/cua-spaces-v0.46.67...cua-spaces-v0.46.68) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-agents:** do not skip event data when read_page is called with max=0 ([#11682](https://github.com/trycua/cua/issues/11682)) ([ece4dae](https://github.com/trycua/cua/commit/ece4dae222c69ba6ad6a2139a98b8ebbedf604b2))
+* **cua-compat:** keep accents, CJK and emoji whole in Modal and E2B logs ([#11672](https://github.com/trycua/cua/issues/11672)) ([e160613](https://github.com/trycua/cua/commit/e16061327b0f23735608755f4f25d9e0f209893e))
+* **cua-sdk:** add a group chat reply once when polls overlap ([#11665](https://github.com/trycua/cua/issues/11665)) ([c06f79b](https://github.com/trycua/cua/commit/c06f79b64e44023bacc29a8f1b030a4ceee8472c))
+* **cua-spaces-web:** keep the chosen reasoning level across page reloads ([#11678](https://github.com/trycua/cua/issues/11678)) ([c2fd947](https://github.com/trycua/cua/commit/c2fd947893f2921da7dbdd438386370d811032fd))
+* **cua-spaces-web:** keep the underscores in names agents write in chat ([#11637](https://github.com/trycua/cua/issues/11637)) ([31b9723](https://github.com/trycua/cua/commit/31b9723c8140c3b75a48fedae2a7e55bd10c4a4c))
+* **cua-spaces-web:** name finished tool calls and keep subagent text out of runs ([#11647](https://github.com/trycua/cua/issues/11647)) ([ee2b819](https://github.com/trycua/cua/commit/ee2b819e7f90752f5e85c5625f69980d1eb7f4e7))
+* **cua-spaces-web:** normalize line endings inside inline code spans ([#11684](https://github.com/trycua/cua/issues/11684)) ([d2f01b0](https://github.com/trycua/cua/commit/d2f01b0f6f89d9f9e70975391b3c69621e471bb1))
+* **cua-spaces-web:** show jobs from nested Spaces on Home's computer cards ([#11667](https://github.com/trycua/cua/issues/11667)) ([50381b6](https://github.com/trycua/cua/commit/50381b66c2e762eaeed2455904ae3c572e4a54ed))
+* **cua-spaces-web:** stop agents quoting the message right above them ([#11654](https://github.com/trycua/cua/issues/11654)) ([e0681e5](https://github.com/trycua/cua/commit/e0681e54d01009c30d3c5f3729384936ac5f1dfe))
+* **cua-spaces:** open a working window when the app is launched again while it starts ([#11666](https://github.com/trycua/cua/issues/11666)) ([2d4559a](https://github.com/trycua/cua/commit/2d4559a27f61f415b4ab18967a893eb61763a08a))
+* **cua-spaces:** send no crash reports when a usage data switch is set to an unknown word ([#11640](https://github.com/trycua/cua/issues/11640)) ([fdb87a0](https://github.com/trycua/cua/commit/fdb87a073e6bd74b99eeed3a5b8c78d07ab5987d))
+* **cua-spaces:** send no crash reports when a usage data switch is set to an unknown word ([#11640](https://github.com/trycua/cua/issues/11640)) ([6cbdde1](https://github.com/trycua/cua/commit/6cbdde1745e16a78dc91528ecd527f2e991552c9))
+* **cua-vmm:** keep multi-byte characters whole in container console logs ([#11679](https://github.com/trycua/cua/issues/11679)) ([880a53a](https://github.com/trycua/cua/commit/880a53afb9741b2f63acb4ed9f91efdf64e224d4))
+* **cua:** bound the queues of viewer input, media control and replica links ([#11655](https://github.com/trycua/cua/issues/11655)) ([2f7ef8e](https://github.com/trycua/cua/commit/2f7ef8e493abb6dac966bde9787057f8db03cc6e))
+* **spaces-macos:** bundle cua 0.36.32 in Cua Spaces ([#11622](https://github.com/trycua/cua/issues/11622)) ([2bf5a6d](https://github.com/trycua/cua/commit/2bf5a6dd5b106391078f2aaab7ffcaed798a3c49))
+
+
+### Performance Improvements
+
+* **cua-sdk:** read scrolled agent transcripts 7 times faster or more ([#11642](https://github.com/trycua/cua/issues/11642)) ([aa9f123](https://github.com/trycua/cua/commit/aa9f123f93ce8827112421b7931d2203da48655f))
+* **cua-spaces-web:** place each Space on its machine once per list ([#11636](https://github.com/trycua/cua/issues/11636)) ([d49ef35](https://github.com/trycua/cua/commit/d49ef3552648d572a3d68a3a930ab738939a87c2))
+* **cua-spacesd,cua-compat:** find form upload boundaries 20 times faster ([#11624](https://github.com/trycua/cua/issues/11624)) ([ac45880](https://github.com/trycua/cua/commit/ac4588081a39e3f166f68bd22f3b6980181c40a7))
+* **cua-spaces:** read new thread messages 9 to 20 times faster ([#11649](https://github.com/trycua/cua/issues/11649)) ([5a243cb](https://github.com/trycua/cua/commit/5a243cba2e969e4e1e90a00d375e6ed2666051c2))
+* **cua-volume:** scan agent files for secrets 4 to 8 times faster ([#11631](https://github.com/trycua/cua/issues/11631)) ([c1a0421](https://github.com/trycua/cua/commit/c1a04218e9497113c6ef37f885ee7d964d806d75))
+* **cua-volume:** scan agent files for secrets 4 to 8 times faster ([#11631](https://github.com/trycua/cua/issues/11631)) ([e3e7dfb](https://github.com/trycua/cua/commit/e3e7dfb6536085df237ab6044711e4a5f5defda4))
+
 ## [0.46.67](https://github.com/trycua/cua/compare/cua-spaces-v0.46.66...cua-spaces-v0.46.67) (2026-12-31)
 
 

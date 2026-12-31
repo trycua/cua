@@ -60,13 +60,9 @@ pub(super) async fn refuse_menu_at(
         let mut waited = false;
         let mut hit = element_at(pid, wid, point);
         windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
-        let mut reject_focus = false;
-        let refusal = hit.as_ref().and_then(|element| {
+        let refusal = if let Some(element) = hit.as_ref() {
             let role = unsafe { copy_string_attr(**element, "AXRole") }.unwrap_or_default();
-            if focus_only && is_window_role(&role) {
-                reject_focus = true;
-            }
-            menu::raise::background_menu_refusal(
+            let refusal = menu::raise::background_menu_refusal(
                 (pid, wid),
                 None,
                 **element,
@@ -74,11 +70,14 @@ pub(super) async fn refuse_menu_at(
                 context,
                 &mut windows,
                 &mut waited,
-            )
-        });
-        if reject_focus {
-            hit = None;
-        }
+            );
+            if focus_only && refusal.is_none() && is_window_role(&role) {
+                hit = None;
+            }
+            refusal
+        } else {
+            None
+        };
         (refusal, hit, windows, waited)
     })
     .await;
@@ -171,17 +170,23 @@ fn resolve_hit_test_target(
     focus_only: bool,
     read_hit: impl FnOnce() -> Option<Ax>,
 ) -> Option<HitTestTarget> {
-    let (hit, role_checked) = match under_point {
-        Some(Some(element)) => (element, focus_only),
+    let hit = match under_point {
+        Some(Some(element)) if focus_only => return Some(HitTestTarget::Element(element)),
+        Some(Some(element)) => element,
         Some(None) => return None,
-        None => (read_hit()?, false),
+        None => {
+            let element = read_hit()?;
+            if focus_only {
+                let role = unsafe { copy_string_attr(*element, "AXRole") };
+                return focusable_role(role.as_deref()).then_some(HitTestTarget::Element(element));
+            }
+            element
+        }
     };
     let element = *hit;
     // An item of an open web popup takes an AXPress: the
     // routed click would close the popup first (#7696).
-    let web_path = (!focus_only)
-        .then(|| unsafe { crate::ax::web_popup::WebPath::read(element) })
-        .flatten();
+    let web_path = unsafe { crate::ax::web_popup::WebPath::read(element) };
     if let Some((item, role)) = web_path.as_ref().and_then(|path| path.popup_item()) {
         return Some(HitTestTarget::WebPopupItem {
             item: item.clone(),
@@ -189,11 +194,8 @@ fn resolve_hit_test_target(
         });
     }
     hit_test_acts_on(
-        focus_only,
-        || {
-            role_checked
-                || focusable_role(unsafe { copy_string_attr(element, "AXRole") }.as_deref())
-        },
+        false,
+        || true,
         || web_path.is_some() || unsafe { in_web_area(element) },
         || unsafe { crate::ax::bindings::copy_action_names(element) },
     )

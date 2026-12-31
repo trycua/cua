@@ -345,12 +345,18 @@ struct PixelFocusEvidence<'a> {
 /// focus proves nothing.
 fn focus_holds_pixel(evidence: PixelFocusEvidence<'_>) -> bool {
     let container = |role: &str| is_window_role(role) || crate::ax::tree::is_web_content_role(role);
-    let hit_can_prove_focus = !evidence.hit_role.is_some_and(container);
-    (evidence.hit_reports_focus && hit_can_prove_focus)
-        || (evidence.focused_covers_point
-            && !evidence.focused_role.is_some_and(container)
-            && ((evidence.focused_within_hit && hit_can_prove_focus)
-                || evidence.focused_role.is_some_and(text::is_text_input_role)))
+    if evidence.hit_reports_focus && !evidence.hit_role.is_some_and(container) {
+        return true;
+    }
+    if !evidence.focused_covers_point {
+        return false;
+    }
+    if evidence.focused_role.is_some_and(text::is_text_input_role) {
+        return true;
+    }
+    evidence.focused_within_hit
+        && !evidence.focused_role.is_some_and(container)
+        && !evidence.hit_role.is_some_and(container)
 }
 
 #[cfg(test)]

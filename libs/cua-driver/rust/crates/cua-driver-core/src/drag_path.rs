@@ -233,7 +233,8 @@ impl DragPath {
 
     /// The time between two points of a drag that takes `duration`.
     pub fn pause(&self, duration: Duration) -> Duration {
-        duration / self.step_count() as u32
+        let steps = u32::try_from(self.step_count()).unwrap_or(u32::MAX);
+        duration / steps
     }
 }
 
@@ -314,5 +315,16 @@ mod tests {
         let zero = DragPath::through(vec![(5.0, 5.0), (5.0, 5.0), (5.0, 5.0)], 4);
         assert_eq!(points(&zero).len(), 4);
         assert!(points(&zero).into_iter().all(|p| p == (5.0, 5.0)));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn pause_does_not_panic_when_step_count_overflows_u32() {
+        for steps in [1usize << 32, (1usize << 32) + 1, usize::MAX] {
+            let path = DragPath::new((0.0, 0.0), (100.0, 0.0), steps);
+            let _pause = path.pause(Duration::from_secs(10));
+        }
+        let normal = DragPath::new((0.0, 0.0), (100.0, 0.0), 4);
+        assert_eq!(normal.pause(Duration::from_millis(500)).as_millis(), 125);
     }
 }

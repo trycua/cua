@@ -387,7 +387,7 @@ class EnvTransport(Transport):
         data = bytes(shot.image)
         if fmt in ("jpeg", "jpg") and not data.startswith(b"\xff\xd8\xff"):
             # A driver that only encodes PNG still honours the requested format.
-            data = convert_screenshot(data, "jpeg", quality)
+            data = await asyncio.to_thread(convert_screenshot, data, "jpeg", quality)
         return data
 
     async def get_screen_size(self) -> Dict[str, int]:

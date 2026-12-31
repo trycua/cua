@@ -366,6 +366,37 @@ mod tests {
         }
     }
 
+    /// The digests come from Python's `hashlib`: they hold for the portable
+    /// SHA-256 code and for the one that uses the CPU's instructions.
+    #[test]
+    fn digests_match_an_independent_implementation() {
+        for (length, expected) in [
+            (
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                55,
+                "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59",
+            ),
+            (
+                56,
+                "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562",
+            ),
+            (
+                64,
+                "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108",
+            ),
+            (
+                1_000_003,
+                "a7c4bea888022868c93104055fd56077cc81fe9eb624820fe2f717f313188782",
+            ),
+        ] {
+            let bytes: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+            assert_eq!(digest(&bytes), expected, "{length} bytes");
+        }
+    }
+
     #[test]
     fn manifest_loads_only_when_every_hash_matches() {
         let directory = TestDirectory::new();

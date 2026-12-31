@@ -734,3 +734,1009 @@ impl WaylandCompositor for Adapter {
         is_cosmic() && probe_activation(wayland_connection_with_timeout)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wayland::identity::remember_listed_windows;
+    use crate::wayland::test_wire::{global_event, message, push_string, read_request, word};
+    use crate::wayland::windows::tests::window;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    const TARGET: u32 = 0xff00_0000;
+    const PRIOR: u32 = TARGET + 1;
+    const THIRD: u32 = TARGET + 2;
+    const IDENTIFIER: &str = "cosmic-test-target";
+    const VERSIONS: [u32; 4] = [1, 3, 4, 9];
+
+    fn target() -> Window {
+        let id = ext_toplevel::test_register_identifier(IDENTIFIER);
+        let pid = std::process::id();
+        remember_listed_windows(&[window(id, Some(pid), "target")], None);
+        Window { id, pid }
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + FOCUS_CONFIRM_CAP
+    }
+
+    #[derive(Default, Debug)]
+    struct Requests {
+        syncs: usize,
+        commits: usize,
+        extensions: Vec<u32>,
+        activations: Vec<u32>,
+        destroyed: Vec<u32>,
+    }
+
+    #[derive(Default)]
+    struct Server {
+        registry: u32,
+        list: u32,
+        info: u32,
+        manager: u32,
+        seat: u32,
+        handles: HashMap<u32, u32>,
+        requests: Requests,
+        pending: Vec<u8>,
+        stall: bool,
+    }
+
+    impl Server {
+        fn globals(&mut self, versions: [u32; 4]) {
+            let interfaces = [
+                "ext_foreign_toplevel_list_v1",
+                "zcosmic_toplevel_info_v1",
+                "zcosmic_toplevel_manager_v1",
+                "wl_seat",
+            ];
+            for (index, (interface, version)) in interfaces.into_iter().zip(versions).enumerate() {
+                if version > 0 {
+                    self.pending.extend(global_event(
+                        self.registry,
+                        index as u32 + 1,
+                        interface,
+                        version,
+                    ));
+                }
+            }
+        }
+
+        fn string(&mut self, object: u32, opcode: u16, text: &str) {
+            let mut args = Vec::new();
+            push_string(&mut args, text);
+            self.pending.extend(message(object, opcode, &args));
+        }
+
+        fn toplevel(&mut self, id: u32, name: &str) {
+            self.pending
+                .extend(message(self.list, 0, &id.to_ne_bytes()));
+            self.string(id, 4, name);
+            self.string(id, 2, "title");
+            self.string(id, 3, "app");
+        }
+
+        fn ext_done(&mut self, id: u32) {
+            self.pending.extend(message(id, 1, &[]));
+        }
+
+        fn capabilities(&mut self, capability: u32) {
+            let array = [4u32.to_ne_bytes(), capability.to_ne_bytes()].concat();
+            self.pending.extend(message(self.manager, 0, &array));
+        }
+
+        fn enumerate(&mut self, capability: Option<u32>, seat: &str) {
+            if let Some(cap) = capability {
+                self.capabilities(cap);
+            }
+            self.string(self.seat, 1, seat);
+            for (id, name) in [(TARGET, IDENTIFIER), (PRIOR, "prior"), (THIRD, "third")] {
+                self.toplevel(id, name);
+                self.ext_done(id);
+            }
+        }
+
+        fn state(&mut self, ext: u32, active: bool) {
+            let mut array = Vec::from(if active { 4u32 } else { 0 }.to_ne_bytes());
+            if active {
+                array.extend(2u32.to_ne_bytes());
+            }
+            self.pending.extend(message(self.handles[&ext], 8, &array));
+        }
+
+        fn done(&mut self) {
+            self.requests.commits += 1;
+            self.pending.extend(message(self.info, 2, &[]));
+        }
+
+        fn commit(&mut self, active: &[u32]) {
+            for ext in self.requests.extensions.clone() {
+                self.state(ext, active.contains(&ext));
+            }
+            self.done();
+        }
+
+        fn close(&mut self, id: u32) {
+            self.pending.extend(message(id, 0, &[]));
+        }
+
+        fn serve(mut self, mut stream: UnixStream, mut sync: impl FnMut(&mut Self)) -> Requests {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            while let Some(req) = read_request(&mut stream) {
+                let object = word(&req, 0);
+                match (object, word(&req, 1) & 0xffff) {
+                    (1, 1) => self.registry = word(&req, 2),
+                    (1, 0) => {
+                        self.requests.syncs += 1;
+                        sync(&mut self);
+                        if self.stall {
+                            continue;
+                        }
+                        let callback = word(&req, 2);
+                        self.pending
+                            .extend(message(callback, 0, &0u32.to_ne_bytes()));
+                        self.pending.extend(message(1, 1, &callback.to_ne_bytes()));
+                        if stream.write_all(&self.pending).is_err() {
+                            break;
+                        }
+                        self.pending.clear();
+                    }
+                    (id, 0) if id == self.registry => {
+                        let global = word(&req, 2) as usize - 1;
+                        let new_id = word(&req, req.len() / 4 - 1);
+                        let version = word(&req, req.len() / 4 - 2);
+                        assert_eq!(version, [1, 2, 1, 7][global]);
+                        *[
+                            &mut self.list,
+                            &mut self.info,
+                            &mut self.manager,
+                            &mut self.seat,
+                        ][global] = new_id;
+                    }
+                    (id, 1) if id == self.info => {
+                        let ext = word(&req, 3);
+                        self.requests.extensions.push(ext);
+                        assert!(self.handles.insert(ext, word(&req, 2)).is_none());
+                    }
+                    (id, 2) if id == self.manager => {
+                        assert_eq!(word(&req, 3), self.seat);
+                        let (&ext, _) = self
+                            .handles
+                            .iter()
+                            .find(|(_, &proxy)| proxy == word(&req, 2))
+                            .unwrap();
+                        self.requests.activations.push(ext);
+                    }
+                    (id, 0) => {
+                        self.requests.destroyed.push(id);
+                        if id < TARGET {
+                            self.pending.extend(message(1, 1, &id.to_ne_bytes()));
+                        }
+                    }
+                    event => panic!("unexpected request {event:?}"),
+                }
+            }
+            self.requests
+        }
+    }
+
+    fn with_server<T>(
+        sync: impl FnMut(&mut Server) + Send,
+        run: impl FnOnce(Connection) -> T,
+    ) -> (T, Requests) {
+        let (client, server) = UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let compositor = scope.spawn(move || Server::default().serve(server, sync));
+            let result = run(Connection::from_socket(client).unwrap());
+            (result, compositor.join().unwrap())
+        })
+    }
+
+    /// The script starts on the first sync after the capability probe.
+    fn supported<T>(
+        mut sync: impl FnMut(&mut Server) + Send,
+        run: impl FnOnce(Connection) -> T,
+    ) -> (T, Requests) {
+        with_server(
+            |server| match server.requests.syncs {
+                1 => server.globals(VERSIONS),
+                2 => server.enumerate(Some(2), "seat0"),
+                _ => sync(server),
+            },
+            run,
+        )
+    }
+
+    fn session(connection: Connection) -> Session {
+        Session::open(target(), deadline(), |_| Ok(connection))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn one_shot(connection: Connection) -> Result<bool> {
+        let target = target();
+        let req = Request {
+            target: Some(target),
+            ..Request::default()
+        };
+        activate(req, target.id, None, |_| Ok(connection))
+    }
+
+    fn assert_probe_only(requests: &Requests, syncs: usize) {
+        assert_eq!(requests.syncs, syncs);
+        assert!(requests.extensions.is_empty(), "{requests:?}");
+        assert!(requests.activations.is_empty(), "{requests:?}");
+    }
+
+    fn assert_unsupported(script: impl FnMut(&mut Server) + Send + Copy, syncs: usize) {
+        // A missing PID would be a hard refusal on a supported display.
+        let target = Window { pid: 0, ..target() };
+        let (available, requests) =
+            with_server(script, |connection| probe_activation(|_| Ok(connection)));
+        assert!(!available);
+        assert_probe_only(&requests, syncs);
+        let (activated, requests) = with_server(script, |connection| {
+            activate(Request::default(), target.id, None, |_| Ok(connection))
+        });
+        assert!(!activated.unwrap());
+        assert_probe_only(&requests, syncs);
+        let (unsupported, requests) = with_server(script, |connection| {
+            Session::open(target, deadline(), |_| Ok(connection))
+                .unwrap()
+                .is_none()
+        });
+        assert!(unsupported);
+        assert_probe_only(&requests, syncs);
+    }
+
+    #[test]
+    fn missing_globals_or_info_v1_stop_before_binding_extensions() {
+        for versions in [
+            [0, 3, 4, 9],
+            [1, 0, 4, 9],
+            [1, 1, 4, 9],
+            [1, 3, 0, 9],
+            [1, 3, 4, 0],
+        ] {
+            assert_unsupported(|server| server.globals(versions), 1);
+        }
+    }
+
+    #[test]
+    fn health_and_input_require_positive_capabilities_and_a_primary_seat() {
+        for (capability, seat) in [(None, "seat0"), (Some(1), "seat0"), (Some(2), "Cua-Agent")] {
+            assert_unsupported(
+                |server| match server.requests.syncs {
+                    1 => server.globals(VERSIONS),
+                    2 => server.enumerate(capability, seat),
+                    _ => panic!("unnecessary sync after denial"),
+                },
+                2,
+            );
+        }
+
+        let (available, requests) = supported(
+            |_| panic!("health probe requested extensions"),
+            |connection| probe_activation(|_| Ok(connection)),
+        );
+        assert!(available);
+        assert_probe_only(&requests, 2);
+    }
+
+    #[test]
+    fn an_unregistered_window_never_opens_a_connection() {
+        let target = Window {
+            id: u64::MAX,
+            pid: std::process::id(),
+        };
+        let connect = |_| panic!("window has no ext identifier");
+        assert!(!activate(Request::default(), target.id, Some(target.pid), connect).unwrap());
+        assert!(Session::open(target, deadline(), connect)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn only_a_verified_owner_can_request_an_extension() {
+        let target = target();
+        let unknown = ext_toplevel::test_register_identifier("cosmic-test-unverified");
+        let other = Window {
+            id: unknown,
+            ..target
+        };
+        let wrong = Window {
+            pid: target.pid + 1,
+            ..target
+        };
+        for (id, pid, bound, reason) in [
+            (target.id, None, None, "a target pid is required"),
+            (target.id, Some(0), None, "a target pid is required"),
+            (target.id, None, Some(other), "a target pid is required"),
+            (unknown, Some(target.pid), None, "cannot verify"),
+            (target.id, Some(wrong.pid), None, "belongs to pid"),
+            (target.id, Some(target.pid), Some(wrong), "belongs to pid"),
+        ] {
+            let (err, requests) = supported(
+                |_| unreachable!(),
+                |connection| {
+                    let req = Request {
+                        target: bound,
+                        ..Request::default()
+                    };
+                    activate(req, id, pid, |_| Ok(connection))
+                        .unwrap_err()
+                        .to_string()
+                },
+            );
+            assert!(
+                err.starts_with("foreground_unavailable:") && err.contains(reason),
+                "{err}"
+            );
+            assert_probe_only(&requests, 2);
+        }
+
+        for unverified in [other, wrong, Window { pid: 0, ..target }] {
+            let (err, requests) = supported(
+                |_| unreachable!(),
+                |connection| {
+                    Session::open(unverified, deadline(), |_| Ok(connection))
+                        .err()
+                        .unwrap()
+                },
+            );
+            assert!(err.to_string().starts_with("foreground_unavailable:"));
+            assert_probe_only(&requests, 2);
+        }
+    }
+
+    #[test]
+    fn a_missing_identifier_gets_one_extra_round_trip_then_refuses() {
+        let id = ext_toplevel::test_register_identifier("cosmic-test-gone");
+        let pid = std::process::id();
+        remember_listed_windows(&[window(id, Some(pid), "gone")], None);
+        let (err, requests) = supported(
+            |_| {},
+            |connection| {
+                activate(Request::default(), id, Some(pid), |_| Ok(connection)).unwrap_err()
+            },
+        );
+        assert!(err
+            .to_string()
+            .contains(&format!("COSMIC no longer lists window {id}")));
+        assert_probe_only(&requests, 3);
+    }
+
+    #[test]
+    fn a_bound_request_supplies_the_owner_and_sends_get_and_activate_together() {
+        let (activated, requests) = supported(
+            |server| {
+                assert_eq!(server.requests.syncs, 3);
+                assert_eq!(server.requests.extensions, [TARGET]);
+                assert_eq!(server.requests.activations, [TARGET]);
+                server.commit(&[TARGET]);
+            },
+            one_shot,
+        );
+        assert!(activated.unwrap());
+        assert_eq!(requests.syncs, 3);
+    }
+
+    #[test]
+    fn direct_host_focus_does_not_need_save() {
+        let (result, requests) = supported(
+            |server| match server.requests.syncs {
+                3 => server.commit(&[PRIOR]),
+                4 => server.commit(&[TARGET]),
+                _ => unreachable!(),
+            },
+            |connection| session(connection).focus(deadline()),
+        );
+        result.unwrap();
+        assert_eq!(requests.activations, [TARGET]);
+        assert_eq!(requests.extensions.len(), 3);
+        assert_eq!(requests.extensions.last(), Some(&TARGET));
+    }
+
+    /// A dirty refresh is throttled, then info.done waits for the next
+    /// quiet refresh. Only incoming syncs advance this compositor.
+    fn throttled() -> impl FnMut(&mut Server) {
+        let mut active = None;
+        let mut refresh = None;
+        let mut dirty = false;
+        move |server| {
+            let desired = server.requests.activations.last().copied().unwrap_or(PRIOR);
+            if active != Some(desired) {
+                active = Some(desired);
+                refresh = Some(Instant::now());
+                dirty = true;
+            }
+            if refresh.is_some_and(|at| at.elapsed() >= Duration::from_millis(150)) {
+                if dirty {
+                    for id in server.requests.extensions.clone() {
+                        server.state(id, id == desired);
+                    }
+                    dirty = false;
+                    refresh = Some(Instant::now());
+                } else {
+                    server.done();
+                    refresh = None;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_shot_fits_both_refreshes_in_one_confirmation_budget() {
+        let (result, requests) = supported(throttled(), one_shot);
+        assert!(result.unwrap());
+        assert_eq!(requests.extensions, [TARGET]);
+        assert_eq!(requests.activations, [TARGET]);
+        assert_eq!(requests.commits, 1);
+    }
+
+    #[test]
+    fn session_can_save_focus_and_restore_across_throttled_batches() {
+        let ((), requests) = supported(throttled(), |connection| {
+            let mut session = session(connection);
+            let prior = session.save(deadline()).unwrap().unwrap();
+            assert_eq!(prior, Some(PRIOR));
+            session.focus(deadline()).unwrap();
+            session.restore(prior, deadline()).unwrap();
+        });
+        assert_eq!(requests.extensions.last(), Some(&TARGET));
+        assert_eq!(requests.activations, [TARGET, PRIOR]);
+        assert_eq!(requests.commits, 3);
+    }
+
+    #[test]
+    fn an_early_done_cannot_complete_open_and_save_waits_out_a_partial_switch() {
+        supported(
+            |server| match server.requests.syncs {
+                3 => {
+                    server.state(PRIOR, true);
+                    server.state(THIRD, false);
+                    server.done();
+                }
+                4 => server.state(TARGET, false),
+                5 => server.done(),
+                6 => {
+                    server.state(PRIOR, false);
+                    server.state(TARGET, true);
+                }
+                7 => server.commit(&[PRIOR]),
+                _ => unreachable!(),
+            },
+            |connection| {
+                let mut session = session(connection);
+                assert_eq!(
+                    session.client.state.cosmic_handles[&TARGET].committed_state,
+                    Some(false)
+                );
+                assert_eq!(session.save(deadline()).unwrap(), Some(Some(PRIOR)));
+            },
+        );
+    }
+
+    fn short_deadline() -> Instant {
+        Instant::now() + Duration::from_millis(125)
+    }
+
+    #[test]
+    fn transient_activation_reverted_before_done_never_confirms() {
+        let (result, requests) = supported(
+            |server| match server.requests.syncs {
+                3 => server.state(TARGET, true),
+                4 => server.commit(&[]),
+                _ => {}
+            },
+            one_shot,
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("COSMIC did not confirm activation") && error.contains("active: none"),
+            "{error}"
+        );
+        assert_eq!(requests.commits, 1);
+    }
+
+    #[test]
+    fn pending_deactivation_prevents_confirming_an_old_focused_baseline() {
+        let (result, requests) = supported(
+            |server| match server.requests.syncs {
+                3 => server.commit(&[TARGET]),
+                4 => server.state(TARGET, false),
+                5 => server.commit(&[PRIOR]),
+                6 => server.commit(&[TARGET]),
+                _ => unreachable!(),
+            },
+            |connection| session(connection).focus(deadline()),
+        );
+        result.unwrap();
+        assert_eq!(requests.activations, [TARGET]);
+        assert_eq!(requests.syncs, 6);
+    }
+
+    fn never_quiet(server: &mut Server) {
+        server.state(TARGET, true);
+        server.string(TARGET, 2, &format!("frame {}", server.requests.syncs));
+        server.ext_done(TARGET);
+    }
+
+    #[test]
+    fn missing_cosmic_done_refuses_open_save_and_activation_even_with_ext_done() {
+        let (err, requests) = supported(never_quiet, |connection| {
+            Session::open(target(), short_deadline(), |_| Ok(connection))
+                .err()
+                .unwrap()
+        });
+        assert!(err
+            .to_string()
+            .contains("COSMIC did not commit toplevel state"));
+        assert!(requests.activations.is_empty());
+        let (err, requests) = supported(
+            |server| {
+                if server.requests.syncs == 3 {
+                    server.commit(&[PRIOR]);
+                } else {
+                    never_quiet(server);
+                }
+            },
+            |connection| session(connection).save(short_deadline()).unwrap_err(),
+        );
+        assert!(err
+            .to_string()
+            .contains("COSMIC did not commit toplevel state"));
+        assert!(requests.activations.is_empty());
+        let (result, requests) = supported(never_quiet, one_shot);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("COSMIC did not commit toplevel state"),
+            "{error}"
+        );
+        assert!(error.ends_with("no input was sent"));
+        assert_eq!(requests.activations, [TARGET]);
+    }
+
+    #[test]
+    fn ext_properties_remain_private_until_each_handle_done() {
+        let ((), requests) = with_server(
+            |server| match server.requests.syncs {
+                1 => server.globals(VERSIONS),
+                2 => {
+                    server.capabilities(2);
+                    server.toplevel(TARGET, IDENTIFIER);
+                }
+                3 | 5 => server.ext_done(TARGET),
+                4 => {
+                    server.string(TARGET, 2, "next");
+                    server.string(TARGET, 3, "other");
+                }
+                _ => unreachable!(),
+            },
+            |connection| {
+                let mut client = open_client(deadline(), |_| Ok(connection))
+                    .unwrap()
+                    .unwrap();
+                assert!(client.state.toplevels.is_empty() && client.state.identifiers.is_empty());
+                client.roundtrip(Some(deadline())).unwrap();
+                assert_eq!(
+                    client.state.ext_pid_for_identifier(IDENTIFIER),
+                    Some(TARGET)
+                );
+                client.roundtrip(Some(deadline())).unwrap();
+                assert_eq!(client.state.toplevels[&TARGET].title, "title");
+                assert_eq!(client.state.toplevels[&TARGET].app_id, "app");
+                client.roundtrip(Some(deadline())).unwrap();
+                assert_eq!(client.state.toplevels[&TARGET].title, "next");
+                assert_eq!(client.state.toplevels[&TARGET].app_id, "other");
+                assert_eq!(
+                    client.state.ext_pid_for_identifier(IDENTIFIER),
+                    Some(TARGET)
+                );
+            },
+        );
+        assert_probe_only(&requests, 5);
+    }
+
+    #[test]
+    fn a_late_ext_done_can_resolve_the_target_on_the_single_extra_sync() {
+        let (result, requests) = with_server(
+            |server| match server.requests.syncs {
+                1 => server.globals(VERSIONS),
+                2 => {
+                    server.capabilities(2);
+                    server.toplevel(TARGET, IDENTIFIER);
+                }
+                3 => {
+                    assert!(server.requests.extensions.is_empty());
+                    server.ext_done(TARGET);
+                }
+                4 => server.commit(&[TARGET]),
+                _ => unreachable!(),
+            },
+            one_shot,
+        );
+        assert!(result.unwrap());
+        assert_eq!(requests.syncs, 4);
+        assert_eq!(requests.activations, [TARGET]);
+    }
+
+    #[test]
+    fn target_close_refuses_immediately_and_discards_its_pending_activation() {
+        let (result, requests) = supported(
+            |server| {
+                server.state(TARGET, true);
+                server.close(TARGET);
+            },
+            one_shot,
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("closed before activation was confirmed"),
+            "{error}"
+        );
+        assert_eq!(requests.syncs, 3);
+    }
+
+    #[test]
+    fn a_reused_ext_id_inherits_neither_identity_nor_activation() {
+        let ((), requests) = supported(
+            |server| match server.requests.syncs {
+                3 => server.commit(&[TARGET]),
+                4 => {
+                    server.string(TARGET, 2, "stale pending title");
+                    server.state(TARGET, true);
+                    server.close(TARGET);
+                }
+                5 => {
+                    assert_eq!(server.requests.destroyed, [server.handles[&TARGET], TARGET]);
+                    server
+                        .pending
+                        .extend(message(server.list, 0, &TARGET.to_ne_bytes()));
+                    server.string(TARGET, 4, "replacement");
+                    server.ext_done(TARGET);
+                    server.done();
+                }
+                _ => unreachable!(),
+            },
+            |connection| {
+                let mut session = session(connection);
+                let client = &mut session.client;
+                assert!(client.state.toplevels[&TARGET].activated);
+                let cosmic_id = client.state.cosmic_handles[&TARGET]
+                    .proxy
+                    .id()
+                    .protocol_id();
+                client.roundtrip(Some(deadline())).unwrap();
+                let state = &client.state;
+                assert!(state.toplevels[&TARGET].closed && !state.toplevels[&TARGET].activated);
+                assert!(!state.ext_handles.contains_key(&TARGET));
+                assert!(!state.cosmic_handles.contains_key(&TARGET));
+                assert!(!state.cosmic_to_ext.contains_key(&cosmic_id));
+                assert!(state.pending_cosmic_states.is_empty() && state.pending_ext.is_empty());
+                assert!(state.ext_pid_for_identifier(IDENTIFIER).is_none());
+                client.roundtrip(Some(deadline())).unwrap();
+                let state = &client.state;
+                assert_eq!(state.ext_pid_for_identifier("replacement"), Some(TARGET));
+                assert_eq!(
+                    state.toplevels[&TARGET],
+                    LiveToplevel {
+                        protocol_id: TARGET,
+                        ..LiveToplevel::default()
+                    }
+                );
+                assert!(session
+                    .focus(deadline())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("closed"));
+            },
+        );
+        assert!(requests.activations.is_empty());
+    }
+
+    #[test]
+    fn save_does_not_guess_a_prior_or_reactivate_an_already_focused_target() {
+        for (active, expected) in [
+            (vec![PRIOR, THIRD], Some(None)),
+            (vec![], Some(None)),
+            (vec![TARGET], None),
+        ] {
+            let ((), requests) = supported(
+                |server| {
+                    if server.requests.syncs == 3 {
+                        server.commit(&active);
+                    }
+                },
+                |connection| {
+                    let mut session = session(connection);
+                    let prior = session.save(deadline()).unwrap();
+                    assert_eq!(prior, expected);
+                    if let Some(prior) = prior {
+                        session.restore(prior, deadline()).unwrap();
+                    }
+                },
+            );
+            assert!(requests.activations.is_empty());
+            assert_eq!(requests.syncs, 4);
+        }
+    }
+
+    fn restore_after_focus(mut restore: impl FnMut(&mut Server) + Send) -> (Result<()>, Requests) {
+        supported(
+            |server| match server.requests.syncs {
+                3 => server.commit(&[PRIOR]),
+                4 => {}
+                5 => server.commit(&[TARGET]),
+                _ => restore(server),
+            },
+            |connection| {
+                let mut session = session(connection);
+                let prior = session.save(deadline()).unwrap().unwrap();
+                assert_eq!(prior, Some(PRIOR));
+                session.focus(deadline()).unwrap();
+                session.restore(prior, short_deadline())
+            },
+        )
+    }
+
+    #[test]
+    fn a_committed_or_pending_third_window_blocks_restore() {
+        for committed in [true, false] {
+            let (result, requests) = restore_after_focus(|server| {
+                server.state(TARGET, false);
+                server.state(THIRD, true);
+                if committed {
+                    server.done();
+                }
+            });
+            result.unwrap();
+            assert_eq!(requests.activations, [TARGET]);
+            assert_eq!(requests.syncs, 6);
+        }
+    }
+
+    #[test]
+    fn restore_skips_a_closed_or_already_active_prior() {
+        for closed in [true, false] {
+            let (result, requests) = restore_after_focus(|server| {
+                if closed {
+                    server.close(PRIOR);
+                } else {
+                    server.commit(&[PRIOR]);
+                }
+            });
+            result.unwrap();
+            assert_eq!(requests.activations, [TARGET]);
+        }
+    }
+
+    #[test]
+    fn a_prior_closing_during_restore_is_successful_cleanup() {
+        let (result, requests) = restore_after_focus(|server| {
+            if server.requests.activations.last() == Some(&PRIOR) {
+                server.close(PRIOR);
+            }
+        });
+        result.unwrap();
+        assert_eq!(requests.activations, [TARGET, PRIOR]);
+        assert_eq!(requests.syncs, 7);
+    }
+
+    #[test]
+    fn a_stalled_round_trip_names_cosmic_and_refuses_before_input() {
+        let (err, _) = with_server(
+            |server| server.stall = true,
+            |connection| {
+                Session::open(target(), short_deadline(), |_| Ok(connection))
+                    .err()
+                    .unwrap()
+            },
+        );
+        assert_eq!(err.to_string(), "foreground_unavailable: COSMIC did not answer a Wayland round trip in time; no input was sent");
+
+        let (err, requests) = supported(
+            |server| {
+                if server.requests.syncs == 3 {
+                    server.commit(&[PRIOR]);
+                } else {
+                    server.stall = true;
+                }
+            },
+            |connection| session(connection).focus(short_deadline()).unwrap_err(),
+        );
+        assert_eq!(err.to_string(), "foreground_unavailable: COSMIC did not answer a Wayland round trip in time; no input was sent");
+        assert_eq!(requests.activations, [TARGET]);
+    }
+
+    #[test]
+    fn restore_failures_never_claim_that_input_was_withheld() {
+        for stall_at in [6, 7] {
+            let (result, _) = restore_after_focus(|server| {
+                server.stall = server.requests.syncs == stall_at;
+            });
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "COSMIC did not answer a Wayland round trip in time"
+            );
+        }
+
+        for (withdraw_at, expected) in [(6, vec![TARGET]), (7, vec![TARGET, PRIOR])] {
+            let (result, requests) = restore_after_focus(|server| {
+                if server.requests.syncs == withdraw_at {
+                    server.capabilities(1);
+                    if withdraw_at == 7 {
+                        server.commit(&[PRIOR]);
+                    }
+                }
+            });
+            assert_eq!(requests.activations, expected);
+            assert_eq!(result.unwrap_err().to_string(), format!(
+                "COSMIC's toplevel manager no longer advertises the activate capability for prior COSMIC toplevel {PRIOR}"
+            ));
+        }
+
+        let (result, requests) = restore_after_focus(|_| {});
+        assert_eq!(requests.activations, [TARGET, PRIOR]);
+        assert_eq!(result.unwrap_err().to_string(), format!(
+            "COSMIC did not confirm activation of prior COSMIC toplevel {PRIOR} (active: {TARGET} (title [app]))"
+        ));
+    }
+
+    #[test]
+    fn wire_arrays_ignore_incomplete_trailing_values() {
+        let bytes = [2u32.to_ne_bytes(), 10u32.to_ne_bytes()].concat();
+        assert_eq!(words(&bytes[..7]).collect::<Vec<_>>(), [2]);
+        assert!(words(&bytes[..3]).next().is_none());
+    }
+
+    #[test]
+    fn denied_routes_fall_through_to_a_single_wlroots_registry_probe() {
+        use crate::routes::Backend;
+        use crate::wayland::compositor::ask;
+        use std::os::unix::net::UnixListener;
+
+        if std::env::var_os("CUA_TEST_CHILD").is_some() {
+            let window = Window { pid: 0, ..target() };
+            let req = Request::default();
+            assert!(Adapter.detect());
+            assert!(!Adapter.activates_by_helper());
+            assert!(matches!(Adapter.focus(req, window), Outcome::NotApplicable));
+            let outcome = ask(&[Backend::Cosmic, Backend::Wlr], |adapter| {
+                adapter.activate(req, window.id, None)
+            });
+            assert!(matches!(outcome, Outcome::NotApplicable));
+            return;
+        }
+
+        // Give this process its own display and desktop classification.
+        let runtime = tempfile::tempdir().unwrap();
+        let path = runtime.path().join("wayland-7");
+        let display = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            display
+                .incoming()
+                .map(|stream| {
+                    Server::default().serve(stream.unwrap(), |server| match server.requests.syncs {
+                        1 => server.globals(VERSIONS),
+                        2 if server.manager != 0 => server.enumerate(Some(1), "seat0"),
+                        _ => {}
+                    })
+                })
+                .take_while(|requests| requests.syncs != 0)
+                .collect::<Vec<_>>()
+        });
+        let test =
+            "wayland::cosmic::tests::denied_routes_fall_through_to_a_single_wlroots_registry_probe";
+        let mut child = crate::test_env::child(test, runtime.path());
+        child
+            .env("WAYLAND_DISPLAY", "wayland-7")
+            .env("XDG_CURRENT_DESKTOP", "Other:COSMIC")
+            .env(crate::wayland::ENABLE_WAYLAND_ENV, "1");
+        crate::test_env::assert_passes(&mut child);
+        // An empty connection ends the script after all actual probes.
+        drop(UnixStream::connect(path).unwrap());
+        let probes = server.join().unwrap();
+        assert_eq!(probes.len(), 4);
+        for (requests, expected) in probes.iter().zip([2, 2, 2, 1]) {
+            assert_probe_only(requests, expected);
+        }
+    }
+
+    #[test]
+    fn committed_peer_focus_survives_a_late_initial_ext_done() {
+        let (prior, _) = with_server(
+            |server| match server.requests.syncs {
+                1 => server.globals(VERSIONS),
+                2 => {
+                    server.capabilities(2);
+                    server.toplevel(TARGET, IDENTIFIER);
+                    server.ext_done(TARGET);
+                    server.toplevel(PRIOR, "prior");
+                }
+                3 => assert!(server.requests.extensions.is_empty()),
+                4 => server.commit(&[PRIOR]),
+                5 => server.ext_done(PRIOR),
+                _ => unreachable!(),
+            },
+            |connection| session(connection).save(deadline()).unwrap(),
+        );
+        assert_eq!(prior, Some(Some(PRIOR)));
+    }
+
+    #[test]
+    fn restore_leaves_a_new_window_with_unknown_focus_alone() {
+        let (result, requests) = restore_after_focus(|server| {
+            server.toplevel(THIRD + 1, "new");
+            server.ext_done(THIRD + 1);
+        });
+        result.unwrap();
+        assert_eq!(requests.activations, [TARGET]);
+    }
+
+    #[test]
+    fn a_stalled_health_probe_is_bounded_and_reports_no_support() {
+        let start = Instant::now();
+        let (supported, requests) = with_server(
+            |server| {
+                if server.requests.syncs == 1 {
+                    server.globals(VERSIONS);
+                } else {
+                    server.stall = true;
+                }
+            },
+            |connection| probe_activation(|_| Ok(connection)),
+        );
+        assert!(!supported);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_probe_only(&requests, 2);
+    }
+
+    #[test]
+    fn a_synthetic_seat_named_during_late_enumeration_cannot_activate() {
+        let (activated, requests) = with_server(
+            |server| match server.requests.syncs {
+                1 => server.globals(VERSIONS),
+                2 => {
+                    server.capabilities(2);
+                    server.toplevel(TARGET, IDENTIFIER);
+                }
+                3 => {
+                    server.string(server.seat, 1, "Cua-Agent");
+                    server.ext_done(TARGET);
+                }
+                _ => unreachable!(),
+            },
+            one_shot,
+        );
+        assert!(!activated.unwrap());
+        assert_probe_only(&requests, 3);
+    }
+
+    #[test]
+    fn duplicate_ext_identifiers_never_pick_an_arbitrary_handle() {
+        let (result, requests) = with_server(
+            |server| match server.requests.syncs {
+                1 => server.globals(VERSIONS),
+                2 => {
+                    server.capabilities(2);
+                    for id in [TARGET, PRIOR] {
+                        server.toplevel(id, IDENTIFIER);
+                        server.ext_done(id);
+                    }
+                }
+                3 => {}
+                _ => unreachable!(),
+            },
+            one_shot,
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("foreground_unavailable:"));
+        assert_probe_only(&requests, 3);
+    }
+}

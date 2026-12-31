@@ -563,7 +563,8 @@ fn query_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read as _, Write as _};
+    use crate::wayland::test_wire::{global_event, message, push_string, read_request, word};
+    use std::io::Write as _;
     use std::os::unix::net::UnixStream;
     use wayland_client::backend::Backend;
 
@@ -807,33 +808,6 @@ mod tests {
         hang_up_at_sync: Option<u32>,
     }
 
-    fn message(object: u32, opcode: u16, args: &[u8]) -> Vec<u8> {
-        let size = 8 + args.len() as u32;
-        let mut out = object.to_ne_bytes().to_vec();
-        out.extend(((size << 16) | u32::from(opcode)).to_ne_bytes());
-        out.extend(args);
-        out
-    }
-
-    fn global_args(name: u32, interface: &str, version: u32) -> Vec<u8> {
-        let mut out = name.to_ne_bytes().to_vec();
-        out.extend((interface.len() as u32 + 1).to_ne_bytes());
-        out.extend(interface.as_bytes());
-        out.resize(out.len() + 4 - interface.len() % 4, 0);
-        out.extend(version.to_ne_bytes());
-        out
-    }
-
-    fn word(bytes: &[u8], index: usize) -> u32 {
-        let start = index * 4;
-        u32::from_ne_bytes([
-            bytes[start],
-            bytes[start + 1],
-            bytes[start + 2],
-            bytes[start + 3],
-        ])
-    }
-
     /// Serves one client: enough of `wl_display`, `wl_registry`,
     /// `zxdg_output_manager_v1` and `wl_callback` for [`query_on`].
     fn serve(mut stream: UnixStream, script: Script) {
@@ -843,17 +817,7 @@ mod tests {
         let mut modes = script.modes.iter();
         let mut next_logical = script.logical.iter();
         let mut pending = Vec::new();
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            while buffer.len() < 8 || buffer.len() < (word(&buffer, 1) >> 16) as usize {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => return,
-                    Ok(read) => buffer.extend(&chunk[..read]),
-                }
-            }
-            let size = (word(&buffer, 1) >> 16) as usize;
-            let request: Vec<u8> = buffer.drain(..size).collect();
+        while let Some(request) = read_request(&mut stream) {
             let (object, opcode) = (word(&request, 0), word(&request, 1) & 0xffff);
             match (object, opcode) {
                 // wl_display.sync: flush what is pending, then answer.
@@ -877,8 +841,12 @@ mod tests {
                         } else {
                             1
                         };
-                        let args = global_args(index as u32 + 1, interface, version);
-                        pending.extend(message(registry, 0, &args));
+                        pending.extend(global_event(
+                            registry,
+                            index as u32 + 1,
+                            interface,
+                            version,
+                        ));
                     }
                 }
                 // wl_registry.bind: the last word is the new object's id.
@@ -889,8 +857,9 @@ mod tests {
                         "zxdg_output_manager_v1" => manager = id,
                         "wl_output" => {
                             if let Some((name, width, height)) = modes.next() {
-                                let args = global_args(0, name, 0);
-                                pending.extend(message(id, 4, &args[4..args.len() - 4]));
+                                let mut args = Vec::new();
+                                push_string(&mut args, name);
+                                pending.extend(message(id, 4, &args));
                                 let mode = [
                                     1i32.to_ne_bytes(),
                                     width.to_ne_bytes(),

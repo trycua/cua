@@ -72,6 +72,8 @@ mod shm;
 #[cfg(feature = "portal-capture")]
 pub(crate) mod spa_pod;
 pub mod sway_ipc;
+#[cfg(test)]
+mod test_wire;
 mod text_keys;
 pub mod umbriel_ipc;
 mod virtual_keyboard;

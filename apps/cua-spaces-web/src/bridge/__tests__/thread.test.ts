@@ -249,6 +249,39 @@ describe("folding the thread", () => {
     expect(page.entries.find((e) => e.seq === 2)?.fanoutOf).toBeUndefined();
   });
 
+  describe("a reply to the copy of a message that tasks one more agent", () => {
+    const text = "@claude @hermes @codex review";
+    const HERMES = { kind: "agent" as const, id: "agent:hermes", name: "hermes" };
+    const CODEX = { kind: "agent" as const, id: "agent:codex", name: "codex" };
+    const asks = () => {
+      seq = 0;
+      const first = entry({ text, task: { to: "claude", session: null } });
+      const copies = ["hermes", "codex"].map((to) => entry({ text, task: { to, session: null }, fanoutOf: first.seq }));
+      return { first, copies };
+    };
+    const replies = (entries: ThreadEntry[]) => foldThread(entries).filter((i) => i.type === "message");
+
+    it("answers the message that is drawn, for every agent it tasked", () => {
+      const { first, copies } = asks();
+      const said = [
+        entry({ author: HERMES, replyTo: copies[0]!.seq, text: "Looks good" }),
+        entry({ author: CODEX, replyTo: copies[1]!.seq, text: "One nit" }),
+        entry({ author: CLAUDE, replyTo: first.seq, text: "Merged" }),
+      ];
+      const rows = replies([first, ...copies, ...said]);
+      expect(rows.map((r) => r.quote?.seq)).toEqual([first.seq, first.seq, first.seq]);
+      expect(rows.map((r) => r.taskText)).toEqual([text, text, text]);
+    });
+
+    it("still quotes the copy while the message is on an earlier page", () => {
+      const { first, copies } = asks();
+      const reply = entry({ author: HERMES, replyTo: copies[0]!.seq, text: "Looks good" });
+      expect(replies([...copies, reply])[0]!.quote).toMatchObject({ seq: copies[0]!.seq, text });
+      // The earlier page is read in.
+      expect(replies([first, ...copies, reply])[0]!.quote).toMatchObject({ seq: first.seq, text });
+    });
+  });
+
   it("keeps a task queued until it is picked up, and shows a failure", () => {
     seq = 0;
     const queued = entry({ task: { to: "claude", session: null } });

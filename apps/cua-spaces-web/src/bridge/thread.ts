@@ -203,7 +203,9 @@ export function foldThread(entries: readonly ThreadEntry[], opts: { readSeq?: nu
       items.push(item);
       continue;
     }
-    const parent = e.replyTo !== null ? bySeq.get(e.replyTo) : undefined;
+    const asked = e.replyTo !== null ? bySeq.get(e.replyTo) : undefined;
+    // A reply to a copy answers the message that is drawn (its original, once that page is read).
+    const parent = asked?.fanoutOf != null ? (bySeq.get(asked.fanoutOf) ?? asked) : asked;
     // An agent that says several things under one message names it once: the later ones follow the first.
     const said = parent ? `${parent.seq}:${e.author.id}` : null;
     const again = said !== null && answered.has(said);

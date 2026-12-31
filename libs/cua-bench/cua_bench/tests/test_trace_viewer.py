@@ -1,6 +1,8 @@
 """`cb trace` pages are self-contained and treat trace content as untrusted data."""
 
+import base64
 import http.client
+import io
 import json
 import re
 import shutil
@@ -12,11 +14,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from datasets import Dataset, Features, Sequence, Value
-from datasets import Image as HFImage
-from PIL import Image
-
 from cua_bench.cli.commands import trace
+from datasets import Dataset, Features
+from datasets import Image as HFImage
+from datasets import Sequence, Value
+from PIL import Image
 
 WWW = Path(trace.__file__).resolve().parents[2] / "www"
 ASSETS = ["trace_viewer.html", "trace_viewer.css", "trace_viewer.js", "trajectory_index.css"]
@@ -264,6 +266,62 @@ def test_images_are_embedded_in_their_row(monkeypatch, tmp_path):
     _, first, second = map(json.loads, Page(seen["html"]).blocks)
     assert first["images"] == [] and len(second["images"]) == 2
     assert all(src.startswith("data:image/png;base64,") for src in second["images"])
+
+
+def _encoded(image, **options):
+    out = io.BytesIO()
+    image.save(out, **options)
+    return out.getvalue()
+
+
+def _shown(monkeypatch, path):
+    """The bytes of every image on the page of the trace at ``path``."""
+    seen = _serve(monkeypatch, trace.cmd_view, path)
+    images = [src for block in Page(seen["html"]).blocks[1:] for src in json.loads(block)["images"]]
+    prefix = "data:image/png;base64,"
+    assert all(src.startswith(prefix) for src in images)
+    return [base64.b64decode(src.removeprefix(prefix)) for src in images]
+
+
+def test_png_screenshots_are_shown_as_stored_without_decoding(monkeypatch, tmp_path):
+    # No compression: encoding these again would give other bytes.
+    shots = [
+        _encoded(Image.new(mode, (40, 30), "teal"), format="PNG", compress_level=0)
+        for mode in ("RGB", "RGBA")
+    ]
+    rows = [{"data_images": [{"bytes": shot, "path": None} for shot in shots]}, {}]
+    path = _save_trace(tmp_path / "t", rows)
+
+    def decode(*args, **kwargs):
+        raise AssertionError("decoded a stored PNG")
+
+    monkeypatch.setattr(HFImage, "decode_example", decode)
+    assert _shown(monkeypatch, path) == shots
+
+
+def test_other_images_are_converted_to_upright_png(monkeypatch, tmp_path):
+    exif = Image.Exif()
+    exif[274] = 6  # Orientation: turn 90 degrees to show it upright.
+    wide = Image.new("RGB", (40, 30), "teal")
+    stored = [
+        _encoded(wide, format="JPEG"),
+        _encoded(wide, format="JPEG", exif=exif),
+        _encoded(wide, format="PNG", exif=exif),
+    ]
+    rows = [{"data_images": [{"bytes": data, "path": None} for data in stored]}]
+    shown = _shown(monkeypatch, _save_trace(tmp_path / "t", rows))
+    images = [Image.open(io.BytesIO(data)) for data in shown]
+    assert [(image.format, image.size) for image in images] == [
+        ("PNG", (40, 30)),
+        ("PNG", (30, 40)),
+        ("PNG", (30, 40)),
+    ]
+
+
+def test_an_unreadable_image_does_not_hide_the_trace(monkeypatch, tmp_path):
+    good = _encoded(Image.new("RGB", (4, 3)), format="PNG")
+    rows = [{"data_images": [{"bytes": data, "path": None} for data in (b"not an image", good)]}]
+    assert _shown(monkeypatch, _save_trace(tmp_path / "t", rows)) == [good]
 
 
 def test_template_is_filled_in_one_pass_and_unknown_names_fail():

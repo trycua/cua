@@ -6,7 +6,6 @@ Usage:
 """
 
 from __future__ import annotations
-from ._help import examples
 
 import base64
 import hmac
@@ -24,9 +23,13 @@ import webbrowser
 import zipfile as _zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
+from datasets import Dataset
+from datasets import Image as HFImage
 from datasets import load_from_disk
+
+from ._help import examples
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -41,6 +44,7 @@ VIEWER_ORIGIN = "https://cua.ai"
 HTML = "text/html; charset=utf-8"
 CSS = "text/css; charset=utf-8"
 JAVASCRIPT = "text/javascript; charset=utf-8"
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 #: Sent on every response. Traces are untrusted and private: only the server's
 #: own files run, and nothing on the page can reach another host.
@@ -370,20 +374,26 @@ def _fill_template(template: str, values: Dict[str, str]) -> str:
 
 
 def _image_data_url(img: Any) -> Optional[str]:
-    """A ``data:`` URL for one ``data_images`` entry, or None if it holds no image."""
-    data = None
-    if hasattr(img, "save"):
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        data = buf.getvalue()
-    elif isinstance(img, dict):
-        data = img.get("bytes")
-        path = img.get("path")
-        if not data and path and Path(path).exists():
-            data = Path(path).read_bytes()
-    if not data:
+    """A ``data:`` URL for one stored ``data_images`` entry, or None if it holds no image.
+
+    A PNG goes to the browser as stored: compressing a screenshot again takes
+    many times longer than reading it. Anything else is converted to PNG, and so
+    is a PNG with EXIF data, which can hold a rotation that not all browsers apply.
+    """
+    if not isinstance(img, dict):
         return None
+    data = img.get("bytes")
+    if not data or not data.startswith(_PNG_SIGNATURE) or b"eXIf" in data:
+        buf = io.BytesIO()
+        HFImage().decode_example(img).save(buf, format="PNG")
+        data = buf.getvalue()
     return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
+def _stored_rows(ds: Dataset) -> Iterator[dict]:
+    """The rows of ``ds`` as saved, with images still encoded."""
+    for table in ds.with_format("arrow").iter(batch_size=1):
+        yield from table.to_pylist()
 
 
 def _render_view(httpd: _TraceServer, path: Path, rows: List[dict]) -> str:
@@ -443,15 +453,8 @@ def cmd_view(args) -> int:
 
     ds = load_from_disk(str(path))
 
-    # Set image format to PIL for convenience
-    try:
-        ds = ds.cast_column("data_images", ds.features["data_images"])
-        ds.set_format(type=None, columns=None)
-    except Exception:
-        pass
-
     rows: List[dict] = []
-    for row in ds:
+    for row in _stored_rows(ds):
         images: List[str] = []
         for img in row.get("data_images") or []:
             try:

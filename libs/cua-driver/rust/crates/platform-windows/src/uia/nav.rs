@@ -68,7 +68,7 @@ unsafe impl Sync for Client {}
 /// The control view, plus every Chromium element that can scroll. Chromium
 /// leaves a scroll box with no role, name, focus or click handler out of the
 /// control view, although it is the only element that scrolls its content.
-/// Elsewhere such an element is a part of a control that scrolls by itself,
+/// In other toolkits it can be a part of a control that scrolls by itself,
 /// such as the viewer inside a WPF text box.
 unsafe fn view(automation: &IUIAutomation) -> Result<IUIAutomationCondition> {
     let can_scroll = |property| automation.CreatePropertyCondition(property, &true.into());

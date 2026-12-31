@@ -175,6 +175,12 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   const isDarkMode = useDarkMode();
   const [folders, setFolders] = useState<TurnFolder[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
+  // The latest selection, for work that ends after the render it started in
+  const selectedFolderRef = useRef<string | null>(null);
+  const selectFolder = useCallback((name: string | null) => {
+    selectedFolderRef.current = name;
+    setSelectedFolder(name);
+  }, []);
 
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [hasStartedPlaying, setHasStartedPlaying] = useState<boolean>(false);
@@ -444,12 +450,15 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     []
   );
 
-  const showTurn = useCallback((turns: TurnFolder[], name: string) => {
-    setSelectedFolder(name);
-    const position = cursorPositionAt(turns, name);
-    setCursorPosition(position);
-    if (position) setCursorTarget(position);
-  }, []);
+  const showTurn = useCallback(
+    (turns: TurnFolder[], name: string) => {
+      selectFolder(name);
+      const position = cursorPositionAt(turns, name);
+      setCursorPosition(position);
+      if (position) setCursorTarget(position);
+    },
+    [selectFolder]
+  );
 
   const processFiles = useCallback(
     (files: File[], load: TrajectoryLoad) => {
@@ -482,20 +491,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         return;
       }
 
-      const updateFolders = () => {
-        // Sort folders by name (assuming they follow turn_001, turn_002 pattern)
-        // using regex to extract the number
-        const sortedFolders = Object.values(turnFolders).sort(
-          (a, b) => turnNumber(a.name) - turnNumber(b.name)
-        );
-        setFolders(sortedFolders);
-        if (sortedFolders.length > 0) {
-          showTurn(sortedFolders, sortedFolders[0].name);
-        }
-
-        // Set loading to false once processing is complete
-        setIsLoading(false);
-      };
+      const responses: Promise<[string, TurnFolder['agentResponse']]>[] = [];
 
       // Now process all files within the turn folders
       for (const file of files) {
@@ -541,11 +537,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           fileType = 'json';
 
           // Parse the JSON file
-          parseAgentResponse(file).then((parsedData) => {
-            if (load.signal.aborted) return;
-            turnFolders[turnFolder].agentResponse = parsedData;
-            updateFolders();
-          });
+          responses.push(parseAgentResponse(file).then((parsedData) => [turnFolder, parsedData]));
         }
 
         // Add file to the folder
@@ -557,8 +549,31 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         });
       }
 
-      updateFolders();
+      // Sort folders by name (assuming they follow turn_001, turn_002 pattern)
+      // using regex to extract the number
+      const sortedFolders = Object.values(turnFolders).sort(
+        (a, b) => turnNumber(a.name) - turnNumber(b.name)
+      );
+      setFolders(sortedFolders);
+      if (sortedFolders.length > 0) {
+        showTurn(sortedFolders, sortedFolders[0].name);
+      }
       setIsLoading(false);
+
+      // By the time the responses are read, the user or the playback may have moved on from the first
+      // turn. Added together, they cannot interrupt a move that some of them already animate.
+      if (responses.length > 0) {
+        void Promise.all(responses).then((entries) => {
+          if (load.signal.aborted) return;
+          const byTurn = new Map(entries);
+          const readFolders = sortedFolders.map((folder) => ({
+            ...folder,
+            agentResponse: byTurn.get(folder.name),
+          }));
+          setFolders(readFolders);
+          showTurn(readFolders, selectedFolderRef.current ?? readFolders[0].name);
+        });
+      }
     },
     [parseAgentResponse, showTurn]
   );
@@ -746,7 +761,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
             // After drag animation completes
             setIsDragging(false);
             setIsAnimating(false);
-            setSelectedFolder(nextFolder);
+            selectFolder(nextFolder);
 
             // Scroll the next folder into view within the sidebar only
             if (scroll) {
@@ -762,7 +777,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         advanceTimerRef.current = setTimeout(() => {
           animateClick(() => {
             // After click animation completes, reveal next frame
-            setSelectedFolder(nextFolder);
+            selectFolder(nextFolder);
             setIsAnimating(false);
 
             // Scroll the next folder into view within the sidebar only
@@ -774,7 +789,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       } else {
         // After animation completes (transition is 500ms), update selected folder
         advanceTimerRef.current = setTimeout(() => {
-          setSelectedFolder(nextFolder);
+          selectFolder(nextFolder);
           setIsAnimating(false);
 
           // Scroll the next folder into view within the sidebar only
@@ -785,7 +800,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       }
     } else {
       // If we don't have positions, just change folders immediately
-      setSelectedFolder(nextFolder);
+      selectFolder(nextFolder);
 
       // Scroll the next folder into view within the sidebar only
       if (scroll) {
@@ -800,6 +815,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     animateDrag,
     scrollFolderIntoView,
     autoLoop,
+    selectFolder,
     showTurn,
   ]);
 
@@ -1194,7 +1210,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
 
         setFolders(sortedFolders);
         if (sortedFolders.length > 0) showTurn(sortedFolders, sortedFolders[0].name);
-        else setSelectedFolder(null);
+        else selectFolder(null);
         setIsLoading(false);
       } catch (error) {
         if (signal.aborted) return;
@@ -1203,7 +1219,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         setIsLoading(false);
       }
     },
-    [parseAgentResponse, showTurn]
+    [parseAgentResponse, selectFolder, showTurn]
   );
 
   // The processing functions change as folders load, which must not start the same load again

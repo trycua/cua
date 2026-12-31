@@ -399,6 +399,65 @@ describe('TrajectoryViewer', () => {
     expect(container.textContent).toContain('two');
   });
 
+  describe('while its agent responses are still being read', () => {
+    const names = ['turn_001', 'turn_002', 'turn_003'];
+    /** Shows a trajectory with a click per turn, and gives back what finishes reading each turn. */
+    const open = async (isActive = false) => {
+      const finish: (() => void)[] = [];
+      const files = names.flatMap((name, i) => {
+        const response = file(`run/${name}/${name}_agent_response.json`, '');
+        const action = { type: 'click', x: 480 * (i + 1), y: 270 * (i + 1) };
+        const output = [
+          { type: 'message', content: `Thought ${i + 1}` },
+          { type: 'computer_call', action },
+        ];
+        response.text = () =>
+          new Promise((resolve) =>
+            finish.push(() => resolve(JSON.stringify({ response: { output } })))
+          );
+        return [file(`run/${name}/screenshot.png`, name), response];
+      });
+      await render(<TrajectoryViewer files={files} isActive={isActive} />);
+      return finish;
+    };
+    const shown = () =>
+      container.querySelector('img[alt^="Screenshot from"]')!.getAttribute('alt')!.split(' ')[2];
+    const cursor = () => {
+      const { left, top } = container.querySelector('img[alt="Cursor"]')!.parentElement!.style;
+      return [left, top].map((part) => Number.parseFloat(part));
+    };
+
+    it('stays at the turn the user picks', async () => {
+      const finish = await open();
+      await click('Turn 003');
+      for (const done of finish) {
+        await act(async () => done());
+        expect(shown()).toBe('turn_003');
+      }
+      expect(cursor()).toEqual([75, 75]);
+      for (const i of [1, 2, 3]) expect(container.textContent).toContain(`Thought ${i}`);
+    });
+
+    it('stays at the turn the playback has reached', async () => {
+      vi.useFakeTimers();
+      const finish = await open(true);
+      await act(async () => vi.advanceTimersByTimeAsync(100)); // Starts the playback
+      await act(async () => vi.advanceTimersByTimeAsync(1100));
+      expect(shown()).toBe('turn_002');
+      await act(async () => finish.forEach((done) => done()));
+      expect(shown()).toBe('turn_002');
+      expect(cursor()).toEqual([50, 50]);
+    });
+
+    it('ends at the first turn when the user picks none, whatever is read first', async () => {
+      const finish = await open();
+      for (const done of finish.reverse()) await act(async () => done());
+      expect(shown()).toBe('turn_001');
+      expect(cursor()).toEqual([25, 25]);
+      for (const i of [1, 2, 3]) expect(container.textContent).toContain(`Thought ${i}`);
+    });
+  });
+
   it('does not crash on a turn folder without a number', async () => {
     await render(
       <TrajectoryViewer

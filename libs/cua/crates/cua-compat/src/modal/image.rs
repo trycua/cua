@@ -30,6 +30,7 @@ use crate::modal::Modal;
 use crate::modal::db::{Tags, now_s};
 use crate::modal::dockerfile::{self, Exec, Instr};
 use cua_image::pinned;
+use cua_spaces::lines::LineSplitter;
 use cua_spacesd_client::{Command, ProcessEvent, SpacesdClient};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -41,9 +42,6 @@ use tokio::sync::watch;
 
 /// Bump to invalidate every cached layer when the build logic changes.
 pub const RECIPE_VERSION: u32 = 3;
-
-/// The most of an unfinished line of output that is held back.
-pub const MAX_LINE: usize = 64 * 1024;
 
 pub type BuildFuture = Shared<BoxFuture<'static, Result<Arc<Built>, String>>>;
 
@@ -440,9 +438,9 @@ chmod 0755 /usr/local/bin/_dockerfile_shell.sh
     ))
 }
 
-fn log_line(log: &BuildLog, s: &str) {
-    for l in s.lines() {
-        log.push(l.to_string());
+fn log_lines(log: &BuildLog, lines: impl IntoIterator<Item = String>) {
+    for l in lines {
+        log.push(l.trim_end_matches(['\n', '\r']));
     }
 }
 
@@ -1122,28 +1120,15 @@ impl BuildSpace {
             cmd = cmd.cwd(cwd);
         }
         let mut h = self.client.spawn(cmd).await.map_err(|e| e.to_string())?;
-        let mut pending = String::new();
+        let (mut stdout, mut stderr) = (LineSplitter::default(), LineSplitter::default());
         loop {
             match h.next_event().await.map_err(|e| e.to_string())? {
-                Some(
-                    ProcessEvent::Stdout { data, .. }
-                    | ProcessEvent::Stderr { data, .. }
-                    | ProcessEvent::Pty { data, .. },
-                ) => {
-                    pending.push_str(&String::from_utf8_lossy(&data));
-                    while let Some(i) = pending.find('\n') {
-                        let line: String = pending.drain(..=i).collect();
-                        log.push(line.trim_end_matches(['\n', '\r']).to_string());
-                    }
-                    // A line without end (a progress bar) goes out in pieces.
-                    if pending.len() >= MAX_LINE {
-                        log.push(std::mem::take(&mut pending));
-                    }
+                Some(ProcessEvent::Stdout { data, .. } | ProcessEvent::Pty { data, .. }) => {
+                    log_lines(log, stdout.push(&data));
                 }
+                Some(ProcessEvent::Stderr { data, .. }) => log_lines(log, stderr.push(&data)),
                 Some(ProcessEvent::Exit(st)) => {
-                    if !pending.is_empty() {
-                        log_line(log, &pending);
-                    }
+                    log_lines(log, stdout.end().into_iter().chain(stderr.end()));
                     return match (st.code, st.error) {
                         (Some(0), _) => Ok(()),
                         (Some(c), _) => Err(c.to_string()),
@@ -1528,7 +1513,7 @@ mod tests {
     /// also with empty lines, and its error still shows how it ended.
     #[test]
     fn a_build_log_is_bounded_and_keeps_its_end() {
-        for line in ["x".repeat(MAX_LINE), String::new()] {
+        for line in ["x".repeat(cua_spaces::lines::MAX_LINE), String::new()] {
             let log = BuildLog::new();
             let cost = line.len() + size_of::<String>();
             let n = MAX_LOG / cost;
@@ -1546,6 +1531,35 @@ mod tests {
             assert!(tail.ends_with("Build failed: the end"));
             assert_eq!(tail.split('\n').count(), TAIL_LINES);
         }
+    }
+
+    /// A build's output is read in chunks that end anywhere, also inside a
+    /// character, and its two streams do not run into each other.
+    #[tokio::test]
+    async fn a_character_split_between_chunks_stays_whole_in_the_build_log() {
+        let mock = Arc::new(crate::backend::mock::MockBackend::new());
+        let (m, _dir) = Modal::for_tests(mock.clone()).unwrap();
+        let sp = m
+            .open_build_space("k", "im-1", Source::Image(None))
+            .await
+            .unwrap();
+        let state = mock.state(&sp.name).await.unwrap();
+        state
+            .output_chunk
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        *state.script_handler.lock().unwrap() = Some(Arc::new(|_, line| {
+            let out = "caf\u{e9}\r\n\n\u{65e5}\u{672c}".into();
+            (line == "build").then(|| (0, out, "\u{1f600} done".into()))
+        }));
+        let log = BuildLog::new();
+        let argv = ["/bin/sh", "-c", "build"].map(String::from);
+        sp.run(&argv, &BTreeMap::new(), "", sp.driver(), &log)
+            .await
+            .unwrap();
+        assert_eq!(
+            log.lines_from(0),
+            ["caf\u{e9}", "", "\u{65e5}\u{672c}", "\u{1f600} done"]
+        );
     }
 
     #[test]

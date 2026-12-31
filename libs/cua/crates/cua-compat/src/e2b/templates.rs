@@ -22,6 +22,7 @@ use crate::state::now_ms;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use bytes::Bytes;
+use cua_spaces::lines::LineSplitter;
 use futures_util::StreamExt;
 use http::{HeaderMap, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -91,8 +92,6 @@ struct File {
 
 /// Most build output kept per build.
 const MAX_LOG: usize = 16 << 20;
-/// A line of build output longer than this is logged in pieces.
-const MAX_LINE: usize = 64 << 10;
 /// Largest `COPY` context.
 const MAX_CONTEXT: u64 = 4 << 30;
 
@@ -937,18 +936,6 @@ async fn build_steps(
     })
 }
 
-/// Takes the first line off `pending`: a complete one, or [`MAX_LINE`] of a
-/// longer one.
-fn take_line(pending: &mut String) -> Option<String> {
-    let end = match pending.find('\n') {
-        Some(i) if i <= MAX_LINE => i + 1,
-        _ if pending.len() > MAX_LINE => pending.floor_char_boundary(MAX_LINE),
-        _ => return None,
-    };
-    let rest = pending.split_off(end);
-    Some(std::mem::replace(pending, rest))
-}
-
 /// Runs `cmd` and logs its output as it comes; the exit code.
 #[allow(clippy::too_many_arguments)]
 async fn run_logged(
@@ -990,7 +977,7 @@ async fn run_logged(
         .await
         .map_err(|err| fail(format!("starting '{cmd}': {err}"), Some(step)))?
         .into_inner();
-    let mut pending: [String; 2] = [String::new(), String::new()];
+    let mut lines = [LineSplitter::default(), LineSplitter::default()];
     let mut code = -1;
     while let Some(m) = stream.next().await {
         let m = m.map_err(|err| fail(format!("running '{cmd}': {err}"), Some(step)))?;
@@ -1001,8 +988,7 @@ async fn run_logged(
                     Some(pb::process_data::Output::Stderr(b)) => (1, b, "stderr"),
                     _ => continue,
                 };
-                pending[idx].push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(line) = take_line(&mut pending[idx]) {
+                for line in lines[idx].push(&bytes) {
                     e.templates
                         .log(
                             tid,
@@ -1022,13 +1008,13 @@ async fn run_logged(
         }
     }
     for (idx, tag) in [(0, "stdout"), (1, "stderr")] {
-        if !pending[idx].is_empty() {
+        if let Some(line) = lines[idx].end() {
             e.templates
                 .log(
                     tid,
                     bid,
                     "info",
-                    format!("{label} [{tag}]: {}", pending[idx]),
+                    format!("{label} [{tag}]: {line}"),
                     Some(step),
                 )
                 .await;
@@ -1479,24 +1465,4 @@ pub async fn remove_tags(
     }
     e.templates.persist(&g);
     empty(StatusCode::NO_CONTENT)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Build output without line ends does not pile up unlogged.
-    #[test]
-    fn a_line_without_end_is_logged_in_pieces() {
-        let mut pending = format!("one\n{}", "\u{20ac}".repeat(MAX_LINE));
-        let mut got = Vec::new();
-        while let Some(l) = take_line(&mut pending) {
-            got.push(l);
-        }
-        assert_eq!(got[0], "one\n");
-        assert!(got.len() > 2 && got.iter().all(|l| l.len() <= MAX_LINE));
-        assert!(pending.len() <= MAX_LINE);
-        let all = got.concat().len() + pending.len();
-        assert_eq!(all, 4 + 3 * MAX_LINE, "nothing is lost");
-    }
 }

@@ -46,7 +46,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -434,6 +434,10 @@ pub struct MockState {
     /// `(text, stdout)`: a process whose arguments contain `text` prints
     /// `stdout` and exits 0, for scripts the mock does not simulate.
     pub canned_output: Mutex<Vec<(String, String)>>,
+    /// The most bytes of output one event carries (0: each write whole), as
+    /// the reads of a real guest end anywhere. The events are sent a moment
+    /// apart: the client joins the ones that arrive together.
+    pub output_chunk: AtomicUsize,
     /// Answers a `sh -c LINE` process before the simulated programs do, for
     /// tests that need a script's real effect ([`ScriptHandler`]).
     pub script_handler: Mutex<Option<ScriptHandler>>,
@@ -1613,9 +1617,14 @@ impl Svc {
     fn emit(&self, pid: u32, kind: u8, data: Vec<u8>) {
         let mut procs = self.0.procs.lock().unwrap();
         if let Some(p) = procs.get_mut(&pid) {
-            let off = p.end_offset;
-            p.end_offset += data.len() as u64;
-            p.output.push((off, kind, data));
+            let size = match self.0.output_chunk.load(Ordering::Relaxed) {
+                0 => data.len().max(1),
+                n => n,
+            };
+            for chunk in data.chunks(size) {
+                p.output.push((p.end_offset, kind, chunk.to_vec()));
+                p.end_offset += chunk.len() as u64;
+            }
             // Enforce the scrollback ring.
             while p.output.len() > 1 && p.end_offset - p.output[0].0 > p.scrollback {
                 p.output.remove(0);
@@ -1754,6 +1763,9 @@ impl Svc {
                     });
                     if tx.send(Ok(send(ev))).await.is_err() {
                         return;
+                    }
+                    if svc.0.output_chunk.load(Ordering::Relaxed) > 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
                 if let Some(end) = end {

@@ -103,7 +103,13 @@ pub(crate) enum MenuCommit {
     Opened,
     Closed,
     Selected,
+    /// The popup shows the choice, but its menu would not close.
+    LeftOpen,
 }
+
+pub(crate) const MENU_LEFT_OPEN: &str =
+    "the popup's menu is still open, so the app may not have applied the choice; \
+     read the window again and close the menu";
 
 impl MenuCommit {
     pub(crate) fn confirm(self, sent: DeliveryOutcome) -> DeliveryOutcome {
@@ -113,6 +119,7 @@ impl MenuCommit {
                 EvidenceKind::AccessibilityReadback,
                 "the popup shows the chosen item",
             ),
+            Self::LeftOpen => sent.note(MENU_LEFT_OPEN),
             Self::Closed | Self::Unconfirmed => sent,
         }
     }
@@ -133,6 +140,39 @@ fn menu_commit(
         return Some(MenuCommit::Closed);
     };
     shows_item(&shown()?, title).then_some(MenuCommit::Selected)
+}
+
+/// Whether a popup shows the choice while its menu is still on screen. AppKit
+/// closes a menu before its popup shows the choice. Chromium lists a
+/// `<select>`'s options in the page as well as in its native menu: a press on
+/// one of the page's changes the selection and leaves that menu open, and the
+/// page gets its `change` event only when the menu closes.
+fn choice_left_open(
+    open_windows: Option<usize>,
+    wanted: &str,
+    menu_open: impl FnOnce() -> Option<bool>,
+    shown: impl FnOnce() -> Option<String>,
+) -> bool {
+    open_windows.is_some_and(|open| open > 0)
+        && menu_open() == Some(true)
+        && !wanted.trim().is_empty()
+        && shown().is_some_and(|shown| shows_item(&shown, wanted))
+}
+
+/// Close the menu of a choice that did not commit by itself, then check it
+/// again. A menu whose popup does not show the choice is never dismissed:
+/// that could cancel the choice.
+fn finish_popup_choice(
+    committed: Option<MenuCommit>,
+    left_open: impl Fn() -> bool,
+    dismiss: impl FnOnce(),
+    recheck: impl FnOnce() -> Option<MenuCommit>,
+) -> Option<MenuCommit> {
+    if committed.is_some() || !left_open() {
+        return committed;
+    }
+    dismiss();
+    recheck().or_else(|| left_open().then_some(MenuCommit::LeftOpen))
 }
 
 fn native_menu<T>(
@@ -272,14 +312,24 @@ impl<'a> AfterPress<'a> {
                 // Join the opening press before it can reset the button's
                 // messaging timeout during a bounded read.
                 drop(opening);
-                wait_for_ax(deadline, || {
-                    menu_commit(
-                        windows(before),
-                        Some(&title),
-                        || popup_menu_is_open_within(*owner, Some(deadline), None).ok(),
-                        || popup_shown_value_within(*owner, Some(deadline)),
-                    )
-                })
+                let menus = |end| new_menu_windows_within(pid, before, Some(end));
+                let menu_open = |end| popup_menu_is_open_within(*owner, Some(end), None).ok();
+                let shown = |end| popup_shown_value_within(*owner, Some(end));
+                let committed = |end| {
+                    wait_for_ax(end, || {
+                        menu_commit(menus(end), Some(&title), || menu_open(end), || shown(end))
+                    })
+                };
+                let soon = || Dispatch::current().limit(Instant::now() + POPUP_CLOSE_TIMEOUT);
+                finish_popup_choice(
+                    committed(deadline),
+                    || {
+                        let end = soon();
+                        choice_left_open(menus(end), &title, || menu_open(end), || shown(end))
+                    },
+                    || dismiss_popup_menu(*owner, pid, before),
+                    || committed(soon()),
+                )
             }
         };
         Ok(result.unwrap_or(MenuCommit::Unconfirmed))
@@ -495,7 +545,8 @@ pub(crate) fn shows_item(shown: &str, wanted: &str) -> bool {
     shown == wanted || shown.trim().to_lowercase() == wanted.trim().to_lowercase()
 }
 
-/// Close only a menu we opened. Chromium may ignore AXCancel and need Escape.
+/// Close only a menu we opened, or one left open over a choice its popup already
+/// shows. Chromium may ignore AXCancel and need Escape.
 pub(crate) fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32, before: &[u32]) {
     for menu in popup_menus(popup) {
         let _ = unsafe { perform_action(*menu, "AXCancel") };

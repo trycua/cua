@@ -645,6 +645,11 @@ window that another app's window covers:
   option's text into the closed control and the menu never opens. A
   `click` on it is refused with `background_unavailable`, reason
   `select_menu_would_raise_window`.
+  With the browser in front, or the menu already open, `set_value` presses
+  the option and then closes the menu, since the page hears of the choice
+  only when the menu closes. A menu that stays open is an error, reason
+  `popup_menu_left_open`. An item of the open menu also takes a `click` by
+  its `element_token`.
 - A web menu button (`<button aria-haspopup="menu">`) is also an
   `AXPopUpButton`, but the page draws its menu and no window rises: `click`
   it, or `press_key` down, up, space or return on it, as usual.

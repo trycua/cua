@@ -24,7 +24,7 @@ use crate::ax::bindings::{
 use crate::events::{AxSignal, AxWait};
 use crate::input::ax_actions::{
     choose_popup_item, dismiss_popup_menu, popup_menu_is_open, popup_shown_value, shows_item,
-    wait_for_ax, watch_window, AfterPress, MenuCommit, OpeningPress,
+    wait_for_ax, watch_window, AfterPress, MenuCommit, OpeningPress, MENU_LEFT_OPEN,
 };
 use crate::key_focus_guard::menu_would_raise;
 use crate::windows::{menu_window_ids, OnScreenWindows};
@@ -527,12 +527,20 @@ pub(super) fn select_popup_option(field: &Field, value: &str) -> Result<Delivery
         },
         |before| dismiss_popup_menu(element, pid, before),
     )?;
+    if commit == MenuCommit::LeftOpen {
+        return Err(menu_left_open(value));
+    }
     let sent = chosen_by("AXPress on its menu item");
     Ok(match commit {
         MenuCommit::Selected => field.shown(sent, "the popup shows the chosen item"),
         MenuCommit::Unconfirmed => sent.note("The popup's selection could not be confirmed."),
-        MenuCommit::Opened | MenuCommit::Closed => sent,
+        MenuCommit::Opened | MenuCommit::Closed | MenuCommit::LeftOpen => sent,
     })
+}
+
+fn menu_left_open(option: &str) -> Refusal {
+    Refusal::uncertain(format!("chose \"{option}\", but {MENU_LEFT_OPEN}"))
+        .reason("popup_menu_left_open")
 }
 
 /// Read an opening menu into `options` until it lists `value` or stops changing. A closed Chromium
@@ -591,6 +599,18 @@ mod tests {
             let text = refusal["content"][0]["text"].as_str().unwrap();
             assert!(text.contains(said), "{text}");
         }
+    }
+
+    #[test]
+    fn a_menu_that_will_not_close_is_an_uncertain_choice() {
+        let refusal = serde_json::to_value(ToolResult::from(menu_left_open("plus"))).unwrap();
+        assert_eq!(
+            refusal["structuredContent"]["reason"],
+            "popup_menu_left_open"
+        );
+        let text = refusal["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("chose \"plus\""), "{text}");
+        assert!(text.contains("menu is still open"), "{text}");
     }
 
     #[test]

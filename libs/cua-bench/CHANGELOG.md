@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.79](https://github.com/trycua/cua/compare/bench-v0.4.78...bench-v0.4.79) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-bench:** use time.monotonic for elapsed durations and timeout loops ([#11690](https://github.com/trycua/cua/issues/11690)) ([666a871](https://github.com/trycua/cua/commit/666a87126fd403215de73343c36e34f9cb936794))
+
 ## [0.4.78](https://github.com/trycua/cua/compare/bench-v0.4.77...bench-v0.4.78) (2026-12-31)
 
 

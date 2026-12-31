@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.14...cua-spacesd-v0.28.15) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-spacesd,cua-compat:** find form upload boundaries 20 times faster ([#11624](https://github.com/trycua/cua/issues/11624)) ([ac45880](https://github.com/trycua/cua/commit/ac4588081a39e3f166f68bd22f3b6980181c40a7))
+
 ## [0.28.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.13...cua-spacesd-v0.28.14) (2026-12-31)
 
 

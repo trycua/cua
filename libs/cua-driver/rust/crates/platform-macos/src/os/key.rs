@@ -675,6 +675,21 @@ fn started_steps(input: &Input<Native, Key>) -> Steps {
     Steps::start("press_key", (input.pid, input.window_id), foreground)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackFocus {
+    FocusPoint,
+    PlaceCursor,
+    AlreadyFocused,
+}
+
+fn fallback_focus(point: Option<(f64, f64)>, point_focused: bool) -> FallbackFocus {
+    match point {
+        None => FallbackFocus::PlaceCursor,
+        Some(_) if point_focused => FallbackFocus::AlreadyFocused,
+        Some(_) => FallbackFocus::FocusPoint,
+    }
+}
+
 /// What takes the key, proven, and what proving it already read.
 pub(crate) struct KeyAim {
     window: Option<u32>,
@@ -848,16 +863,20 @@ impl Native {
         let ran = equivalent::run(item, subject).await;
         aim.steps.add("menu_equiv_ms", started);
         apps::invalidate_frontmost_pid_cache();
-        match ran? {
+        let (scope, point_focused) = match ran? {
             Ran::Menu(sent) => return Ok(Attempt::Done(*sent)),
-            Ran::Keys(scope) => aim.scope = scope,
-        }
+            Ran::Keys {
+                scope,
+                point_focused,
+            } => (scope, point_focused),
+        };
+        aim.scope = scope;
         aim.snapshot.invalidate_after_mutation();
         aim.prove(input).await?;
-        if input.point.is_some() {
-            aim.focus_point(self, input).await?;
-        } else {
-            aim.place_cursor(self, input).await;
+        match fallback_focus(input.point, point_focused) {
+            FallbackFocus::FocusPoint => aim.focus_point(self, input).await?,
+            FallbackFocus::PlaceCursor => aim.place_cursor(self, input).await,
+            FallbackFocus::AlreadyFocused => {}
         }
         Ok(Attempt::Fallback)
     }
@@ -1249,6 +1268,14 @@ impl KeyAim {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn a_disabled_shortcut_does_not_press_or_move_the_cursor_again() {
+        let point = Some((400.0, 600.0));
+        assert_eq!(fallback_focus(point, true), FallbackFocus::AlreadyFocused);
+        assert_eq!(fallback_focus(point, false), FallbackFocus::FocusPoint);
+        assert_eq!(fallback_focus(None, false), FallbackFocus::PlaceCursor);
+    }
 
     #[test]
     fn paste_combo_detection() {

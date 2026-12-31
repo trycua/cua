@@ -18,7 +18,7 @@ use crate::os::{
 };
 use cua_driver_core::{
     background_input::BackgroundAction,
-    command::Call,
+    command::{Call, Pixels},
     desktop_state::spawn_blocking,
     os::{DeliveryOutcome, FocusClick, Refusal},
 };
@@ -289,7 +289,10 @@ pub(crate) enum Ran {
     Menu(Box<DeliveryOutcome>),
     /// LibreOffice or a sheet takes a disabled item's shortcut as keys. The
     /// window is the app's key window already, for as long as this is held.
-    Keys(Option<WindowKeyScope>),
+    Keys {
+        scope: Option<WindowKeyScope>,
+        point_focused: bool,
+    },
 }
 
 /// What the menu command is about: the element or point that gets the focus.
@@ -325,7 +328,10 @@ pub(crate) async fn run(item: Equivalent, subject: Subject<'_>) -> Result<Ran, R
             vcl || live_menu_window_status(pid, wid) == sheet
         });
         if takes_keys.await.unwrap_or(false) {
-            return Ok(Ran::Keys(key_scope));
+            return Ok(Ran::Keys {
+                scope: key_scope,
+                point_focused: subject.point.is_some(),
+            });
         }
     }
     let command = ran.path.join(" > ");
@@ -338,6 +344,19 @@ pub(crate) async fn run(item: Equivalent, subject: Subject<'_>) -> Result<Ran, R
     Ok(Ran::Menu(Box::new(sent)))
 }
 
+/// An explicit point can already be in native pixels after capture admission.
+/// Only a point derived from a web element targets that element for AX focus.
+fn pixel_focus_target(
+    explicit: Option<(f64, f64)>,
+    pixels: Pixels,
+    element: Option<&RetainedElement>,
+) -> (bool, Option<&RetainedElement>) {
+    match explicit {
+        Some(_) => (pixels == Pixels::Native, None),
+        None => (true, element),
+    }
+}
+
 /// Give the subject the focus the menu command acts on. In web content AXFocused can be
 /// acknowledged without moving the page's focus, so that takes the focus click (#5355). Returns
 /// what was focused.
@@ -348,17 +367,16 @@ async fn focus_subject(
     let (pid, wid) = (subject.pid, subject.window_id);
     let element = subject.element;
     let at = match subject.point {
-        Some(point) => Some((point, false)),
-        None => web_ax_focus_point(pid, wid, element.cloned())
-            .await
-            .map(|point| (point, true)),
+        Some(point) => Some(point),
+        None => web_ax_focus_point(pid, wid, element.cloned()).await,
     };
     let named = subject
         .element_index
         .map(|index| format!("element [{index}]"));
-    if let Some((point, native)) = at {
+    if let Some(point) = at {
         let action = window_keyboard_action(BackgroundAction::GenericKey);
         admit_background(pid, wid, element.map(RetainedElement::as_ptr), action).await?;
+        let (native, target) = pixel_focus_target(subject.point, subject.call.pixels, element);
         let click = FocusClick {
             pid: pid as u32,
             window_id: Some(wid.into()),
@@ -366,8 +384,7 @@ async fn focus_subject(
             native,
             parent: subject.call,
         };
-        let element = element.filter(|_| native);
-        let focused = focus_by_pixel(subject.os, click, false, element).await?;
+        let focused = focus_by_pixel(subject.os, click, false, target).await?;
         if focused.used_background_pointer() {
             if let Some(scope) = key_scope.take() {
                 scope.release_async().await;
@@ -404,6 +421,20 @@ mod tests {
     fn combo(modifiers: &[&str], key: &str) -> Option<Combo> {
         let modifiers: Vec<String> = modifiers.iter().map(|m| m.to_string()).collect();
         Combo::parse(&modifiers, key)
+    }
+
+    #[test]
+    fn only_a_web_element_point_uses_the_element_as_its_focus_target() {
+        let element = unsafe { RetainedElement::retain(0) };
+        for pixels in [Pixels::Native, Pixels::Screenshot] {
+            let (native, target) = pixel_focus_target(Some((400.0, 600.0)), pixels, Some(&element));
+            assert_eq!(native, pixels == Pixels::Native);
+            assert!(target.is_none());
+
+            let (native, target) = pixel_focus_target(None, pixels, Some(&element));
+            assert!(native);
+            assert!(std::ptr::eq(target.unwrap(), &element));
+        }
     }
 
     #[test]

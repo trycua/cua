@@ -21,11 +21,13 @@ class FileType(Enum):
 
 
 def map_file_type_str(value: Optional[str]) -> Optional[FileType]:
-    """A file type word (`"file"`, `"dir"`) as `FileType`; `None` when unknown."""
+    """A file type word (`"file"`, `"dir"`, `"symlink"`) as `FileType`; `None` when unknown."""
     if value == FileType.FILE.value:
         return FileType.FILE
     elif value == FileType.DIR.value:
         return FileType.DIR
+    elif value == FileType.SYMLINK.value:
+        return FileType.SYMLINK
     return None
 
 

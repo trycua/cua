@@ -880,14 +880,14 @@ class RemoteDesktopSession:
             return get_element_rect(pid, selector, space=space)
 
         retry_interval = max(0.1, timeout / 2.0)
-        start_time = time.time()
+        start_time = time.monotonic()
 
         while True:
             result = await _get_rect(pid, selector, space)
             if result is not None:
                 return result
 
-            elapsed = time.time() - start_time
+            elapsed = time.monotonic() - start_time
             if elapsed >= timeout:
                 return None
 
@@ -1357,8 +1357,8 @@ class RemoteDesktopSession:
         """
         import time
 
-        start = time.time()
-        while time.time() - start < timeout:
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
             if await self.check_status():
                 return True
             await asyncio.sleep(poll_interval)

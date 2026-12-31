@@ -254,7 +254,7 @@ async def run_benchmark(
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
 
-    start_time = time.time()
+    start_time = time.monotonic()
 
     # Validate dataset path
     if not dataset_path.exists():
@@ -363,7 +363,7 @@ async def run_benchmark(
     success_count = sum(1 for r in task_results if r.get("success", False))
     failed_count = len(task_results) - success_count
     avg_reward = sum(rewards) / len(rewards) if rewards else 0.0
-    duration_seconds = time.time() - start_time
+    duration_seconds = time.monotonic() - start_time
 
     return BenchmarkResult(
         run_id=run_id,

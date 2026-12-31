@@ -12,7 +12,10 @@ pub mod walk;
 pub use shown::{RowNote, RowText, TreeText, Unread};
 pub use text::TextColumns;
 
-use crate::{element_query, element_token};
+use crate::{
+    element_query::{self, Query, MAX_OBSERVATIONS},
+    element_token, window_state_view,
+};
 use cua_driver_contract::{
     CheckedState, ElementCustomAction, ElementFrame, Platform, WindowObservation,
 };
@@ -93,15 +96,23 @@ impl Node<'_> {
         self.value.filter(|s| !s.is_empty())
     }
 
+    /// Whether [`Self::observation`] has a row for this node.
+    fn is_observation(&self) -> bool {
+        self.index.is_none() && (self.label.is_some() || self.value().is_some())
+    }
+
+    /// Whether the Markdown may show less of this row than the row says.
+    fn may_be_cut(&self) -> bool {
+        let texts = [self.label, self.value(), self.title, self.description];
+        window_state_view::may_cut(self.role, texts)
+    }
+
     fn id(&self) -> Option<&str> {
         self.automation_id.filter(|s| !s.is_empty())
     }
 
     pub fn observation(&self) -> Option<WindowObservation> {
-        if self.index.is_some() || (self.label.is_none() && self.value().is_none()) {
-            return None;
-        }
-        Some(WindowObservation {
+        self.is_observation().then(|| WindowObservation {
             role: self.role.to_owned(),
             depth: self.depth as u32,
             automation_id: self.id().map(str::to_owned),
@@ -188,38 +199,63 @@ pub struct Projection<'q> {
     snapshot: Option<u32>,
     query: Option<&'q str>,
     pub total: usize,
+    /// Elements counted but not built, in a projection for its text alone.
+    unlisted: usize,
     pub elements: Vec<Value>,
     pub observations: Option<Vec<WindowObservation>>,
 }
 
 impl<'q> Projection<'q> {
+    /// A `text_only` projection is for an answer that drops the structured
+    /// rows. It counts every element, and of the rows it would otherwise hold
+    /// it builds only those that may name a text the Markdown cuts.
     pub fn new<'a>(
         nodes: impl IntoIterator<Item = Node<'a>>,
         snapshot: Option<u32>,
         query: Option<&'q str>,
         text: &str,
+        text_only: bool,
     ) -> Self {
         let visible = query.map(|_| element_query::visible_indices(text));
-        let mut total = 0;
+        let matcher = query.filter(|_| text_only).map(Query::parse);
+        let (mut total, mut unlisted, mut observed) = (0, 0, 0);
         let mut elements = Vec::new();
         let mut observations = Vec::new();
         for node in nodes {
+            let build = !text_only || node.may_be_cut();
             if let Some(index) = node.index {
                 total += 1;
                 if visible
                     .as_ref()
                     .is_none_or(|indices| indices.contains(&index))
                 {
-                    elements.extend(node.element(snapshot));
+                    if build {
+                        elements.extend(node.element(snapshot));
+                    } else {
+                        unlisted += 1;
+                    }
                 }
-            } else {
+            } else if !text_only {
                 observations.extend(node.observation());
+            } else if observed < MAX_OBSERVATIONS && node.is_observation() {
+                // The rows that `publish_observations` keeps.
+                let texts = [Some(node.role), node.label, node.value()];
+                if matcher
+                    .as_ref()
+                    .is_none_or(|query| query.matches_any(texts))
+                {
+                    observed += 1;
+                    if build {
+                        observations.extend(node.observation());
+                    }
+                }
             }
         }
         Self {
             snapshot,
             query,
             total,
+            unlisted,
             elements,
             observations: Some(observations),
         }
@@ -231,13 +267,14 @@ impl<'q> Projection<'q> {
     }
 
     pub fn publish(self, out: &mut Value, platform: Platform, markdown: String, complete: bool) {
+        let returned = self.elements.len() + self.unlisted;
         out["element_count"] = self.total.into();
         out["total_element_count"] = self.total.into();
-        out["returned_element_count"] = self.elements.len().into();
+        out["returned_element_count"] = returned.into();
         out["elements_complete"] = complete.into();
         out["tree_markdown"] = markdown.into();
         if platform == Platform::Macos && self.query.is_some() {
-            out["filtered_element_count"] = self.elements.len().into();
+            out["filtered_element_count"] = returned.into();
         }
         out["elements"] = Value::Array(self.elements);
         if let Some(rows) = self.observations {

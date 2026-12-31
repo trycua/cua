@@ -33,14 +33,11 @@ pub fn publish_observations(
         .into_iter()
         .filter(|row| {
             query.as_ref().is_none_or(|query| {
-                [
+                query.matches_any([
                     Some(row.role.as_str()),
                     row.label.as_deref(),
                     row.value.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|text| query.matches(text))
+                ])
             })
         })
         .take(MAX_OBSERVATIONS + 1)
@@ -83,6 +80,11 @@ impl Query {
     /// [`filter_tree`] tests each line. [`filter_rows`] keeps a row by this.
     pub fn matches_row(&self, row: &str) -> bool {
         row.lines().any(|line| self.matches(line))
+    }
+
+    /// Whether one of a display-only row's role, label and value matches.
+    pub(crate) fn matches_any(&self, texts: [Option<&str>; 3]) -> bool {
+        texts.into_iter().flatten().any(|text| self.matches(text))
     }
 
     /// Whether `line` contains any alternative, ignoring case.
@@ -238,7 +240,7 @@ mod tests {
             role: "button",
             ..Default::default()
         });
-        Projection::new(nodes, Some(7), query, markdown).elements
+        Projection::new(nodes, Some(7), query, markdown, false).elements
     }
 
     const TREE: &str = "- [0] AXWindow \"Xcode\"\n  - [1] AXGroup \"Toolbar\"\n    - [2] AXButton \"Build\"\n    - [3] AXButton \"Run\"\n  - [4] AXGroup \"Editor\"\n    - [5] AXButton \"Reload plugin\"\n";

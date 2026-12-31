@@ -145,6 +145,10 @@ impl KeyFocusNative for WindowServer {
         crate::ax::bindings::raise_focused_window_of_pid(pid)
     }
 
+    fn raise_window(&self, pid: i32, window: u32) -> bool {
+        crate::ax::bindings::raise_window_of_pid(pid, window)
+    }
+
     fn reordered(&self) {
         crate::cursor::overlay::request_repin();
     }

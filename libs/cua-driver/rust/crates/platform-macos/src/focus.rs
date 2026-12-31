@@ -12,7 +12,7 @@
 //!
 //! [`UndoWatch`]: cua_driver_core::desktop_state::UndoWatch
 
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::ThreadId;
 
 pub mod front;
@@ -31,6 +31,8 @@ pub fn focus_state() -> &'static FocusState {
 #[derive(Default)]
 pub struct FocusState {
     state: Mutex<State>,
+    /// Serializes native window-order restores across watcher threads.
+    restore: Mutex<()>,
     /// The turn or the held app changed.
     changed: Condvar,
 }
@@ -51,5 +53,14 @@ fn unpoisoned<T>(locked: Result<T, PoisonError<T>>) -> T {
 impl FocusState {
     fn lock(&self) -> MutexGuard<'_, State> {
         unpoisoned(self.state.lock())
+    }
+
+    /// `None` while another thread restores a window order.
+    fn try_restore(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.restore.try_lock() {
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
+            Ok(held) => Some(held),
+        }
     }
 }

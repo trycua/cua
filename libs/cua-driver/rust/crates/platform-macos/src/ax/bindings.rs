@@ -708,6 +708,35 @@ fn raise_focused_window_of_pid_here(pid: i32) -> bool {
     }
 }
 
+/// Raise exactly the window of `pid` whose CGWindowID is `window_id` in the
+/// window order without activating the app or making it key or main.
+///
+/// Used to rebuild the z-order of the windows that covered a background
+/// target before its menu raised it.
+pub fn raise_window_of_pid(pid: i32, window_id: u32) -> bool {
+    super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
+        raise_window_of_pid_here(pid, window_id)
+    })
+    .unwrap_or(false)
+}
+
+fn raise_window_of_pid_here(pid: i32, window_id: u32) -> bool {
+    const TIMEOUT_SECONDS: f32 = 0.25;
+    let Some(app) = Ax::app_within(pid, TIMEOUT_SECONDS) else {
+        return false;
+    };
+    unsafe {
+        let Some(window) = listed_window(*app, window_id) else {
+            return false;
+        };
+        window.set_timeout(TIMEOUT_SECONDS);
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+        let ok = perform_action(*window, "AXRaise") == kAXErrorSuccess;
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+        ok
+    }
+}
+
 /// Raise exactly the window of `pid` whose CGWindowID is `window_id`, and ask
 /// the app to make it main and focused. Within an already frontmost app this
 /// is what moves the key window between siblings; a front-process change on

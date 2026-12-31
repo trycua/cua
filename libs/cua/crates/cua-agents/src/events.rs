@@ -571,7 +571,7 @@ where
         let mut p = page(&bytes, cursor, max);
         let full = bytes.len() as u64 >= want;
         let left = bytes.len() as u64 - (p.cursor - cursor);
-        if full && left > 0 && p.events.is_empty() && p.cursor == cursor {
+        if max > 0 && full && left > 0 && p.events.is_empty() && p.cursor == cursor {
             if want < largest {
                 want = (want * 4).min(largest);
                 continue;
@@ -758,6 +758,40 @@ mod tests {
         assert_eq!(seqs, [1, 3]);
         assert_eq!(cursor, file.borrow().len() as u64);
         assert!(reads.get() < 40, "{} reads", reads.get());
+    }
+
+    #[tokio::test]
+    async fn zero_max_does_not_skip_data() {
+        let data = format!("{}\n{}\n{}\n", line(1, 500), line(2, 500), line(3, 500)).into_bytes();
+        assert!(data.len() > 1024, "the data must exceed the max window");
+        let read = |off: u64, len: u64| {
+            let d = data.clone();
+            async move {
+                let a = (off as usize).min(d.len());
+                let b = ((off + len) as usize).min(d.len());
+                Ok::<_, ()>(Some(d[a..b].to_vec()))
+            }
+        };
+        let p = read_page_within(read, 0, 0, 256, 1024).await.unwrap();
+        assert!(p.events.is_empty());
+        assert_eq!(p.cursor, 0, "zero max must not advance the cursor");
+        let mut cursor = 0u64;
+        let mut seqs = vec![];
+        for _ in 0..20 {
+            let p = read_page_within(read, cursor, 500, 256, 1024)
+                .await
+                .unwrap();
+            seqs.extend(p.events.iter().map(|e| e.seq));
+            if p.cursor == cursor {
+                break;
+            }
+            cursor = p.cursor;
+        }
+        assert_eq!(
+            seqs,
+            [1, 2, 3],
+            "the data is still there after a zero-max read"
+        );
     }
 
     #[tokio::test]

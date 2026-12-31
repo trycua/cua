@@ -12,8 +12,20 @@ import { KeyvaultPage } from "@/components/keyvault/keyvault-page";
 
 // The virtualized list measures its viewport, which jsdom has none of: draw every row.
 vi.mock("@legendapp/list/react", () => ({
-  LegendList: ({ data, renderItem, keyExtractor }: { data: unknown[]; renderItem: (a: { item: unknown }) => React.ReactNode; keyExtractor: (i: unknown) => string }) => (
-    <div>{data.map((item) => <div key={keyExtractor(item)}>{renderItem({ item })}</div>)}</div>
+  LegendList: ({
+    data,
+    renderItem,
+    keyExtractor,
+  }: {
+    data: unknown[];
+    renderItem: (a: { item: unknown }) => React.ReactNode;
+    keyExtractor: (i: unknown) => string;
+  }) => (
+    <div>
+      {data.map((item) => (
+        <div key={keyExtractor(item)}>{renderItem({ item })}</div>
+      ))}
+    </div>
   ),
 }));
 
@@ -79,12 +91,20 @@ describe.skipIf(!wasmBuilt)("Keyvault page: categories (the core's sidebar and p
       return r!;
     });
     fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
-    await waitFor(() => expect(within(document.querySelector<HTMLElement>('[data-access="d:design-review"]')!).queryByRole("button", { name: "Dismiss" })).toBeNull());
+    await waitFor(() =>
+      expect(within(document.querySelector<HTMLElement>('[data-access="d:design-review"]')!).queryByRole("button", { name: "Dismiss" })).toBeNull(),
+    );
     // Still live: only the notch's indicator is hidden.
     const o = (await adapter.call("keyvault.overview", {})) as KeyvaultOverview;
     expect(o.dismissed).toEqual(["imp-github"]);
     expect(o.deliveries).toHaveLength(1);
-    fireEvent.click(within(document.querySelector<HTMLElement>('[data-access="d:design-review"]')!).getByRole("button", { name: "Wipe" }));
+    // Wait for Dismiss's trailing refresh to clear `busy` so Wipe is enabled before clicking.
+    const wipe = await waitFor(() => {
+      const b = within(document.querySelector<HTMLElement>('[data-access="d:design-review"]')!).getByRole("button", { name: "Wipe" }) as HTMLButtonElement;
+      expect(b.disabled).toBe(false);
+      return b;
+    });
+    fireEvent.click(wipe);
     await waitFor(() => expect(document.querySelector('[data-access="d:design-review"]')).toBeNull());
     expect(((await adapter.call("keyvault.overview", {})) as KeyvaultOverview).deliveries).toEqual([]);
   });

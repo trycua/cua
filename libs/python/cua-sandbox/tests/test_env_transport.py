@@ -11,6 +11,7 @@ interfaces against the SDK's MockServer over the real gRPC stack.
 from __future__ import annotations
 
 import base64
+from unittest.mock import AsyncMock, call
 
 import pytest
 from cua_sandbox import Sandbox, SpacesdNotAvailable
@@ -234,6 +235,64 @@ async def test_files_round_trip():
     assert ("remove", "/tmp/blob", False) in env.calls
     assert ("remove", "/tmp/dir", True) in env.calls
     assert env.files["/tmp/note.txt"] == "héllo".encode()
+
+
+async def test_file_contents_reach_the_sdk_without_base64(tmp_path, monkeypatch):
+    env = FakeEnv()
+    sb = sandbox_with(env)
+    payload = bytes(range(256))
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(payload)
+
+    with monkeypatch.context() as patch:
+        for name in ("b64encode", "b64decode"):
+            patch.setattr(base64, name, lambda *_, **__: pytest.fail("base64 on the event loop"))
+        await sb.files.upload(source, "/tmp/blob")
+        await sb.files.download("/tmp/blob", target)
+        for data in (bytearray(payload), memoryview(payload), b""):
+            await sb.files.write_bytes("/tmp/other", data)
+            assert await sb.files.read_bytes("/tmp/other") == bytes(data)
+        parts = [(0, None), (250, None), (250, 100), (-6, None), (-6, 2), (300, 5), (5, 0)]
+        for offset, length in parts:
+            end = None if length is None else offset + length
+            assert await sb.files.read_bytes("/tmp/blob", offset, length) == payload[offset:end]
+
+    assert env.files["/tmp/blob"] == target.read_bytes() == payload
+    for not_bytes in ("text", 5, [1, 2], None):
+        with pytest.raises(TypeError):
+            await sb.files.write_bytes("/tmp/blob", not_bytes)
+    assert env.files["/tmp/blob"] == payload
+
+
+async def test_send_still_takes_and_returns_base64():
+    env = FakeEnv()
+    transport = sandbox_with(env)._transport
+    content = base64.b64encode(b"\x00\xff!").decode()
+
+    assert await transport.send("write_bytes", path="/tmp/b", content_b64=content) == {
+        "success": True
+    }
+    assert env.files["/tmp/b"] == b"\x00\xff!"
+    assert await transport.send("read_bytes", path="/tmp/b") == {"content_b64": content}
+    part = await transport.send("read_bytes", path="/tmp/b", offset=1, length=1)
+    assert part == {"content_b64": "/w=="}
+
+
+async def test_files_of_a_fallback_go_through_its_send():
+    async def factory():
+        raise SpacesdNotAvailable("no env service")
+
+    fallback = AsyncMock(spec=Transport)
+    fallback.send.side_effect = [{"success": True}, {"content_b64": "AP8="}]
+    sb = Sandbox(EnvTransport(env_factory=factory, fallback=fallback), name="agentless")
+
+    await sb.files.write_bytes("/tmp/b", b"\x00\xff")
+    assert await sb.files.read_bytes("/tmp/b") == b"\x00\xff"
+
+    assert fallback.send.await_args_list == [
+        call("write_bytes", path="/tmp/b", content_b64="AP8="),
+        call("read_bytes", path="/tmp/b", offset=0),
+    ]
 
 
 async def test_clipboard_screen_and_environment():

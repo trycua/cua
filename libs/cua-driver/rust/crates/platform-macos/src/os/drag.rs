@@ -133,7 +133,7 @@ impl Native {
         let pid = input.pid as i32;
         let wid = native_window_id(input.window_id)?.ok_or_else(needs_window)?;
         let ratio = self.screenshot_scale(&input.call, pid, Some(wid))?;
-        let (frame, _) = px_frame::resolve_or_refuse(pid, wid).await?;
+        let (frame, _) = px_frame::resolve_for(input.call.delivery, pid, wid).await?;
         let waypoints: Vec<Aim> = input
             .waypoints(ratio)
             .map(|(x, y)| {

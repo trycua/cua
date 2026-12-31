@@ -10,11 +10,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Result of a deadline-bounded lookup.
+/// Result of a deadline-bounded lookup. [`Bounded::TimedOut`] is about the
+/// deadline the caller passed. A lookup that also has a limit of its own
+/// reports that one with [`Bounded::or_gave_up`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bounded<T> {
     Ready(T),
     TimedOut,
+}
+
+/// The lookup stopped at a limit of its own, though its caller set no deadline.
+/// It read nothing, so there is no answer to act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GaveUp;
+
+impl<T> Bounded<T> {
+    /// Tell the two timeouts apart for a lookup that also has a limit of its
+    /// own: without a caller `deadline`, a timeout is [`GaveUp`].
+    pub(crate) fn or_gave_up(self, deadline: Option<Instant>) -> Bounded<Result<T, GaveUp>> {
+        match self {
+            Bounded::Ready(value) => Bounded::Ready(Ok(value)),
+            Bounded::TimedOut if deadline.is_none() => Bounded::Ready(Err(GaveUp)),
+            Bounded::TimedOut => Bounded::TimedOut,
+        }
+    }
 }
 
 struct FlightEntry<F, T> {

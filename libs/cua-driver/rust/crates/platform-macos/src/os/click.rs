@@ -644,13 +644,7 @@ impl Native {
             let lookup_ms = AtomicU64::new(u64::MAX);
             let lookup = async {
                 let lookup_started = Instant::now();
-                let resolved =
-                    match px_frame::resolve_or_refuse_within(pid, wid, Some(deadline)).await {
-                        crate::event_cache::Bounded::Ready(res) => res,
-                        crate::event_cache::Bounded::TimedOut => {
-                            Err(gate::windowserver_timeout_refusal(pid, wid))
-                        }
-                    };
+                let resolved = px_frame::resolve_or_refuse_within(pid, wid, deadline).await;
                 lookup_ms.store(
                     lookup_started.elapsed().as_millis() as u64,
                     Ordering::Release,

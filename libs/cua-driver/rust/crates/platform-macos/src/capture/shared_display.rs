@@ -30,7 +30,7 @@
 
 use super::{displays, parent, sck};
 use crate::{
-    event_cache::{jittered_observer_ttl, Bounded, KeyedSingleFlight},
+    event_cache::{jittered_observer_ttl, Bounded, GaveUp, KeyedSingleFlight},
     permissions::dock::Screen,
     windows::{
         all_descriptions, executable_for_pid, is_description_indicator_shaped,
@@ -535,7 +535,10 @@ pub(super) fn try_crop_window(
                         all_windows,
                     )
                 },
-                |window, d| is_open_save_panel_within(window, Some(d)),
+                |window, d| match is_open_save_panel_within(window, Some(d)) {
+                    Bounded::Ready(Ok(is_panel)) => Bounded::Ready(is_panel),
+                    Bounded::Ready(Err(GaveUp)) | Bounded::TimedOut => Bounded::TimedOut,
+                },
             )
         },
     );

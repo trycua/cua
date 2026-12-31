@@ -72,7 +72,7 @@ impl Native {
         };
         let pid = input.pid as i32;
         let ratio = self.screenshot_scale(&input.call, pid, Some(id))?;
-        let (frame, _) = px_frame::resolve_or_refuse(pid, id).await?;
+        let (frame, _) = px_frame::resolve_for(input.call.delivery, pid, id).await?;
         let (screen, local) = frame.to_screen(x * ratio, y * ratio);
         px_frame::refuse_outside(id, local, &frame.bounds)?;
         Ok(HoverAim::Window {

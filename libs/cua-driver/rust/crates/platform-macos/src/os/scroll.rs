@@ -303,7 +303,7 @@ impl Native {
         } else if let Some((x, y)) = input.point {
             let window = aim.window.ok_or_else(needs_window)?;
             let ratio = self.screenshot_scale(&input.call, pid, Some(window))?;
-            let (frame, _) = px_frame::resolve_or_refuse(pid, window).await?;
+            let (frame, _) = px_frame::resolve_for(input.call.delivery, pid, window).await?;
             let (screen, local) = frame.to_screen(x * ratio, y * ratio);
             Some(Aim::in_window(window, screen, local))
         } else {

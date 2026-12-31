@@ -434,10 +434,8 @@ impl Asked {
                 .phase
                 .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
             let frame_started = Instant::now();
-            let resolved = px_frame::try_resolve_frame_without_capture_within(
-                &worker_desc,
-                Some(hard_deadline),
-            );
+            let resolved =
+                px_frame::try_resolve_frame_without_capture_within(&worker_desc, hard_deadline);
             let frame_ms = frame_started.elapsed().as_millis() as u64;
             let (frame, source) = match resolved {
                 crate::event_cache::Bounded::TimedOut => {
@@ -926,16 +924,23 @@ pub(super) fn stalled_refusal(pid: i32, window_id: u32, stalled: Stalled) -> Ref
     gate_refusal(pid, window_id, timed_out(stalled))
 }
 
-/// Fail-closed refusal when a background pixel-frame lookup reaches the gate's
-/// hard deadline.
-pub(crate) fn windowserver_timeout_refusal(pid: i32, window_id: u32) -> Refusal {
+/// Fail-closed refusal when a pixel-frame lookup reaches the gate's hard
+/// deadline or gives up on WindowServer by itself. The window's `pid` may be
+/// unknown.
+pub(crate) fn windowserver_timeout_refusal(pid: impl Into<Option<i32>>, window_id: u32) -> Refusal {
+    let pid = pid.into();
     tracing::debug!(
         pid,
         window_id,
         stop = Stalled::WindowServer.label(),
         "window frame lookup timed out"
     );
-    gate_refusal(pid, window_id, timed_out(Stalled::WindowServer))
+    gate_refusal(
+        pid.unwrap_or_default(),
+        window_id,
+        timed_out(Stalled::WindowServer),
+    )
+    .target(pid.map(|pid| pid as u32), u64::from(window_id))
 }
 
 /// Facts that never came prove nothing about the window, so nothing is advised.

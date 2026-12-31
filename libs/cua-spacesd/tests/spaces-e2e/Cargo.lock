@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "cua-relay"
-version = "0.28.13"
+version = "0.28.14"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-server"
-version = "0.28.13"
+version = "0.28.14"
 dependencies = [
  "async-trait",
  "axum",
@@ -2980,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-socks"
-version = "0.28.13"
+version = "0.28.14"
 dependencies = [
  "cua-hotspot",
  "futures-util",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-teleport"
-version = "0.28.13"
+version = "0.28.14"
 dependencies = [
  "cua-chromium-storage",
  "cua-teleport-bundle",

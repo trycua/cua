@@ -387,7 +387,7 @@ impl Wire {
         wire.provider = provider;
         wire
     }
-    fn build<B: Os>(os: B) -> Self {
+    pub(crate) fn build<B: Os>(os: B) -> Self {
         let base = restrictions::configured_restrictions().unwrap_or_else(|_| Restrictions {
             default_decision: restrictions::Decision::Deny,
             ..Default::default()

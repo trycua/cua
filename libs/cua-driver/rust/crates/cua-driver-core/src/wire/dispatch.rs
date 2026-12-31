@@ -53,7 +53,7 @@ impl<B: Os> Bound for Session<B> {
     async fn invoke(&self, name: &str, args: Value, pixels: Pixels, view: bool) -> ToolResult {
         let mut args = args;
         cua_driver_contract::window_id::normalize_window_id_args(&mut args);
-        self.dispatch_call(name, args, pixels, view, false).await
+        self.dispatch_call(name, args, pixels, view, None).await
     }
 }
 impl<B: Os> Session<B> {
@@ -63,7 +63,7 @@ impl<B: Os> Session<B> {
         args: Value,
         pixels: Pixels,
         view: bool,
-        step: bool,
+        step_explicit_window: Option<bool>,
     ) -> ToolResult {
         let wait = match crate::desktop_state::Dispatch::current().action_wait(name, &args) {
             Ok(w) => w,
@@ -73,7 +73,7 @@ impl<B: Os> Session<B> {
         let pid = args["pid"].as_u64();
         let work = Box::pin(async {
             let call = crate::post_action_wait::scope(wait, async {
-                self.run_command(name, args, pixels, view, step)
+                self.run_command(name, args, pixels, view, step_explicit_window)
                     .await
                     .unwrap_or_else(|e| e)
             });
@@ -134,8 +134,19 @@ impl<B: Os> Session<B> {
     }
     /// Batch arguments have already passed alias, scalar and schema checks.
     /// Resolve the live target only when its step is about to run.
-    pub(crate) fn run_step<'a>(&'a self, name: &'a str, args: Value) -> BoxFuture<'a, ToolResult> {
-        Box::pin(self.dispatch_call(name, args, Pixels::Screenshot, false, true))
+    pub(crate) fn run_step<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+        explicit_window_id: bool,
+    ) -> BoxFuture<'a, ToolResult> {
+        Box::pin(self.dispatch_call(
+            name,
+            args,
+            Pixels::Screenshot,
+            false,
+            Some(explicit_window_id),
+        ))
     }
     async fn run_command(
         &self,
@@ -143,8 +154,9 @@ impl<B: Os> Session<B> {
         mut args: Value,
         pixels: Pixels,
         view: bool,
-        step: bool,
+        step_explicit_window: Option<bool>,
     ) -> Result<ToolResult, ToolResult> {
+        let step = step_explicit_window.is_some();
         let d = &self.driver.services;
         if let Some(policy) = self
             .exclusions
@@ -203,6 +215,16 @@ impl<B: Os> Session<B> {
             PromptInput::for_mode(self.mode),
             pixels,
         );
+        if B::PLATFORM == cua_driver_contract::Platform::Macos
+            && matches!(operation, Some(Operation::TypeText | Operation::PressKey))
+            && args.get("locked_input") == Some(&Value::Bool(true))
+        {
+            call.explicit_window_id = step_explicit_window.unwrap_or_else(|| {
+                args.get("window_id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|window| window > 0)
+            });
+        }
         // A desktop point can disambiguate the target window. Map it before
         // hit-testing. Window points need the resolved id to select a frame.
         let frames = &self.snapshots.frames;

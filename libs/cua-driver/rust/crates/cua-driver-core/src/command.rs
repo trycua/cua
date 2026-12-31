@@ -30,6 +30,9 @@ pub struct Call {
     pub desktop_scope: bool,
     /// `x,y` are screen pixels: `scope:"desktop"` or `coordinate_frame:"desktop"`.
     pub desktop_frame: bool,
+    /// `window_id` was supplied by the caller (directly or via a typed window target),
+    /// not inferred by pid-only target resolution.
+    pub(crate) explicit_window_id: bool,
     /// The desktop screenshot and action selector. Omission means "primary".
     pub display_id: Option<String>,
     pub capture_id: Option<String>,

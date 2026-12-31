@@ -144,8 +144,21 @@ impl<const OS: char> Os for Fake<OS> {
     }
     const PLATFORM: Platform = match OS {
         LINUX => Platform::Linux,
-        MACOS => Platform::Macos,
+        MACOS | 'M' => Platform::Macos,
         _ => Platform::Windows,
+    };
+    const TARGETS: Option<crate::window_target::TargetResolver> = if OS == 'M' {
+        Some(crate::window_target::TargetResolver::new(|_| {
+            vec![crate::window_target::WindowTargetCandidate {
+                window_id: 8_675_434,
+                transient_for: None,
+                title: "notes.txt".into(),
+                app_name: Some("Editor".into()),
+                is_on_screen: true,
+            }]
+        }))
+    } else {
+        None
     };
     const WALK_LIMITS: WalkLimits = WalkLimits {
         max_elements: 20,

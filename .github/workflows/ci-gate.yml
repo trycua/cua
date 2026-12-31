@@ -47,7 +47,7 @@ jobs:
       # pull request and reads the same file list, so both events compute one set.
       # Any failure here fails the gate: nothing is skipped on error.
       - name: Check out the selector from the base commit
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           path: base
@@ -77,7 +77,7 @@ jobs:
             pnpm-workspace.yaml
           sparse-checkout-cone-mode: false
       - name: Check out the pull request's manifests
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: head
           persist-credentials: false
@@ -148,7 +148,7 @@ jobs:
         run: python3 base/.github/scripts/cua_driver_certification.py queue
       - name: Check out the release candidate with its history
         if: ${{ steps.release_queue.outputs.release == 'true' }}
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: queue
           ref: ${{ steps.driver_certification.outputs.release_head || github.event.merge_group.head_sha }}

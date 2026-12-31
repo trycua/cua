@@ -261,10 +261,10 @@ jobs:
         include: ${{ fromJSON(needs.meta.outputs.arch_matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build cua-spacesd for linux/${{ matrix.arch }}
         run: libs/images/linux/build-spacesd-linux.sh ${{ matrix.arch }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-spacesd-linux-${{ matrix.arch }}
           path: libs/images/linux/dist/${{ matrix.arch }}/cua-spacesd
@@ -280,7 +280,7 @@ jobs:
         include: ${{ fromJSON(needs.meta.outputs.arch_matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install protoc
         uses: ./.github/actions/apt-install
         with:
@@ -296,7 +296,7 @@ jobs:
       - name: Build the cua CLI
         working-directory: libs/cua
         run: cargo build --release --locked -p cua-cli --features byoc
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-cli-linux-${{ matrix.arch }}
           path: libs/cua/target/release/cua
@@ -313,7 +313,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build dependencies
         uses: ./.github/actions/apt-install
         with:
@@ -330,7 +330,7 @@ jobs:
         env:
           CUA_DRIVER_GIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: cargo build --release --locked -p cua-driver --features cua-driver/portal-input,cua-driver/portal-capture
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-driver-linux-${{ matrix.arch }}
           path: libs/cua-driver/rust/target/release/cua-driver
@@ -359,7 +359,7 @@ jobs:
       SPACESD_SOURCE: ${{ needs.meta.outputs.spacesd_source }}
       SPACESD_VERSION: ${{ needs.meta.outputs.spacesd_version }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fetch cua-spacesd
         if: env.SPACESD_SOURCE == 'local'
         uses: ./.github/actions/download-fresh-artifact
@@ -402,14 +402,14 @@ jobs:
           cua images release "$IMAGE_DIR" --tier "$TIER" --arch "$ARCH" --stamp "$STAMP" --work release \
             --steps "$steps" \
             --var "spacesd_source=$SPACESD_SOURCE" --var "spacesd_version=$SPACESD_VERSION"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: evidence-linux-${{ matrix.tier }}-${{ matrix.arch }}
           path: release/evidence
           if-no-files-found: warn
           retention-days: 30
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-linux-${{ matrix.tier }}-${{ matrix.arch }}
           path: release/artifacts/${{ matrix.arch }}
@@ -434,7 +434,7 @@ jobs:
       CUA_HOME: ${{ github.workspace }}/.cua-home
       EVIDENCE: ${{ github.workspace }}/.bake-evidence
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/download-fresh-artifact
         with:
           name: cua-cli-linux-amd64
@@ -469,7 +469,7 @@ jobs:
           done
       - name: Upload evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: evidence-docker-bake
           path: ${{ env.EVIDENCE }}
@@ -494,7 +494,7 @@ jobs:
       CUA_IMAGES_OUT: ${{ github.workspace }}/.images-out
       SMOKE_EVIDENCE: ${{ github.workspace }}/.images-evidence
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/download-fresh-artifact
         with:
           name: cua-cli-linux-${{ matrix.arch }}
@@ -534,7 +534,7 @@ jobs:
             --log "$SMOKE_EVIDENCE/vm-$ARCH-serial.log" "${probe[@]}"
       - name: Upload evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: evidence-plain-${{ matrix.arch }}-${{ strategy.job-index }}
           path: ${{ env.SMOKE_EVIDENCE }}
@@ -557,7 +557,7 @@ jobs:
     outputs:
       tiers: ${{ steps.changes.outputs.tiers }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/download-fresh-artifact
         with:
           pattern: "evidence-linux-*"
@@ -611,7 +611,7 @@ jobs:
       TIER: ${{ matrix.tier }}
       STAMP: ${{ needs.meta.outputs.stamp }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/download-fresh-artifact
         with:
           name: cua-cli-linux-amd64
@@ -626,7 +626,7 @@ jobs:
         with:
           name: artifacts-linux-${{ matrix.tier }}-${{ matrix.arch }}
           path: release/artifacts/${{ matrix.arch }}
-      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -646,7 +646,7 @@ jobs:
             '.arch == $arch and (.rootfs | type == "string" and length > 0) and (.containerdisk | type == "string" and length > 0)' \
             "$record" >/dev/null || { echo "::error::invalid push record $record"; exit 1; }
           [ -s "release/evidence/pack-$ARCH.json" ] || { echo "::error::missing pack record release/evidence/pack-$ARCH.json"; exit 1; }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pushed-linux-${{ matrix.tier }}-${{ matrix.arch }}
           path: |
@@ -679,7 +679,7 @@ jobs:
       TIER: ${{ matrix.tier }}
       STAMP: ${{ needs.meta.outputs.stamp }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/download-fresh-artifact
         with:
           name: cua-cli-linux-amd64
@@ -689,7 +689,7 @@ jobs:
           pattern: "{evidence,pushed}-linux-${{ matrix.tier }}-*"
           path: release/evidence
           merge-multiple: true
-      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -701,7 +701,7 @@ jobs:
           scripts/images/install-release-tools.sh --push-only
           cua images release "$IMAGE_DIR" --tier "$TIER" --stamp "$STAMP" --work release --publish --promote \
             --steps attest,publish,verify,promote --scope publish --var record_ledger=true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: linux-release-${{ matrix.tier }}
@@ -730,7 +730,7 @@ jobs:
       RUN: ${{ inputs.promote_run }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The publish job's inputs (gated evidence and push records, as it
       # merges them), then its own evidence when it got that far: --resume
       # skips what already passed there.
@@ -760,7 +760,7 @@ jobs:
           else
             (cd libs/cua && cargo build --release --locked -p cua-cli --features byoc) && install -m 0755 libs/cua/target/release/cua "$RUNNER_TEMP/cua"
           fi
-      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -772,7 +772,7 @@ jobs:
             --publish --promote --steps attest,publish,verify,promote --scope publish \
             --var record_ledger=true --var "run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN" \
             | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: linux-promote-${{ matrix.tier }}
@@ -824,8 +824,8 @@ jobs:
       DIGEST: ${{ matrix.digest }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -859,7 +859,7 @@ jobs:
           git config --global user.name cua-image-doctor
           git config --global user.email noreply@github.com
           ATTEST_DIR="$PWD/attest" scripts/images/attest-doctor-reports.sh attest "$RUN_URL" true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: doctor-child-${{ matrix.arch }}-${{ strategy.job-index }}
@@ -870,7 +870,7 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/images/test-check-tag-safety.sh
       - run: scripts/images/test-ledger-push-race.sh
       - run: scripts/images/test-schedule-scripts.sh
@@ -886,7 +886,7 @@ jobs:
       # command, that downloads a toolchain through proxy.golang.org, which
       # 404s for a few hours after each new patch release (go1.26.11, 10 Nov).
       # setup-go gets the toolchain from go.dev directly.
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           cache: false
@@ -905,7 +905,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

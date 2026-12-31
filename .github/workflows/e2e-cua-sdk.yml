@@ -126,7 +126,7 @@ jobs:
     steps:
       # The merge commit's first parent is the base, so two commits of history
       # are enough to list exactly what the pull request changes.
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -176,7 +176,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -201,14 +201,14 @@ jobs:
           workspaces: libs/cua
           shared-key: libs-cua-build-sdk
           save-if: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Build the release SDK and stage it for Python and Node
         run: tests/e2e/cua-sdk/ci-setup.sh --only sdk,stage
       - name: Pack
         run: tests/e2e/cua-sdk/ci-artifacts.sh pack sdk "$RUNNER_TEMP/build"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-e2e-build-sdk
           path: ${{ runner.temp }}/build/cua-e2e-build-sdk.tar.zst
@@ -227,7 +227,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - &test-shard-planner
         name: Unit-test the shard planner and the runner helpers
         run: python3 -m unittest tests/e2e/cua-sdk/test_sharding.py tests/e2e/cua-sdk/test_run_janitor.py
@@ -246,7 +246,7 @@ jobs:
           workspaces: libs/cua
           shared-key: libs-cua-build-cli
           save-if: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       # The wasm build generates its bindings from the debug cua-sdk library,
@@ -255,7 +255,7 @@ jobs:
         run: tests/e2e/cua-sdk/ci-setup.sh --only cli,web
       - name: Pack
         run: tests/e2e/cua-sdk/ci-artifacts.sh pack cli "$RUNNER_TEMP/build"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-e2e-build-cli
           path: ${{ runner.temp }}/build/cua-e2e-build-cli.tar.zst
@@ -274,7 +274,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -293,7 +293,7 @@ jobs:
         run: tests/e2e/cua-sdk/ci-setup.sh --only fixtures
       - name: Pack
         run: tests/e2e/cua-sdk/ci-artifacts.sh pack fixtures "$RUNNER_TEMP/build"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-e2e-build-fixtures
           path: ${{ runner.temp }}/build/cua-e2e-build-fixtures.tar.zst
@@ -315,7 +315,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -354,7 +354,7 @@ jobs:
         name: Back up the compiler cache instead of shipping unused builds
         if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && env.SCCACHE_DIR != ''
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.cache.outputs.seed-name }}
           path: ${{ steps.cache.outputs.dir }}
@@ -365,7 +365,7 @@ jobs:
         if: github.event_name != 'schedule'
         run: tests/e2e/cua-sdk/ci-artifacts.sh pack rust-tests "$RUNNER_TEMP/build"
       - if: github.event_name != 'schedule'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-e2e-build-rust-tests
           path: ${{ runner.temp }}/build/cua-e2e-build-rust-tests.tar.zst
@@ -389,10 +389,10 @@ jobs:
       # from failing the base image pulls.
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -413,7 +413,7 @@ jobs:
         if: github.event_name != 'schedule'
         run: tests/e2e/cua-sdk/ci-artifacts.sh pack images "$RUNNER_TEMP/build"
       - if: github.event_name != 'schedule'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-e2e-build-images
           path: ${{ runner.temp }}/build/cua-e2e-build-images.tar.zst
@@ -437,7 +437,7 @@ jobs:
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The prebuilt SDK, CLI, fixtures and Rust tests use the base image's
       # libc and libgcc. The docs venv also loads cua-sandbox[driver,mcp].
       # Match the Driver installer smoke test's runtime dependencies. Only
@@ -446,7 +446,7 @@ jobs:
         with:
           free-disk: "false"
           runtime-packages: libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -457,7 +457,7 @@ jobs:
           merge-multiple: true
       - name: Log in to Docker Hub (docs blocks read image manifests)
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -480,7 +480,7 @@ jobs:
           --shard "${{ matrix.shard }}/$E2E_SHARDS"
           --rust-prebuilt tests/e2e/cua-sdk/rust/prebuilt
           --out "$RUNNER_TEMP/cua-e2e"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: cua-e2e-shard-${{ matrix.shard }}
@@ -498,7 +498,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/download-fresh-artifact
         with:
           pattern: cua-e2e-shard-*
@@ -537,7 +537,7 @@ jobs:
             printf '\n## Docs code-block coverage\n\n' >>"$GITHUB_STEP_SUMMARY"
             cat "$RUNNER_TEMP/cua-e2e/docs-coverage.md" >>"$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: cua-e2e-local
@@ -556,7 +556,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - *test-shard-planner
       - uses: ./.github/actions/linux-rust-prep
       # The runner context is not available in job-level env (it made every
@@ -580,7 +580,7 @@ jobs:
           shared-key: cua-e2e-images
           seed-workflow: e2e-cua-sdk.yml
           save-if: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -602,7 +602,7 @@ jobs:
             printf '\n## Docs code-block coverage\n\n' >>"$GITHUB_STEP_SUMMARY"
             cat "$RUNNER_TEMP/cua-e2e/docs-coverage.md" >>"$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: cua-e2e-nightly

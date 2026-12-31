@@ -33,7 +33,7 @@ runs:
   steps:
     - name: Assume the downloads publish role
       if: inputs.dry-run != 'true'
-      uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+      uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
       with:
         role-to-assume: ${{ inputs.role-arn }}
         aws-region: us-west-2

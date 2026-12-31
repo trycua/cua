@@ -99,7 +99,7 @@ class TestCuaSpacesReleaseWiring(unittest.TestCase):
     def test_a_missed_spaces_release_is_caught(self) -> None:
         guard = (REPO_ROOT / ".github/workflows/release-spaces-guard.yml").read_text()
         self.assertIn("check_spaces_release_counts.py", guard)
-        self.assertIn("actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4", guard)
+        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", guard)
         self.assertNotIn("actions/checkout@v4", guard)
         self.assertIn("fetch-depth: 0", guard)
         self.assertIn("fetch-tags: true", guard)

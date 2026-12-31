@@ -90,7 +90,7 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: bench.json, documents and tag safety (offline)
         run: |
           python3 scripts/bench-images/bench.py validate
@@ -108,7 +108,7 @@ jobs:
       stamp: ${{ steps.m.outputs.stamp }}
       kind: ${{ steps.m.outputs.kind }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: m
         env:
           BENCH: ${{ inputs.bench }}
@@ -150,7 +150,7 @@ jobs:
       STAMP: ${{ needs.meta.outputs.stamp }}
       CARGO_BUILD_JOBS: "4"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
@@ -185,7 +185,7 @@ jobs:
           cp libs/cua/target/release/cua libs/cua/target/release/libcua_sdk.so "$RUNNER_TEMP/bench-cli/"
           rm -rf libs/cua/target
           uv venv .venv && VIRTUAL_ENV=.venv uv pip install -e libs/cua/python -e libs/python/cua-sandbox -e libs/cua-bench pillow
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-cli-${{ matrix.arch }}
           path: ${{ runner.temp }}/bench-cli
@@ -205,7 +205,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/cua" images release "libs/images/bench/$BENCH" --arch "$ARCH" --stamp "$STAMP" --work "$WORK" \
             --publish --steps "push/$ARCH" --scope "push-$ARCH" --var python=.venv/bin/python
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: bench-${{ inputs.bench }}-${{ matrix.arch }}-build
@@ -223,16 +223,16 @@ jobs:
       BENCH: ${{ inputs.bench }}
       STAMP: ${{ needs.meta.outputs.stamp }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bench-${{ inputs.bench }}-*-build
           path: release/evidence
           merge-multiple: true
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         # This run's build job's CLI; a promote_stamp run has none and compiles it.
         continue-on-error: true
         with:
@@ -255,11 +255,11 @@ jobs:
           echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           "$RUNNER_TEMP/cua" images release "libs/images/bench/$BENCH" --stamp "$STAMP" --work release \
             --publish --steps publish --scope index
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-${{ inputs.bench }}-lock
           path: libs/images/bench/${{ inputs.bench }}/lock.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: bench-${{ inputs.bench }}-index-evidence
@@ -295,12 +295,12 @@ jobs:
       # and keeps it in the evidence (verify/<tag>-console/).
       CUA_REQUIRE_KVM: ${{ matrix.arch == 'amd64' && '1' || '' }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.promote_stamp == ''
         with:
           name: bench-${{ inputs.bench }}-lock
@@ -314,7 +314,7 @@ jobs:
       - name: Require KVM (amd64)
         if: matrix.arch == 'amd64'
         run: scripts/images/enable-kvm.sh --require
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         # This run's build job's CLI; a promote_stamp run has none and compiles it.
         continue-on-error: true
         with:
@@ -344,7 +344,7 @@ jobs:
         run: |
           if [ -w /dev/kvm ]; then echo "KVM present: the release verified the disk"; exit 0; fi
           scripts/bench-images/doctor-disk.sh "$BENCH" "$ARCH" release/evidence/verify
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: bench-${{ inputs.bench }}-${{ matrix.arch }}-verify
@@ -365,21 +365,21 @@ jobs:
       BENCH: ${{ inputs.bench }}
       STAMP: ${{ needs.meta.outputs.stamp }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bench-${{ inputs.bench }}-*-verify
           path: release/evidence
           merge-multiple: true
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.promote_stamp == ''
         with:
           name: bench-${{ inputs.bench }}-lock
           path: libs/images/bench/${{ inputs.bench }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         # This run's build job's CLI; a promote_stamp run has none and compiles it.
         continue-on-error: true
         with:
@@ -412,7 +412,7 @@ jobs:
             echo "- \`$(jq -r .index.floating "$lock")\`: \`$(jq -r .index.digest "$lock")\` (\`$(jq -r .index.ref "$lock")\`)"
             echo "- \`$(jq -r .disk_index.floating "$lock")\`: \`$(jq -r .disk_index.digest "$lock")\` (\`$(jq -r .disk_index.ref "$lock")\`)"
           } >>"$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-${{ inputs.bench }}-promoted-lock
           path: libs/images/bench/${{ inputs.bench }}/lock.json
@@ -430,14 +430,14 @@ jobs:
       # opened with GITHUB_TOKEN would not run its required checks anyway.
       - name: Release app token
         id: app-token
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
       - name: Check out fresh main for catalog PR
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           token: ${{ steps.app-token.outputs.token }}

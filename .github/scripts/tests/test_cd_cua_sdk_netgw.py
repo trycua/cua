@@ -29,7 +29,7 @@ BUILD_NPM = ROOT / "libs/cua/scripts/build-npm-packages.mjs"
 INSTALL_SH = ROOT / "scripts/install/install.sh"
 INSTALL_PS1 = ROOT / "scripts/install/install.ps1"
 
-SETUP_GO_PIN = "actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5"
+SETUP_GO_PIN = "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5"
 PLATFORMS = [
     ("linux-x64-gnu", "linux-x64", "x86_64-unknown-linux-gnu", "cua", "cua-netgw", "libcua_sdk.so", "x86_64"),
     ("linux-arm64-gnu", "linux-arm64", "aarch64-unknown-linux-gnu", "cua", "cua-netgw", "libcua_sdk.so", "aarch64"),

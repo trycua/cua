@@ -80,7 +80,7 @@ jobs:
               cua-driver-build
               cua-driver-policy-yaml
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # nix-quick-install-action leaves /nix owned by the runner user, which
       # the store cache below needs in order to restore into it.
       - name: Install Nix
@@ -117,7 +117,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: .github/actions/nightly-issue

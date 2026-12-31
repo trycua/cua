@@ -144,7 +144,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install protoc
         if: env.SPACESD_SOURCE == 'local'
         uses: ./.github/actions/setup-protoc
@@ -243,7 +243,7 @@ jobs:
           & $exe doctor --effects virtual --expect-manifest "$root\manifest.json" --token-file "$root\token" --timeout 300 --skip annotations.variant
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           Get-Content "$root\serve.err" -Tail 40 -ErrorAction SilentlyContinue
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-bins
           path: dist/*
@@ -255,7 +255,7 @@ jobs:
     if: (inputs.stage || 'probe') != 'probe'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install protoc
         uses: ./.github/actions/apt-install
         with:
@@ -273,7 +273,7 @@ jobs:
       - name: Build the cua CLI
         working-directory: libs/cua
         run: cargo build --release --locked -p cua-cli --features byoc --jobs 4 --color always --config profile.release.debug=0
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-cli-linux-amd64
           path: libs/cua/target/release/cua
@@ -292,7 +292,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Runner facts
         run: |
           nproc; free -h; df -h / /mnt 2>/dev/null || df -h /; ls -la /dev/kvm || true
@@ -309,12 +309,12 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           sudo docker image prune -af >/dev/null 2>&1 || true
           df -h /
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: env.STAGE != 'probe'
         with:
           name: cua-cli-linux-amd64
           path: ${{ runner.temp }}/cli
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: env.STAGE != 'probe'
         with:
           name: windows-bins
@@ -335,7 +335,7 @@ jobs:
             --var "bin=$RUNNER_TEMP/bin" --var "base=$BASE" --var "mem=$MEM" --var "smp=$(nproc)" \
             --steps build,gate,stage
       # The disk that passed the strict doctor, kept whether or not a push follows.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.STAGE != 'probe'
         with:
           name: windows-2022-disk
@@ -345,7 +345,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
-      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: env.STAGE == 'publish'
         with:
           registry: ghcr.io
@@ -361,7 +361,7 @@ jobs:
             echo "### Pushed (immutable pins)"
             jq -r '"- ghcr.io/trycua/windows:2022-disk-\(.stamp) \(.disk_digest)\n- ghcr.io/trycua/windows:2022-\(.stamp) \(.primary_digest)"' release/evidence/pushed.json
           } >>"$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && env.STAGE != 'probe'
         with:
           name: windows-release-image
@@ -379,7 +379,7 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
@@ -393,11 +393,11 @@ jobs:
           scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cua-cli-linux-amd64
           path: ${{ runner.temp }}/cli
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-release-image
           path: release/evidence
@@ -407,7 +407,7 @@ jobs:
           stamp="$(python3 -c 'import json;print(json.load(open("release/evidence/pushed.json"))["stamp"])')"
           "$RUNNER_TEMP/cli/cua" images release libs/images/windows-2022 --stamp "$stamp" --work release \
             --var "mem=$MEM" --var "smp=$(nproc)" --publish --steps verify --scope verify
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: windows-release-verify
@@ -425,8 +425,8 @@ jobs:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -436,11 +436,11 @@ jobs:
           scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cua-cli-linux-amd64
           path: ${{ runner.temp }}/cli
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-release-*
           path: release/evidence

@@ -32,7 +32,7 @@ runs:
     - name: Share executable with other Windows jobs on this PR merge
       if: steps.prepare.outputs.artifact != '' && steps.prepare.outputs.found != 'true'
       continue-on-error: true
-      uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ steps.prepare.outputs.artifact }}
         path: ${{ steps.prepare.outputs.binary }}

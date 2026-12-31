@@ -60,7 +60,7 @@ jobs:
       run:
         working-directory: libs/cua-spacesd
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
         with:
           install-deps: "false"
@@ -94,7 +94,7 @@ jobs:
     runs-on: ${{ vars.CUA_KVM_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: KVM is available
         run: |
           if [ ! -e /dev/kvm ]; then

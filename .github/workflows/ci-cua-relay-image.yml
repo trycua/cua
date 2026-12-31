@@ -38,13 +38,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust tag matches rust-toolchain.toml
         run: |
           want=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' libs/cua/rust-toolchain.toml)
           grep -q "^ARG RUST_IMAGE=rust:${want}-bookworm@sha256:" libs/cua-spacesd/crates/cua-relay/Dockerfile \
             || { echo "Dockerfile RUST_IMAGE must be rust:${want}-bookworm@sha256:..." >&2; exit 1; }
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build twice per variant (default, hosted), compare digests
         run: libs/cua-spacesd/crates/cua-relay/scripts/check-reproducible.sh linux/amd64
       - name: Smoke (read-only, non-root)

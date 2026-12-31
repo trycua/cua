@@ -138,7 +138,7 @@ jobs:
       CUA_E2E_SHARED_SHARD: ${{ matrix.shard.name }}
       CUA_E2E_HARNESS_FILTER: ${{ inputs.harness_filter || matrix.shard.filter }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - name: Download this run's desktop binaries
@@ -169,7 +169,7 @@ jobs:
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           save-if: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ matrix.shard.name != 'electron' && github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' && 'npm' || '' }}
@@ -196,7 +196,7 @@ jobs:
         run: .\scripts\ci\windows\collect-artifacts.ps1
       - name: Upload shared results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-windows-shared-${{ matrix.shard.name }}
           path: artifacts/cua-driver/windows
@@ -225,7 +225,7 @@ jobs:
             || format('desktop-windows-{0}-driver', github.run_id) }}
       queue: max
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
@@ -249,7 +249,7 @@ jobs:
           CUA_E2E_PR_DRIVER: ${{ steps.windows-driver.outputs.binary }}
         run: python scripts/ci/lib/desktop_e2e.py build driver
       - name: Share desktop driver
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-windows-${{ needs.source.outputs.sha }}-driver
           path: ${{ runner.temp }}/desktop-driver.tar.zst
@@ -268,7 +268,7 @@ jobs:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
       CUA_E2E_DESKTOP: ${{ needs.source.outputs.desktop }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
@@ -282,7 +282,7 @@ jobs:
       - name: Compile desktop tests for this run
         run: python scripts/ci/lib/desktop_e2e.py build tests
       - name: Share desktop tests
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-windows-${{ needs.source.outputs.sha }}-tests
           path: ${{ runner.temp }}/desktop-tests.tar.zst
@@ -330,7 +330,7 @@ jobs:
       CUA_E2E_DESKTOP: ${{ needs.source.outputs.desktop }}
       CUA_E2E_GATE_DRIVER_PROOF: ${{ needs.desktop-driver.outputs.proof }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - name: Download this run's desktop binaries
@@ -354,7 +354,7 @@ jobs:
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           save-if: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' && 'npm' || '' }}
@@ -382,7 +382,7 @@ jobs:
         run: .\scripts\ci\windows\collect-artifacts.ps1
       - name: Upload native results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-windows-native-${{ matrix.shard }}
           path: artifacts/cua-driver/windows
@@ -405,7 +405,7 @@ jobs:
       CUA_E2E_DESKTOP: ${{ needs.source.outputs.desktop }}
       CUA_E2E_GATE_DRIVER_PROOF: ${{ needs.desktop-driver.outputs.proof }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - name: Download this run's desktop binaries
@@ -429,7 +429,7 @@ jobs:
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           save-if: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' && 'npm' || '' }}
@@ -456,7 +456,7 @@ jobs:
         run: .\scripts\ci\windows\collect-artifacts.ps1
       - name: Upload capture results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-windows-capture
           path: artifacts/cua-driver/windows
@@ -477,7 +477,7 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -597,7 +597,7 @@ jobs:
           }
       - name: Upload installer evidence
         if: always() && matrix.smoke == 'update'
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-windows-install-local
           path: |
@@ -619,15 +619,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # download-artifact v5 and later drop the <artifact>/ directory when a
+      # pattern matches one artifact. The next steps read that directory.
+      - name: Keep one directory per artifact
+        id: layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATTERN: rust-windows-*
+          ROOT: artifacts
+        run: |
+          set -euo pipefail
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name' | sort -u)
+          matched=()
+          while IFS= read -r name; do
+            # shellcheck disable=SC2053 # PATTERN is a glob
+            if [[ -n "$name" && "$name" == $PATTERN ]]; then matched+=("$name"); fi
+          done <<< "$names"
+          if [[ ${#matched[@]} == 1 ]]; then ROOT="$ROOT/${matched[0]}"; fi
+          echo "path=$ROOT" >> "$GITHUB_OUTPUT"
       - name: Download lane results
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Release gates share the caller's run; skip its build artifacts.
           pattern: rust-windows-*
-          path: artifacts
+          path: ${{ steps.layout.outputs.path }}
       - name: Publish matrix summary
         shell: bash
         env:
@@ -763,7 +781,7 @@ jobs:
           cat "$summary_path" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload matrix summary
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-windows-matrix-summary
           path: matrix-summary.md
@@ -865,7 +883,7 @@ jobs:
               certified_at: $certified_at
             }' | tee certification.json
       - name: Upload canonical certification
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-windows-e2e-certification
           path: certification.json

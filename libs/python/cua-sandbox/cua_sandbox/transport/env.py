@@ -372,6 +372,26 @@ class EnvTransport(Transport):
             return json.loads(await client.call_json(action, json.dumps(params)))
         raise NotImplementedError(f"cua-spacesd has no mapping for action {action!r}")
 
+    async def _read_bytes(
+        self, path: str, offset: int = 0, length: Optional[int] = None
+    ) -> Optional[bytes]:
+        """``send("read_bytes")`` without its base64, which the SDK does not need and
+        which holds up the event loop for a large file. ``None`` when the fallback
+        drives the sandbox: it only has ``send``."""
+        client = await self._env_or_fallback()
+        if client is None:
+            return None
+        return await self._download(client, path, offset, length)
+
+    async def _write_bytes(self, path: str, content: bytes) -> bool:
+        """``send("write_bytes")`` without its base64; ``False``, with nothing written,
+        when the fallback drives the sandbox."""
+        client = await self._env_or_fallback()
+        if client is None:
+            return False
+        await client.upload(path, content, None)
+        return True
+
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
         client = await self._env_or_fallback()
         if client is None:
@@ -829,9 +849,13 @@ class EnvTransport(Transport):
     async def _do_read_bytes(
         self, client: Any, path: str, offset: int = 0, length: Optional[int] = None, **_: Any
     ) -> Dict[str, str]:
+        data = await self._download(client, path, offset, length)
+        return {"content_b64": base64.b64encode(data).decode("ascii")}
+
+    @staticmethod
+    async def _download(client: Any, path: str, offset: int, length: Optional[int]) -> bytes:
         data = bytes(await client.download(path))
-        end = None if length is None else offset + length
-        return {"content_b64": base64.b64encode(data[offset:end]).decode("ascii")}
+        return data[offset : None if length is None else offset + length]
 
     async def _do_write_bytes(self, client: Any, path: str, content_b64: str, **_: Any) -> dict:
         await client.upload(path, base64.b64decode(content_b64), None)

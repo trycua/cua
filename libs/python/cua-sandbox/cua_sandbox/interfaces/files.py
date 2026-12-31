@@ -11,6 +11,7 @@ Adds two helpers on top of the wire commands:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,6 +98,10 @@ class Files:
 
     # ── binary I/O ───────────────────────────────────────────────────────
     async def read_bytes(self, path: str, offset: int = 0, length: Optional[int] = None) -> bytes:
+        read = getattr(self._t, "_read_bytes", None)
+        data = await read(path, offset, length) if read is not None else None
+        if data is not None:
+            return data
         kwargs: dict[str, Any] = {"path": path, "offset": offset}
         if length is not None:
             kwargs["length"] = length
@@ -107,16 +112,21 @@ class Files:
         return base64.b64decode(b64)
 
     async def write_bytes(self, path: str, content: bytes) -> None:
+        # A copy of anything mutable, so that later changes are not sent.
+        content = content if isinstance(content, bytes) else memoryview(content).tobytes()
+        write = getattr(self._t, "_write_bytes", None)
+        if write is not None and await write(path, content):
+            return
         b64 = base64.b64encode(content).decode("ascii")
         await self._t.send("write_bytes", path=path, content_b64=b64)
 
     # ── host ↔ sandbox transfer ──────────────────────────────────────────
     async def upload(self, local_path: Union[str, Path], remote_path: str) -> None:
         """Push a file from the host into the sandbox."""
-        data = Path(local_path).read_bytes()
+        data = await asyncio.to_thread(Path(local_path).read_bytes)
         await self.write_bytes(remote_path, data)
 
     async def download(self, remote_path: str, local_path: Union[str, Path]) -> None:
         """Pull a file from the sandbox down to the host."""
         data = await self.read_bytes(remote_path)
-        Path(local_path).write_bytes(data)
+        await asyncio.to_thread(Path(local_path).write_bytes, data)

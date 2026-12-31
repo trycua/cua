@@ -1905,7 +1905,8 @@ mod tests {
                 Box::pin(async move {
                     let at = Pos { epoch: 2, seq: 1 };
                     let done = true;
-                    link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
+                    link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[])
+                        .await;
                 })
             }),
         )
@@ -2518,7 +2519,8 @@ mod tests {
                     takes_over_at(&node, "laptop", Pos { epoch: 1, seq: 1 }).await;
                     let at = Pos { epoch: 3, seq: 0 };
                     let done = true;
-                    link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
+                    link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[])
+                        .await;
                 })
             }),
         );

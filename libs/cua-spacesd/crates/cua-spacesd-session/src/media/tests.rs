@@ -3,7 +3,7 @@
 
 //! Media plane tests with fake providers (no platform code, host-safe).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -292,11 +292,15 @@ impl WindowGeometryProvider for Geometry {
 struct RecordingInput {
     batches: Mutex<Vec<InteractiveInputBatch>>,
     released: AtomicU64,
+    /// How many batches were delivered before each `release_all`.
+    released_after: Mutex<Vec<usize>>,
     /// Whose lease each `release_all` was for.
     released_by: Mutex<Vec<String>>,
     /// How long each dispatch takes (a tool-backed Hyprland lease on an
     /// emulated guest takes seconds).
     dispatch_ms: AtomicU64,
+    /// Deliveries wait (up to 30 s) while this is set.
+    stuck: AtomicBool,
 }
 
 struct InputLeaseImpl(Arc<RecordingInput>, String);
@@ -309,6 +313,12 @@ impl InteractiveInputLease for InputLeaseImpl {
         std::thread::sleep(Duration::from_millis(
             self.0.dispatch_ms.load(Ordering::SeqCst),
         ));
+        for _ in 0..30_000 {
+            if !self.0.stuck.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.0.batches.lock().unwrap().push(batch.clone());
         Ok(InteractiveInputOutcome {
             through_sequence: batch.first_sequence + batch.events.len() as u64 - 1,
@@ -318,6 +328,8 @@ impl InteractiveInputLease for InputLeaseImpl {
     }
 
     fn release_all(&self) {
+        let delivered = self.0.batches.lock().unwrap().len();
+        self.0.released_after.lock().unwrap().push(delivered);
         self.0.released_by.lock().unwrap().push(self.1.clone());
         self.0.released.fetch_add(1, Ordering::SeqCst);
     }
@@ -933,6 +945,67 @@ async fn slow_input_delivery_does_not_block_the_socket_and_stays_ordered() {
         .map(|batch| batch.first_sequence)
         .collect();
     assert_eq!(delivered, vec![1, 3]);
+}
+
+/// A delivery that is stuck fills the socket's queue. The batches past it are
+/// refused at once, those before it are still delivered in order, and what
+/// they left held is let go where the gap is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_past_a_full_queue_is_refused_and_held_keys_are_released() {
+    const QUEUED: u64 = 64;
+    let fixture = fixture();
+    fixture.input.stuck.store(true, Ordering::SeqCst);
+    let opened = open(&fixture, params(window())).await;
+    let mut viewer = opened.session.attach().unwrap();
+    drain(&viewer);
+    // The first reaches the worker, the others wait behind it. `handle` gives
+    // each some time to be delivered, which none will be.
+    viewer.handle(key_batch(1)).await;
+    let mut first = 3;
+    for _ in 0..QUEUED {
+        let queued = viewer.handle(key_batch(first));
+        let waited = tokio::time::timeout(Duration::from_millis(1), queued).await;
+        assert!(waited.is_err(), "batch {first} was answered");
+        first += 2;
+    }
+    assert!(controls(&drain(&viewer)).is_empty());
+    for _ in 0..3 {
+        viewer.handle(key_batch(first)).await;
+        let replies = controls(&drain(&viewer));
+        let [ServerMessage::InteractiveInputAcknowledgement(ack)] = &replies[..] else {
+            panic!("unexpected {replies:?}");
+        };
+        assert!(!ack.delivered);
+        assert_eq!(ack.through_sequence, first + 1);
+        assert_eq!(
+            ack.error.as_ref().unwrap().code,
+            cua_media_protocol::ActionErrorCode::RateLimited
+        );
+        first += 2;
+    }
+
+    fixture.input.stuck.store(false, Ordering::SeqCst);
+    let mut acks = controls_eventually(&viewer, QUEUED as usize + 1).await;
+    // There is room again, and no sequence gap.
+    viewer.handle(key_batch(first)).await;
+    acks.extend(controls_eventually(&viewer, 1).await);
+    let delivered: Vec<u64> = acks
+        .iter()
+        .map(|reply| match reply {
+            ServerMessage::InteractiveInputAcknowledgement(ack) if ack.delivered => {
+                ack.through_sequence
+            }
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    let mut expected: Vec<u64> = (1..=QUEUED + 1).map(|batch| batch * 2).collect();
+    expected.push(first + 1);
+    assert_eq!(delivered, expected);
+    // Once, for the three batches refused in a row.
+    assert_eq!(
+        *fixture.input.released_after.lock().unwrap(),
+        [QUEUED as usize + 1]
+    );
 }
 
 #[tokio::test]

@@ -186,6 +186,14 @@ const QUEUE_ITEMS: usize = 1024;
 /// tens of MiB each: a bound on their number alone is none on memory.)
 const QUEUE_VIDEO_BYTES: usize = 64 * 1024 * 1024;
 
+/// Control messages waiting for the socket. They are sent from any thread, a
+/// sink callback included, and the network task may itself be waiting for that
+/// sink: a sender never waits for room, it gets an error. At the 200 or so a
+/// second of a busy pointer and its frame acks this is five seconds of a
+/// socket that takes nothing. An input batch is at most 64 KiB of text, so it
+/// is no more memory than the video that may wait.
+const QUEUE_CONTROL: usize = 1024;
+
 /// How long [`Dial::Direct`] waits for the socket to open, the same as an
 /// endpoint's default connect timeout.
 const DIRECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -197,11 +205,15 @@ pub struct MediaSession {
     open_response_json: String,
     codec: String,
     client: Option<cua_spacesd_client::SpacesdClient>,
-    outgoing: tokio::sync::mpsc::UnboundedSender<tungstenite::Message>,
+    outgoing: mpsc::Sender<tungstenite::Message>,
+    /// Room for the close message, whatever else is queued. Taken once.
+    close: Mutex<Option<ClosePermit>>,
     closed: Arc<AtomicBool>,
     counters: Arc<Counters>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
+
+type ClosePermit = mpsc::OwnedPermit<tungstenite::Message>;
 
 /// A parsed binary media message.
 #[derive(Debug, PartialEq, Eq)]
@@ -360,7 +372,8 @@ pub(crate) async fn open(
 }
 
 pub(crate) struct Conn {
-    outgoing: tokio::sync::mpsc::UnboundedSender<tungstenite::Message>,
+    outgoing: mpsc::Sender<tungstenite::Message>,
+    close: ClosePermit,
     closed: Arc<AtomicBool>,
     counters: Arc<Counters>,
     pump: tokio::task::JoinHandle<()>,
@@ -380,6 +393,7 @@ impl Conn {
             codec,
             client,
             outgoing: self.outgoing,
+            close: Mutex::new(Some(self.close)),
             closed: self.closed,
             counters: self.counters,
             pump: Mutex::new(Some(self.pump)),
@@ -449,7 +463,11 @@ pub(crate) async fn connect(
         )),
         other => CuaError::Transport(format!("media socket: {other}")),
     })?;
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<tungstenite::Message>();
+    let (out_tx, mut out_rx) = mpsc::channel::<tungstenite::Message>(QUEUE_CONTROL + 1);
+    let close = out_tx
+        .clone()
+        .try_reserve_owned()
+        .map_err(|e| CuaError::Internal(e.to_string()))?;
     let closed = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(Counters::default());
 
@@ -561,6 +579,7 @@ pub(crate) async fn connect(
     };
     Ok(Conn {
         outgoing: out_tx,
+        close,
         closed,
         counters,
         pump,
@@ -606,8 +625,15 @@ impl MediaSession {
     pub fn send_control(&self, json: String) -> Result<()> {
         serde_json::from_str::<Value>(&json)?;
         self.outgoing
-            .send(tungstenite::Message::Text(json.into()))
-            .map_err(|_| CuaError::Closed("media socket closed".into()))
+            .try_send(tungstenite::Message::Text(json.into()))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Closed(_) => {
+                    CuaError::Closed("media socket closed".into())
+                }
+                mpsc::error::TrySendError::Full(_) => CuaError::Transport(format!(
+                    "media socket: {QUEUE_CONTROL} control messages already wait to be sent"
+                )),
+            })
     }
 
     /// `StreamService.RequestKeyframe`.
@@ -642,7 +668,7 @@ impl MediaSession {
 
     /// Closes the socket and the session.
     pub async fn close(&self) -> Result<()> {
-        let _ = self.outgoing.send(tungstenite::Message::Close(None));
+        self.send_close();
         let pump = self.pump.lock().unwrap().take();
         let rpc = self.rpc().ok();
         super::run(async move {
@@ -664,6 +690,14 @@ impl MediaSession {
 }
 
 impl MediaSession {
+    /// Queues the close behind what was sent before it.
+    fn send_close(&self) {
+        let permit = self.close.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(permit) = permit {
+            permit.send(tungstenite::Message::Close(None));
+        }
+    }
+
     fn rpc(&self) -> Result<(cua_spacesd_client::SpacesdClient, String)> {
         match &self.client {
             Some(c) if !self.session_id.is_empty() => Ok((c.clone(), self.session_id.clone())),
@@ -709,7 +743,7 @@ impl MediaSession {
 
 impl Drop for MediaSession {
     fn drop(&mut self) {
-        let _ = self.outgoing.send(tungstenite::Message::Close(None));
+        self.send_close();
     }
 }
 
@@ -836,12 +870,14 @@ mod tests {
 /// `cua-spaces-ffi`).
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct MediaOutgoing(tokio::sync::mpsc::UnboundedSender<tungstenite::Message>);
+pub struct MediaOutgoing(mpsc::Sender<tungstenite::Message>);
 
 impl MediaOutgoing {
-    /// Sends a client text message; false once the socket closed.
+    /// Sends a client text message; false once the socket closed, and while
+    /// too many messages wait for it.
     pub fn send_text(&self, text: String) -> bool {
-        self.0.send(tungstenite::Message::Text(text.into())).is_ok()
+        let message = tungstenite::Message::Text(text.into());
+        self.0.try_send(message).is_ok()
     }
 
     /// True once the socket closed.

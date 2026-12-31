@@ -378,7 +378,7 @@ mod tests {
                             }
                             other => panic!("{other:?}"),
                         };
-                        link.reply(frame.id, Msg::Rep(rep), &[]);
+                        link.reply(frame.id, Msg::Rep(rep), &[]).await;
                     })
                 }),
                 |_| {},

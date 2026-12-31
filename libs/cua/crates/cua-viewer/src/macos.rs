@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
@@ -54,7 +54,7 @@ use pixels::wgpu::{BlendState, Color, TextureFormat};
 use pixels::{Pixels, PixelsBuilder, ScalingMode, SurfaceTexture};
 #[cfg(target_os = "macos")]
 use sha2::{Digest as _, Sha256};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{channel, OwnedPermit, Receiver, Sender};
 use tokio::sync::watch;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
@@ -1242,7 +1242,80 @@ enum InputCommand {
     Close,
 }
 
-#[derive(Debug)]
+/// Commands waiting for the network thread. A person makes at most about fifty
+/// a second (typing, key repeat, clicks), so this is ten seconds of a link that
+/// takes nothing, which is when the session is given up and its input dropped.
+/// Interactive text is cut into commits of at most 64 KiB, so it also bounds
+/// memory.
+const INPUT_QUEUE_COMMANDS: usize = 512;
+
+/// Room kept in the input queue for one command.
+type InputPermit = OwnedPermit<InputCommand>;
+
+/// The UI thread's end of the input queue. It never waits: past the bound new
+/// input is refused. What ends something the remote side holds down (a key, a
+/// button) and the close must not be lost, so each has its room from the start.
+#[derive(Clone)]
+struct InputSender {
+    commands: Sender<InputCommand>,
+    /// The last command was refused: one stall is logged once.
+    refusing: Rc<Cell<bool>>,
+}
+
+fn input_channel() -> (InputSender, Receiver<InputCommand>) {
+    let (commands, receiver) = channel(INPUT_QUEUE_COMMANDS);
+    let sender = InputSender {
+        commands,
+        refusing: Rc::default(),
+    };
+    (sender, receiver)
+}
+
+impl InputSender {
+    /// Queues `command`, or refuses it when there is no room.
+    fn send(&self, command: InputCommand) -> bool {
+        self.accepted(self.commands.try_send(command).is_ok())
+    }
+
+    /// Queues all of `commands` or, when they do not fit, none.
+    fn send_all(&self, commands: Vec<InputCommand>) -> bool {
+        let room = self.commands.try_reserve_many(commands.len());
+        self.accepted(room.is_ok_and(|room| {
+            for (place, command) in room.zip(commands) {
+                place.send(command);
+            }
+            true
+        }))
+    }
+
+    /// Queues the start of something the remote side holds until its release,
+    /// and keeps the room for that release. Refused unless both fit.
+    fn send_press(&self, command: InputCommand) -> Option<InputPermit> {
+        let release = self.reserve();
+        let sent = release.is_some() && self.commands.try_send(command).is_ok();
+        self.accepted(sent);
+        release.filter(|_| sent)
+    }
+
+    fn reserve(&self) -> Option<InputPermit> {
+        self.commands.clone().try_reserve_owned().ok()
+    }
+
+    fn accepted(&self, accepted: bool) -> bool {
+        let refused = !accepted && !self.commands.is_closed();
+        if refused && !self.refusing.get() {
+            tracing::warn!(
+                target: "cua_spacesd_client::input",
+                queued = INPUT_QUEUE_COMMANDS,
+                "remote session is too far behind; dropping new input"
+            );
+        }
+        self.refusing.set(refused);
+        accepted
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ScrollCommand {
     x: u32,
     y: u32,
@@ -1668,26 +1741,85 @@ impl AdaptivePreferences {
 /// a key can arrive under another name (Command-C with Command released
 /// first), or go to another application.
 #[derive(Clone, Default)]
-struct HeldKeys(Rc<RefCell<Vec<(PhysicalKey, String)>>>);
+struct HeldKeys(Rc<RefCell<Vec<HeldKey>>>);
+
+struct HeldKey {
+    physical_key: PhysicalKey,
+    name: String,
+    release: InputPermit,
+}
+
+impl HeldKey {
+    fn release(self, modifiers: Vec<InputModifier>) {
+        let up = key_command(self.name, InputKeyState::Up, modifiers, false);
+        self.release.send(up);
+    }
+}
+
+fn key_command(
+    key: String,
+    state: InputKeyState,
+    modifiers: Vec<InputModifier>,
+    repeat: bool,
+) -> InputCommand {
+    InputCommand::Interactive(InteractiveInputEvent::Key {
+        key,
+        state,
+        modifiers,
+        repeat,
+    })
+}
 
 impl HeldKeys {
-    fn press(&self, physical_key: PhysicalKey, name: &str) {
+    fn press(
+        &self,
+        sender: &InputSender,
+        physical_key: PhysicalKey,
+        name: String,
+        modifiers: Vec<InputModifier>,
+        repeat: bool,
+    ) {
+        let down = key_command(name.clone(), InputKeyState::Down, modifiers, repeat);
         let mut held = self.0.borrow_mut();
         // Caps Lock is a state, not a key that is held.
-        if name != "capslock" && !held.iter().any(|(key, _)| *key == physical_key) {
-            held.push((physical_key, name.to_owned()));
+        if name == "capslock" || held.iter().any(|key| key.physical_key == physical_key) {
+            sender.send(down);
+        } else if let Some(release) = sender.send_press(down) {
+            held.push(HeldKey {
+                physical_key,
+                name,
+                release,
+            });
         }
     }
 
-    fn release(&self, physical_key: PhysicalKey) -> Option<String> {
+    /// Releases a key under the name it was pressed with, or `name` when its
+    /// press was not sent from here.
+    fn release(
+        &self,
+        sender: &InputSender,
+        physical_key: PhysicalKey,
+        name: Option<String>,
+        modifiers: Vec<InputModifier>,
+    ) {
         let mut held = self.0.borrow_mut();
-        let index = held.iter().position(|(key, _)| *key == physical_key)?;
-        Some(held.remove(index).1)
+        let index = held.iter().position(|key| key.physical_key == physical_key);
+        if let Some(index) = index {
+            held.remove(index).release(modifiers);
+        } else if let Some(name) = name {
+            sender.send(key_command(name, InputKeyState::Up, modifiers, false));
+        }
     }
 
-    fn release_all(&self) -> Vec<String> {
-        self.0.take().into_iter().map(|(_, name)| name).collect()
+    fn take(&self) -> Vec<HeldKey> {
+        self.0.take()
     }
+}
+
+/// A button the remote side holds down.
+struct HeldButton {
+    button: MouseButton,
+    release: InputPermit,
 }
 
 struct AppState {
@@ -1699,7 +1831,7 @@ struct AppState {
     last_pointer_press: Option<PointerPress>,
     active_pointer_gesture: Option<PointerGesture>,
     /// Buttons the remote side holds down, latest last.
-    interactive_pressed_buttons: Vec<MouseButton>,
+    interactive_pressed_buttons: Vec<HeldButton>,
     held_keys: HeldKeys,
     scroll_residual_x: f64,
     scroll_residual_y: f64,
@@ -1740,6 +1872,15 @@ impl Default for AppState {
             connection_phase: ConnectionPhase::Connecting,
             telemetry: None,
         }
+    }
+}
+
+impl AppState {
+    /// The button a drag is made with.
+    fn drag_button(&self) -> Option<MouseButton> {
+        self.interactive_pressed_buttons
+            .last()
+            .map(|held| held.button)
     }
 }
 
@@ -1801,10 +1942,11 @@ pub(super) fn run() -> ClientResult<()> {
     }
     let (ui_tx, ui_rx) = mpsc::channel();
     let latest_frame = Arc::new(Mutex::new(None));
-    let (input_tx, input_rx) = unbounded_channel();
+    let (input_tx, input_rx) = input_channel();
+    let mut close_permit = input_tx.reserve();
     let (pointer_move_tx, pointer_move_rx) = watch::channel(None);
     let (interactive_scroll_tx, interactive_scroll_rx) = interactive_scroll_channel();
-    let (scroll_tx, scroll_rx) = unbounded_channel();
+    let (scroll_tx, scroll_rx) = watch::channel(None);
     let interactive_input_enabled = Arc::new(AtomicBool::new(false));
     let telemetry = Arc::new(Mutex::new(LatencyTelemetry::new(Instant::now())));
     #[cfg(target_os = "macos")]
@@ -1898,7 +2040,9 @@ pub(super) fn run() -> ClientResult<()> {
             Event::WindowEvent { window_id, event } if window_id == window.id() => match event {
                 WindowEvent::CloseRequested => {
                     tracing::info!("client window close requested");
-                    let _ = input_tx.send(InputCommand::Close);
+                    if let Some(permit) = close_permit.take() {
+                        permit.send(InputCommand::Close);
+                    }
                     let totals = telemetry
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1931,7 +2075,7 @@ pub(super) fn run() -> ClientResult<()> {
                         send_latest_interactive_pointer(
                             &pointer_move_tx,
                             &state,
-                            state.interactive_pressed_buttons.last().copied(),
+                            state.drag_button(),
                         );
                     }
                 }
@@ -1940,19 +2084,14 @@ pub(super) fn run() -> ClientResult<()> {
                         && !state.interactive_pressed_buttons.is_empty() =>
                 {
                     pointer_move_tx.send_replace(None);
-                    for button in std::mem::take(&mut state.interactive_pressed_buttons) {
-                        send_interactive_pointer(
-                            &input_tx,
-                            &state,
-                            InputPointerPhase::Cancel,
-                            Some(button),
-                        );
+                    for held in std::mem::take(&mut state.interactive_pressed_buttons) {
+                        release_interactive_button(held, &state, InputPointerPhase::Cancel);
                     }
                 }
                 WindowEvent::Focused(false) => {
-                    let held_keys = state.held_keys.release_all();
+                    let held_keys = state.held_keys.take();
                     if interactive_input_enabled.load(Ordering::Acquire) {
-                        release_interactive_keys(&input_tx, held_keys);
+                        release_interactive_keys(held_keys);
                     }
                 }
                 WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
@@ -2101,10 +2240,10 @@ struct NetworkContext {
 }
 
 struct NetworkReceivers {
-    input_rx: UnboundedReceiver<InputCommand>,
+    input_rx: Receiver<InputCommand>,
     pointer_move_rx: watch::Receiver<Option<InteractiveInputEvent>>,
     interactive_scroll_rx: InteractiveScrollReceiver,
-    scroll_rx: UnboundedReceiver<ScrollCommand>,
+    scroll_rx: watch::Receiver<Option<ScrollCommand>>,
 }
 
 fn spawn_network(arguments: Arguments, context: NetworkContext, receivers: NetworkReceivers) {
@@ -2140,10 +2279,10 @@ fn discard_stale_session_input(receivers: &mut NetworkReceivers) -> bool {
 }
 
 fn discard_stale_session_input_parts(
-    input_rx: &mut UnboundedReceiver<InputCommand>,
+    input_rx: &mut Receiver<InputCommand>,
     pointer_move_rx: &mut watch::Receiver<Option<InteractiveInputEvent>>,
     interactive_scroll_rx: &mut InteractiveScrollReceiver,
-    scroll_rx: &mut UnboundedReceiver<ScrollCommand>,
+    scroll_rx: &mut watch::Receiver<Option<ScrollCommand>>,
 ) -> bool {
     let mut close_requested = false;
     let mut discarded_commands = 0_usize;
@@ -2156,17 +2295,14 @@ fn discard_stale_session_input_parts(
     while interactive_scroll_rx.try_recv().is_some() {
         discarded_scroll_events = discarded_scroll_events.saturating_add(1);
     }
-    let mut discarded_compatibility_scrolls = 0_usize;
-    while scroll_rx.try_recv().is_ok() {
-        discarded_compatibility_scrolls = discarded_compatibility_scrolls.saturating_add(1);
-    }
-    if discarded_commands > 0 || discarded_scroll_events > 0 || discarded_compatibility_scrolls > 0
-    {
+    let discarded_compatibility_scroll = scroll_rx.has_changed().unwrap_or(false);
+    scroll_rx.mark_unchanged();
+    if discarded_commands > 0 || discarded_scroll_events > 0 || discarded_compatibility_scroll {
         tracing::debug!(
             target: "cua_spacesd_client::input",
             discarded_commands,
             discarded_scroll_events,
-            discarded_compatibility_scrolls,
+            discarded_compatibility_scroll,
             close_requested,
             "discarded input queued for a disconnected session"
         );
@@ -2196,7 +2332,7 @@ fn publish_frame(
 
 async fn next_input_command(
     deferred: &mut Option<InputCommand>,
-    input_rx: &mut UnboundedReceiver<InputCommand>,
+    input_rx: &mut Receiver<InputCommand>,
     pointer_move_rx: &mut watch::Receiver<Option<InteractiveInputEvent>>,
     interactive_scroll_rx: &mut InteractiveScrollReceiver,
     allow_continuous_input: bool,
@@ -2670,15 +2806,15 @@ async fn network_session(
                     }
                 }
             }
-            command = scroll_rx.recv(), if pending_actions.len() < MAX_IN_FLIGHT_ACTIONS => {
-                let Some(command) = command else {
+            changed = scroll_rx.changed(), if pending_actions.len() < MAX_IN_FLIGHT_ACTIONS => {
+                // Compatibility scroll actions are slow automation calls. A
+                // waiting delta is a stale velocity sample, not work that must
+                // be replayed, so the lane holds only the newest sample and
+                // never adds older force values to it.
+                let command = scroll_rx.borrow_and_update().clone();
+                let Some(command) = command.filter(|_| changed.is_ok()) else {
                     continue;
                 };
-                // Compatibility scroll actions are slow automation calls. A
-                // queued delta is a stale velocity sample, not work that must
-                // be replayed, so always keep the newest sample without adding
-                // older force values to it.
-                let command = latest_scroll_command(command, scroll_rx);
                 let ScrollCommand { x, y, direction, amount, basis } = command;
                 action_counter = action_counter.saturating_add(1);
                 let (tool, arguments, basis) = if supports_scroll {
@@ -2720,7 +2856,7 @@ async fn network_session(
                 telemetry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_input_sent(1, 1, pending_actions.len(), scroll_rx.len(), true);
+                    .record_input_sent(1, 1, pending_actions.len(), 0, true);
             }
             _ = clipboard_tick.tick(), if supports_clipboard || supports_file_clipboard => {
                 match local_clipboard_snapshot() {
@@ -3557,19 +3693,28 @@ fn observe_local_window_size(
     handle_local_resize(window, state, size, now);
 }
 
-fn flush_pending_resize(
-    sender: &UnboundedSender<InputCommand>,
-    state: &mut AppState,
-    now: Instant,
-) {
+fn flush_pending_resize(sender: &InputSender, state: &mut AppState, now: Instant) {
     let Some(pending) = state
         .pending_resize
         .filter(|pending| pending.deadline <= now)
     else {
         return;
     };
-    state.pending_resize = None;
     let revision = state.next_resize_revision;
+    let sent = sender.send(InputCommand::Resize {
+        revision,
+        width_points: pending.width_points,
+        height_points: pending.height_points,
+    });
+    if !sent {
+        // The remote window still has to get this size: try again shortly.
+        state.pending_resize = Some(PendingResize {
+            deadline: now + RESIZE_DEBOUNCE,
+            ..pending
+        });
+        return;
+    }
+    state.pending_resize = None;
     state.next_resize_revision = state.next_resize_revision.saturating_add(1);
     tracing::debug!(
         target: "cua_spacesd_client::geometry",
@@ -3578,11 +3723,6 @@ fn flush_pending_resize(
         height_points = pending.height_points,
         "queued debounced host window resize"
     );
-    let _ = sender.send(InputCommand::Resize {
-        revision,
-        width_points: pending.width_points,
-        height_points: pending.height_points,
-    });
 }
 
 fn physical_sizes_near(left: PhysicalSize<u32>, right: PhysicalSize<u32>) -> bool {
@@ -3824,7 +3964,7 @@ fn modifiers_state_from_appkit_flags(flags: NSEventModifierFlags) -> ModifiersSt
 
 #[cfg(target_os = "macos")]
 fn send_appkit_command_shortcut(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     event: &NSEvent,
     interactive: bool,
     held_keys: &HeldKeys,
@@ -3854,33 +3994,21 @@ fn send_appkit_command_shortcut(
         let modifiers = input_modifiers(modifier_state);
         // SAFETY: Immutable event metadata is valid for the monitor callback.
         let event_type = unsafe { event.r#type() };
-        let state = if event_type == NSEventType::KeyUp {
-            InputKeyState::Up
-        } else {
-            InputKeyState::Down
-        };
         let repeat = unsafe { event.isARepeat() };
         // SAFETY: As above.
         let physical_key = PhysicalKey::from_scancode(u32::from(unsafe { event.keyCode() }));
-        let key = if state == InputKeyState::Down {
-            held_keys.press(physical_key, &key);
-            key
+        if event_type == NSEventType::KeyUp {
+            held_keys.release(sender, physical_key, Some(key), modifiers);
         } else {
-            held_keys.release(physical_key).unwrap_or(key)
-        };
-        let _ = sender.send(InputCommand::Interactive(InteractiveInputEvent::Key {
-            key,
-            state,
-            modifiers,
-            repeat,
-        }));
+            held_keys.press(sender, physical_key, key, modifiers, repeat);
+        }
     } else {
         // Legacy automation already emits a complete press on key-down.
         if unsafe { event.r#type() } == NSEventType::KeyUp {
             return false;
         }
         let modifiers = modifier_names(modifier_state);
-        let _ = sender.send(InputCommand::Action {
+        sender.send(InputCommand::Action {
             tool: "press_key",
             arguments: serde_json::json!({"key": key, "modifiers": modifiers}),
             basis: ActionBasis::None,
@@ -3978,7 +4106,7 @@ fn accept_pointer_press(
 }
 
 fn handle_interactive_pointer_input(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     state: &mut AppState,
     element_state: ElementState,
     button: MouseButton,
@@ -3993,18 +4121,30 @@ fn handle_interactive_pointer_input(
         if !accept_pointer_press(&mut state.last_pointer_press, button, point, Instant::now()) {
             return;
         }
+        let down = interactive_pointer_edge(state, InputPointerPhase::Down, Some(button));
+        let Some(release) = down.and_then(|down| sender.send_press(down)) else {
+            return;
+        };
         state
             .interactive_pressed_buttons
-            .retain(|held| *held != button);
-        state.interactive_pressed_buttons.push(button);
-        send_interactive_pointer(sender, state, InputPointerPhase::Down, Some(button));
+            .retain(|held| held.button != button);
+        state
+            .interactive_pressed_buttons
+            .push(HeldButton { button, release });
     } else if let Some(index) = state
         .interactive_pressed_buttons
         .iter()
-        .position(|held| *held == button)
+        .position(|held| held.button == button)
     {
-        state.interactive_pressed_buttons.remove(index);
-        send_interactive_pointer(sender, state, InputPointerPhase::Up, Some(button));
+        let held = state.interactive_pressed_buttons.remove(index);
+        release_interactive_button(held, state, InputPointerPhase::Up);
+    }
+}
+
+/// Ends a press with `phase` (up or cancel).
+fn release_interactive_button(held: HeldButton, state: &AppState, phase: InputPointerPhase) {
+    if let Some(edge) = interactive_pointer_edge(state, phase, Some(held.button)) {
+        held.release.send(edge);
     }
 }
 
@@ -4017,15 +4157,12 @@ fn input_key_kind(key: &Key) -> &'static str {
     }
 }
 
-fn send_interactive_pointer(
-    sender: &UnboundedSender<InputCommand>,
+fn interactive_pointer_edge(
     state: &AppState,
     phase: InputPointerPhase,
     button: Option<MouseButton>,
-) {
-    let Some(event) = interactive_pointer_event(state, phase, button) else {
-        return;
-    };
+) -> Option<InputCommand> {
+    let event = interactive_pointer_event(state, phase, button)?;
     if let InteractiveInputEvent::Pointer {
         button,
         x_normalized,
@@ -4039,10 +4176,10 @@ fn send_interactive_pointer(
             ?button,
             x_normalized,
             y_normalized,
-            "queued client pointer edge"
+            "client pointer edge"
         );
     }
-    let _ = sender.send(InputCommand::Interactive(event));
+    Some(InputCommand::Interactive(event))
 }
 
 fn send_latest_interactive_pointer(
@@ -4090,7 +4227,7 @@ fn input_pointer_button(button: MouseButton) -> Option<InputPointerButton> {
 }
 
 fn handle_pointer_input(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     state: &mut AppState,
     element_state: ElementState,
     button: MouseButton,
@@ -4127,11 +4264,7 @@ fn begin_pointer_gesture(state: &mut AppState, button: MouseButton) {
     });
 }
 
-fn finish_pointer_gesture(
-    sender: &UnboundedSender<InputCommand>,
-    state: &mut AppState,
-    button: MouseButton,
-) {
+fn finish_pointer_gesture(sender: &InputSender, state: &mut AppState, button: MouseButton) {
     let Some(gesture) = state.active_pointer_gesture.take() else {
         return;
     };
@@ -4160,7 +4293,7 @@ fn finish_pointer_gesture(
     let duration_ms = (distance * 0.8).round().clamp(60.0, 300.0) as u64;
     let steps = (distance / 8.0).ceil().clamp(4.0, 32.0) as u64;
     let modifiers = modifier_names(state.modifiers);
-    let _ = sender.send(InputCommand::Action {
+    sender.send(InputCommand::Action {
         tool: "drag",
         arguments: serde_json::json!({
             "from_x": gesture.start.0,
@@ -4176,7 +4309,7 @@ fn finish_pointer_gesture(
     });
 }
 
-fn send_click(sender: &UnboundedSender<InputCommand>, state: &mut AppState, button: MouseButton) {
+fn send_click(sender: &InputSender, state: &mut AppState, button: MouseButton) {
     let Some(point) = current_frame_point(state) else {
         return;
     };
@@ -4190,7 +4323,7 @@ fn send_click(sender: &UnboundedSender<InputCommand>, state: &mut AppState, butt
 }
 
 fn send_click_at(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     (x, y): (u32, u32),
     button: MouseButton,
     basis: ActionBasis,
@@ -4201,7 +4334,7 @@ fn send_click_at(
         MouseButton::Middle => "middle",
         _ => return,
     };
-    let _ = sender.send(InputCommand::Action {
+    sender.send(InputCommand::Action {
         tool: "click",
         arguments: serde_json::json!({"x": x, "y": y, "button": button, "count": 1}),
         basis,
@@ -4259,7 +4392,7 @@ fn send_interactive_scroll(
 }
 
 fn send_scroll(
-    sender: &UnboundedSender<ScrollCommand>,
+    sender: &watch::Sender<Option<ScrollCommand>>,
     state: &mut AppState,
     delta: MouseScrollDelta,
 ) {
@@ -4295,13 +4428,13 @@ fn send_scroll(
         return;
     }
     *residual -= residual.signum() * f64::from(amount);
-    let _ = sender.send(ScrollCommand {
+    sender.send_replace(Some(ScrollCommand {
         x,
         y,
         direction,
         amount: amount.min(MAX_SCROLL_BATCH),
         basis,
-    });
+    }));
 }
 
 fn modifier_names(modifiers: ModifiersState) -> Vec<&'static str> {
@@ -4346,7 +4479,7 @@ fn native_super_modifier_name() -> &'static str {
     }
 }
 
-fn send_key(sender: &UnboundedSender<InputCommand>, state: &AppState, key: &Key) -> bool {
+fn send_key(sender: &InputSender, state: &AppState, key: &Key) -> bool {
     let modifiers = modifier_names(state.modifiers);
     let key_name = match key {
         Key::Named(NamedKey::Enter) => Some("enter"),
@@ -4370,7 +4503,7 @@ fn send_key(sender: &UnboundedSender<InputCommand>, state: &AppState, key: &Key)
     let Some(key) = key_name else {
         return false;
     };
-    let _ = sender.send(InputCommand::Action {
+    sender.send(InputCommand::Action {
         tool: "press_key",
         arguments: serde_json::json!({"key": key, "modifiers": modifiers}),
         basis: ActionBasis::None,
@@ -4379,7 +4512,7 @@ fn send_key(sender: &UnboundedSender<InputCommand>, state: &AppState, key: &Key)
 }
 
 fn send_interactive_keyboard(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     state: &AppState,
     physical_key: PhysicalKey,
     key: &Key,
@@ -4424,15 +4557,8 @@ fn send_interactive_keyboard(
         _ => None,
     };
     let key_name = key_name.map(str::to_lowercase);
-    let key_name = match element_state {
-        ElementState::Pressed => key_name.inspect(|name| state.held_keys.press(physical_key, name)),
-        ElementState::Released => state.held_keys.release(physical_key).or(key_name),
-    };
-    if let Some(key_name) = key_name {
-        let key_state = match element_state {
-            ElementState::Pressed => InputKeyState::Down,
-            ElementState::Released => InputKeyState::Up,
-        };
+    let modifiers = input_modifiers(state.modifiers);
+    if key_name.is_some() {
         tracing::debug!(
             target: "cua_spacesd_client::input",
             key_kind = if matches!(key, Key::Character(_)) {
@@ -4440,37 +4566,37 @@ fn send_interactive_keyboard(
             } else {
                 "named"
             },
-            ?key_state,
+            ?element_state,
             repeat,
-            modifier_count = input_modifiers(state.modifiers).len(),
-            "queued client key event"
+            modifier_count = modifiers.len(),
+            "client key event"
         );
-        let _ = sender.send(InputCommand::Interactive(InteractiveInputEvent::Key {
-            key: key_name,
-            state: key_state,
-            modifiers: input_modifiers(state.modifiers),
-            repeat,
-        }));
-    } else if element_state == ElementState::Pressed {
-        if let Some(text) = text {
-            send_interactive_text(sender, text);
+    }
+    match (element_state, key_name) {
+        (ElementState::Pressed, Some(name)) => {
+            let held_keys = &state.held_keys;
+            held_keys.press(sender, physical_key, name, modifiers, repeat);
+        }
+        (ElementState::Pressed, None) => {
+            if let Some(text) = text {
+                send_interactive_text(sender, text);
+            }
+        }
+        (ElementState::Released, name) => {
+            let held_keys = &state.held_keys;
+            held_keys.release(sender, physical_key, name, modifiers);
         }
     }
 }
 
 /// Releases keys whose own release goes to the application that took focus.
-fn release_interactive_keys(sender: &UnboundedSender<InputCommand>, keys: Vec<String>) {
+fn release_interactive_keys(keys: Vec<HeldKey>) {
     for key in keys {
-        let _ = sender.send(InputCommand::Interactive(InteractiveInputEvent::Key {
-            key,
-            state: InputKeyState::Up,
-            modifiers: Vec::new(),
-            repeat: false,
-        }));
+        key.release(Vec::new());
     }
 }
 
-fn send_interactive_text(sender: &UnboundedSender<InputCommand>, text: &str) {
+fn send_interactive_text(sender: &InputSender, text: &str) {
     if text.is_empty() || text.chars().all(char::is_control) {
         return;
     }
@@ -4478,11 +4604,11 @@ fn send_interactive_text(sender: &UnboundedSender<InputCommand>, text: &str) {
         target: "cua_spacesd_client::input",
         text_bytes = text.len(),
         text_chars = text.chars().count(),
-        "queued client text commit"
+        "client text commit"
     );
-    for event in InteractiveInputEvent::text_commits(text) {
-        let _ = sender.send(InputCommand::Interactive(event));
-    }
+    // Half a text would be worse than none.
+    let commits = InteractiveInputEvent::text_commits(text);
+    sender.send_all(commits.into_iter().map(InputCommand::Interactive).collect());
 }
 
 fn interactive_event_summary(events: &[InteractiveInputEvent]) -> String {
@@ -4508,16 +4634,16 @@ fn interactive_event_summary(events: &[InteractiveInputEvent]) -> String {
     )
 }
 
-fn send_text(sender: &UnboundedSender<InputCommand>, text: &str) {
+fn send_text(sender: &InputSender, text: &str) {
     if text.is_empty() || text.chars().all(char::is_control) {
         return;
     }
-    let _ = sender.send(InputCommand::Text(text.into()));
+    sender.send(InputCommand::Text(text.into()));
 }
 
 fn coalesce_text_input(
     mut text: String,
-    receiver: &mut UnboundedReceiver<InputCommand>,
+    receiver: &mut Receiver<InputCommand>,
     deferred: &mut Option<InputCommand>,
 ) -> String {
     while let Ok(next) = receiver.try_recv() {
@@ -4532,19 +4658,9 @@ fn coalesce_text_input(
     text
 }
 
-fn latest_scroll_command(
-    mut command: ScrollCommand,
-    receiver: &mut UnboundedReceiver<ScrollCommand>,
-) -> ScrollCommand {
-    while let Ok(next) = receiver.try_recv() {
-        command = next;
-    }
-    command
-}
-
 fn coalesce_interactive_input(
     first: InteractiveInputEvent,
-    receiver: &mut UnboundedReceiver<InputCommand>,
+    receiver: &mut Receiver<InputCommand>,
     deferred: &mut Option<InputCommand>,
 ) -> Vec<InteractiveInputEvent> {
     let mut text_bytes = first.text_bytes();
@@ -4985,12 +5101,12 @@ pub(super) mod tests {
 
     #[test]
     fn reconnect_discards_stale_session_input_and_preserves_close_intent() {
-        let (input_tx, input_rx) = unbounded_channel();
+        let (input_tx, input_rx) = input_channel();
         let (pointer_move_tx, pointer_move_rx) = watch::channel(None);
         let (interactive_scroll_tx, interactive_scroll_rx) = interactive_scroll_channel();
-        let (scroll_tx, scroll_rx) = unbounded_channel();
-        input_tx.send(InputCommand::Text("stale".into())).unwrap();
-        input_tx.send(InputCommand::Close).unwrap();
+        let (scroll_tx, scroll_rx) = watch::channel(None);
+        assert!(input_tx.send(InputCommand::Text("stale".into())));
+        assert!(input_tx.send(InputCommand::Close));
         pointer_move_tx.send_replace(Some(InteractiveInputEvent::Pointer {
             x_normalized: 0.5,
             y_normalized: 0.5,
@@ -5007,15 +5123,13 @@ pub(super) mod tests {
             momentum_phase: InputGesturePhase::None,
             precise: true,
         });
-        scroll_tx
-            .send(ScrollCommand {
-                x: 10,
-                y: 20,
-                direction: "down",
-                amount: 3,
-                basis: ActionBasis::None,
-            })
-            .unwrap();
+        scroll_tx.send_replace(Some(ScrollCommand {
+            x: 10,
+            y: 20,
+            direction: "down",
+            amount: 3,
+            basis: ActionBasis::None,
+        }));
         let mut receivers = NetworkReceivers {
             input_rx,
             pointer_move_rx,
@@ -5027,7 +5141,7 @@ pub(super) mod tests {
         assert!(receivers.input_rx.try_recv().is_err());
         assert!(!receivers.pointer_move_rx.has_changed().unwrap());
         assert_eq!(receivers.interactive_scroll_rx.len(), 0);
-        assert!(receivers.scroll_rx.try_recv().is_err());
+        assert!(!receivers.scroll_rx.has_changed().unwrap());
     }
 
     fn interactive_state(cursor: (f64, f64)) -> AppState {
@@ -5120,7 +5234,7 @@ pub(super) mod tests {
 
     #[test]
     fn debounced_local_resize_emits_one_revisioned_host_request() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let start = Instant::now();
         let mut state = AppState {
             geometry_control: true,
@@ -5142,6 +5256,121 @@ pub(super) mod tests {
         ));
         flush_pending_resize(&sender, &mut state, start + RESIZE_DEBOUNCE * 2);
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// The network thread takes nothing and the queue is full.
+    fn fill(sender: &InputSender) -> usize {
+        let sent = (0..INPUT_QUEUE_COMMANDS * 2)
+            .filter(|_| sender.send(InputCommand::Text("x".into())))
+            .count();
+        assert!(!sender.send(InputCommand::Text("refused".into())));
+        sent
+    }
+
+    #[test]
+    fn a_full_input_queue_still_takes_every_release_and_the_close() {
+        let (sender, mut receiver) = input_channel();
+        let close = sender.reserve().unwrap();
+        let mut state = interactive_state((10.0, 20.0));
+        let key = |state: &AppState, code, name, element_state| {
+            send_interactive_keyboard(
+                &sender,
+                state,
+                PhysicalKey::Code(code),
+                &Key::Named(name),
+                element_state,
+                false,
+                None,
+            );
+        };
+        use ElementState::{Pressed, Released};
+        key(&state, KeyCode::ShiftLeft, NamedKey::Shift, Pressed);
+        key(&state, KeyCode::ArrowUp, NamedKey::ArrowUp, Pressed);
+        for button in [MouseButton::Left, MouseButton::Right] {
+            handle_interactive_pointer_input(&sender, &mut state, Pressed, button);
+        }
+        // Four presses, their four releases and the close have their room.
+        assert_eq!(fill(&sender), INPUT_QUEUE_COMMANDS - 9);
+
+        // New presses are refused whole: nothing is held for them.
+        key(&state, KeyCode::Tab, NamedKey::Tab, Pressed);
+        handle_interactive_pointer_input(&sender, &mut state, Pressed, MouseButton::Middle);
+        assert_eq!(state.held_keys.0.borrow().len(), 2);
+        assert_eq!(state.interactive_pressed_buttons.len(), 2);
+        key(&state, KeyCode::Tab, NamedKey::Tab, Released);
+        handle_interactive_pointer_input(&sender, &mut state, Released, MouseButton::Middle);
+
+        key(&state, KeyCode::ArrowUp, NamedKey::ArrowUp, Released);
+        release_interactive_keys(state.held_keys.take());
+        handle_interactive_pointer_input(&sender, &mut state, Released, MouseButton::Left);
+        for held in std::mem::take(&mut state.interactive_pressed_buttons) {
+            release_interactive_button(held, &state, InputPointerPhase::Cancel);
+        }
+        close.send(InputCommand::Close);
+
+        let queued: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert_eq!(queued.len(), INPUT_QUEUE_COMMANDS);
+        let ends: Vec<_> = queued[INPUT_QUEUE_COMMANDS - 5..]
+            .iter()
+            .map(|command| match command {
+                InputCommand::Interactive(InteractiveInputEvent::Key { key, state, .. }) => {
+                    format!("{key} {state:?}")
+                }
+                InputCommand::Interactive(InteractiveInputEvent::Pointer {
+                    phase, button, ..
+                }) => format!("{:?} {phase:?}", button.unwrap()),
+                InputCommand::Close => "close".into(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            ["up Up", "shift Up", "Left Up", "Right Cancel", "close"]
+        );
+        // With room again, a press is taken again.
+        key(&state, KeyCode::Tab, NamedKey::Tab, Pressed);
+        assert_eq!(state.held_keys.0.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_text_that_does_not_fit_the_queue_is_not_cut_short() {
+        let (sender, mut receiver) = input_channel();
+        fill(&sender);
+        receiver.try_recv().unwrap();
+        // Two commits, and room for one.
+        send_interactive_text(&sender, &"a".repeat(MAX_INTERACTIVE_INPUT_TEXT_BYTES + 1));
+        assert_eq!(receiver.len(), INPUT_QUEUE_COMMANDS - 1);
+        send_interactive_text(&sender, "b");
+        assert_eq!(receiver.len(), INPUT_QUEUE_COMMANDS);
+    }
+
+    #[test]
+    fn a_resize_refused_by_a_full_queue_is_sent_later() {
+        let (sender, mut receiver) = input_channel();
+        fill(&sender);
+        let start = Instant::now();
+        let mut state = AppState {
+            pending_resize: Some(PendingResize {
+                width_points: 900,
+                height_points: 700,
+                deadline: start,
+            }),
+            ..AppState::default()
+        };
+        flush_pending_resize(&sender, &mut state, start);
+        while receiver.try_recv().is_ok() {}
+        flush_pending_resize(&sender, &mut state, start);
+        assert!(receiver.try_recv().is_err());
+        flush_pending_resize(&sender, &mut state, start + RESIZE_DEBOUNCE);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(InputCommand::Resize {
+                revision: 1,
+                width_points: 900,
+                height_points: 700,
+            })
+        ));
+        assert!(state.pending_resize.is_none());
     }
 
     #[test]
@@ -5380,7 +5609,7 @@ pub(super) mod tests {
 
     #[test]
     fn modified_character_becomes_press_key() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let state = AppState {
             modifiers: ModifiersState::SUPER,
             ..AppState::default()
@@ -5406,7 +5635,7 @@ pub(super) mod tests {
 
     #[test]
     fn plain_character_uses_text_lane_instead_of_press_key() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         assert!(!send_key(
             &sender,
             &AppState::default(),
@@ -5423,7 +5652,7 @@ pub(super) mod tests {
 
     #[test]
     fn interactive_selection_key_preserves_down_up_and_modifiers() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let state = AppState {
             modifiers: ModifiersState::SHIFT,
             ..AppState::default()
@@ -5462,7 +5691,7 @@ pub(super) mod tests {
         }
     }
 
-    fn sent_keys(receiver: &mut UnboundedReceiver<InputCommand>) -> Vec<(String, InputKeyState)> {
+    fn sent_keys(receiver: &mut Receiver<InputCommand>) -> Vec<(String, InputKeyState)> {
         std::iter::from_fn(|| receiver.try_recv().ok())
             .map(|command| match command {
                 InputCommand::Interactive(InteractiveInputEvent::Key { key, state, .. }) => {
@@ -5475,7 +5704,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_shortcut_key_is_released_after_its_modifier() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let mut state = AppState {
             modifiers: ModifiersState::CONTROL,
             ..AppState::default()
@@ -5505,7 +5734,7 @@ pub(super) mod tests {
 
     #[test]
     fn losing_focus_releases_the_keys_still_held() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let state = AppState::default();
         send_interactive_keyboard(
             &sender,
@@ -5516,8 +5745,8 @@ pub(super) mod tests {
             false,
             None,
         );
-        release_interactive_keys(&sender, state.held_keys.release_all());
-        release_interactive_keys(&sender, state.held_keys.release_all());
+        release_interactive_keys(state.held_keys.take());
+        release_interactive_keys(state.held_keys.take());
         assert_eq!(
             sent_keys(&mut receiver),
             [
@@ -5529,7 +5758,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_drag_released_outside_the_picture_still_releases_the_button() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let mut state = interactive_state((10.0, 20.0));
         for (element_state, cursor) in [
             (ElementState::Pressed, (10.0, 20.0)),
@@ -5563,7 +5792,7 @@ pub(super) mod tests {
 
     #[test]
     fn interactive_pointer_streams_live_drag_samples() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let mut state = interactive_state((10.0, 20.0));
         handle_interactive_pointer_input(
             &sender,
@@ -5572,12 +5801,8 @@ pub(super) mod tests {
             MouseButton::Left,
         );
         state.cursor = Some(PhysicalPosition::new(40.0, 50.0));
-        send_interactive_pointer(
-            &sender,
-            &state,
-            InputPointerPhase::Move,
-            state.interactive_pressed_buttons.last().copied(),
-        );
+        let moved = interactive_pointer_edge(&state, InputPointerPhase::Move, state.drag_button());
+        assert!(sender.send(moved.unwrap()));
         handle_interactive_pointer_input(
             &sender,
             &mut state,
@@ -5626,7 +5851,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn lossless_pointer_edge_precedes_latest_motion() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let (pointer_sender, mut pointer_receiver) = watch::channel(None);
         let (_scroll_sender, mut scroll_receiver) = interactive_scroll_channel();
         let mut state = interactive_state((10.0, 20.0));
@@ -5639,11 +5864,7 @@ pub(super) mod tests {
             MouseButton::Left,
         );
         state.cursor = Some(PhysicalPosition::new(40.0, 50.0));
-        send_latest_interactive_pointer(
-            &pointer_sender,
-            &state,
-            state.interactive_pressed_buttons.last().copied(),
-        );
+        send_latest_interactive_pointer(&pointer_sender, &state, state.drag_button());
 
         let mut deferred = None;
         assert!(matches!(
@@ -5688,7 +5909,7 @@ pub(super) mod tests {
             momentum_phase: InputGesturePhase::None,
             precise: true,
         };
-        let (_input_sender, mut input_receiver) = unbounded_channel();
+        let (_input_sender, mut input_receiver) = input_channel();
         let (_, mut pointer_receiver) = watch::channel(None);
         let (scroll_sender, mut scroll_receiver) = interactive_scroll_channel();
         scroll_sender.send(scroll(1.0, InputGesturePhase::Began));
@@ -5745,7 +5966,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn continuous_input_waits_without_blocking_critical_commands() {
-        let (input_sender, mut input_receiver) = unbounded_channel();
+        let (input_sender, mut input_receiver) = input_channel();
         let (pointer_sender, mut pointer_receiver) = watch::channel(None);
         let (_scroll_sender, mut scroll_receiver) = interactive_scroll_channel();
         pointer_sender.send_replace(Some(InteractiveInputEvent::Pointer {
@@ -5755,9 +5976,7 @@ pub(super) mod tests {
             y_normalized: 0.5,
             modifiers: Vec::new(),
         }));
-        input_sender
-            .send(InputCommand::Text("x".to_owned()))
-            .unwrap();
+        assert!(input_sender.send(InputCommand::Text("x".to_owned())));
 
         let mut deferred = None;
         assert!(matches!(
@@ -5800,16 +6019,14 @@ pub(super) mod tests {
 
     #[test]
     fn interactive_text_coalesces_without_crossing_non_input_commands() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         send_interactive_text(&sender, "r");
         send_interactive_text(&sender, "c");
-        sender
-            .send(InputCommand::Resize {
-                revision: 2,
-                width_points: 900,
-                height_points: 600,
-            })
-            .unwrap();
+        assert!(sender.send(InputCommand::Resize {
+            revision: 2,
+            width_points: 900,
+            height_points: 600,
+        }));
         let InputCommand::Interactive(first) = receiver.try_recv().unwrap() else {
             panic!("expected initial interactive input");
         };
@@ -5823,7 +6040,7 @@ pub(super) mod tests {
 
     #[test]
     fn long_interactive_text_goes_out_in_batches_the_server_accepts() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let texts = [
             "\u{20ac}".repeat(50_000),
             "a".repeat(40_000),
@@ -5865,25 +6082,19 @@ pub(super) mod tests {
             momentum_phase: InputGesturePhase::None,
             precise: true,
         };
-        let (sender, mut receiver) = unbounded_channel();
-        sender
-            .send(InputCommand::Interactive(scroll(
-                2.0,
-                InputGesturePhase::Changed,
-            )))
-            .unwrap();
-        sender
-            .send(InputCommand::Interactive(scroll(
-                7.0,
-                InputGesturePhase::Changed,
-            )))
-            .unwrap();
-        sender
-            .send(InputCommand::Interactive(scroll(
-                0.0,
-                InputGesturePhase::Ended,
-            )))
-            .unwrap();
+        let (sender, mut receiver) = input_channel();
+        assert!(sender.send(InputCommand::Interactive(scroll(
+            2.0,
+            InputGesturePhase::Changed,
+        ))));
+        assert!(sender.send(InputCommand::Interactive(scroll(
+            7.0,
+            InputGesturePhase::Changed,
+        ))));
+        assert!(sender.send(InputCommand::Interactive(scroll(
+            0.0,
+            InputGesturePhase::Ended,
+        ))));
 
         let InputCommand::Interactive(first) = receiver.try_recv().unwrap() else {
             panic!("expected initial interactive scroll");
@@ -5911,53 +6122,28 @@ pub(super) mod tests {
 
     #[test]
     fn compatibility_scroll_discards_stale_queued_force() {
-        let (sender, mut receiver) = unbounded_channel();
-        sender
-            .send(ScrollCommand {
-                x: 10,
-                y: 20,
-                direction: "down",
-                amount: 3,
-                basis: ActionBasis::None,
-            })
-            .unwrap();
-        sender
-            .send(ScrollCommand {
-                x: 30,
-                y: 40,
-                direction: "up",
-                amount: 6,
-                basis: ActionBasis::None,
-            })
-            .unwrap();
-
-        let first = ScrollCommand {
-            x: 1,
-            y: 2,
-            direction: "down",
-            amount: 1,
-            basis: ActionBasis::None,
-        };
-        let latest = latest_scroll_command(first, &mut receiver);
-        assert_eq!(latest.x, 30);
-        assert_eq!(latest.y, 40);
-        assert_eq!(latest.direction, "up");
-        assert_eq!(latest.amount, 6);
+        let (sender, mut receiver) = watch::channel(None);
+        let mut state = interactive_state((50.0, 50.0));
+        for delta in [-30.0, 60.0] {
+            let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, delta));
+            send_scroll(&sender, &mut state, delta);
+        }
+        let latest = receiver.borrow_and_update().clone().unwrap();
+        assert_eq!((latest.direction, latest.amount), ("up", 6));
+        assert!(!receiver.has_changed().unwrap());
     }
 
     #[test]
     fn adjacent_text_is_coalesced_without_overtaking_the_next_action() {
-        let (sender, mut receiver) = unbounded_channel();
-        sender.send(InputCommand::Text("r".into())).unwrap();
-        sender.send(InputCommand::Text("c".into())).unwrap();
-        sender
-            .send(InputCommand::Action {
-                tool: "press_key",
-                arguments: serde_json::json!({"key": "return", "modifiers": []}),
-                basis: ActionBasis::None,
-            })
-            .unwrap();
-        sender.send(InputCommand::Text("later".into())).unwrap();
+        let (sender, mut receiver) = input_channel();
+        assert!(sender.send(InputCommand::Text("r".into())));
+        assert!(sender.send(InputCommand::Text("c".into())));
+        assert!(sender.send(InputCommand::Action {
+            tool: "press_key",
+            arguments: serde_json::json!({"key": "return", "modifiers": []}),
+            basis: ActionBasis::None,
+        }));
+        assert!(sender.send(InputCommand::Text("later".into())));
 
         let InputCommand::Text(first) = receiver.try_recv().unwrap() else {
             panic!("expected initial text");
@@ -5976,7 +6162,7 @@ pub(super) mod tests {
 
     #[test]
     fn left_pointer_motion_becomes_a_drag_on_release() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let mut state = interactive_state((10.0, 12.0));
 
         begin_pointer_gesture(&mut state, MouseButton::Left);
@@ -6002,7 +6188,7 @@ pub(super) mod tests {
 
     #[test]
     fn stationary_left_pointer_becomes_a_click_on_release() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let mut state = interactive_state((20.0, 30.0));
 
         begin_pointer_gesture(&mut state, MouseButton::Left);
@@ -6021,7 +6207,7 @@ pub(super) mod tests {
 
     #[test]
     fn pixel_scroll_accumulates_small_deltas_and_preserves_velocity() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = watch::channel(None);
         let mut state = interactive_state((50.0, 50.0));
 
         send_scroll(
@@ -6029,13 +6215,13 @@ pub(super) mod tests {
             &mut state,
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 4.0)),
         );
-        assert!(receiver.try_recv().is_err());
+        assert!(!receiver.has_changed().unwrap());
         send_scroll(
             &sender,
             &mut state,
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 7.0)),
         );
-        let slow = receiver.try_recv().unwrap();
+        let slow = receiver.borrow_and_update().clone().unwrap();
         assert_eq!(slow.direction, "up");
         assert_eq!(slow.amount, 1);
 
@@ -6044,7 +6230,7 @@ pub(super) mod tests {
             &mut state,
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 65.0)),
         );
-        let fast = receiver.try_recv().unwrap();
+        let fast = receiver.borrow_and_update().clone().unwrap();
         assert_eq!(fast.direction, "up");
         assert_eq!(fast.amount, 6);
     }

@@ -42,7 +42,9 @@ use cua_media_protocol::{
 use cua_media_transport::audio::{
     decode_audio_packet, sequence_after, AUDIO_FLAG_DISCONTINUITY, AUDIO_PACKET_HEADER_BYTES,
 };
-use cua_spacesd_provider_api::{ActionInvocation, ProviderError, ProviderErrorCode};
+use cua_spacesd_provider_api::{
+    ActionInvocation, InteractiveInputLease, ProviderError, ProviderErrorCode,
+};
 use tokio::sync::Notify;
 
 use crate::service::{MAX_WINDOW_DIMENSION_POINTS, MIN_WINDOW_DIMENSION_POINTS};
@@ -645,8 +647,14 @@ pub struct Viewer {
     latest_snapshot: Option<AccessibilitySnapshotId>,
     input_events_dispatched: Arc<AtomicU64>,
     /// Batches for the input worker, in arrival order (see `input_worker`).
-    input_jobs: Option<tokio::sync::mpsc::UnboundedSender<InputJob>>,
+    input_queue: Option<InputQueue>,
 }
+
+/// Batches of one socket waiting for its input worker; more are refused.
+/// The socket reads on only [`INPUT_REPLY_BUDGET`] after each one that waits,
+/// so it takes a delivery stuck for sixteen seconds to get here. A batch holds
+/// at most 256 events and 64 KiB of text, so this is a few MiB at most.
+const MAX_QUEUED_INPUT_BATCHES: usize = 64;
 
 /// How long `handle` waits for a batch's delivery before leaving its
 /// acknowledgement to the input worker.
@@ -654,18 +662,70 @@ const INPUT_REPLY_BUDGET: Duration = Duration::from_millis(250);
 
 /// One accepted batch for the input worker.
 struct InputJob {
-    lease: Arc<dyn cua_spacesd_provider_api::InteractiveInputLease>,
+    lease: Arc<dyn InteractiveInputLease>,
     batch: InteractiveInputBatch,
     through: u64,
     announced: crate::input_activity::Announced,
     done: tokio::sync::oneshot::Sender<()>,
 }
 
+/// What the input worker is asked to do.
+enum InputWork {
+    Deliver(InputJob),
+    /// Batches were refused here. The end of a key or button press may have
+    /// been among them, so what is held now is let go.
+    ReleaseHeld,
+}
+
+/// Why a batch was not queued.
+enum InputRefused {
+    Full,
+    Stopped,
+}
+
+/// The socket's end of its input worker's queue. The socket is the only
+/// producer and never waits for room: its frames, pings and replies would
+/// wait with it.
+struct InputQueue {
+    work: tokio::sync::mpsc::Sender<InputWork>,
+    /// The last thing queued is `ReleaseHeld`.
+    after_gap: bool,
+}
+
+impl InputQueue {
+    fn new() -> (Self, tokio::sync::mpsc::Receiver<InputWork>) {
+        // One more, which batches never take, for `ReleaseHeld`.
+        let (work, queue) = tokio::sync::mpsc::channel(MAX_QUEUED_INPUT_BATCHES + 1);
+        let queue_end = Self {
+            work,
+            after_gap: false,
+        };
+        (queue_end, queue)
+    }
+
+    /// Room for one batch, or a refusal that is marked in the queue.
+    fn admit(&mut self) -> Result<tokio::sync::mpsc::Permit<'_, InputWork>, InputRefused> {
+        if self.work.is_closed() {
+            return Err(InputRefused::Stopped);
+        }
+        // Nobody else adds, so the room can only grow after this look.
+        if self.work.capacity() <= 1 {
+            if !self.after_gap {
+                self.after_gap = self.work.try_send(InputWork::ReleaseHeld).is_ok();
+            }
+            return Err(InputRefused::Full);
+        }
+        let room = self.work.try_reserve().map_err(|_| InputRefused::Stopped)?;
+        self.after_gap = false;
+        Ok(room)
+    }
+}
+
 /// Deliver one batch through its lease and build its acknowledgement.
 async fn run_input_job(
     session: Weak<MediaSession>,
     session_id: &WindowSessionId,
-    lease: Arc<dyn cua_spacesd_provider_api::InteractiveInputLease>,
+    lease: Arc<dyn InteractiveInputLease>,
     batch: InteractiveInputBatch,
     through: u64,
     announced: crate::input_activity::Announced,
@@ -769,7 +829,7 @@ impl Viewer {
             last_geometry_revision: 0,
             latest_snapshot: None,
             input_events_dispatched: Arc::new(AtomicU64::new(0)),
-            input_jobs: None,
+            input_queue: None,
         }
     }
 
@@ -1054,24 +1114,34 @@ impl Viewer {
             }
             Err(error) => return Some(nack(through, provider_code(&error), error.message)),
         };
+        let room = match self.input_worker().admit() {
+            Ok(room) => room,
+            Err(InputRefused::Full) => {
+                return Some(nack(
+                    through,
+                    ActionErrorCode::RateLimited,
+                    "the target is too far behind on input; this batch was dropped".into(),
+                ));
+            }
+            Err(InputRefused::Stopped) => {
+                return Some(nack(
+                    through,
+                    ActionErrorCode::DeliveryFailed,
+                    "the input worker stopped".into(),
+                ));
+            }
+        };
         // Presence: this viewer's principal now drives the pointer; the
         // cursor-shape probe waits for (and aborts on) this injection.
         let announced = crate::input_activity::global().announce(&principal.id);
         let (done, finished) = tokio::sync::oneshot::channel();
-        let job = InputJob {
+        room.send(InputWork::Deliver(InputJob {
             lease,
             batch,
             through,
             announced,
             done,
-        };
-        if let Err(tokio::sync::mpsc::error::SendError(job)) = self.input_worker().send(job) {
-            return Some(nack(
-                job.through,
-                ActionErrorCode::DeliveryFailed,
-                "the input worker stopped".into(),
-            ));
-        }
+        }));
         // The worker acknowledges the batch itself. A quick delivery (every
         // native session) is acknowledged before this returns; a slow one
         // (tool-backed Hyprland input) is acknowledged when it finishes,
@@ -1081,18 +1151,28 @@ impl Viewer {
     }
 
     /// The ordered input worker of this socket, started on first use.
-    fn input_worker(&mut self) -> &tokio::sync::mpsc::UnboundedSender<InputJob> {
+    fn input_worker(&mut self) -> &mut InputQueue {
         let session_id = self.session_id();
         let shared = self.shared.clone();
         let dispatched = self.input_events_dispatched.clone();
         let workers = self.session.input_workers.clone();
         let session = Arc::downgrade(&self.session);
-        self.input_jobs.get_or_insert_with(|| {
-            let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<InputJob>();
+        self.input_queue.get_or_insert_with(|| {
+            let (jobs, mut queue) = InputQueue::new();
             workers.fetch_add(1, Ordering::AcqRel);
             tokio::spawn(async move {
-                let mut used = None;
-                while let Some(job) = queue.recv().await {
+                let mut used: Option<Arc<dyn InteractiveInputLease>> = None;
+                while let Some(work) = queue.recv().await {
+                    let job = match work {
+                        InputWork::Deliver(job) => job,
+                        InputWork::ReleaseHeld => {
+                            if let Some(lease) = used.clone() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || lease.release_all()).await;
+                            }
+                            continue;
+                        }
+                    };
                     used = Some(job.lease.clone());
                     let ack = run_input_job(
                         session.clone(),

@@ -108,11 +108,15 @@ fn screenshot_frame(frame: &Value, (ox, oy): (f64, f64), scale: f64) -> Option<V
     let y = frame.get("y")?.as_f64()?;
     let w = frame.get("w")?.as_f64()?;
     let h = frame.get("h")?.as_f64()?;
+    let left = ((x - ox) * scale).round() as i64;
+    let top = ((y - oy) * scale).round() as i64;
+    let right = ((x - ox + w) * scale).round() as i64;
+    let bottom = ((y - oy + h) * scale).round() as i64;
     Some(json!({
-        "x": ((x - ox) * scale).round() as i64,
-        "y": ((y - oy) * scale).round() as i64,
-        "w": (w * scale).round() as i64,
-        "h": (h * scale).round() as i64,
+        "x": left,
+        "y": top,
+        "w": right - left,
+        "h": bottom - top,
     }))
 }
 
@@ -213,5 +217,30 @@ mod tests {
         let elements = vec![json!({"frame": {"x": 1, "y": 2, "w": 3, "h": 4}})];
         let out = with_screenshot_frames(elements, (0.0, 0.0), 0.0);
         assert!(out[0].get("screenshot_frame").is_none());
+    }
+
+    #[test]
+    fn screenshot_frame_width_matches_the_rounded_edge_span() {
+        let elements = vec![json!({"frame": {"x": 1.0, "y": 2.0, "w": 11.0, "h": 11.0}})];
+        let out = with_screenshot_frames(elements, (0.0, 0.0), 0.5);
+        let sf = &out[0]["screenshot_frame"];
+        let left = sf["x"].as_i64().unwrap();
+        let top = sf["y"].as_i64().unwrap();
+        let w = sf["w"].as_i64().unwrap();
+        let h = sf["h"].as_i64().unwrap();
+        assert_eq!(left, 1, "round(1.0 * 0.5) = round(0.5) = 1");
+        assert_eq!(top, 1, "round(2.0 * 0.5) = round(1.0) = 1");
+        let right = ((1.0 + 11.0) * 0.5_f64).round() as i64;
+        let bottom = ((2.0 + 11.0) * 0.5_f64).round() as i64;
+        assert_eq!(
+            w,
+            right - left,
+            "width must equal the rounded right edge minus the rounded left edge"
+        );
+        assert_eq!(
+            h,
+            bottom - top,
+            "height must equal the rounded bottom edge minus the rounded top edge"
+        );
     }
 }

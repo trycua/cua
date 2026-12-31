@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.36.29](https://github.com/trycua/cua/compare/cua-sdk-v0.36.28...cua-sdk-v0.36.29) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cluster:** refuse jobs no host runs, and bound pool snapshots ([#11536](https://github.com/trycua/cua/issues/11536)) ([b0c7b53](https://github.com/trycua/cua/commit/b0c7b53e8bfaf08cf042149e01dd5a5292aae194))
+* **compat,daemon:** bound what guests make the gateway hold, retry the last volume save, check a home's pinned runs ([#11531](https://github.com/trycua/cua/issues/11531)) ([295bb24](https://github.com/trycua/cua/commit/295bb24c1127b3c722b18c9349e510b84929ff72))
+* **cua-agents:** keep waiting through a lost connection and skip an endless event line ([#11513](https://github.com/trycua/cua/issues/11513)) ([f44b801](https://github.com/trycua/cua/commit/f44b8018bf44b5181db05f505ed18b5b31ef5022))
+* **cua-byoc:** keep sandboxes out of the share edge's open firewall and stop sweeping live edges ([#11512](https://github.com/trycua/cua/issues/11512)) ([b80605e](https://github.com/trycua/cua/commit/b80605e19146a9ef0540ef124e0354a138a4e7c2))
+* **cua-disk:** keep build outputs that VMs are backed by ([#11518](https://github.com/trycua/cua/issues/11518)) ([6f967f3](https://github.com/trycua/cua/commit/6f967f3c305a58f23cd92d27ed85cbd8aaae07b1))
+* **cua-home:** never take a busy server's socket for an abandoned one ([#11537](https://github.com/trycua/cua/issues/11537)) ([b8a6b56](https://github.com/trycua/cua/commit/b8a6b56864e100afa5e2b28cd2b231f0ab607d4c))
+* **cua-host:** keep a stopped direct host stopped after a login or update ([#11542](https://github.com/trycua/cua/issues/11542)) ([9cde840](https://github.com/trycua/cua/commit/9cde840c579a489cfa9eb1702b6681d8518cff0c))
+* **cua-icon-cache,cua-media-client:** keep names a Space chooses out of long-lived memory ([#11525](https://github.com/trycua/cua/issues/11525)) ([3edd3a6](https://github.com/trycua/cua/commit/3edd3a612ab62789ee517095c1439186a89649fd))
+* **cua-sdk:** close data-loss, secret-leak and hang bugs in the TypeScript SDK ([#11544](https://github.com/trycua/cua/issues/11544)) ([5de17e3](https://github.com/trycua/cua/commit/5de17e30af5b58101fbd4965d3d4e96fb0e82850))
+* **cua-spaces-ext:** keep the work of an agent run that died before its save ([#11526](https://github.com/trycua/cua/issues/11526)) ([6022def](https://github.com/trycua/cua/commit/6022defd516e709bc35903a6855d84aafaa1cf7a))
+* **cua-spaces,cua-snapshot-sync:** bound what an editor's checkpoint copy can reach ([#11500](https://github.com/trycua/cua/issues/11500)) ([7d22f54](https://github.com/trycua/cua/commit/7d22f547dcb52c4f7714adc596711d61aa0d1a1e))
+* **cua-spaces:** keep an existing Space when a create reuses its name, and fail unshare when shares can't be read ([#11533](https://github.com/trycua/cua/issues/11533)) ([0b57d15](https://github.com/trycua/cua/commit/0b57d150dfbdffdafe0d900352f411771264dfaf))
+* **cua-vmm:** fail closed on guest secrets, keep VM state private, bound hostile images ([#11511](https://github.com/trycua/cua/issues/11511)) ([b9cd4f2](https://github.com/trycua/cua/commit/b9cd4f2cfb0c685539069b2240e7c31b5df3b48c))
+* **cua-volume,cua-image:** bound the memory and disk that restores, large writes and Dockerfiles take ([#11540](https://github.com/trycua/cua/issues/11540)) ([d8bc388](https://github.com/trycua/cua/commit/d8bc388f360d5103ec91512aa6a0e0fc2ebf52b2))
+* **cua-volume:** keep conflict copies of long names and answer large conditional writes ([#11502](https://github.com/trycua/cua/issues/11502)) ([1cdffa4](https://github.com/trycua/cua/commit/1cdffa4289dd435862fb2695bbe97c9370610810))
+* **cua:** bound what remotes make snapshot copies, the repo cache and the viewer do ([#11519](https://github.com/trycua/cua/issues/11519)) ([b31ec5f](https://github.com/trycua/cua/commit/b31ec5f4ad2a80578c7ef162ee186f3213d1f4c4))
+* **cua:** keep sandbox tokens, exec words and guest output within bounds ([#11524](https://github.com/trycua/cua/issues/11524)) ([e59ecd7](https://github.com/trycua/cua/commit/e59ecd793f102a7f6ef805eab6cb2340ef542f31))
+* **deps:** bump ws to 8.23.4/7.5.16 and js-yaml to 4.3.3/3.15.3 ([#11549](https://github.com/trycua/cua/issues/11549)) ([6944d0c](https://github.com/trycua/cua/commit/6944d0c8e74cbc3445c8933048d57f01d69ff59b))
+* **host,daemon:** keep account tokens to their own relay, fit any error in a status ([#11505](https://github.com/trycua/cua/issues/11505)) ([8236758](https://github.com/trycua/cua/commit/8236758d1fee8b751accc135b8bf1c5439fcdd23))
+* **keyvault:** keep sign-in requests to signing in ([#11499](https://github.com/trycua/cua/issues/11499)) ([db7af78](https://github.com/trycua/cua/commit/db7af783da163aa91c4e06e209c63d80bbd3ec0a))
+* **spacesd-html5:** stop endless conflict copies and bound browser audio ([#11506](https://github.com/trycua/cua/issues/11506)) ([dcb9319](https://github.com/trycua/cua/commit/dcb931950cd49719300d866f56757e08feff43f7))
+* **teleport:** erase wiped localStorage from disk and keep private data home ([#11507](https://github.com/trycua/cua/issues/11507)) ([12a0d2e](https://github.com/trycua/cua/commit/12a0d2e6ec8b2e0c4eb4d722f35ec01aa2ed1251))
+
 ## [0.36.28](https://github.com/trycua/cua/compare/cua-sdk-v0.36.27...cua-sdk-v0.36.28) (2026-12-30)
 
 

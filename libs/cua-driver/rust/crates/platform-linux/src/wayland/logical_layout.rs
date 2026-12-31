@@ -478,6 +478,16 @@ pub(crate) fn desktop_layout(named: bool) -> anyhow::Result<Option<DesktopLayout
     }))
 }
 
+/// The logical desktop frame of a KWin or Mutter session without invoking
+/// the KWin distortion helper. Returns `None` on compositors that do not
+/// expose one through `zxdg_output_manager_v1` here.
+pub(super) fn desktop_frame() -> anyhow::Result<Option<DesktopFrame>> {
+    let Some((compositor, outputs)) = query(false)? else {
+        return Ok(None);
+    };
+    Ok(Some(frame_of(compositor, &outputs)?))
+}
+
 /// The largest output scale of a KWin or Mutter desktop, which KWin also runs
 /// XWayland at.
 pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {

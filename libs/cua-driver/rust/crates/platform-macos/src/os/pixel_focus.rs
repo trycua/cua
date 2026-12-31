@@ -66,12 +66,19 @@ fn background_focus_next(foreground: bool, result: Result<(), &Refusal>) -> Focu
 
 /// Match the window pixels used by the click. Without a screenshot, let the
 /// click report its own refusal instead of checking focus at an unscaled point.
-fn native_focus_point(os: &Native, click: &FocusClick<'_>, foreground: bool) -> Option<(f64, f64)> {
+fn native_focus_point(os: &Native, click: &FocusClick<'_>) -> Option<(f64, f64)> {
+    if click.native {
+        return Some(click.point);
+    }
+    let window_id = click.window_id?;
     let pid = click.pid as i32;
-    let window_id = click.window_id.map(|id| id as u32);
-    os.screenshot_scale(&click.call(foreground), pid, window_id)
-        .ok()
-        .map(|ratio| (click.point.0 * ratio, click.point.1 * ratio))
+    let scale = os
+        .state
+        .snapshots
+        .screenshot_context(pid, Some(window_id), click.parent.session())
+        .ok()?
+        .scale;
+    Some((click.point.0 * scale, click.point.1 * scale))
 }
 
 /// Focus the widget at a point, preserving the selection of an already focused field.
@@ -84,7 +91,7 @@ pub(super) async fn focus_by_pixel(
     let pid = click.pid as i32;
     let window_id = click.window_id.map(|id| id as u32);
     let point = if target.is_none() {
-        native_focus_point(os, &click, foreground)
+        native_focus_point(os, &click)
     } else {
         None
     };
@@ -367,18 +374,19 @@ mod tests {
             state: Arc::new(State::new(false, true, None)),
         };
         let parent = Call::parse(&json!({"session": "focus-scale"}));
-        let check = |native, foreground| {
+        let check = |native, window_id| {
             let click = FocusClick {
                 pid: 1,
-                window_id: Some(2),
+                window_id,
                 point: (200.0, 300.0),
                 parent: &parent,
                 native,
             };
-            native_focus_point(&os, &click, foreground)
+            native_focus_point(&os, &click)
         };
-        assert_eq!(check(false, false), None);
-        assert_eq!(check(true, false), Some((200.0, 300.0)));
+        assert_eq!(check(false, Some(2)), None);
+        assert_eq!(check(false, None), None);
+        assert_eq!(check(true, Some(2)), Some((200.0, 300.0)));
         os.state.snapshots.publish_for_session(
             1,
             2,
@@ -386,10 +394,9 @@ mod tests {
             parent.session(),
             Some(2.0),
         );
-        for foreground in [false, true] {
-            assert_eq!(check(false, foreground), Some((400.0, 600.0)));
-            assert_eq!(check(true, foreground), Some((200.0, 300.0)));
-        }
+        assert_eq!(check(false, Some(2)), Some((400.0, 600.0)));
+        assert_eq!(check(false, None), None);
+        assert_eq!(check(true, Some(2)), Some((200.0, 300.0)));
     }
 
     #[test]

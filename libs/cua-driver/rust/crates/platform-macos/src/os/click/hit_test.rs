@@ -40,10 +40,10 @@ pub(super) fn element_at(pid: i32, window_id: u32, (x, y): (f64, f64)) -> Option
     }
 }
 
-/// The menu check already reads the role of the element at the point.
-pub(super) struct HitElement {
-    element: Ax,
-    focusable_role: bool,
+/// The menu check already reads the element at the point, and its focusability for `focus`.
+pub(super) struct UnderPoint {
+    element: Option<Ax>,
+    focusable_role: Option<bool>,
 }
 
 pub(super) fn focusable_role(role: Option<&str>) -> bool {
@@ -58,17 +58,20 @@ pub(super) async fn refuse_menu_at(
     wid: u32,
     point: (f64, f64),
     context: bool,
-) -> Result<Option<Option<HitElement>>, Refusal> {
+    focus_only: bool,
+) -> Result<Option<UnderPoint>, Refusal> {
     snapshot.invalidate_on_screen_if_epoch_changed();
     let mut windows = std::mem::take(snapshot.on_screen_mut());
     let read = spawn_blocking(move || {
         let mut waited = false;
-        let element = element_at(pid, wid, point);
-        let role = element
-            .as_ref()
-            .and_then(|element| unsafe { copy_string_attr(**element, "AXRole") });
+        let mut focusable = None;
+        let hit = element_at(pid, wid, point);
         windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
-        let refusal = element.as_ref().and_then(|element| {
+        let refusal = hit.as_ref().and_then(|element| {
+            let role = unsafe { copy_string_attr(**element, "AXRole") };
+            if focus_only {
+                focusable = Some(focusable_role(role.as_deref()));
+            }
             menu::raise::background_menu_refusal(
                 (pid, wid),
                 None,
@@ -79,18 +82,17 @@ pub(super) async fn refuse_menu_at(
                 &mut waited,
             )
         });
-        let hit = element.map(|element| HitElement {
-            element,
-            focusable_role: focusable_role(role.as_deref()),
-        });
-        (refusal, hit, windows, waited)
+        (refusal, hit, focusable, windows, waited)
     })
     .await;
     match read {
         Ok((Some(refusal), ..)) => Err(refusal),
-        Ok((None, hit, windows, false)) => {
+        Ok((None, element, focusable_role, windows, false)) => {
             *snapshot.on_screen_mut() = windows;
-            Ok(Some(hit))
+            Ok(Some(UnderPoint {
+                element,
+                focusable_role,
+            }))
         }
         Ok(_) | Err(_) => {
             snapshot.invalidate_after_mutation();
@@ -114,7 +116,7 @@ pub(super) async fn press_under_point(
     wid: u32,
     point: (f64, f64),
     focus_only: bool,
-    under_point: Option<Option<HitElement>>,
+    under_point: Option<UnderPoint>,
 ) -> Result<DeliveryOutcome, Option<FailedPress>> {
     let watch_page = watches_page_after_press();
     let mut read = std::mem::take(snapshot);
@@ -171,13 +173,16 @@ pub(super) enum HitTestTarget {
 /// Reuse the menu check's hit and focusability, including a miss or an unreadable role.
 /// A wait during the check invalidates both observations.
 fn resolve_hit_test_target(
-    under_point: Option<Option<HitElement>>,
+    under_point: Option<UnderPoint>,
     focus_only: bool,
     read_hit: impl FnOnce() -> Option<Ax>,
 ) -> Option<HitTestTarget> {
     let (hit, cached_focusable) = match under_point {
-        Some(Some(hit)) => (hit.element, Some(hit.focusable_role)),
-        Some(None) => return None,
+        Some(UnderPoint {
+            element: Some(element),
+            focusable_role,
+        }) => (element, focusable_role),
+        Some(UnderPoint { element: None, .. }) => return None,
         None => (read_hit()?, None),
     };
     let element = *hit;

@@ -52,7 +52,7 @@ use element::{
     ensure_enabled, ensure_observed_identity, ensure_sheet_target, resolve_element_click_action,
     validate_click_action, Admitted, AdmittedClick, ElementClick,
 };
-use hit_test::{press_under_point, refuse_menu_at, HitElement};
+use hit_test::{press_under_point, refuse_menu_at, UnderPoint};
 use link::{resolve_live_link_point, PixelElementOrigin};
 use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -108,7 +108,7 @@ pub(crate) struct PixelClick {
 struct PixelFacts {
     snapshot: ActionWindowSnapshot,
     /// The element read at the point, or `None` when it must be read again.
-    under_point: Option<Option<HitElement>>,
+    under_point: Option<UnderPoint>,
     /// A press of the element there failed, with this app in front before it.
     failed_press: Option<Option<i32>>,
 }
@@ -445,7 +445,8 @@ impl Native {
             }
             let menu_started = Instant::now();
             let context = button == "right";
-            let checked = refuse_menu_at(&mut snapshot, pid, wid, aim.screen, context).await;
+            let focus = action == "focus";
+            let checked = refuse_menu_at(&mut snapshot, pid, wid, aim.screen, context, focus).await;
             steps.add("menu_check_ms", menu_started);
             under_point = checked?;
         }

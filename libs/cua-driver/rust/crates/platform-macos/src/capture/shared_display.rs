@@ -100,6 +100,21 @@ const SLOW_STEP_TIMING_THRESHOLD_MS: u64 = 500;
 /// Maximum wait when reading the main screen's `visibleFrame` on thread 0 on a
 /// cache miss (always clamped to the caller's remaining deadline).
 const VISIBLE_FRAME_MAX_WAIT: Duration = Duration::from_secs(2);
+/// Maximum wait for the Open/Save panel check during a staged display-frame
+/// crop (always clamped to the caller's remaining capture deadline).
+///
+/// The panel check talks to LaunchServices (`GetProcessForPID`) and the panel
+/// service's own WindowServer connection, which can stall independently of the
+/// main window-capture path (for example during concurrent app launches or
+/// behind an earlier stalled probe). When this sub-budget expires while outer
+/// capture budget remains, the crop fails closed with
+/// [`SkipReason::PanelCheckTimedOut`] and hands the remaining budget to native
+/// capture (mirroring [`VISIBLE_FRAME_MAX_WAIT`]) instead of burning the entire
+/// capture deadline. When `display_frame_info` satisfies `displays`/`winlist`
+/// and `parent` is cached, `CropStep::Panel` is the only WindowServer RPC in
+/// `shared_display`, so that handoff relies on the native capture single-flight
+/// gates and `route_recording` skipping `screencapture` on SCK stall/timeout.
+const PANEL_CHECK_MAX_WAIT: Duration = Duration::from_secs(1);
 /// Coordinate tolerance (points) when matching the full-display Dock backing
 /// window or `NSScreen.frame` against `CGDisplayBounds`.
 const FRAME_MATCH_EPSILON: f64 = 0.5;
@@ -115,6 +130,7 @@ pub(super) enum SkipReason {
     NotMainDisplay,
     HasParent,
     OpenSavePanel,
+    PanelCheckTimedOut,
     Occluded(OcclusionReason),
     InvalidFrame,
     ScaleMismatch,
@@ -148,6 +164,7 @@ impl fmt::Display for SkipReason {
             Self::NotMainDisplay => f.write_str("not_main_display"),
             Self::HasParent => f.write_str("has_parent"),
             Self::OpenSavePanel => f.write_str("open_save_panel"),
+            Self::PanelCheckTimedOut => f.write_str("panel_check_timed_out"),
             Self::Occluded(OcclusionReason::Window { layer }) => {
                 write!(f, "occluded: layer {layer}")
             }
@@ -322,7 +339,7 @@ pub(super) fn ok_attempt(ms: u64, timings: &StepTimings) -> ShotAttempt {
 /// Build the diagnostic [`ShotAttempt`] recorded when [`try_crop_window`]
 /// declines a staged display frame, attaching per-step timings when `ms`
 /// exceeds [`SLOW_STEP_TIMING_THRESHOLD_MS`] or `reason` is
-/// [`SkipReason::TimedOut`].
+/// [`SkipReason::TimedOut`] or [`SkipReason::PanelCheckTimedOut`].
 pub(super) fn skip_attempt_with_timings(
     reason: SkipReason,
     ms: u64,
@@ -335,7 +352,12 @@ pub(super) fn skip_attempt_with_timings(
         _ => AttemptOutcome::Skipped,
     };
     let detail = match timings {
-        Some(timings) if reason == SkipReason::TimedOut || ms > SLOW_STEP_TIMING_THRESHOLD_MS => {
+        Some(timings)
+            if matches!(
+                reason,
+                SkipReason::TimedOut | SkipReason::PanelCheckTimedOut
+            ) || ms > SLOW_STEP_TIMING_THRESHOLD_MS =>
+        {
             format!("{reason} ({})", timings.format_summary())
         }
         _ => reason.to_string(),
@@ -430,8 +452,9 @@ where
 /// same saturated WindowServer made both fail, so there is no separate
 /// sub-budget: the worker may use the whole deadline, and a timeout here ends
 /// the capture instead of handing off (see `capture::route_after_shared_display`).
-/// Clean refusals (covered, off screen, stale, ...) still return as soon as
-/// they are known and hand the remaining budget to native capture.
+/// Clean refusals (covered, off screen, stale, panel, or a panel check
+/// hitting [`PANEL_CHECK_MAX_WAIT`] while budget remains) still return as soon
+/// as they are known and hand the remaining budget to native capture.
 fn run_try_crop_window<T, F>(
     gate: &Arc<SingleFlight>,
     seen: &WindowDescription,
@@ -776,11 +799,19 @@ where
     time_step(tracker, CropStep::Dock, &now, || {
         check_occlusion(seen, &display.frame, &front_to_back, deadline)
     })?;
-    check_deadline(now(), deadline)?;
-    let Bounded::Ready(is_panel) =
-        time_step(tracker, CropStep::Panel, &now, || is_panel(seen, deadline))
-    else {
-        return Err(SkipReason::TimedOut);
+    let panel_started = now();
+    check_deadline(panel_started, deadline)?;
+    let panel_deadline = panel_started
+        .checked_add(PANEL_CHECK_MAX_WAIT)
+        .map_or(deadline, |cap| cap.min(deadline));
+    let Bounded::Ready(is_panel) = time_step(tracker, CropStep::Panel, &now, || {
+        is_panel(seen, panel_deadline)
+    }) else {
+        return Err(if panel_deadline < deadline && now() < deadline {
+            SkipReason::PanelCheckTimedOut
+        } else {
+            SkipReason::TimedOut
+        });
     };
     if is_panel {
         return Err(SkipReason::OpenSavePanel);
@@ -3575,7 +3606,10 @@ mod tests {
                 },
                 |seen, passed_deadline| {
                     assert_eq!(seen, &target);
-                    assert_eq!(passed_deadline, deadline);
+                    assert!(
+                        passed_deadline <= Instant::now() + PANEL_CHECK_MAX_WAIT
+                            && passed_deadline <= deadline
+                    );
                     assert!(!snapshot_ptr.get().is_null(), "panel runs after occlusion");
                     Bounded::Ready(false)
                 },
@@ -3684,11 +3718,33 @@ mod tests {
             .err(),
             Some(SkipReason::OpenSavePanel)
         );
+        // A panel-check timeout that hits `PANEL_CHECK_MAX_WAIT` while outer
+        // capture budget remains fails closed as `PanelCheckTimedOut` (handing
+        // off to native capture) instead of burning the entire 5 s deadline.
         assert_eq!(
             try_crop_window_with(
                 &target,
                 false,
                 deadline,
+                Instant::now,
+                &StepTracker::new(),
+                |_| Bounded::Ready(vec![main_display.clone()]),
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                |_| Bounded::Ready(Arc::from([target.clone()])),
+                |_, _, _, _| Ok(()),
+                |_, _| Bounded::TimedOut,
+            )
+            .err(),
+            Some(SkipReason::PanelCheckTimedOut)
+        );
+        // When the outer deadline is within `PANEL_CHECK_MAX_WAIT`, a panel
+        // timeout reports `TimedOut` (no remaining budget to hand off).
+        assert_eq!(
+            try_crop_window_with(
+                &target,
+                false,
+                Instant::now() + PANEL_CHECK_MAX_WAIT / 2,
                 Instant::now,
                 &StepTracker::new(),
                 |_| Bounded::Ready(vec![main_display.clone()]),
@@ -3847,11 +3903,166 @@ mod tests {
         // off early only handed a saturated WindowServer to cold native
         // captures, which then failed too.
         assert_eq!(VISIBLE_FRAME_MAX_WAIT, Duration::from_secs(2));
+        assert_eq!(PANEL_CHECK_MAX_WAIT, Duration::from_secs(1));
         let gate = Arc::new(SingleFlight::new(Duration::ZERO));
         let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
         let outer = Instant::now() + Duration::from_secs(5);
         let (observed, _) = run_try_crop_window(&gate, &target, false, outer, |_, d, _, _| Ok(d));
         assert_eq!(observed, Ok(outer));
+    }
+
+    #[test]
+    fn panel_check_respects_sub_budget_and_fails_closed() {
+        use std::cell::Cell;
+
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let main_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(1.0),
+            mirrored: false,
+        };
+        let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
+        let t0 = Instant::now();
+        let outer = t0 + Duration::from_secs(5);
+
+        // 1. Sub-budget caps `is_panel` deadline to `PANEL_CHECK_MAX_WAIT` even
+        //    when ~4.88 s of the 5 s capture deadline remain, and fails closed
+        //    as `PanelCheckTimedOut` when the sub-budget expires.
+        let clock = Cell::new(t0 + Duration::from_millis(122));
+        let tracker = StepTracker::new();
+        let seen_deadline = Cell::new(None);
+        let err = try_crop_window_with(
+            &target,
+            false,
+            outer,
+            || clock.get(),
+            &tracker,
+            |_| Bounded::Ready(vec![main_display.clone()]),
+            |_, _| Bounded::Ready(Some(None)),
+            || Some(png.clone()),
+            |_| Bounded::Ready(Arc::from([target.clone()])),
+            |_, _, _, _| Ok(()),
+            |_, d| {
+                seen_deadline.set(Some(d));
+                clock.set(d);
+                Bounded::TimedOut
+            },
+        )
+        .err();
+        assert_eq!(err, Some(SkipReason::PanelCheckTimedOut));
+        assert_eq!(
+            seen_deadline.get(),
+            Some(t0 + Duration::from_millis(122) + PANEL_CHECK_MAX_WAIT)
+        );
+        let timings = tracker.snapshot(clock.get());
+        assert_eq!(timings.panel_ms, PANEL_CHECK_MAX_WAIT.as_millis() as u64);
+
+        // Even a 0 ms fast-fail on a stalled panel gate carries timing details
+        // and maps to `AttemptOutcome::Skipped` (handing off to native capture).
+        let fast_skip = skip_attempt_with_timings(
+            SkipReason::PanelCheckTimedOut,
+            0,
+            Some(&StepTimings::default()),
+        );
+        assert_eq!(fast_skip.outcome, AttemptOutcome::Skipped);
+        assert_eq!(
+            fast_skip.detail.as_deref(),
+            Some(
+                "panel_check_timed_out (displays_ms=0 parent_ms=0 panel_ms=0 winlist_ms=0 dock_ms=0 read_crop_ms=0 verify_ms=0)"
+            )
+        );
+
+        // 2. If `is_panel` overshoots the outer deadline, report `TimedOut`.
+        let clock = Cell::new(t0 + Duration::from_millis(122));
+        let err = try_crop_window_with(
+            &target,
+            false,
+            outer,
+            || clock.get(),
+            &StepTracker::new(),
+            |_| Bounded::Ready(vec![main_display.clone()]),
+            |_, _| Bounded::Ready(Some(None)),
+            || Some(png.clone()),
+            |_| Bounded::Ready(Arc::from([target.clone()])),
+            |_, _, _, _| Ok(()),
+            |_, _| {
+                clock.set(outer);
+                Bounded::TimedOut
+            },
+        )
+        .err();
+        assert_eq!(err, Some(SkipReason::TimedOut));
+
+        // 3. When less than `PANEL_CHECK_MAX_WAIT` remains on entry, `is_panel`
+        //    is clamped to `outer` and timeout reports `TimedOut`.
+        let clock = Cell::new(outer - Duration::from_millis(200));
+        let seen_deadline = Cell::new(None);
+        let err = try_crop_window_with(
+            &target,
+            false,
+            outer,
+            || clock.get(),
+            &StepTracker::new(),
+            |_| Bounded::Ready(vec![main_display.clone()]),
+            |_, _| Bounded::Ready(Some(None)),
+            || Some(png.clone()),
+            |_| Bounded::Ready(Arc::from([target.clone()])),
+            |_, _, _, _| Ok(()),
+            |_, d| {
+                seen_deadline.set(Some(d));
+                Bounded::TimedOut
+            },
+        )
+        .err();
+        assert_eq!(seen_deadline.get(), Some(outer));
+        assert_eq!(err, Some(SkipReason::TimedOut));
+
+        // 4. Exact boundary `panel_started == outer - PANEL_CHECK_MAX_WAIT`
+        //    clamps `panel_deadline == outer` and returns `TimedOut`.
+        let clock = Cell::new(outer - PANEL_CHECK_MAX_WAIT);
+        let seen_deadline = Cell::new(None);
+        let err = try_crop_window_with(
+            &target,
+            false,
+            outer,
+            || clock.get(),
+            &StepTracker::new(),
+            |_| Bounded::Ready(vec![main_display.clone()]),
+            |_, _| Bounded::Ready(Some(None)),
+            || Some(png.clone()),
+            |_| Bounded::Ready(Arc::from([target.clone()])),
+            |_, _, _, _| Ok(()),
+            |_, d| {
+                seen_deadline.set(Some(d));
+                Bounded::TimedOut
+            },
+        )
+        .err();
+        assert_eq!(seen_deadline.get(), Some(outer));
+        assert_eq!(err, Some(SkipReason::TimedOut));
+
+        // 5. 0 ms fast-fail (stalled panel gate) with remaining outer budget
+        //    returns `PanelCheckTimedOut` immediately with `panel_ms == 0`.
+        let clock = Cell::new(t0 + Duration::from_millis(122));
+        let tracker = StepTracker::new();
+        let err = try_crop_window_with(
+            &target,
+            false,
+            outer,
+            || clock.get(),
+            &tracker,
+            |_| Bounded::Ready(vec![main_display]),
+            |_, _| Bounded::Ready(Some(None)),
+            || Some(png),
+            |_| Bounded::Ready(Arc::from([target.clone()])),
+            |_, _, _, _| Ok(()),
+            |_, _| Bounded::TimedOut,
+        )
+        .err();
+        assert_eq!(err, Some(SkipReason::PanelCheckTimedOut));
+        assert_eq!(tracker.snapshot(clock.get()).panel_ms, 0);
     }
 
     #[test]

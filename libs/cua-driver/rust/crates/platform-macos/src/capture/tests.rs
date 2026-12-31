@@ -395,6 +395,7 @@ fn shared_display_clean_refusal_falls_back_to_screencapturekit_with_remaining_de
         (SkipReason::Stale, AttemptOutcome::Skipped),
         (SkipReason::OffScreen, AttemptOutcome::Skipped),
         (SkipReason::OpenSavePanel, AttemptOutcome::Skipped),
+        (SkipReason::PanelCheckTimedOut, AttemptOutcome::Skipped),
         (SkipReason::HasParent, AttemptOutcome::Skipped),
         (SkipReason::InvalidFrame, AttemptOutcome::Skipped),
         (SkipReason::WorkerStalled, Stalled),

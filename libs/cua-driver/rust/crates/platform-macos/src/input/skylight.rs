@@ -17,7 +17,7 @@ use crate::events::{AxSignal, AxWait};
 use crate::focus::front::Turn;
 use crate::focus::held_app::ActivationLease;
 use crate::key_focus_guard::KEY_FOCUS;
-use core_graphics::geometry::CGPoint;
+use core_graphics::geometry::{CGPoint, CGRect};
 use cua_driver_core::{
     desktop_state::{desktop, Dispatch, Mode, Window, Worker},
     os::{Refusal, RefusalCode},
@@ -123,6 +123,9 @@ symbols! {
     fn iterator_advance_fn(*const c_void) -> bool = c"SLSWindowIteratorAdvance";
     fn iterator_parent_id_fn(*const c_void) -> u32 = c"SLSWindowIteratorGetParentID";
     fn iterator_window_id_fn(*const c_void) -> u32 = c"SLSWindowIteratorGetWindowID";
+    fn iterator_pid_fn(*const c_void) -> pid_t = c"SLSWindowIteratorGetPID";
+    fn iterator_level_fn(*const c_void) -> i32 = c"SLSWindowIteratorGetLevel";
+    fn iterator_bounds_fn(*const c_void) -> CGRect = c"SLSWindowIteratorGetBounds";
     /// `(cid, psn, out connection)`: the WindowServer connection of a process.
     fn connection_for_psn_fn(u32, *const Psn, *mut u32) -> i32
         = c"SLSGetConnectionIDForPSN" | c"CGSGetConnectionIDForPSN";
@@ -1166,6 +1169,15 @@ pub fn main_connection_id() -> Option<u32> {
     connection_id_fn().map(|f| unsafe { f() })
 }
 
+/// Pay the one-time main WindowServer connection and `GetProcessForPID`
+/// LaunchServices check-in off the critical capture path.
+pub(crate) fn warm_process_lookup() {
+    let _ = main_connection_id();
+    if let Ok(pid) = pid_t::try_from(std::process::id()) {
+        let _ = process_psn_for_pid(pid);
+    }
+}
+
 /// The display whose menu bar belongs to the frontmost app: its UUID, or
 /// `"Main"` when all displays share one Space.
 pub(crate) fn active_menu_bar_display() -> Option<String> {
@@ -1448,28 +1460,38 @@ pub(crate) fn window_ids_of_pid(pid: pid_t) -> Option<Vec<u32>> {
     )
 }
 
-/// Read a window id list sized by `count` into a buffer filled by `list`.
-/// Windows created between the two calls get one retry with more room; a list
-/// that still fills the buffer is refused (`Err(WindowIdsReadError::Overflow)`)
-/// rather than truncated.
+/// Initial buffer size for `window_ids_result_with`. Reading
+/// directly into 64 slots avoids the separate `SLSGetWindowCount` round trip
+/// for processes with fewer than 64 windows (including idle panel services with
+/// 0–4 windows); larger lists still size via `count` and retry once with slack.
+const INITIAL_WINDOW_IDS_CAPACITY: usize = 64;
+
+/// Read a window id list via `list`, calling `count` only if the initial
+/// buffer fills. A list that still fills the retry buffer is refused
+/// (`Err(WindowIdsReadError::Overflow)`) rather than truncated.
 fn window_ids_result_with(
     mut count: impl FnMut() -> Option<usize>,
     mut list: impl FnMut(&mut [u32]) -> Option<usize>,
 ) -> Result<Vec<u32>, WindowIdsReadError> {
-    for slack in [16usize, 256] {
-        let capacity = count()
-            .and_then(|n| n.checked_add(slack))
-            .ok_or(WindowIdsReadError::QueryFailed)?;
-        let mut ids = vec![0u32; capacity];
-        let written = list(&mut ids).ok_or(WindowIdsReadError::QueryFailed)?;
-        if written >= capacity {
-            continue;
-        }
+    let mut ids = vec![0u32; INITIAL_WINDOW_IDS_CAPACITY];
+    let written = list(&mut ids).ok_or(WindowIdsReadError::QueryFailed)?;
+    if written < INITIAL_WINDOW_IDS_CAPACITY {
         ids.truncate(written);
         ids.retain(|id| *id != 0);
         return Ok(ids);
     }
-    Err(WindowIdsReadError::Overflow)
+    let capacity = count()
+        .and_then(|n| n.checked_add(256))
+        .ok_or(WindowIdsReadError::QueryFailed)?;
+    ids.clear();
+    ids.resize(capacity, 0);
+    let written = list(&mut ids).ok_or(WindowIdsReadError::QueryFailed)?;
+    if written >= capacity {
+        return Err(WindowIdsReadError::Overflow);
+    }
+    ids.truncate(written);
+    ids.retain(|id| *id != 0);
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -1478,6 +1500,90 @@ fn window_ids_with(
     list: impl FnMut(&mut [u32]) -> Option<usize>,
 ) -> Option<Vec<u32>> {
     window_ids_result_with(count, list).ok()
+}
+
+/// Minimal per-window geometry record read directly from `SLSWindowQueryWindows`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct QueriedWindowGeometry {
+    pub(crate) window_id: u32,
+    pub(crate) pid: i32,
+    pub(crate) layer: i32,
+    pub(crate) bounds: crate::windows::WindowBounds,
+}
+
+/// Read `(window_id, pid, layer, bounds)` for `ids` via `SLSWindowQueryWindows`
+/// without requesting names, titles, or `CGWindowList` dictionary payloads.
+///
+/// Returns `None` if any SkyLight symbol is unavailable, the query fails, or
+/// any returned entry has a non-positive PID or non-finite/negative size so
+/// callers can fall back cleanly to `CGWindowListCreateDescriptionFromArray`.
+pub(crate) fn query_window_geometries(ids: &[u32]) -> Option<Vec<QueriedWindowGeometry>> {
+    use core_foundation::{array::CFArray, base::TCFType, number::CFNumber};
+
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let cid = main_connection_id().filter(|&id| id != 0)?;
+    let query_windows = window_query_fn()?;
+    let copy_windows = query_result_windows_fn()?;
+    let advance = iterator_advance_fn()?;
+    let window_of = iterator_window_id_fn()?;
+    let pid_of = iterator_pid_fn()?;
+    let level_of = iterator_level_fn()?;
+    let bounds_of = iterator_bounds_fn()?;
+
+    let numbers: Vec<CFNumber> = ids
+        .iter()
+        .map(|&id| CFNumber::from(i64::from(id)))
+        .collect();
+    let cf_ids = CFArray::from_CFTypes(&numbers);
+    // SAFETY: `cf_ids` is a valid CFArray of CFNumber window ids; the returned
+    // query and iterator follow CoreFoundation create/copy ownership rules and
+    // are both released before returning.
+    unsafe {
+        let query = query_windows(cid, cf_ids.as_concrete_TypeRef() as *const c_void, 0);
+        if query.is_null() {
+            return None;
+        }
+        let iterator = copy_windows(query);
+        core_foundation::base::CFRelease(query as _);
+        if iterator.is_null() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        let mut ok = true;
+        while advance(iterator) {
+            let window_id = window_of(iterator);
+            let pid = pid_of(iterator);
+            let layer = level_of(iterator);
+            let rect = bounds_of(iterator);
+            if window_id == 0
+                || pid <= 0
+                || !rect.origin.x.is_finite()
+                || !rect.origin.y.is_finite()
+                || !rect.size.width.is_finite()
+                || !rect.size.height.is_finite()
+                || rect.size.width < 0.0
+                || rect.size.height < 0.0
+            {
+                ok = false;
+                break;
+            }
+            out.push(QueriedWindowGeometry {
+                window_id,
+                pid,
+                layer,
+                bounds: crate::windows::WindowBounds {
+                    x: rect.origin.x,
+                    y: rect.origin.y,
+                    width: rect.size.width,
+                    height: rect.size.height,
+                },
+            });
+        }
+        core_foundation::base::CFRelease(iterator as _);
+        ok.then_some(out)
+    }
 }
 
 /// [`window_parent_id`] for callers that must not read a failed query as "no
@@ -4624,10 +4730,10 @@ mod window_ids_tests {
 
     #[test]
     fn window_ids_are_read_whole_or_not_at_all() {
-        // A stable list is read once, without the zero padding.
+        // A small list fits in the initial buffer in one RPC without calling `count`.
         let mut lists = 0;
         let ids = window_ids_with(
-            || Some(2),
+            || panic!("count must be skipped when initial list buffer fits"),
             |buffer| {
                 lists += 1;
                 buffer[..2].copy_from_slice(&[28053, 28059]);
@@ -4637,32 +4743,86 @@ mod window_ids_tests {
         assert_eq!(ids, Some(vec![28053, 28059]));
         assert_eq!(lists, 1);
 
-        // Windows created after the count get one retry with more room.
+        // Filling the initial buffer triggers `count` and one retry with slack.
         let mut lists = 0;
+        let mut counts = 0;
         let ids = window_ids_with(
-            || Some(1),
+            || {
+                counts += 1;
+                Some(80)
+            },
             |buffer| {
                 lists += 1;
                 if lists == 1 {
                     buffer.fill(7);
                     return Some(buffer.len());
                 }
+                assert_eq!(buffer.len(), 80 + 256);
                 buffer[..3].copy_from_slice(&[7, 8, 9]);
                 Some(3)
             },
         );
         assert_eq!(ids, Some(vec![7, 8, 9]));
         assert_eq!(lists, 2);
+        assert_eq!(counts, 1);
 
         // A list that keeps filling the buffer is refused, never truncated.
         assert_eq!(
             window_ids_with(|| Some(1), |buffer| Some(buffer.len())),
             None
         );
-        // A failed count or list is refused.
-        assert_eq!(window_ids_with(|| None, |_| panic!("no count")), None);
-        assert_eq!(window_ids_with(|| Some(3), |_| None), None);
-        // A process without windows has an empty list.
-        assert_eq!(window_ids_with(|| Some(0), |_| Some(0)), Some(vec![]));
+        // A failed list or a failed `count` after overflow is refused.
+        assert_eq!(window_ids_with(|| panic!("no count"), |_| None), None);
+        assert_eq!(window_ids_with(|| None, |buffer| Some(buffer.len())), None);
+        // A process without windows finishes in one RPC without calling `count`.
+        assert_eq!(
+            window_ids_with(|| panic!("no count"), |_| Some(0)),
+            Some(vec![])
+        );
+        // `INITIAL_WINDOW_IDS_CAPACITY - 1` still fits without calling `count`.
+        let max_inline = super::INITIAL_WINDOW_IDS_CAPACITY - 1;
+        let ids = window_ids_with(
+            || panic!("no count at capacity - 1"),
+            |buffer| {
+                for (i, slot) in buffer[..max_inline].iter_mut().enumerate() {
+                    *slot = (i as u32) + 1;
+                }
+                Some(max_inline)
+            },
+        )
+        .unwrap();
+        assert_eq!(ids.len(), max_inline);
+        // Retry path strips embedded zeros and clears prior buffer entries.
+        let mut lists = 0;
+        let ids = window_ids_with(
+            || Some(4),
+            |buffer| {
+                lists += 1;
+                if lists == 1 {
+                    buffer.fill(99);
+                    return Some(buffer.len());
+                }
+                assert!(buffer.iter().all(|&v| v == 0));
+                buffer[..3].copy_from_slice(&[7, 0, 9]);
+                Some(3)
+            },
+        );
+        assert_eq!(ids, Some(vec![7, 9]));
+        // Retry `list` failure and `count` arithmetic overflow are refused.
+        let mut lists = 0;
+        assert_eq!(
+            window_ids_with(
+                || Some(4),
+                |buffer| {
+                    lists += 1;
+                    (lists == 1).then_some(buffer.len())
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            window_ids_with(|| Some(usize::MAX), |buffer| Some(buffer.len())),
+            None
+        );
     }
 }

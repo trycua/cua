@@ -30,6 +30,11 @@ windows_typing.tla	windows_typing.cfg	pass
 windows_typing.tla	windows_typing_always.cfg	NoLateKeystroke
 platform-linux/virtual_keyboard.tla	virtual_keyboard.cfg	pass
 platform-linux/virtual_keyboard.tla	virtual_keyboard_before.cfg	ReadyIsClean
+platform-linux/launch_hints.tla	launch_hints.cfg	pass
+platform-linux/launch_hints.tla	launch_hints_stale.cfg	Scoped
+platform-linux/launch_hints.tla	launch_hints_repeat.cfg	OneRetry
+platform-linux/launch_hints.tla	launch_hints_leak.cfg	Withdrawn
+platform-linux/launch_hints.tla	launch_hints_unpaired.cfg	Withdrawn
 cua-driver-live/live_select.tla	live_select.cfg	pass
 cua-driver-live/live_select.tla	live_select_scoped.cfg	pass
 cua-driver-live/live_select.tla	live_select_cancel_continues.cfg	NoLateInput

@@ -783,6 +783,13 @@ the client is remote or forwarded, or the server is outside this PID namespace";
 /// `_NET_WM_PID`.
 struct OwnerResolver<'c> {
     conn: &'c RustConnection,
+    local: LocalClients,
+}
+
+/// XRes reports the local client that created even an unmapped window
+/// which has yet to publish a PID. Cache the server probe per connection.
+#[derive(Default)]
+pub(crate) struct LocalClients {
     xres: std::cell::OnceCell<bool>,
     hostname: std::cell::OnceCell<Option<String>>,
 }
@@ -791,8 +798,7 @@ impl<'c> OwnerResolver<'c> {
     fn new(conn: &'c RustConnection) -> Self {
         Self {
             conn,
-            xres: std::cell::OnceCell::new(),
-            hostname: std::cell::OnceCell::new(),
+            local: LocalClients::default(),
         }
     }
 
@@ -806,17 +812,18 @@ impl<'c> OwnerResolver<'c> {
         reply
             .value32()
             .and_then(|mut i| i.next())
-            .or_else(|| self.xres_pid(window))
+            .or_else(|| self.local.owner(self.conn, window).map(|(pid, _)| pid))
     }
+}
 
-    fn xres_pid(&self, window: Window) -> Option<u32> {
+impl LocalClients {
+    pub(crate) fn owner(&self, conn: &RustConnection, window: Window) -> Option<(u32, MapState)> {
         use crate::x11_client_pid::{
             client_base, client_machine_is_local, select_owner_pid, xres_supports_client_ids,
             XresClientValue,
         };
         let available = *self.xres.get_or_init(|| {
-            self.conn
-                .res_query_version(1, 2)
+            conn.res_query_version(1, 2)
                 .ok()
                 .and_then(|cookie| cookie.reply().ok())
                 .is_some_and(|v| xres_supports_client_ids(v.server_major, v.server_minor))
@@ -824,16 +831,7 @@ impl<'c> OwnerResolver<'c> {
         if !available {
             return None;
         }
-        let machine = get_client_machine(self.conn, window).ok()?;
-        let hostname = self.hostname.get_or_init(|| {
-            std::fs::read_to_string("/proc/sys/kernel/hostname")
-                .ok()
-                .map(|h| h.trim().to_owned())
-        });
-        if !client_machine_is_local(machine.as_deref(), hostname.as_deref()) {
-            return None;
-        }
-        let setup = self.conn.setup();
+        let setup = conn.setup();
         let own_base = setup.resource_id_base;
         let specs = [
             ClientIdSpec {
@@ -845,7 +843,20 @@ impl<'c> OwnerResolver<'c> {
                 mask: ClientIdMask::LOCAL_CLIENT_PID,
             },
         ];
-        let reply = self.conn.res_query_client_ids(&specs).ok()?.reply().ok()?;
+        // Queue the three reads in order, in a single round trip. On
+        // CreateNotify they must finish before the WM handles the map.
+        let ids = conn.res_query_client_ids(&specs).ok()?;
+        let attrs = conn.get_window_attributes(window).ok()?;
+        let machine = get_client_machine(conn, window).ok()?;
+        let hostname = self.hostname.get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().to_owned())
+        });
+        if !client_machine_is_local(machine.as_deref(), hostname.as_deref()) {
+            return None;
+        }
+        let reply = ids.reply().ok()?;
         let values: Vec<XresClientValue<'_>> = reply
             .ids
             .iter()
@@ -864,8 +875,7 @@ impl<'c> OwnerResolver<'c> {
         // The server keys the query by the client slot in the XID. A window
         // that still exists after the reply proves its creator held that slot
         // when the server answered, so a recycled slot cannot be attributed.
-        self.conn.get_window_attributes(window).ok()?.reply().ok()?;
-        Some(pid)
+        Some((pid, attrs.reply().ok()?.map_state))
     }
 }
 

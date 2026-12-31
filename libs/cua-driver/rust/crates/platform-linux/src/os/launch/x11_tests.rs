@@ -4,10 +4,13 @@
 //! The focus after a launch, on a live X11 server.
 
 use super::*;
+use crate::{proc_fs::is_process_live, test_env};
+use cua_driver_core::wire::Operation;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::{env, fs, path::PathBuf};
 use x11rb::{
     connection::Connection as _,
     protocol::{
@@ -27,6 +30,8 @@ struct Atoms {
     active: u32,
     clients: u32,
     stacking: u32,
+    state: u32,
+    below: u32,
 }
 
 struct Server {
@@ -46,6 +51,8 @@ impl Server {
             active: atom("_NET_ACTIVE_WINDOW")?,
             clients: atom("_NET_CLIENT_LIST")?,
             stacking: atom("_NET_CLIENT_LIST_STACKING")?,
+            state: atom("_NET_WM_STATE")?,
+            below: atom("_NET_WM_STATE_BELOW")?,
         };
         let mut server = Self {
             conn,
@@ -89,12 +96,27 @@ impl Server {
     }
 
     fn read(&self, atom: u32) -> Option<Vec<u32>> {
+        self.property(self.root, atom)
+    }
+
+    fn property(&self, window: u32, atom: u32) -> Option<Vec<u32>> {
         let ask = self
             .conn
-            .get_property(false, self.root, atom, AtomEnum::ANY, 0, u32::MAX);
+            .get_property(false, window, atom, AtomEnum::ANY, 0, u32::MAX);
         let reply = ask.ok()?.reply().ok()?;
         let words = reply.value32().map(Iterator::collect);
         words.filter(|_| reply.type_ != 0)
+    }
+
+    fn expect_property(&self, window: u32, atom: u32, expected: Option<Vec<u32>>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.property(window, atom) != expected {
+            assert!(
+                Instant::now() < deadline,
+                "window {window} property {atom} expected {expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn set(&self, atom: u32, windows: &[u32]) -> anyhow::Result<()> {
@@ -163,12 +185,27 @@ impl FakeEwmhWm {
             // The test's own server puts the properties back.
             server.saved.clear();
             let atoms = server.atoms;
+            let mut below = HashSet::new();
             while !stopped.load(Ordering::Acquire) {
                 while let Some(event) = server.conn.poll_for_event()? {
                     let Event::ClientMessage(asked) = event else {
                         continue;
                     };
                     let target = asked.window;
+                    if asked.type_ == atoms.state && asked.data.as_data32()[1] == atoms.below {
+                        // Only a published client or an explicit ADD has
+                        // informed this WM of the temporary layer.
+                        if asked.data.as_data32()[0] == 1 {
+                            below.insert(target);
+                        } else if below.remove(&target)
+                            || server
+                                .read(atoms.clients)
+                                .is_some_and(|ids| ids.contains(&target))
+                        {
+                            server.conn.delete_property(target, atoms.state)?.check()?;
+                        }
+                        continue;
+                    }
                     if asked.type_ != atoms.active || target == 0 {
                         continue;
                     }
@@ -206,13 +243,14 @@ fn snapshot() -> FocusSnapshot {
 
 /// Give the focus back within the wait of a launch that showed no window yet,
 /// and check that it went to `prior` as soon as it had moved.
-async fn restored(
+fn restored(
     server: &Server,
     focus: FocusSnapshot,
     prior: u32,
+    pid: Option<u32>,
 ) -> anyhow::Result<FocusGuardReport> {
     let started = Instant::now();
-    let report = give_focus_back(Some(focus), Some(started + FOCUS_WAIT)).await;
+    let report = give_focus_back(Some(focus), pid, Some(started + FOCUS_WAIT));
     let elapsed = started.elapsed();
     let report = report.expect("focus guard report");
     assert!(report.changed, "the change was not seen: {report:?}");
@@ -243,7 +281,7 @@ async fn a_late_focus_change_is_undone_even_for_the_same_pid() -> anyhow::Result
         server.saved.clear();
         server.focus(second)
     });
-    restored(&server, focus, prior).await?;
+    restored(&server, focus, prior, Some(pid))?;
     thief.join().expect("thief")
 }
 
@@ -265,7 +303,9 @@ async fn a_window_that_opens_late_is_seen_through_the_client_list() -> anyhow::R
     let _wm = FakeEwmhWm::start()?;
 
     let thief = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        // A desktop opener can exit successfully almost a second before
+        // its handler appears in the client list.
+        std::thread::sleep(Duration::from_millis(890));
         let mut server = Server::open()?;
         server.saved.clear();
         server.map(second)?;
@@ -274,7 +314,7 @@ async fn a_window_that_opens_late_is_seen_through_the_client_list() -> anyhow::R
         server.set(atoms.active, &[second])?;
         server.focus(second)
     });
-    restored(&server, focus, prior).await?;
+    restored(&server, focus, prior, None)?;
     thief.join().expect("thief")?;
     assert_eq!(server.read(atoms.active), Some(vec![prior]));
     assert_eq!(server.read(atoms.stacking), Some(vec![second, prior]));
@@ -304,7 +344,7 @@ async fn an_open_window_of_another_app_that_activates_itself_is_undone() -> anyh
     server.set(atoms.stacking, &[prior, browser])?;
     server.set(atoms.active, &[browser])?;
     server.focus(browser)?;
-    let report = restored(&server, focus, prior).await?;
+    let report = restored(&server, focus, prior, Some(other))?;
     assert!(!report.user_selection, "{report:?}");
     assert_eq!(server.read(atoms.active), Some(vec![prior]));
     Ok(())
@@ -323,9 +363,238 @@ async fn the_wait_ends_with_the_deadline_of_its_action() -> anyhow::Result<()> {
     let action = crate::input::action::Action::new(Duration::from_millis(80));
     let until = crate::input::Request::new(&action).deadline(Duration::from_secs(5));
     let started = Instant::now();
-    let report = give_focus_back(Some(focus), Some(until)).await;
+    let report = give_focus_back(Some(focus), None, Some(until));
     let report = report.expect("focus guard report");
     assert!(!report.changed, "{report:?}");
     assert!(started.elapsed() < Duration::from_secs(1));
+    Ok(())
+}
+
+fn run_on_display(test: &str, exec: &str) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut child = super::tests::xdg_child(test, dir.path(), exec);
+    child.arg("--ignored").env("DISPLAY", env::var("DISPLAY")?);
+    if let Some(auth) = env::var_os("XAUTHORITY") {
+        child.env("XAUTHORITY", auth);
+    }
+    test_env::assert_passes(&mut child);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a bare live X11 server (run under xvfb-run)"]
+async fn a_browser_tab_does_not_claim_an_existing_window_or_an_exited_pid() -> anyhow::Result<()> {
+    const TEST: &str =
+        "os::launch::x11_tests::a_browser_tab_does_not_claim_an_existing_window_or_an_exited_pid";
+    let _lock = test_env::x11_focus_lock().lock().await;
+    if env::var_os("CUA_TEST_CHILD").is_none() {
+        return run_on_display(TEST, "reader %F");
+    }
+    let mut server = Server::open()?;
+    let (atoms, pid) = (server.atoms, std::process::id());
+    let prior = server.window(pid)?;
+    server
+        .conn
+        .change_property8(
+            PropMode::REPLACE,
+            prior,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"web\0web\0",
+        )?
+        .check()?;
+    server.map(prior)?;
+    for atom in [atoms.clients, atoms.stacking, atoms.active] {
+        server.set(atom, &[prior])?;
+    }
+    server.focus(prior)?;
+    let urls = ["http://example.org/a", "https://example.org/b?x=1&y=2"];
+    let response = crate::registry::State::new()
+        .tool(Operation::Launch)
+        .invoke(serde_json::json!({"urls": urls}))
+        .await;
+    assert_ne!(response.is_error, Some(true), "{response:?}");
+    let app = response.structured_content.unwrap();
+    assert_eq!(app["name"], "Bound Browser");
+    assert!(app["pid"].is_null());
+    assert_eq!(app["windows"], serde_json::json!([]));
+    assert_eq!(app["launch_state"]["window_ready"], false);
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    assert_eq!(
+        fs::read_to_string(home.join("web-opened"))?,
+        format!("{}\n{}\n", urls[0], urls[1])
+    );
+    assert_eq!(server.focused()?, prior);
+    Ok(())
+}
+
+/// Re-run this test as the desktop entry's executable. Its own X connection,
+/// PID and argument receipt are independent of the driver's launch response.
+#[tokio::test]
+#[ignore = "requires a bare X11 server with X-Resource and MIT-SCREEN-SAVER (run under xvfb-run)"]
+async fn a_delayed_file_handler_is_tracked_and_gives_focus_back() -> anyhow::Result<()> {
+    const TEST: &str =
+        "os::launch::x11_tests::a_delayed_file_handler_is_tracked_and_gives_focus_back";
+    let _lock = test_env::x11_focus_lock().lock().await;
+    if env::var_os("CUA_TEST_CHILD").is_none() {
+        let exe = env::current_exe()?;
+        let exec = format!(r#""{}" --ignored --exact {TEST} handler %f"#, exe.display());
+        return run_on_display(TEST, &exec);
+    }
+
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    let file = home.join("archive access.log");
+    let receipt = home.join("receipt");
+    let mut server = Server::open()?;
+    let (atoms, pid) = (server.atoms, std::process::id());
+    if env::args().any(|arg| arg == "handler") {
+        assert_eq!(env::args_os().next_back().unwrap(), file);
+        server.saved.clear();
+        let prior = server.focused()?;
+        // Later even than the bounded fallback watch. The PID watch must
+        // still be armed when this process maps and takes the keyboard.
+        std::thread::sleep(FOCUS_WAIT + Duration::from_millis(150));
+        let atom = |name: &[u8]| anyhow::Ok(server.conn.intern_atom(false, name)?.reply()?.atom);
+        let time = atom(b"_NET_WM_USER_TIME")?;
+        let time_window = atom(b"_NET_WM_USER_TIME_WINDOW")?;
+        // Publish an explicit user time on one window before the event
+        // subscriber can see it. Only the unstamped window needs a hint.
+        server.conn.grab_server()?.check()?;
+        let stamped = server.window(pid)?;
+        server
+            .conn
+            .change_property32(PropMode::REPLACE, stamped, time, AtomEnum::CARDINAL, &[42])?
+            .check()?;
+        // This other toplevel will never map. Its pointer into a different
+        // client's window must be ignored, and its below hint withdrawn.
+        let pending = server.window(pid)?;
+        server
+            .conn
+            .change_property32(
+                PropMode::REPLACE,
+                pending,
+                time_window,
+                AtomEnum::WINDOW,
+                &[prior],
+            )?
+            .check()?;
+        let reparented = server.window(pid)?;
+        let window = server.window(pid)?;
+        // Like GTK on xfwm4, store the user time on a separate child.
+        let conn = &server.conn;
+        let aux = conn.generate_id()?;
+        conn.create_window(
+            0,
+            aux,
+            window,
+            -1,
+            -1,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )?
+        .check()?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            time_window,
+            AtomEnum::WINDOW,
+            &[aux],
+        )?
+        .check()?;
+        server.conn.ungrab_server()?.check()?;
+        server.expect_property(aux, time, Some(vec![0]));
+        assert_eq!(server.property(window, time), Some(vec![0]));
+        assert_eq!(server.property(stamped, time), Some(vec![42]));
+        assert_eq!(server.property(prior, time), None);
+        assert_eq!(
+            server.property(pending, atoms.state),
+            Some(vec![atoms.below])
+        );
+        for id in [reparented, window] {
+            server.expect_property(id, atoms.state, Some(vec![atoms.below]));
+            // GTK clears its state once between realization and mapping.
+            conn.delete_property(id, atoms.state)?.check()?;
+            server.expect_property(id, atoms.state, Some(vec![atoms.below]));
+        }
+        // Reparenting can precede publication in the client list. This
+        // WM sampled the cleared state and ignores a redundant REMOVE.
+        conn.reparent_window(reparented, stamped, 0, 0)?.check()?;
+        server.expect_property(reparented, atoms.state, None);
+        // A WM that ignores the hint must still get a verified handback.
+        server.map(window)?;
+        server.conn.grab_server()?.check()?;
+        server.set(atoms.clients, &[prior, window])?;
+        server.set(atoms.stacking, &[prior, window])?;
+        server.set(atoms.active, &[window])?;
+        server.focus(window)?;
+        assert_eq!(server.focused()?, window);
+        fs::write(receipt, format!("{pid} {window} {pending}"))?;
+        server.conn.ungrab_server()?.check()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !home.join("done").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return Ok(());
+    }
+
+    let prior = server.window(pid)?;
+    server.map(prior)?;
+    for atom in [atoms.clients, atoms.stacking, atoms.active] {
+        server.set(atom, &[prior])?;
+    }
+    server.focus(prior)?;
+    let _wm = FakeEwmhWm::start()?;
+    let supported = server
+        .conn
+        .intern_atom(false, b"_NET_SUPPORTED")?
+        .reply()?
+        .atom;
+    assert!(server.read(supported).is_none(), "expected a bare X server");
+    server.saved.push((supported, None));
+    server
+        .conn
+        .change_property32(
+            PropMode::REPLACE,
+            server.root,
+            supported,
+            AtomEnum::ATOM,
+            &[atoms.below],
+        )?
+        .check()?;
+    let url = url::Url::from_file_path(file).unwrap().to_string();
+    let response = crate::registry::State::new()
+        .tool(Operation::Launch)
+        .invoke(serde_json::json!({"urls": [url]}))
+        .await;
+    assert_ne!(response.is_error, Some(true), "{response:?}");
+    let app = response.structured_content.unwrap();
+    let owner = app["pid"].as_u64().expect("tracked handler pid") as u32;
+    let window = app["windows"][0]["window_id"].as_u64().unwrap() as u32;
+    let claimed = fs::read_to_string(receipt)?;
+    let pending: u32 = claimed
+        .strip_prefix(&format!("{owner} {window} "))
+        .expect("handler PID and XID")
+        .parse()?;
+    assert!(is_process_live(owner));
+    assert_eq!(app["name"], "Log Reader");
+    assert_eq!(app["bundle_id"], "log");
+    assert_eq!(app["launch_state"]["window_ready"], true);
+    assert_eq!(app["launch_state"]["process_running"], true);
+    assert!(!home.join("opened").exists(), "xdg-open ran");
+    assert_eq!(server.focused()?, prior);
+    assert_eq!(server.read(atoms.active), Some(vec![prior]));
+    assert_eq!(server.read(atoms.stacking), Some(vec![window, prior]));
+    server.expect_property(window, atoms.state, None);
+    server.expect_property(pending, atoms.state, None);
+    fs::write(home.join("done"), "")?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while is_process_live(owner) {
+        assert!(Instant::now() < deadline, "handler did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }

@@ -119,6 +119,7 @@ pub struct Dispatch {
     _window: Option<WindowLease>,
     target: Window,
     pub(crate) step: Option<crate::pacing::StepPacing>,
+    pub(crate) shared_foreground: Option<Window>,
     pub(crate) observer: bool,
     pub(crate) step_result: Option<Arc<OnceLock<cua_driver_contract::ActionResult>>>,
     pub(crate) previous_open: Option<Window>,
@@ -202,6 +203,12 @@ impl Dispatch {
 
     pub fn target(&self) -> Window {
         self.target
+    }
+
+    /// An adjacent step borrows this same window. The request's worker owns
+    /// the activation and handback, even across blocking-thread hops.
+    pub fn shares_foreground(&self, window: Window) -> bool {
+        self.mode == DesktopMode::Background && self.shared_foreground == Some(window)
     }
 
     async fn with_frame_sink<T, F: Future>(

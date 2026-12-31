@@ -145,7 +145,7 @@ impl FocusState {
         &'a self,
         pid: i32,
         user_switched: impl Fn() -> bool + 'a,
-        frontmost: impl Fn() -> Option<i32> + 'a,
+        can_restore: impl Fn(i32) -> bool + 'a,
         restore: impl Fn(i32) + 'a,
     ) -> Option<impl Fn() + 'a> {
         let now = Instant::now();
@@ -157,7 +157,7 @@ impl FocusState {
         };
         (!due.is_empty()).then_some(move || {
             for (id, prior, undo) in &due {
-                if frontmost() != Some(pid) || !undo.may_undo(&user_switched) {
+                if !can_restore(*prior) || !undo.may_undo(&user_switched) {
                     continue;
                 }
                 let live = self
@@ -179,8 +179,14 @@ impl KeyFocus {
     /// The native observer checks the deadline. No input lane is held.
     pub fn detach(self, lease: Option<SuppressionLease>, until: Instant) {
         let undo = UndoWatch::arm_on(|| self.desktop());
-        let id = lease.map(|lease| std::mem::ManuallyDrop::new(lease).id);
+        let dispatch = cua_driver_core::desktop_state::Dispatch::current();
         let rights = &mut self.state().lock().rights;
+        // A blocking read can finish after EOF. Serialize publication with
+        // end_detached so a cancelled worker cannot leave a new watch behind.
+        if dispatch.stopped().is_some() {
+            return;
+        }
+        let id = lease.map(|lease| std::mem::ManuallyDrop::new(lease).id);
         rights.end_detached();
         if let Some(id) = id {
             rights.limit(id, until);
@@ -489,7 +495,7 @@ mod tests {
         let restore = |prior| restored.borrow_mut().push(prior);
         if let Some(work) = guard
             .state()
-            .activation_changed(pid, || false, || Some(pid), restore)
+            .activation_changed(pid, || false, |_| true, restore)
         {
             work();
         }
@@ -569,6 +575,21 @@ mod tests {
         assert!(!guard.has_detached() && undone(guard, 42).is_empty());
     }
 
+    #[tokio::test]
+    async fn a_cancelled_worker_cannot_rearm_a_detached_suppression() {
+        use cua_driver_core::desktop_state::{request, Dispatch};
+        let guard = desk().1;
+        let lease = suppress(guard, Some(42), None, 7);
+        request(async {
+            Dispatch::current().interrupt("client disconnected");
+            guard.end_detached();
+            guard.detach(Some(lease), Instant::now() + Duration::from_secs(30));
+        })
+        .await
+        .unwrap();
+        assert!(!guard.has_detached() && active(guard) == 0);
+    }
+
     /// The driver's own activation ends the detached watch with every other
     /// right, although the desktop knows nothing of it.
     #[test]
@@ -596,7 +617,7 @@ mod tests {
         };
         guard
             .state()
-            .activation_changed(42, || false, || Some(42), restore)
+            .activation_changed(42, || false, |_| true, restore)
             .unwrap()();
         assert_eq!(restored.get(), 1);
     }

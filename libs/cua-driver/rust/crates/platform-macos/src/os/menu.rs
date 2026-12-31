@@ -1244,7 +1244,9 @@ impl Drop for MenuHold {
         let Some((prior, window)) = self.prior else {
             return;
         };
-        if !restores_prior_window(prior, window, pid, window_id, self.dispatched.get()) {
+        if !restores_prior_window(prior, window, pid, window_id, self.dispatched.get())
+            || !crate::focus_steal::can_restore(prior, window)
+        {
             return;
         }
         let restored = window.is_some_and(|window| focus_exact_window(prior, window).is_ok());

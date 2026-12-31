@@ -196,6 +196,21 @@ struct Step {
     explicit_window_id: bool,
 }
 
+impl Step {
+    /// Only share focus for an explicit foreground delivery to an exact window.
+    /// Each step still resolves and validates its live target before sending.
+    fn foreground_window(&self) -> Option<crate::desktop_state::Window> {
+        if !DeliveryMode::from_args(&self.args).is_foreground() {
+            return None;
+        }
+        let window = Window::named_by(&self.args).or(self.window)?;
+        Some(crate::desktop_state::Window {
+            pid: window.pid.try_into().ok()?,
+            id: window.window_id.filter(|&id| id != 0)?,
+        })
+    }
+}
+
 pub(crate) struct Plan {
     steps: Vec<Step>,
     delay: Duration,
@@ -297,7 +312,10 @@ impl Plan {
         let mut reports = Vec::with_capacity(total);
         let mut failed_step = None;
         let mut window = self.window;
-        for (index, step) in self.steps.into_iter().enumerate() {
+        let mut previous = None;
+        for (index, step) in self.steps.iter().enumerate() {
+            let foreground = step.foreground_window();
+            let next = self.steps.get(index + 1).and_then(Step::foreground_window);
             if index > 0 && !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
@@ -325,9 +343,19 @@ impl Plan {
                 } else {
                     crate::pacing::StepPacing::Single
                 };
-                let step = run_step(registry, index, &step, self.foreground_fallback);
-                crate::pacing::scope(pacing, step).await
+                let mut dispatch = Dispatch::current();
+                dispatch.step = Some(pacing);
+                dispatch.shared_foreground =
+                    foreground.filter(|_| foreground == previous || foreground == next);
+                let step = run_step(registry, index, step, self.foreground_fallback);
+                dispatch.scope(step).await
             };
+            // Return the previous window before a delay on a different target.
+            // The outer request owns the final handback, including on drop.
+            if index + 1 < total {
+                Dispatch::current().yield_foreground_unless(next);
+            }
+            previous = foreground;
             let ok = report.ok;
             reports.push(report);
             if !ok {

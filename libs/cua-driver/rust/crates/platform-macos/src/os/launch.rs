@@ -63,7 +63,9 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
     .map_err(|error| failed(&error))?;
 
     let pid = outcome.pid;
-    if let Some(prior) = prior.filter(|prior| pid != *prior && watch.is_armed()) {
+    if let Some(prior) = prior.filter(|prior| {
+        pid != *prior && watch.is_armed() && crate::focus_steal::can_restore(*prior, None)
+    }) {
         keep_in_background(
             pid,
             prior,

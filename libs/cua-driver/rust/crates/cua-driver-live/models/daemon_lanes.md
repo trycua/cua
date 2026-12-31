@@ -26,6 +26,7 @@ found each of the following counterexamples.
 | --- | --- | --- |
 | skip_auth | Authenticated | A rejected peer gets a mapping. |
 | leak | Clean | The surviving endpoint retains a handle after cleanup. |
+| keep_call | Clean | The daemon closes the socket but leaves the accepted action running. |
 | reorder | Ordered | A push reuses the previous output sequence. |
 | queue_stop | StopReady | A frame write or read delays a decoded interrupt. |
 | fifo | Independent | The probe waits for the action. |

@@ -2679,8 +2679,8 @@ impl ForegroundTarget {
     }
 }
 
-/// The exact window in front, for as long as one call needs it. Dropping it
-/// hands the previous front process and key window back.
+/// A worker for one delivery. Its request retains the original front process
+/// and key window across a contiguous run, and owns the handback on drop.
 pub(crate) struct ForegroundHold {
     target: ForegroundTarget,
     held: Held,
@@ -2712,13 +2712,19 @@ fn focused_window(pid: pid_t, wid: u32) -> Option<crate::ax::exact_target::AxWin
 }
 
 impl ForegroundHold {
-    pub(crate) fn acquire(target: ForegroundTarget) -> anyhow::Result<Self> {
+    pub(crate) fn acquire(
+        target: ForegroundTarget,
+        activate: Option<fn(i32, u32)>,
+    ) -> anyhow::Result<Self> {
         let ForegroundTarget { pid, window, .. } = target;
-        Self::acquire_with(target, || crate::windows::resolve_window_owner(pid, window))
+        Self::acquire_with(target, activate, || {
+            crate::windows::resolve_window_owner(pid, window)
+        })
     }
 
     fn acquire_with(
         target: ForegroundTarget,
+        activate: Option<fn(i32, u32)>,
         owner_of: impl Fn() -> crate::windows::WindowOwner,
     ) -> anyhow::Result<Self> {
         let ForegroundTarget {
@@ -2794,7 +2800,10 @@ impl ForegroundHold {
             prior,
             if exact { Mode::Active } else { Mode::Borrowed },
             move |_| {
-                if exact || front_psn() != Some(psn) {
+                if exact
+                    || front_psn() != Some(psn)
+                    || !crate::focus_steal::can_restore(previous_pid, previous_key.map(|w| w.own))
+                {
                     return Ok(());
                 }
                 // A menu can be posted on the following run-loop turn. Returning
@@ -2849,7 +2858,11 @@ impl ForegroundHold {
                 status == 0
             };
             let fronted = || front_psn() == Some(psn) && window_focused(pid, wid);
-            anyhow::ensure!(front(), "WindowServer rejected foreground activation");
+            if let Some(activate) = activate {
+                activate(pid, wid);
+            } else {
+                anyhow::ensure!(front(), "WindowServer rejected foreground activation");
+            }
             if !settles(activation_end(), fronted) {
                 if hid {
                     check_window_owner_from(pid, wid, owner_of())?;
@@ -3067,7 +3080,7 @@ mod tests {
             owner_verified: false,
         };
         let refused = |owner: WindowOwner| {
-            let hold = ForegroundHold::acquire_with(target, || owner.clone());
+            let hold = ForegroundHold::acquire_with(target, None, || owner.clone());
             hold.err().expect("nothing may be fronted")
         };
         let err = refused(WindowOwner::Unknown);

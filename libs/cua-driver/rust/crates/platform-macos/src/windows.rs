@@ -1134,7 +1134,7 @@ pub(crate) fn pid_has_on_screen_window(pid: i32) -> bool {
     has_listed_on_screen_window(&on_screen_descriptions(), pid)
 }
 
-fn has_listed_on_screen_window(windows: &[WindowDescription], pid: i32) -> bool {
+pub(crate) fn has_listed_on_screen_window(windows: &[WindowDescription], pid: i32) -> bool {
     windows.iter().any(|window| {
         window.pid == pid
             && window.is_on_screen

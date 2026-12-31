@@ -32,6 +32,16 @@ pub async fn probe_sdk() -> (
         );
     }
     CALLS.store(0, Ordering::SeqCst);
+    let (driver, sdk) = host_sdk(register).await;
+    (driver, sdk, &CALLS)
+}
+
+pub async fn host_sdk(
+    register: fn(&mut cua_driver_core::wire::Wire),
+) -> (
+    Arc<cua_driver_sdk::CuaDriver>,
+    Arc<cua_driver_live::SdkAdapter>,
+) {
     let driver =
         cua_driver_sdk::CuaDriver::try_create_service_for_host(cua_driver_sdk::DriverHostOptions {
             cursor: cursor_overlay::CursorConfig {
@@ -49,7 +59,7 @@ pub async fn probe_sdk() -> (
     let sdk = cua_driver_live::SdkAdapter::load(driver.clone())
         .await
         .expect("SDK adapter");
-    (driver, sdk, &CALLS)
+    (driver, sdk)
 }
 
 /// `probe ran`, with a screenshot of `args.image_len` base64 bytes, the

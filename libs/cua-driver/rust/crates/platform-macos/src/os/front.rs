@@ -75,6 +75,9 @@ pub(crate) fn borrow(pid: i32, window: u32) -> bool {
 
 /// Ask `pid` to take the activation back after [`borrow`]. Best effort.
 pub(crate) fn give_back(pid: i32) {
+    if !crate::focus_steal::can_restore(pid, None) {
+        return;
+    }
     if let Ok(app) = App::running(pid) {
         app.activate(NSApplicationActivationOptions::empty());
     }

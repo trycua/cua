@@ -2,6 +2,13 @@
 
 All notable changes to Cua Perception releases are documented here.
 
+## [0.2.4](https://github.com/trycua/cua/compare/cua-perception-v0.2.3...cua-perception-v0.2.4) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-driver:** start the perception worker 2.6 times faster on arm64 ([#11626](https://github.com/trycua/cua/issues/11626)) ([6ae62ee](https://github.com/trycua/cua/commit/6ae62eebf85384b18da3cda7b9ca31fc9f8bd82c))
+
 ## [0.2.3](https://github.com/trycua/cua/compare/cua-perception-v0.2.2...cua-perception-v0.2.3) (2026-12-19)
 
 

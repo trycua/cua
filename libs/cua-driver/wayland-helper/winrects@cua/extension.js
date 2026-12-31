@@ -647,8 +647,11 @@ function drawBadgeChip(cr, glyph, filled, fillColor) {
 export default class WinRectsExtension extends Extension {
   enable() {
     this._captureClones = new Map();
-    if (Number.parseInt(Config.PACKAGE_VERSION, 10) >= 50)
-      throw new Error('winrects@cua is unsupported on GNOME Shell 50 or newer for session safety');
+    this._pendingTimers = new Set();
+    this._enabled = false;
+    if (Number.parseInt(Config.PACKAGE_VERSION, 10) >= 51)
+      throw new Error('winrects@cua is unsupported on GNOME Shell 51 or newer for session safety');
+    this._enabled = true;
     this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
     this._impl.export(Gio.DBus.session, '/org/cua/WinRects');
     this._nameId = Gio.bus_own_name(
@@ -809,6 +812,11 @@ export default class WinRectsExtension extends Extension {
     });
   }
   disable() {
+    this._enabled = false;
+    if (this._pendingTimers) {
+      for (const timerId of this._pendingTimers) GLib.source_remove(timerId);
+      this._pendingTimers.clear();
+    }
     for (const entry of this._captureClones.values()) {
       GLib.source_remove(entry.timeout);
       entry.clone.destroy();
@@ -844,7 +852,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   GetVersion() {
-    return 15;
+    return 16;
   }
   GetRects() {
     const actors = global.get_window_actors();
@@ -1036,17 +1044,67 @@ export default class WinRectsExtension extends Extension {
     return true;
   }
 
+  _activateWindow(target, timestamp) {
+    if (typeof Main.activateWindow === 'function') Main.activateWindow(target, timestamp);
+    else target.activate(timestamp);
+  }
+
   ActivateAsync([id], invocation) {
-    const target = this._windowForId(id);
-    if (!target) {
+    if (!this._enabled) {
       invocation.return_value(new GLib.Variant('(b)', [false]));
       return;
     }
-    target.activate(global.get_current_time());
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-      invocation.return_value(new GLib.Variant('(b)', [global.display.focus_window === target]));
+    let target = null;
+    try {
+      target = this._windowForId(id);
+      if (!target) {
+        invocation.return_value(new GLib.Variant('(b)', [false]));
+        return;
+      }
+      const now = global.get_current_time();
+      if (Main.overview?.visible && typeof Main.overview.hide === 'function')
+        Main.overview.hide();
+      if (target.minimized && typeof target.unminimize === 'function')
+        target.unminimize();
+      this._activateWindow(target, now);
+    } catch (_error) {
+      invocation.return_value(new GLib.Variant('(b)', [false]));
+      return;
+    }
+    const MAX_ATTEMPTS = 4;
+    const RETRY_INTERVAL_MS = 40;
+    let attempts = 0;
+    let timerId = 0;
+    let settled = false;
+    const finish = (focused) => {
+      if (settled) return GLib.SOURCE_REMOVE;
+      settled = true;
+      if (timerId) this._pendingTimers.delete(timerId);
+      invocation.return_value(new GLib.Variant('(b)', [focused]));
       return GLib.SOURCE_REMOVE;
-    });
+    };
+    try {
+      timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RETRY_INTERVAL_MS, () => {
+        if (!this._enabled) {
+          if (timerId) this._pendingTimers.delete(timerId);
+          return GLib.SOURCE_REMOVE;
+        }
+        try {
+          attempts += 1;
+          if (this._windowForId(id) !== target) return finish(false);
+          const focused = global.display.focus_window === target;
+          if (focused || attempts >= MAX_ATTEMPTS) return finish(focused);
+          if (attempts === 2) this._activateWindow(target, global.get_current_time());
+          return GLib.SOURCE_CONTINUE;
+        } catch (_error) {
+          return finish(false);
+        }
+      });
+      if (timerId && !settled && this._enabled) this._pendingTimers.add(timerId);
+      else if (!timerId && !settled) finish(false);
+    } catch (_error) {
+      finish(false);
+    }
   }
   Move(id, x, y) {
     const window = this._windowForId(id);

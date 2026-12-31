@@ -25,9 +25,13 @@ It exposes `org.cua.WinRects` on the session bus:
   would type and refuses. `layout` is null when an XKB option lets a key switch
   layouts behind the Shell's back.
 - `Activate(id) -> bool`: activate one Shell stable-sequence window and report
-  whether the request was accepted. cua-driver verifies focus through a second
-  `GetRects` snapshot before sending focus-bound portal/libei input, preventing
-  input from leaking into whichever application happened to be focused.
+  whether the request was accepted. API 16 hardens activation for GNOME 50 by
+  dismissing the Shell overview when open, unminimizing minimized targets,
+  activating through `Main.activateWindow` with bounded retries (up to
+  4 × 40 ms), and cancelling pending timers cleanly on extension teardown.
+  cua-driver still verifies focus through a second `GetRects` snapshot before
+  sending focus-bound portal/libei input, preventing input from leaking into
+  whichever application happened to be focused.
 - `Move(id,x,y) -> bool` (API 13): place a window on the screen, which a
   Wayland client cannot ask for itself. `x`/`y` are the frame top-left corner in
   stage pixels, the same space `GetRects` reports; the id is the same stable
@@ -85,21 +89,28 @@ needed (unlike libei/RemoteDesktop).
 
 ## GNOME Shell compatibility
 
-GNOME 45–49 remain supported. GNOME 50 and newer are temporarily refused
-for session safety following reports of session-ending crashes. This is
-containment, not a fix for the underlying native crash. Without the helper,
-window geometry, capture, activation, and the agent cursor are unavailable.
+GNOME 45–50 are supported (API 16). GNOME 51 and newer are refused until
+qualified for session safety. Without the helper, window geometry, capture,
+activation, and the agent cursor are unavailable.
 
-Existing v8/v10 users on GNOME 50 must run
-`gnome-extensions disable winrects@cua` before further diagnostics and keep
-it disabled. Replacing files does not unload an already-active extension.
+GNOME 50 was previously refused as containment (#5416) after session-ending
+crashes triggered by older helpers that copied the real cursor sprite during
+stage capture. Cursor-free stage capture (`shooter.screenshot(false, stream)`,
+#2226), `MoveResize` (API 15), and hardened `Activate` (API 16) are now
+enabled on GNOME 50, while GNOME 51 and newer remain guarded until qualified.
+
+Existing v8/v10 users on GNOME 50 must upgrade to the current v16 helper
+(`install.sh --force`, then log out and back in) so cursor-free stage capture
+and the GNOME 51+ guard are loaded; replacing files on disk does not unload an
+already-active extension.
 
 API 11 adds `PlayCursorPath` and `SetCursorLook`, API 13 adds `Move`, API 14
-adds `GetKeyboard` and the `popup` flag, API 15 adds `MoveResize`, and all keep
-this guard. T3 Code's v10 does
-not have this safety guard. Both installers overwrite an installed helper
-of the same version, so whichever app installed last determines whether the
-guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
+adds `GetKeyboard` and the `popup` flag, API 15 adds `MoveResize`, and API 16
+enables GNOME 50 support and hardens `Activate`; all keep the unqualified-major
+version guard (`>= 51` in API 16, `>= 50` in API 11–15). T3 Code's v10 does
+not have this safety guard. Both installers overwrite an installed helper of
+the same version, so whichever app installed last determines whether the guard
+is present.
 
 ## Install
 
@@ -110,7 +121,7 @@ guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
 gnome-extensions info winrects@cua
 ```
 
-On GNOME 45–49, expect State: ACTIVE. On GNOME 50 and newer, expect
+On GNOME 45–50, expect State: ACTIVE. On GNOME 51 and newer, expect
 OUT OF DATE or ERROR instead.
 
 cua-driver auto-detects it at runtime (`wayland::shell_helper`). AX operations
@@ -171,6 +182,7 @@ any copy serve every client:
 | 13      | `Move(id,x,y)`                                                     |
 | 14      | `GetKeyboard()`, `popup` flag in `GetRects()`                      |
 | 15      | `MoveResize(id,pid,x,y,width,height)`                              |
+| 16      | GNOME Shell 50 support, hardened `Activate(id)`                    |
 
 Cua Driver 0.34 and earlier bundle v8 or older, and their installers overwrite
 an installed helper unconditionally. Running one of those installers after an app

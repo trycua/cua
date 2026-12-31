@@ -413,9 +413,14 @@ raw background PX possible on a standard compositor.
 ### GNOME/Mutter
 
 - **Supported Shell versions.** The WinRects helper supports GNOME Shell 45
-  to 49. On GNOME Shell 50 or newer, keep it disabled. If an older copy is
-  still active, leave disabling it to the user or trusted host before any
-  helper diagnostics.
+  to 50 (API 16, adding GNOME 50 compatibility and hardened `Activate` on top
+  of API 15 `MoveResize`). GNOME 50 was previously guarded for session safety
+  (#5416); API 16 enables the cursor-free stage capture path (#2226) and
+  `MoveResize` on GNOME 50, while GNOME Shell 51 or newer remain refused until
+  qualified. If an older v8/v10 copy is still active on GNOME 50, upgrade it
+  via `install.sh --force` and log out and back in so the current helper is
+  loaded; on GNOME Shell 51 or newer, leave disabling any active copy to the
+  user or trusted host before any helper diagnostics.
 - **Shell attestation.** The driver uses the WinRects helper only when its
   bus owner also owns `org.gnome.Shell` and runs a root-owned `gnome-shell`
   image that no other user can write.

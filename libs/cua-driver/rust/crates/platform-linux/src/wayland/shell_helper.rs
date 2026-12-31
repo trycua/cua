@@ -1483,6 +1483,10 @@ mod tests {
             Ok(":1.97")
         );
         assert_eq!(
+            window_frame_owner(&with_api(Some(16))).as_deref(),
+            Ok(":1.97")
+        );
+        assert_eq!(
             window_frame_owner(&with_api(Some(14))),
             Err(WindowFrameFailure::HelperTooOld { api: Some(14) })
         );
@@ -1601,10 +1605,11 @@ mod tests {
     #[test]
     fn bundled_helper_uses_host_owned_modifier_badge_chips() {
         assert!(EXTENSION_SOURCE.contains("GetVersion()"));
-        // v14 adds GetKeyboard() and marks popups in GetRects(); v15 adds MoveResize().
+        // v14 adds GetKeyboard() and marks popups in GetRects(); v15 adds MoveResize();
+        // v16 enables GNOME Shell 50 support and hardens ActivateAsync.
         assert_eq!(KEYBOARD_API_VERSION, 14);
         assert_eq!(MOVE_RESIZE_API_VERSION, 15);
-        assert!(EXTENSION_SOURCE.contains("return 15;"));
+        assert!(EXTENSION_SOURCE.contains("return 16;"));
         assert!(EXTENSION_SOURCE.contains("<method name=\"GetKeyboard\">"));
         assert!(EXTENSION_SOURCE.contains("<method name=\"Move\">"));
         assert!(EXTENSION_SOURCE.contains("<method name=\"MoveResize\">"));
@@ -1637,7 +1642,7 @@ mod tests {
         assert!(!EXTENSION_SOURCE.contains("function drawModifiers"));
         let metadata: serde_json::Value =
             serde_json::from_str(EXTENSION_METADATA).expect("valid bundled helper metadata");
-        assert_eq!(metadata["version"], MOVE_RESIZE_API_VERSION);
+        assert_eq!(metadata["version"], 16);
 
         for action in [
             "idle", "observe", "click", "drag", "scroll", "text", "key", "navigate", "app",

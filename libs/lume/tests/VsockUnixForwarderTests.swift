@@ -189,6 +189,17 @@ struct VsockUnixForwardParsingTests {
     }
 }
 
+/// Whether every descriptor for the other end of the socket pair `fd`
+/// belongs to is closed.
+private func peerClosed(_ fd: Int32) -> Bool {
+    var b: UInt8 = 0
+    return send(fd, &b, 1, MSG_NOSIGNAL | MSG_DONTWAIT) < 0 && errno == EPIPE
+}
+
+private func openDescriptors() -> Int {
+    (0..<getdtablesize()).filter { fcntl($0, F_GETFD) >= 0 }.count
+}
+
 @Suite("VsockUnixForwarder", .serialized)
 struct VsockUnixForwarderTests {
     @Test("Bytes flow both ways, and each end-of-stream passes on as a half-close")
@@ -460,5 +471,249 @@ struct VsockUnixForwarderTests {
         VsockUnixForwarder.pump(a, b, idleTimeout: 0.3)
         let elapsed = Date().timeIntervalSince(start)
         #expect(elapsed >= 0.25 && elapsed < 3)
+    }
+
+    @Test("A guest that never ends its side after the host closes is dropped")
+    func halfOpenExpires() throws {
+        let dir = SocketDir()
+        let path = dir.path + "/s"
+        let listener = listenUnix(path)
+        defer { close(listener) }
+        let forwarder = try VsockUnixForwarder(
+            forward: VsockUnixForward(port: 6000, path: path), halfCloseTimeout: 0.5)
+        defer { forwarder.stop() }
+        #expect(forwarder.idleTimeout == nil)
+        let closes = Counter()
+        let (guest, guestSide) = socketPair()
+        defer { close(guest) }
+        let taken = forwarder.accept(guestFD: guestSide, close: { closes.add(); close(guestSide) })
+        #expect(taken)
+        let host = try #require(acceptOne(listener))
+
+        let start = ProcessInfo.processInfo.systemUptime
+        close(host)
+        // The guest is told, and keeps its own side open.
+        #expect(readToEOF(guest).isEmpty)
+        #expect(waitUntil { forwarder.activeConnections == 0 })
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        #expect(elapsed >= 0.45 && elapsed < 4)
+        #expect(closes.value == 1)
+        // The forwarder's duplicate is closed too, not only `guestSide`.
+        #expect(peerClosed(guest))
+    }
+
+    @Test("A host that never ends its side after the guest closes is dropped")
+    func halfOpenHostExpires() throws {
+        let dir = SocketDir()
+        let path = dir.path + "/s"
+        let listener = listenUnix(path)
+        defer { close(listener) }
+        let forwarder = try VsockUnixForwarder(
+            forward: VsockUnixForward(port: 6000, path: path), halfCloseTimeout: 0.3)
+        defer { forwarder.stop() }
+        let (guest, guestSide) = socketPair()
+        let taken = forwarder.accept(guestFD: guestSide, close: { close(guestSide) })
+        #expect(taken)
+        let host = try #require(acceptOne(listener))
+        defer { close(host) }
+        close(guest)
+        #expect(readToEOF(host).isEmpty)
+        #expect(waitUntil { forwarder.activeConnections == 0 })
+        #expect(peerClosed(host))
+    }
+
+    @Test("Traffic after a half-close keeps the connection open")
+    func halfCloseTimeoutRestartsOnTraffic() throws {
+        let (guest, guestSide) = socketPair()
+        let (host, hostSide) = socketPair()
+        defer { close(guest); close(guestSide); close(host); close(hostSide) }
+        let done = DispatchSemaphore(value: 0)
+        let pumpThread = Thread {
+            VsockUnixForwarder.pump(guestSide, hostSide, halfCloseTimeout: 1)
+            done.signal()
+        }
+        pumpThread.start()
+        shutdown(guest, SHUT_WR)
+        #expect(readToEOF(host).isEmpty)
+        // The answer takes longer than the timeout, with no gap that long.
+        for _ in 0..<10 {
+            usleep(200_000)
+            writeAll(host, Data("x".utf8))
+        }
+        shutdown(host, SHUT_WR)
+        #expect(done.wait(timeout: .now() + 5) == .success)
+        shutdown(guestSide, SHUT_WR)
+        #expect(readToEOF(guest) == Data(repeating: UInt8(ascii: "x"), count: 10))
+    }
+
+    @Test("An idle connection with both sides open outlives the half-close timeout")
+    func fullDuplexIdleStaysOpen() throws {
+        let dir = SocketDir()
+        let path = dir.path + "/s"
+        let listener = listenUnix(path)
+        defer { close(listener) }
+        let forwarder = try VsockUnixForwarder(
+            forward: VsockUnixForward(port: 6000, path: path), halfCloseTimeout: 0.1)
+        defer { forwarder.stop() }
+        let closes = Counter()
+        let (guest, guestSide) = socketPair()
+        defer { close(guest) }
+        let taken = forwarder.accept(guestFD: guestSide, close: { closes.add(); close(guestSide) })
+        #expect(taken)
+        let host = try #require(acceptOne(listener))
+        defer { close(host) }
+
+        usleep(1_000_000)
+        #expect(forwarder.activeConnections == 1)
+        #expect(closes.value == 0)
+        var buf = [UInt8](repeating: 0, count: 4)
+        writeAll(guest, Data("ping".utf8))
+        #expect(readable(host) && read(host, &buf, 4) == 4 && buf == Array("ping".utf8))
+        writeAll(host, Data("pong".utf8))
+        #expect(readable(guest) && read(guest, &buf, 4) == 4 && buf == Array("pong".utf8))
+    }
+
+    @Test("A connection the host refuses at once is closed later, on the VM's queue")
+    func closesOnQueue() throws {
+        let dir = SocketDir()
+        let key = DispatchSpecificKey<Bool>()
+        let queue = DispatchQueue(label: "vsock-unix test")
+        queue.setSpecific(key: key, value: true)
+        let forwarder = try VsockUnixForwarder(
+            forward: VsockUnixForward(port: 6000, path: dir.path + "/missing"), vmQueue: queue)
+        defer { forwarder.stop() }
+        let closes = Counter()
+        let closesOnQueue = Counter()
+        let (guest, guestSide) = socketPair()
+        defer { close(guest) }
+
+        // As the framework does, accept on the queue. The refusal comes
+        // while the queue is still busy with the accept.
+        queue.sync {
+            let taken = forwarder.accept(guestFD: guestSide, sourcePort: 1025, close: {
+                closes.add()
+                if DispatchQueue.getSpecific(key: key) == true { closesOnQueue.add() }
+                close(guestSide)
+            })
+            #expect(taken)
+            usleep(300_000)
+            #expect(closes.value == 0)
+            #expect(forwarder.activeConnections == 1)
+        }
+        #expect(waitUntil { forwarder.activeConnections == 0 })
+        #expect(closes.value == 1)
+        #expect(closesOnQueue.value == 1)
+        #expect(peerClosed(guest))
+    }
+
+    @Test("A descriptor that cannot be duplicated is refused and closed on the VM's queue")
+    func duplicateFailure() throws {
+        let dir = SocketDir()
+        let queue = DispatchQueue(label: "vsock-unix test")
+        let forwarder = try VsockUnixForwarder(
+            forward: VsockUnixForward(port: 6000, path: dir.path + "/s"), vmQueue: queue)
+        defer { forwarder.stop() }
+        let closes = Counter()
+        queue.sync {
+            // Past the descriptor table, so never open.
+            let taken = forwarder.accept(
+                guestFD: Int32.max, sourcePort: 1025, close: { closes.add() })
+            #expect(!taken)
+            #expect(closes.value == 0)
+        }
+        #expect(waitUntil { closes.value == 1 })
+        #expect(forwarder.activeConnections == 0)
+    }
+
+    @Test("A reused source port replaces the open connection, even at the limit")
+    func reusedSourcePort() throws {
+        let dir = SocketDir()
+        let path = dir.path + "/s"
+        let listener = listenUnix(path)
+        defer { close(listener) }
+        let queue = DispatchQueue(label: "vsock-unix test")
+        let forwarder = try VsockUnixForwarder(
+            forward: VsockUnixForward(port: 6000, path: path), maxConnections: 1, vmQueue: queue)
+        defer { forwarder.stop() }
+        let closes = Counter()
+
+        let (oldGuest, oldSide) = socketPair()
+        defer { close(oldGuest) }
+        let takenOld = forwarder.accept(
+            guestFD: oldSide, sourcePort: 1025, close: { closes.add(); close(oldSide) })
+        #expect(takenOld)
+        let oldHost = try #require(acceptOne(listener))
+        defer { close(oldHost) }
+
+        // Another source port is a connection of its own: over the limit.
+        let (other, otherSide) = socketPair()
+        let takenOther = forwarder.accept(
+            guestFD: otherSide, sourcePort: 1026, close: { Issue.record("not taken") })
+        #expect(!takenOther)
+        close(other)
+        close(otherSide)
+
+        let (newGuest, newSide) = socketPair()
+        defer { close(newGuest) }
+        try queue.sync {
+            let takenNew = forwarder.accept(
+                guestFD: newSide, sourcePort: 1025, close: { closes.add(); close(newSide) })
+            #expect(takenNew)
+            // The old copy ends, but the new one waits for the queue to
+            // close the old connection.
+            #expect(readToEOF(oldHost).isEmpty)
+            try #require(!readable(listener, seconds: 0.3))
+            #expect(closes.value == 0)
+        }
+        let newHost = try #require(acceptOne(listener))
+        defer { close(newHost) }
+        #expect(closes.value == 1)
+        #expect(peerClosed(oldGuest))
+        #expect(peerClosed(oldHost))
+        #expect(forwarder.activeConnections == 1)
+
+        // The replacement carries bytes both ways and frees its slot.
+        writeAll(newGuest, Data("ping".utf8))
+        shutdown(newGuest, SHUT_WR)
+        #expect(readToEOF(newHost) == Data("ping".utf8))
+        writeAll(newHost, Data("pong".utf8))
+        shutdown(newHost, SHUT_WR)
+        #expect(readToEOF(newGuest) == Data("pong".utf8))
+        #expect(waitUntil { forwarder.activeConnections == 0 })
+        #expect(closes.value == 2)
+    }
+
+    @Test("Repeated source port reuse leaks no slots or descriptors")
+    func reusedSourcePortLeaksNothing() throws {
+        let dir = SocketDir()
+        let path = dir.path + "/s"
+        let listener = listenUnix(path)
+        defer { close(listener) }
+        let forwarder = try VsockUnixForwarder(
+            forward: VsockUnixForward(port: 6000, path: path), maxConnections: 2)
+        defer { forwarder.stop() }
+        let closes = Counter()
+        let rounds = 100
+        let before = openDescriptors()
+        for round in 0..<rounds {
+            let (guest, guestSide) = socketPair()
+            let taken = forwarder.accept(
+                guestFD: guestSide, sourcePort: 1025, close: { closes.add(); close(guestSide) })
+            #expect(taken)
+            let host = try #require(acceptOne(listener))
+            // The next round replaces this connection while it is open here.
+            #expect(waitUntil { forwarder.activeConnections == 1 && closes.value == round })
+            if round == rounds - 1 { forwarder.stop() }
+            let ends = Thread {
+                _ = readToEOF(host)
+                close(host)
+                close(guest)
+            }
+            ends.start()
+        }
+        #expect(waitUntil { forwarder.activeConnections == 0 })
+        #expect(closes.value == rounds)
+        // Other suites open descriptors too; one leaked a round would be 100.
+        #expect(waitUntil { openDescriptors() - before < rounds / 2 })
     }
 }

@@ -255,14 +255,14 @@ class BaseVirtualizationService: VMVirtualizationService {
         _ forwards: [VsockUnixForward], guestTimePort: UInt32? = nil
     ) throws {
         try VsockUnixForward.validate(forwards, guestTimePort: guestTimePort)
+        let handle = virtualMachineHandle
         var started: [(forwarder: VsockUnixForwarder, listener: VZVirtioSocketListener)] = []
         for forward in forwards {
-            let forwarder = try VsockUnixForwarder(forward: forward)
+            let forwarder = try VsockUnixForwarder(forward: forward, vmQueue: handle.queue)
             let listener = VZVirtioSocketListener()
             listener.delegate = forwarder
             started.append((forwarder, listener))
         }
-        let handle = virtualMachineHandle
         let attached = handle.queue.sync { () -> Bool in
             guard let device = handle.machine.socketDevices.first as? VZVirtioSocketDevice
             else { return false }
@@ -318,7 +318,7 @@ class BaseVirtualizationService: VMVirtualizationService {
                         result.finish(
                             VsockForwarder.Stream(
                                 fd: connection.fileDescriptor,
-                                close: { box.connection.close() }))
+                                close: { handle.queue.async { box.connection.close() } }))
                     case .failure:
                         result.finish(nil)
                     }
@@ -917,8 +917,8 @@ final class VsockConnectResult: @unchecked Sendable {
     }
 }
 
-/// Keeps a vsock connection open until its stream is closed (closing it is
-/// thread-safe).
+/// Keeps a vsock connection open until its stream is closed. Close it on the
+/// VM's queue only.
 final class VsockConnectionBox: @unchecked Sendable {
     let connection: VZVirtioSocketConnection
     init(_ connection: VZVirtioSocketConnection) { self.connection = connection }

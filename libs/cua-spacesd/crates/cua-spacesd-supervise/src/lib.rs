@@ -188,12 +188,16 @@ fn install_signals() -> io::Result<libc::c_int> {
     Ok(fds[0])
 }
 
+fn poll_timeout_ms(timeout: Option<Duration>) -> libc::c_int {
+    match timeout {
+        None => -1,
+        Some(d) => d.as_millis().saturating_add(1).min(i32::MAX as u128) as libc::c_int,
+    }
+}
+
 /// Waits up to `timeout` for the pipe and returns the signals in it.
 fn wait_signals(fd: libc::c_int, timeout: Option<Duration>) -> Vec<libc::c_int> {
-    let ms = match timeout {
-        None => -1,
-        Some(d) => d.as_millis().min(i32::MAX as u128) as libc::c_int + 1,
-    };
+    let ms = poll_timeout_ms(timeout);
     let mut p = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -575,5 +579,22 @@ mod tests {
         assert_eq!(decode_status(7 << 8), 7);
         assert_eq!(decode_status(libc::SIGKILL), 128 + 9);
         assert_eq!(decode_status(0), 0);
+    }
+
+    #[test]
+    fn poll_timeout_does_not_overflow_on_large_durations() {
+        assert_eq!(poll_timeout_ms(None), -1);
+        assert_eq!(poll_timeout_ms(Some(Duration::ZERO)), 1);
+        assert_eq!(poll_timeout_ms(Some(Duration::from_millis(100))), 101);
+        assert_eq!(
+            poll_timeout_ms(Some(Duration::from_millis(i32::MAX as u64))),
+            i32::MAX,
+            "clamped, never overflows"
+        );
+        assert_eq!(
+            poll_timeout_ms(Some(Duration::from_millis(i32::MAX as u64 + 1000))),
+            i32::MAX
+        );
+        assert_eq!(poll_timeout_ms(Some(Duration::MAX)), i32::MAX);
     }
 }

@@ -5,7 +5,7 @@
 //! sandboxed app, and the indicator of a shared window.
 
 use super::*;
-use crate::event_cache::{jittered_observer_ttl, Bounded};
+use crate::event_cache::{jittered_observer_ttl, Bounded, GaveUp};
 type ProcessStartStamp = (u64, u64);
 use std::{
     collections::HashMap,
@@ -1152,6 +1152,9 @@ fn panel_service_windows_gate() -> &'static Arc<PanelServiceWindowsGate> {
     GATE.get_or_init(|| Arc::new(PanelServiceWindowsGate::new()))
 }
 
+/// [`Bounded::TimedOut`] here also covers `default_timeout` and the gate's
+/// stall patience, so a caller that may pass no `deadline` tells them apart
+/// with [`Bounded::or_gave_up`].
 #[allow(clippy::too_many_arguments)]
 fn cached_panel_service_windows_stamped_with<N, E, F>(
     cache: &Arc<Mutex<PanelServiceWindowsCache>>,
@@ -1449,14 +1452,16 @@ fn panel_service_windows(
 /// WindowServer IPC. When one or more panel services are alive, their windows
 /// are fetched through a short-TTL, event-invalidated, single-flight bounded
 /// gate (never the full window list). Fails closed: unreadable services or
-/// service windows return `Bounded::Ready(true)`, and an expired deadline or
-/// stalled earlier worker returns [`Bounded::TimedOut`].
+/// service windows return `Bounded::Ready(Ok(true))`, and an expired deadline or
+/// stalled earlier worker returns [`Bounded::TimedOut`]. Without a `deadline`
+/// the read still ends after [`PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT`], and
+/// that or a stalled earlier worker returns [`GaveUp`].
 pub(crate) fn is_open_save_panel_within(
     window: &WindowDescription,
     deadline: Option<Instant>,
-) -> Bounded<bool> {
+) -> Bounded<Result<bool, GaveUp>> {
     if is_open_save_panel_service(window.pid) {
-        return Bounded::Ready(true);
+        return Bounded::Ready(Ok(true));
     }
     let services = open_save_panel_service_instances_for_pid(window.pid);
     if services.as_ref().is_some_and(|list| !list.is_empty()) {
@@ -1489,6 +1494,7 @@ pub(crate) fn is_open_save_panel_within(
             )
         },
     )
+    .or_gave_up(deadline)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1999,6 +2005,91 @@ mod tests {
             is_open_save_panel_within_with(&document, service, || Bounded::TimedOut),
             Bounded::TimedOut
         );
+    }
+
+    /// Check an ordinary window with empty caches, reading the service windows
+    /// through `gate` with `fetch`.
+    fn check_panel_with(
+        gate: &Arc<PanelServiceWindowsGate>,
+        default_timeout: Duration,
+        deadline: Option<Instant>,
+        fetch: impl FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+    ) -> Bounded<Result<bool, GaveUp>> {
+        is_open_save_panel_cached_with(
+            &Mutex::new(PanelNegativeCache::default()),
+            &sized(100, 10, 0., 0., (800., 600.)),
+            Some(vec![(20, (1, 1))]),
+            PanelWindowScope::Observed {
+                observer_generation: 1,
+            },
+            Duration::from_secs(300),
+            Instant::now,
+            |pid| pid == 20,
+            |services| {
+                cached_panel_service_windows_stamped_with(
+                    &Arc::new(Mutex::new(PanelServiceWindowsCache::default())),
+                    gate,
+                    Some(services),
+                    Duration::from_millis(250),
+                    default_timeout,
+                    deadline,
+                    Instant::now,
+                    || 1,
+                    fetch,
+                )
+            },
+        )
+        .or_gave_up(deadline)
+    }
+
+    #[test]
+    fn a_stalled_panel_check_times_out_only_for_a_caller_with_a_deadline() {
+        use std::sync::mpsc;
+
+        let short = Duration::from_millis(20);
+        let long = Duration::from_secs(60);
+
+        // Without a deadline, the default timeout ends the read.
+        let gate = Arc::new(PanelServiceWindowsGate::with_stall_patience(short));
+        let (release, held) = mpsc::channel::<()>();
+        let stalled = move |_| {
+            let _ = held.recv();
+            None
+        };
+        assert_eq!(
+            check_panel_with(&gate, short, None, stalled),
+            Bounded::Ready(Err(GaveUp))
+        );
+        assert!(gate.is_stalled());
+
+        // The worker above is still stuck past the patience: later checks fail
+        // at once instead of waiting for `long`.
+        std::thread::sleep(short);
+        let never = |_: Vec<i32>| -> Option<Vec<WindowDescription>> {
+            panic!("a stalled gate must not start another read")
+        };
+        assert_eq!(
+            check_panel_with(&gate, long, None, never),
+            Bounded::Ready(Err(GaveUp))
+        );
+        assert_eq!(
+            check_panel_with(&gate, long, Some(Instant::now() + long), never),
+            Bounded::TimedOut
+        );
+        drop(release);
+
+        // An expired caller deadline stays a timeout.
+        let gate = Arc::new(PanelServiceWindowsGate::new());
+        let (release, held) = mpsc::channel::<()>();
+        let stalled = move |_| {
+            let _ = held.recv();
+            None
+        };
+        assert_eq!(
+            check_panel_with(&gate, long, Some(Instant::now() + short), stalled),
+            Bounded::TimedOut
+        );
+        drop(release);
     }
 
     #[test]

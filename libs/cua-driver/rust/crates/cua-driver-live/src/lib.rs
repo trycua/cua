@@ -452,7 +452,10 @@ fn needs_edit_review(data: &Value, effect: Option<ActionEffect>) -> bool {
 fn click_after_edit(action: &program::Action, next: Option<&program::Action>) -> bool {
     use program::Action;
     matches!(action, Action::Set(_) | Action::Type(_) | Action::Insert(_))
-        && matches!(next, Some(Action::Click(_) | Action::DoubleClick(_)))
+        && matches!(
+            next,
+            Some(Action::Click(_) | Action::DoubleClick(_) | Action::TripleClick(_))
+        )
 }
 
 // A plan's original pixels can only be verified before its first input.
@@ -1452,6 +1455,28 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(before_click, [1, 4, 8]);
+    }
+
+    #[test]
+    fn triple_click_after_edit_watches_for_a_prompt_and_checks_points() {
+        let turn: Turn = serde_json::from_value(json!({"actions":[
+            {"set":{"row":0,"value":"Ada"}}, {"triple_click":{"row":1}},
+            {"type":{"name":"Name","value":"Ana"}}, {"triple_click":{"point":[4,9]}},
+            {"insert":"one"}, {"triple_click":{"name":"Line"}}
+        ]}))
+        .unwrap();
+        let actions = &turn.actions;
+        let before_click: Vec<_> = actions
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| click_after_edit(a, actions.get(i + 1)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(before_click, [0, 2, 4]);
+        assert_eq!(
+            frame_check(actions, 0),
+            Some(FrameCheck::Points(vec![[4, 9]]))
+        );
     }
 
     #[test]

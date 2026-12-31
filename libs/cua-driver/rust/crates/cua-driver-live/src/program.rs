@@ -115,6 +115,7 @@ pub enum WaitFor {
 pub enum Action {
     Click(Control),
     DoubleClick(Control),
+    TripleClick(Control),
     RightClick(Control),
     Key(String),
     Shortcut(String),
@@ -259,6 +260,7 @@ impl Action {
         match self {
             Self::Click(control)
             | Self::DoubleClick(control)
+            | Self::TripleClick(control)
             | Self::RightClick(control)
             | Self::Set((control, _))
             | Self::Type((control, _)) => Some(control),
@@ -287,6 +289,7 @@ impl Action {
         match self {
             Self::Click(_) => "click",
             Self::DoubleClick(_) => "double_click",
+            Self::TripleClick(_) => "triple_click",
             Self::RightClick(_) => "right_click",
             Self::Key(_) => "key",
             Self::Shortcut(_) => "shortcut",
@@ -308,6 +311,7 @@ impl Action {
         match self {
             Self::Click(Control::Pixel(p))
             | Self::DoubleClick(Control::Pixel(p))
+            | Self::TripleClick(Control::Pixel(p))
             | Self::RightClick(Control::Pixel(p))
             | Self::Type((Control::Pixel(p), _))
             | Self::Hover(p) => Some(vec![*p]),
@@ -360,6 +364,7 @@ impl View {
                 let point = match action {
                     Action::Click(Control::Pixel(point))
                     | Action::DoubleClick(Control::Pixel(point))
+                    | Action::TripleClick(Control::Pixel(point))
                     | Action::RightClick(Control::Pixel(point))
                     | Action::Type((Control::Pixel(point), _)) => *point,
                     _ => return Ok(None),
@@ -510,10 +515,14 @@ impl View {
                     ensure!(!text.trim().is_empty(), "empty expectation");
                     json!({"expect":text})
                 }
-                Action::Click(c) | Action::DoubleClick(c) | Action::RightClick(c) => {
+                Action::Click(c)
+                | Action::DoubleClick(c)
+                | Action::TripleClick(c)
+                | Action::RightClick(c) => {
                     let mut args = self.target(c)?;
                     match action {
                         Action::DoubleClick(_) => args["count"] = json!(2),
+                        Action::TripleClick(_) => args["count"] = json!(3),
                         Action::RightClick(_) => args["button"] = json!("right"),
                         _ => {}
                     }
@@ -623,6 +632,7 @@ pub fn inventory(menus: bool, desktop: bool) -> Value {
     let mut actions = json!({
         "click":control_schema(),
         "double_click":control_schema(),
+        "triple_click":control_schema(),
         "right_click":control_schema(),
         "key":{"type":"string","enum":KEYS},
         "shortcut":{"type":"string","enum":shortcuts},
@@ -1355,5 +1365,60 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn triple_click_is_advertised_parsed_and_compiled_to_count_three() {
+        for (menus, desktop) in [(false, false), (true, true)] {
+            let tool = inventory(menus, desktop);
+            let schema = &tool["tools"][0]["inputSchema"];
+            let actions = &schema["properties"]["actions"]["items"]["properties"];
+            assert_eq!(actions["triple_click"], actions["double_click"]);
+            let validator = jsonschema::validator_for(schema).unwrap();
+            let valid = json!({"view":1,"actions":[
+                {"triple_click":{"point":[30,1]}},
+                {"triple_click":{"row":0}},
+                {"triple_click":{"name":"Save"}}
+            ]});
+            assert!(validator.is_valid(&valid), "{valid}");
+        }
+
+        let turn: Turn = serde_json::from_value(json!({
+            "view": 7,
+            "actions": [
+                {"triple_click": [30, 1]},
+                {"triple_click": {"point": [30, 1]}},
+                {"triple_click": 0},
+                {"triple_click": {"row": 0}},
+                {"triple_click": "Save"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            turn.actions.iter().map(Action::name).collect::<Vec<_>>(),
+            ["triple_click"; 5]
+        );
+        assert!(turn.actions.iter().all(|action| action.control().is_some()));
+        assert_eq!(
+            turn.actions
+                .iter()
+                .map(Action::uses_pixels)
+                .collect::<Vec<_>>(),
+            [true, true, false, false, false]
+        );
+        assert_eq!(turn.actions[0].check_points(), Some(vec![[30, 1]]));
+        assert_eq!(turn.actions[2].check_points(), None);
+
+        let compiled = view().compile(&turn, true, None).unwrap();
+        assert_eq!(
+            compiled[..4],
+            [
+                json!({"click":{"x":30,"y":1,"count":3}}),
+                json!({"click":{"x":30,"y":1,"count":3}}),
+                json!({"click":{"element_token":"s00000003:0","count":3}}),
+                json!({"click":{"element_token":"s00000003:0","count":3}}),
+            ]
+        );
+        assert_eq!(compiled[4], json!({"click":{"name":"Save","count":3}}));
     }
 }

@@ -146,10 +146,34 @@ pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> R
         }
     }
     normalize_key_args(tool_name, args);
+    normalize_click_args(tool_name, args)?;
     normalize_menu_args(tool_name, args);
     normalize_scroll_args(tool_name, args)?;
     validate_window_state_args(tool_name, args)?;
     normalize_set_config_args(tool_name, args)
+}
+
+/// Models frequently spell `click`'s `count` argument as `click_count` (1–3).
+/// Rewrite `click_count` into `count` before closed-schema validation, refusing
+/// conflicting values when both are supplied.
+fn normalize_click_args(tool_name: &str, args: &mut Value) -> Result<(), String> {
+    if tool_name != "click" {
+        return Ok(());
+    }
+    let Some(object) = args.as_object_mut() else {
+        return Ok(());
+    };
+    if !object.contains_key("click_count") {
+        return Ok(());
+    }
+    let resolved = crate::tool_args::resolve_click_count_value(object)
+        .map_err(str::to_owned)?
+        .cloned();
+    object.remove("click_count");
+    if let Some(count) = resolved {
+        object.insert("count".to_owned(), count);
+    }
+    Ok(())
 }
 
 /// Validate the per-call override before dispatch so all backends accept the

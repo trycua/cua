@@ -147,9 +147,10 @@ mod tests {
         assert_eq!(ts.seconds, -3);
         assert_eq!(ts.nanos, 0);
 
-        let tiny = UNIX_EPOCH - Duration::from_nanos(1);
+        // 100ns is the finest SystemTime tick on Windows (FILETIME).
+        let tiny = UNIX_EPOCH - Duration::from_nanos(100);
         let ts = timestamp(tiny);
         assert_eq!(ts.seconds, -1);
-        assert_eq!(ts.nanos, 999_999_999);
+        assert_eq!(ts.nanos, 999_999_900);
     }
 }

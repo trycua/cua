@@ -125,6 +125,9 @@ async fn inspect() -> Result<(), DriverError> {
 `get_desktop_state_filtered` or `get_window_state_filtered` for ordinary SDK
 observations. An empty filter preserves the original capture. A per-read filter
 can further narrow the policy. Exclusions take precedence over included windows.
+On macOS, a filtered display capture leaves out the menu bar. Set
+`include_menu_bar` to keep it whenever the driver can verify that no excluded
+app owns the menu bar or a status item.
 
 `screen_lock()` returns the current state. Pass the last state and a timeout
 of up to 30,000 ms to `wait_for_screen_lock_change`. A timeout returns the

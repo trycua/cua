@@ -173,7 +173,8 @@ const FfiConverterString = uniffiCreateFfiConverterString(stringConverter);
 export type CaptureFilter = {
     excludeBundleIds: Array<string>,
     excludePids: Array<number>,
-    includeWindowIds: Array<bigint>
+    includeWindowIds: Array<bigint>,
+    includeMenuBar: boolean
 }
 
 /**
@@ -183,7 +184,8 @@ export const CaptureFilter = (() => {
     const defaults = () => ({
         excludeBundleIds: [],
         excludePids: [],
-        includeWindowIds: []
+        includeWindowIds: [],
+        includeMenuBar: false
     });
     const create = (() => {
         return uniffiCreateRecord<CaptureFilter, ReturnType<typeof defaults>>(defaults);
@@ -202,18 +204,21 @@ const FfiConverterTypeCaptureFilter = (() => {
             return {
                 excludeBundleIds: FfiConverterSequenceString.read(from),
                 excludePids: FfiConverterSequenceUInt32.read(from),
-                includeWindowIds: FfiConverterSequenceUInt64.read(from)
+                includeWindowIds: FfiConverterSequenceUInt64.read(from),
+                includeMenuBar: FfiConverterBool.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterSequenceString.write(value.excludeBundleIds, into);
             FfiConverterSequenceUInt32.write(value.excludePids, into);
             FfiConverterSequenceUInt64.write(value.includeWindowIds, into);
+            FfiConverterBool.write(value.includeMenuBar, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterSequenceString.allocationSize(value.excludeBundleIds) +
              FfiConverterSequenceUInt32.allocationSize(value.excludePids) +
-             FfiConverterSequenceUInt64.allocationSize(value.includeWindowIds);
+             FfiConverterSequenceUInt64.allocationSize(value.includeWindowIds) +
+             FfiConverterBool.allocationSize(value.includeMenuBar);
 
         }
     };

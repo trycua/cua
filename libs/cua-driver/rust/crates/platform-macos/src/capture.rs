@@ -14,6 +14,7 @@ mod coalesce;
 pub(crate) mod displays;
 mod frame_status;
 pub mod live;
+mod menu_bar;
 mod parent;
 mod pixels;
 mod sck;

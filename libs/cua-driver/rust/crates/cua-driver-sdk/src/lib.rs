@@ -708,6 +708,8 @@ struct CaptureFilter {
     exclude_pids: Vec<u32>,
     #[uniffi(default = [])]
     include_window_ids: Vec<u64>,
+    #[uniffi(default = false)]
+    include_menu_bar: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -728,7 +730,7 @@ fn filtered_arguments<T: ToolInput>(input: T, filter: CaptureFilter) -> Result<V
     input.validate().map_err(invalid)?;
     filter.validate().map_err(|e| invalid(e.to_string()))?;
     let mut arguments = serde_json::to_value(input).map_err(|e| invalid(e.to_string()))?;
-    if !filter.is_empty() {
+    if filter != CaptureFilter::default() {
         arguments["capture_filter"] =
             serde_json::to_value(filter).map_err(|e| invalid(e.to_string()))?;
     }
@@ -2594,6 +2596,31 @@ mod tests {
         fn on_activity(&self, event: DriverActivityEvent) {
             self.events.lock().unwrap().push(event);
         }
+    }
+
+    #[test]
+    fn a_menu_bar_request_is_sent_only_when_it_is_made() {
+        let sent = |filter| filtered_arguments(GetDesktopStateInput::default(), filter).unwrap();
+        assert!(sent(CaptureFilter::default())
+            .get("capture_filter")
+            .is_none());
+        let exclude = CaptureFilter {
+            exclude_pids: vec![7],
+            ..Default::default()
+        };
+        assert_eq!(
+            sent(exclude)["capture_filter"],
+            serde_json::json!({"exclude_pids": [7]})
+        );
+        // A session policy in the runtime can turn this into a filtered capture.
+        let menu_bar = CaptureFilter {
+            include_menu_bar: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            sent(menu_bar)["capture_filter"],
+            serde_json::json!({"include_menu_bar": true})
+        );
     }
 
     #[tokio::test]

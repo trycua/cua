@@ -77,6 +77,42 @@ describe('planDubins', () => {
   });
 });
 
+describe('classic timing modes', () => {
+  it('deliberate rescales classic to the deliberate formula', () => {
+    const req = { from: { x: 0, y: 0 }, to: { x: 500, y: 0 } };
+    const native = planMove({ style: 'classic', timing: 'native' }, req);
+    const deliberate = planMove({ style: 'classic', timing: 'deliberate' }, req);
+    expect(deliberate.duration()).not.toBeCloseTo(native.duration(), 1);
+    const want = Math.min(Math.max(400 + 120 * Math.log2(500 / 24 + 1), 450), 1300) / 1000;
+    expect(deliberate.duration()).toBeCloseTo(want, 2);
+    expect(deliberate.end()).toMatchObject({ x: 500, y: 0 });
+  });
+
+  it('deliberate rescales classic with a known target', () => {
+    const req = {
+      from: { x: 100, y: 100 },
+      to: { x: 600, y: 420 },
+      target: [560, 400, 80, 40] as [number, number, number, number],
+    };
+    const native = planMove({ style: 'classic', timing: 'native' }, req);
+    const deliberate = planMove({ style: 'classic', timing: 'deliberate' }, req);
+    const d = Math.hypot(500, 320);
+    const want = Math.min(Math.max(400 + 120 * Math.log2(d / 40 + 1), 450), 1300) / 1000;
+    expect(deliberate.duration()).toBeCloseTo(want, 2);
+    expect(deliberate.duration()).toBeLessThan(native.duration());
+    expect(deliberate.end()).toMatchObject({ x: 600, y: 420 });
+  });
+
+  it('floor does not shrink a classic move whose settle exceeds it', () => {
+    const req = { from: { x: 0, y: 0 }, to: { x: 500, y: 0 } };
+    const native = planMove({ style: 'classic', timing: 'native' }, req);
+    for (const timing of ['relaxed', 'steady', 'calm'] as const) {
+      const floored = planMove({ style: 'classic', timing }, req);
+      expect(floored.duration()).toBeCloseTo(native.duration(), 4);
+    }
+  });
+});
+
 it('wrapAngle gives PI for half a turn either way', () => {
   expect(wrapAngle(Math.PI)).toBe(Math.PI);
   expect(wrapAngle(-Math.PI)).toBe(Math.PI);

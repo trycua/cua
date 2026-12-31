@@ -575,13 +575,23 @@ function planClassic(
     push(t, tx + ox, ty + oy, q.endHeading);
   }
   push(t + dt, tx, ty, q.endHeading);
-  if (timing === 'fitts') {
+  if (timing !== 'native' && timing !== 'fixed') {
     const total = out[out.length - 1]!.t;
     if (total > 0) {
-      const want = fittsTimingMs(dist(q.from, q.to), Math.min(q.target[2], q.target[3])) / 1000;
-      const k = want / total;
-      for (const s of out) s.t *= k;
-      arrival *= k;
+      let want: number | null = null;
+      const dxy = dist(q.from, q.to);
+      const tw = Math.min(q.target[2], q.target[3]);
+      if (timing === 'fitts') want = fittsTimingMs(dxy, tw) / 1000;
+      else if (timing === 'deliberate') want = deliberateTimingMs(dxy, tw) / 1000;
+      else {
+        const floor = timingFloorMs(timing);
+        if (floor !== null && total < floor / 1000) want = floor / 1000;
+      }
+      if (want !== null) {
+        const k = want / total;
+        for (const s of out) s.t *= k;
+        arrival *= k;
+      }
     }
   }
   return new Trajectory(

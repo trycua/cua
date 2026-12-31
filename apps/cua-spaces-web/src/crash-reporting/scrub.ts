@@ -81,6 +81,8 @@ export function scrubEvent<T extends ScrubbableEvent>(event: T): T {
       values: e.exception.values.map((v) => ({
         ...v,
         value: "",
+        ...(typeof v.type === "string" ? { type: scrubString(v.type) } : {}),
+        ...(typeof v.module === "string" ? { module: scrubString(v.module) } : {}),
         ...(v.stacktrace?.frames ? { stacktrace: { ...v.stacktrace, frames: v.stacktrace.frames.map(scrubFrame) } } : {}),
       })),
     };

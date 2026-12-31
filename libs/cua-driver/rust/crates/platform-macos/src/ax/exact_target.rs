@@ -31,7 +31,7 @@ use super::responsiveness::{
     apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset, RawTimeoutReset,
     AX_MESSAGING_TIMEOUT_SECONDS,
 };
-use crate::windows::{describe_window, describe_window_coalesced, WindowOwner};
+use crate::windows::{describe_window, describe_window_coalesced_within, WindowOwner};
 
 /// Shared phase tags recorded while a bounded background gate worker runs so a
 /// hard timeout reports an accurate `app_unresponsive` vs `windowserver_busy`
@@ -1625,7 +1625,7 @@ trait AxGatherOps {
         &mut self,
         window: &Self::Window,
         deadline: Option<Instant>,
-    ) -> Option<AxWindowId>;
+    ) -> Result<Option<AxWindowId>, AxIpcStop>;
     fn ax_mapped_window_rows(
         &mut self,
         records: &[AxWindowRecord],
@@ -1637,14 +1637,15 @@ trait AxGatherOps {
     fn locked_on_screen_siblings(&mut self, window_id: u32) -> Option<usize>;
 }
 
-struct LiveAxGatherOps {
+struct LiveAxGatherOps<'a> {
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     app: Option<AXUIElementRef>,
+    cancel: Option<&'a AtomicBool>,
 }
 
-impl AxGatherOps for LiveAxGatherOps {
+impl AxGatherOps for LiveAxGatherOps<'_> {
     type Window = Ax;
 
     fn now(&self) -> Instant {
@@ -1900,12 +1901,14 @@ impl AxGatherOps for LiveAxGatherOps {
         }
     }
 
-    fn owning_window_id(&mut self, window: &Ax, deadline: Option<Instant>) -> Option<AxWindowId> {
+    fn owning_window_id(
+        &mut self,
+        window: &Ax,
+        deadline: Option<Instant>,
+    ) -> Result<Option<AxWindowId>, AxIpcStop> {
         unsafe {
-            let applied =
-                apply_messaging_timeout(**window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)?;
-            let _reset = RawTimeoutReset::new(**window);
-            owning_window_id_with_timeout(**window, applied)
+            let _reset = deadline.map(|_| RawTimeoutReset::new(**window));
+            owning_window_id_within(**window, deadline, self.cancel)
         }
     }
 
@@ -2110,7 +2113,19 @@ fn gather_ax_background_facts_with<O: AxGatherOps>(
                             if matched_target.as_ref().is_some_and(|t| t == &focused) {
                                 focused_window_id = Some(AxWindowId::window(window_id));
                             } else if !cancelled_or_expired(cancel, deadline, ops.now()) {
-                                focused_window_id = ops.owning_window_id(&focused, deadline);
+                                match ops.owning_window_id(&focused, deadline) {
+                                    Ok(id) => focused_window_id = id,
+                                    Err(AxIpcStop::AppUnresponsive) => {
+                                        app_unresponsive = true;
+                                        stop = Some(AxIpcStop::AppUnresponsive);
+                                    }
+                                    Err(AxIpcStop::Timeout) if count_competing_keyboard => {
+                                        stop = Some(AxIpcStop::Timeout);
+                                    }
+                                    Err(AxIpcStop::Timeout) => {}
+                                }
+                            } else if count_competing_keyboard {
+                                stop = Some(AxIpcStop::Timeout);
                             }
                         }
                     }
@@ -2295,6 +2310,7 @@ pub(crate) fn gather_ax_background_facts_within(
         window_id,
         element_ptr,
         app: app_ax.as_ref().map(|ax| **ax),
+        cancel,
     };
     gather_ax_background_facts_with(
         &mut ops,
@@ -2390,6 +2406,7 @@ pub(crate) struct GatheredBackgroundFacts {
     pub(crate) focused_window: Option<AxWindowId>,
     pub(crate) ax_target_exact: bool,
     pub(crate) ipc_stop: Option<AxIpcStop>,
+    pub(crate) ws_timed_out: bool,
     pub(crate) lock_probe_timed_out: bool,
     pub(crate) ax_ms: u64,
     pub(crate) lock_ms: u64,
@@ -2478,12 +2495,32 @@ pub(crate) fn gather_background_facts_with_cache_within(
         None
     };
 
+    let ws_timed_out = std::cell::Cell::new(false);
     let (window, ax, meta, _window_from_cache) = resolve_background_window_with(
         pid,
         window_id,
         initial_window,
         speculative,
         || {
+            if ws_timed_out.get() {
+                return (
+                    AxBackgroundFacts {
+                        ax_window_present: false,
+                        target_minimized: None,
+                        app_hidden: None,
+                        competing_keyboard_destinations: 0,
+                        element: if element_ptr.is_some() {
+                            ElementAncestry::Unproven
+                        } else {
+                            ElementAncestry::NotAddressed
+                        },
+                        screen_locked: false,
+                        locked_on_screen_siblings: None,
+                        app_unresponsive: false,
+                    },
+                    (None, false, None, false, 0, 0),
+                );
+            }
             let outcome = gather_ax_background_facts_within(
                 pid,
                 window_id,
@@ -2521,11 +2558,18 @@ pub(crate) fn gather_background_facts_with_cache_within(
         },
         || crate::windows::invalidate_window_description(window_id),
         || {
-            if is_cancelled(cancel) {
+            set_phase(phase, GATE_PHASE_WINDOWSERVER);
+            if cancelled_or_expired(cancel, deadline, Instant::now()) {
+                ws_timed_out.set(true);
                 return None;
             }
-            set_phase(phase, GATE_PHASE_WINDOWSERVER);
-            describe_window_coalesced(window_id)
+            match describe_window_coalesced_within(window_id, deadline) {
+                crate::event_cache::Bounded::Ready(desc) => desc,
+                crate::event_cache::Bounded::TimedOut => {
+                    ws_timed_out.set(true);
+                    None
+                }
+            }
         },
     );
     let (focused_window, ax_target_exact, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
@@ -2535,6 +2579,7 @@ pub(crate) fn gather_background_facts_with_cache_within(
         focused_window,
         ax_target_exact,
         ipc_stop,
+        ws_timed_out: ws_timed_out.get(),
         lock_probe_timed_out,
         ax_ms,
         lock_ms,
@@ -3553,9 +3598,13 @@ mod tests {
                 }
                 Ok(self.focused)
             }
-            fn owning_window_id(&mut self, w: &u32, _: Option<Instant>) -> Option<AxWindowId> {
+            fn owning_window_id(
+                &mut self,
+                w: &u32,
+                _: Option<Instant>,
+            ) -> Result<Option<AxWindowId>, AxIpcStop> {
                 self.owning_calls += 1;
-                Some(AxWindowId::window(*w))
+                Ok(Some(AxWindowId::window(*w)))
             }
             fn ax_mapped_window_rows(
                 &mut self,
@@ -4286,5 +4335,31 @@ mod tests {
             unsafe { nearest_window_ancestor_bounded(*self_ax, Some(expired), Some(&active)) },
             Err(AxIpcStop::Timeout)
         );
+    }
+
+    #[test]
+    fn gather_background_facts_with_expired_deadline_sets_ws_timed_out_and_skips_ax() {
+        use super::{gather_background_facts_within, GATE_PHASE_INIT, GATE_PHASE_WINDOWSERVER};
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::time::{Duration, Instant};
+
+        let cancel = AtomicBool::new(false);
+        let phase = AtomicU8::new(GATE_PHASE_INIT);
+        let expired = Instant::now() - Duration::from_millis(1);
+        let gathered = gather_background_facts_within(
+            std::process::id() as i32,
+            1,
+            None,
+            false,
+            false,
+            None,
+            Some(expired),
+            Some(&cancel),
+            Some(&phase),
+        );
+        assert!(gathered.ws_timed_out);
+        assert_eq!(phase.load(Ordering::Acquire), GATE_PHASE_WINDOWSERVER);
+        assert_eq!(gathered.ax_ms, 0);
+        assert!(!gathered.facts.app_unresponsive);
     }
 }

@@ -663,13 +663,43 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindo
     unsafe { super::exact_target::owning_window_id(*copy_element_attr(*app, "AXFocusedWindow")?) }
 }
 
+/// Like [`focused_window_id_of_pid`], clamping each AX IPC to `deadline` and
+/// returning `None` immediately when `cancel` is set or `deadline` has elapsed.
+pub(crate) fn focused_window_id_of_pid_within(
+    pid: i32,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<super::exact_target::AxWindowId> {
+    use super::responsiveness::{
+        apply_messaging_timeout, ElementTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return None;
+    }
+    let app = Ax::app(pid)?;
+    let _reset_app = deadline.map(|_| ElementTimeoutReset::new(&app));
+    unsafe { apply_messaging_timeout(*app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
+    let window = unsafe { copy_element_attr(*app, "AXFocusedWindow")? };
+    let _reset_window = deadline.map(|_| ElementTimeoutReset::new(&window));
+    unsafe { super::exact_target::owning_window_id_within(*window, deadline, cancel) }
+        .ok()
+        .flatten()
+}
+
 /// Wait, for at most `within`, until `pid`'s main thread has turned its run
 /// loop: it answers accessibility requests there, between other work, so what
 /// it was handling when asked is done once it answers. This orders the caller
 /// after work the app already started, such as an activation it announced or an
 /// action it performed; input still on its way to the app is not covered.
 pub(crate) fn main_thread_turn(pid: i32, within: std::time::Duration) {
-    if let Some(app) = Ax::app_within(pid, within.as_secs_f32()) {
+    if within.is_zero() {
+        return;
+    }
+    // macOS treats `0.0` as resetting to the default (~6 s) timeout.
+    let seconds = within
+        .as_secs_f32()
+        .max(super::responsiveness::MIN_AX_MESSAGING_TIMEOUT_SECONDS);
+    if let Some(app) = Ax::app_within(pid, seconds) {
         let _ = unsafe { copy_bool_attr(*app, "AXFrontmost") };
     }
 }
@@ -951,6 +981,43 @@ pub unsafe fn listed_window(app: AXUIElementRef, window_id: u32) -> Option<Ax> {
         .find(|window| ax_get_window_id(**window) == Some(window_id))
 }
 
+/// Like [`listed_window`], clamping `app` and each queried window handle to
+/// `deadline` and stopping early when `cancel` is set or `deadline` expires.
+///
+/// # Safety
+///
+/// `app` must be a valid application element.
+pub(crate) unsafe fn listed_window_within(
+    app: AXUIElementRef,
+    window_id: u32,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<Ax> {
+    use super::responsiveness::{
+        apply_messaging_timeout, ElementTimeoutReset, RawTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+    if is_cancelled() {
+        return None;
+    }
+    let _reset_app = deadline.map(|_| RawTimeoutReset::new(app));
+    apply_messaging_timeout(app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)?;
+    for window in copy_ax_windows(app) {
+        if is_cancelled() {
+            return None;
+        }
+        let matched = {
+            let _reset_win = deadline.map(|_| ElementTimeoutReset::new(&window));
+            apply_messaging_timeout(*window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)?;
+            ax_get_window_id(*window) == Some(window_id)
+        };
+        if matched {
+            return Some(window);
+        }
+    }
+    None
+}
+
 /// The CGWindowID of the window that holds `pid`'s focused UI element
 /// (`AXFocusedUIElement` → `AXWindow`). `None` when the app reports no focused
 /// element: a LibreOffice that has never been active names a focused window
@@ -958,6 +1025,38 @@ pub unsafe fn listed_window(app: AXUIElementRef, window_id: u32) -> Option<Ax> {
 pub fn focused_element_window_id_of_pid(pid: i32) -> Option<u32> {
     let element = focused_element_of_pid(pid)?;
     unsafe { ax_get_window_id(*copy_element_attr(*element, "AXWindow")?) }
+}
+
+/// Like [`focused_element_window_id_of_pid`], clamping each AX IPC to `deadline`
+/// and returning `None` immediately when `cancel` is set or `deadline` expires.
+pub(crate) fn focused_element_window_id_of_pid_within(
+    pid: i32,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<u32> {
+    use super::responsiveness::{
+        apply_messaging_timeout, ElementTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+    if is_cancelled() {
+        return None;
+    }
+    let app = Ax::app(pid)?;
+    let _reset_app = deadline.map(|_| ElementTimeoutReset::new(&app));
+    unsafe { apply_messaging_timeout(*app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
+    let element = unsafe { copy_element_attr(*app, "AXFocusedUIElement")? };
+    if is_cancelled() {
+        return None;
+    }
+    let _reset_element = deadline.map(|_| ElementTimeoutReset::new(&element));
+    unsafe { apply_messaging_timeout(*element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
+    let window = unsafe { copy_element_attr(*element, "AXWindow")? };
+    if is_cancelled() {
+        return None;
+    }
+    let _reset_window = deadline.map(|_| ElementTimeoutReset::new(&window));
+    unsafe { apply_messaging_timeout(*window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
+    unsafe { ax_get_window_id(*window) }
 }
 
 /// Whether `pid`'s keyboard focus is in an inline editor of `target`: a text

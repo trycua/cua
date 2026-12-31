@@ -54,6 +54,53 @@ pub(crate) fn menu_would_raise(
     })
 }
 
+/// Like [`menu_would_raise`], bounded by `deadline` and reusing `windows`.
+/// Reads the frontmost process fresh (`frontmost_pid_fresh`) unless the caller
+/// passes a freshly read `known_front`, so a delayed workspace notification can
+/// never admit a popup key after the user switched to a covering app.
+pub(crate) fn menu_would_raise_within(
+    pid: i32,
+    window_id: u32,
+    known_front: Option<Option<i32>>,
+    windows: &mut OnScreenWindows,
+    deadline: Instant,
+) -> crate::event_cache::Bounded<bool> {
+    if Instant::now() >= deadline {
+        return crate::event_cache::Bounded::TimedOut;
+    }
+    let front = known_front.unwrap_or_else(crate::apps::frontmost_pid_fresh);
+    if front == Some(pid) {
+        return crate::event_cache::Bounded::Ready(false);
+    }
+    let slice = match windows.get_or_capture_within(Some(deadline)) {
+        crate::event_cache::Bounded::Ready(slice) => slice,
+        crate::event_cache::Bounded::TimedOut => return crate::event_cache::Bounded::TimedOut,
+    };
+    crate::event_cache::Bounded::Ready(stacked(slice).covered(pid, window_id))
+}
+
+/// Evaluate whether `target` sits above `front` from a front-to-back slice of
+/// on-screen windows at or above `anchor`. Returns `None` when `anchor` is no
+/// longer an ordinary on-screen window of `front` so the caller falls back to a
+/// full on-screen scan.
+fn eval_raised_above_anchor(
+    above: &[WindowDescription],
+    target: i32,
+    front: i32,
+    anchor: u32,
+) -> Option<(bool, u32)> {
+    let stack = stacked(above);
+    if !stack
+        .0
+        .iter()
+        .any(|w| w.id == anchor && w.pid == front && w.ordinary)
+    {
+        return None;
+    }
+    let top_front = stack.top_ordinary_window(front)?;
+    Some((stack.raised(target, front), top_front))
+}
+
 /// [`KeyFocus::protect_with_front_lazy`] backed by a request-scoped
 /// [`OnScreenWindows`] cache so downstream focus checks reuse the same capture
 /// only when `protect` actually needs to inspect stacking order.
@@ -104,6 +151,22 @@ impl KeyFocusNative for WindowServer {
     /// all-windows list did not show a Chromium raise.
     fn stack(&self) -> WindowStack {
         stacked(&crate::windows::on_screen_descriptions())
+    }
+
+    fn raised_above(&self, target: i32, front: i32, front_anchor: &mut Option<u32>) -> bool {
+        if let Some(anchor) = front_anchor.filter(|&id| id != 0) {
+            if let Some(above) = crate::windows::on_screen_above_including(anchor) {
+                if let Some((is_raised, top_front)) =
+                    eval_raised_above_anchor(&above, target, front, anchor)
+                {
+                    *front_anchor = Some(top_front);
+                    return is_raised;
+                }
+            }
+        }
+        let stack = self.stack();
+        *front_anchor = stack.top_ordinary_window(front);
+        stack.raised(target, front)
     }
 
     fn menu_shown(&self, pid: i32) -> bool {
@@ -1321,5 +1384,90 @@ mod tests {
                 guard.entries.remove(&pid);
             }
         }
+    }
+
+    #[test]
+    fn eval_raised_above_anchor_matches_full_stack_semantics() {
+        let w =
+            |id, pid, layer, size| crate::windows::fixture(id, pid, layer, [0.0, 0.0, size, size]);
+        let off = |id, pid| WindowDescription {
+            is_on_screen: false,
+            ..w(id, pid, 0, 400.0)
+        };
+        // Anchor at top -> not raised, anchor preserved.
+        assert_eq!(
+            eval_raised_above_anchor(&[w(5, 10, 0, 400.0)], 20, 10, 5),
+            Some((false, 5))
+        );
+        // Target ordinary window above anchor -> raised.
+        assert_eq!(
+            eval_raised_above_anchor(&[w(3, 20, 0, 400.0), w(5, 10, 0, 400.0)], 20, 10, 5),
+            Some((true, 5))
+        );
+        // Non-ordinary (1x1 helper or higher layer) above anchor -> not raised.
+        assert_eq!(
+            eval_raised_above_anchor(
+                &[w(3, 20, 0, 1.0), w(4, 20, 25, 400.0), w(5, 10, 0, 400.0)],
+                20,
+                10,
+                5
+            ),
+            Some((false, 5))
+        );
+        // Newer front window above target above anchor -> not raised, updates anchor.
+        assert_eq!(
+            eval_raised_above_anchor(
+                &[w(9, 10, 0, 400.0), w(3, 20, 0, 400.0), w(5, 10, 0, 400.0)],
+                20,
+                10,
+                5
+            ),
+            Some((false, 9))
+        );
+        // Missing, off-screen, wrong-pid, or non-ordinary anchor -> None (fallback to full stack).
+        assert_eq!(
+            eval_raised_above_anchor(&[w(3, 20, 0, 400.0)], 20, 10, 5),
+            None
+        );
+        assert_eq!(eval_raised_above_anchor(&[off(5, 10)], 20, 10, 5), None);
+        assert_eq!(
+            eval_raised_above_anchor(&[w(5, 99, 0, 400.0)], 20, 10, 5),
+            None
+        );
+        assert_eq!(
+            eval_raised_above_anchor(&[w(5, 10, 0, 1.0)], 20, 10, 5),
+            None
+        );
+    }
+
+    #[test]
+    fn menu_would_raise_within_respects_deadline_known_front_and_cached_slice() {
+        let now = Instant::now();
+        let expired = now - Duration::from_millis(1);
+        let future = now + Duration::from_secs(5);
+        let mut empty = OnScreenWindows::default();
+        assert!(matches!(
+            menu_would_raise_within(20, 3, Some(Some(10)), &mut empty, expired),
+            crate::event_cache::Bounded::TimedOut
+        ));
+        // Target is already frontmost -> Ready(false) without touching empty OnScreenWindows.
+        assert!(matches!(
+            menu_would_raise_within(20, 3, Some(Some(20)), &mut empty, future),
+            crate::event_cache::Bounded::Ready(false)
+        ));
+        assert!(empty.as_deref().is_none());
+
+        // Pre-populated slice showing window 5 of pid 10 above window 3 of pid 20 -> Ready(true).
+        let mut covered = OnScreenWindows::from_captured(
+            vec![
+                crate::windows::fixture(5, 10, 0, [0.0, 0.0, 400.0, 300.0]),
+                crate::windows::fixture(3, 20, 0, [0.0, 0.0, 400.0, 300.0]),
+            ],
+            (1, 1),
+        );
+        assert!(matches!(
+            menu_would_raise_within(20, 3, Some(Some(10)), &mut covered, future),
+            crate::event_cache::Bounded::Ready(true)
+        ));
     }
 }

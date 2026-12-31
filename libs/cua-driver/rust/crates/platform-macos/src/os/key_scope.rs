@@ -4,20 +4,27 @@
 //! Keys go to a process, so the window a call names is made its key window for as long as they
 //! take. Nothing is raised or activated.
 
-use super::{gate::gate_refusal, refuse::windowserver_connection_refusal};
+use super::{
+    gate::{self, gate_refusal, Stalled},
+    refuse::windowserver_connection_refusal,
+};
 use crate::{
-    ax::exact_target::AxWindowId,
+    ax::exact_target::{AxWindowId, GATE_PHASE_INIT},
     input::{
         appkit_activation::hold_active,
         pointer_toolkit::{self, PointerReadingToolkit},
-        skylight::{self, KeyScopeEntryHints, WindowKeyScope},
+        skylight::{self, KeyScopeEntryHints, KeyScopeError, WindowKeyScope},
     },
     windows::{FocusedElementStamp, OnScreenWindows, WindowDescription},
 };
 use cua_driver_core::{
     background_input::{refusal_codes, BackgroundAction, BackgroundRefusal},
-    desktop_state::{desktop, spawn_blocking},
+    desktop_state::{desktop, Dispatch},
     os::Refusal,
+};
+use std::{
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    time::Instant,
 };
 
 /// The app did not confirm the window as its key window: no key was sent,
@@ -55,30 +62,70 @@ fn validate_on_screen_hint(
     }
 }
 
+/// Typed error returned by [`key_scope`] so synchronous callers (such as
+/// background menu shortcuts) can fail closed on a cooperative deadline stop
+/// without escalating to foreground delivery.
+pub(crate) enum KeyScopeErr {
+    Stopped(Refusal),
+    Unconfirmed(String),
+}
+
 /// Blocks. `Ok(None)` when no window is addressed or the SPIs are missing:
 /// keys go where they always did. `Err` says why no key may be posted.
 pub(crate) fn key_scope(
     pid: i32,
     window_id: Option<u32>,
-) -> Result<Option<WindowKeyScope>, String> {
+) -> Result<Option<WindowKeyScope>, KeyScopeErr> {
     let Some(wid) = window_id else {
         return Ok(None);
     };
-    enter(pid, wid, KeyScopeHints::default())
+    let phase = AtomicU8::new(GATE_PHASE_INIT);
+    enter(
+        pid,
+        wid,
+        KeyScopeHints::default(),
+        Some(Instant::now() + gate::COOPERATIVE_BUDGET),
+        None,
+        Some(&phase),
+    )
+    .map_err(|err| match err {
+        KeyScopeError::Stopped => {
+            KeyScopeErr::Stopped(map_key_scope_error(pid, wid, err, Some(&phase)))
+        }
+        KeyScopeError::Unconfirmed(reason) => KeyScopeErr::Unconfirmed(reason),
+    })
 }
 
-fn enter(pid: i32, wid: u32, hints: KeyScopeHints) -> Result<Option<WindowKeyScope>, String> {
+fn enter(
+    pid: i32,
+    wid: u32,
+    hints: KeyScopeHints,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
+) -> Result<Option<WindowKeyScope>, KeyScopeError> {
     if !skylight::is_focus_without_raise_available() {
         return Ok(None);
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        || deadline.is_some_and(|d| Instant::now() >= d)
+    {
+        return Err(KeyScopeError::Stopped);
     }
     // GTK 3 on Quartz routes keys only while its app counts itself active.
     let toolkit = pointer_toolkit::detect(pid);
     let activation = (toolkit == Some(PointerReadingToolkit::GdkQuartz))
         .then(|| hold_active(pid, wid))
-        .transpose()?;
+        .transpose()
+        .map_err(KeyScopeError::Unconfirmed)?;
     let mut on_screen = hints.on_screen.unwrap_or_default();
     let entry = if activation.is_some() {
-        KeyScopeEntryHints::default()
+        KeyScopeEntryHints {
+            deadline,
+            cancel,
+            phase,
+            ..KeyScopeEntryHints::default()
+        }
     } else {
         let now = desktop().snapshot();
         let observer = u32::try_from(pid)
@@ -97,6 +144,9 @@ fn enter(pid: i32, wid: u32, hints: KeyScopeHints) -> Result<Option<WindowKeySco
             focused_element_window,
             on_screen: validate_on_screen_hint(&mut on_screen, now),
             allow_primed_cache: true,
+            deadline,
+            cancel,
+            phase,
         }
     };
     let mut scope = skylight::enter_exact_window_key_with_hints(pid, wid, entry)?;
@@ -117,32 +167,81 @@ pub(crate) async fn acquire_key_scope(
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    let entered = spawn_blocking(move || enter_or_refuse(pid, wid, hints)).await;
-    entered.unwrap_or_else(|error| Err(Refusal::task(error)))
+    let coop_deadline = Instant::now() + gate::COOPERATIVE_BUDGET;
+    // Propagate request `Dispatch` explicitly (matching `desktop_state::spawn_blocking`)
+    // so `hold_active` limits and the first-run blocker Escape send veto stay enforced.
+    let dispatch = Dispatch::current();
+    let entered = gate::within(gate::HARD_DEADLINE, move |probe| {
+        dispatch.run(|| {
+            probe.phase.store(GATE_PHASE_INIT, Ordering::Release);
+            enter_or_refuse(
+                pid,
+                wid,
+                hints,
+                Some(coop_deadline),
+                Some(&probe.cancel),
+                Some(&probe.phase),
+            )
+        })
+    })
+    .await;
+    match entered {
+        Ok(result) => result,
+        Err(stalled) => Err(gate::stalled_refusal(pid, wid, stalled)),
+    }
 }
 
 /// Blocking [`acquire_key_scope`] for a background window, for callers that
 /// already run off the runtime.
 pub(crate) fn key_scope_or_refusal(pid: i32, wid: u32) -> Result<Option<WindowKeyScope>, Refusal> {
-    enter_or_refuse(pid, wid, KeyScopeHints::default())
+    let phase = AtomicU8::new(GATE_PHASE_INIT);
+    enter_or_refuse(
+        pid,
+        wid,
+        KeyScopeHints::default(),
+        Some(Instant::now() + gate::COOPERATIVE_BUDGET),
+        None,
+        Some(&phase),
+    )
+}
+
+fn map_key_scope_error(
+    pid: i32,
+    wid: u32,
+    error: KeyScopeError,
+    phase: Option<&AtomicU8>,
+) -> Refusal {
+    if skylight::windowserver_connection_invalid() {
+        return windowserver_connection_refusal(pid, Some(wid));
+    }
+    match error {
+        KeyScopeError::Stopped => {
+            let tag = phase
+                .map(|p| p.load(Ordering::Acquire))
+                .unwrap_or(GATE_PHASE_INIT);
+            gate::stalled_refusal(pid, wid, Stalled::at_phase(tag))
+        }
+        KeyScopeError::Unconfirmed(reason) => {
+            let refusal = BackgroundRefusal {
+                code: WINDOW_NOT_KEY,
+                reason,
+                advice: Some("foreground"),
+            };
+            gate_refusal(pid, wid, refusal)
+        }
+    }
 }
 
 fn enter_or_refuse(
     pid: i32,
     wid: u32,
     hints: KeyScopeHints,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
 ) -> Result<Option<WindowKeyScope>, Refusal> {
-    enter(pid, wid, hints).map_err(|reason| {
-        if skylight::windowserver_connection_invalid() {
-            return windowserver_connection_refusal(pid, Some(wid));
-        }
-        let refusal = BackgroundRefusal {
-            code: WINDOW_NOT_KEY,
-            reason,
-            advice: Some("foreground"),
-        };
-        gate_refusal(pid, wid, refusal)
-    })
+    enter(pid, wid, hints, deadline, cancel, phase)
+        .map_err(|error| map_key_scope_error(pid, wid, error, phase))
 }
 
 /// Whether the session still is locked and the window its pid's only one on screen. Checked before
@@ -246,5 +345,25 @@ mod tests {
             validate_on_screen_hint(&mut fenced_disconnected, make_snap(false, 3, 7)).is_none()
         );
         assert!(fenced_disconnected.as_deref().is_none());
+    }
+
+    #[test]
+    fn stopped_key_scope_refuses_without_foreground_advice() {
+        use crate::ax::exact_target::{GATE_PHASE_AX, GATE_PHASE_WINDOWSERVER};
+        use cua_driver_core::os::{Effect, RefusalCode};
+        for (tag, expected_code) in [
+            (GATE_PHASE_AX, RefusalCode::AppUnresponsive),
+            (GATE_PHASE_WINDOWSERVER, RefusalCode::FacilityUnavailable),
+        ] {
+            let phase = AtomicU8::new(tag);
+            let refusal = map_key_scope_error(42, 7, KeyScopeError::Stopped, Some(&phase));
+            let fault = refusal.fault().expect("fault");
+            assert_eq!(fault.code, expected_code);
+            assert_eq!(fault.effect, Effect::Refused);
+            assert!(
+                fault.escalation.is_none(),
+                "cooperative stop must never advise foreground delivery"
+            );
+        }
     }
 }

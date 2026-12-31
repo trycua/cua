@@ -21,11 +21,15 @@ use cua_driver_core::{
 };
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
+
+/// Slot populated by a concurrent `px_frame` lookup so a retry gather can reuse
+/// the resolved window description without repeating `describe_window`.
+pub(super) type SharedWindow = Arc<Mutex<Option<WindowDescription>>>;
 
 /// What the waiting call and the worker that gathers tell each other.
 pub(in crate::os) struct Probe {
@@ -36,8 +40,13 @@ pub(in crate::os) struct Probe {
     /// A gather found that the app does not answer.
     pub(in crate::os) unresponsive: AtomicBool,
     /// Why the latest gather is incomplete.
+    ws_timed_out: AtomicBool,
     lock_timed_out: AtomicBool,
     ax_timed_out: AtomicBool,
+    /// Cumulative counters preserved even when the outer hard deadline fires.
+    gathers: AtomicU64,
+    ax_ms: AtomicU64,
+    lock_ms: AtomicU64,
 }
 
 impl Default for Probe {
@@ -46,8 +55,12 @@ impl Default for Probe {
             cancel: AtomicBool::new(false),
             phase: AtomicU8::new(GATE_PHASE_INIT),
             unresponsive: AtomicBool::new(false),
+            ws_timed_out: AtomicBool::new(false),
             lock_timed_out: AtomicBool::new(false),
             ax_timed_out: AtomicBool::new(false),
+            gathers: AtomicU64::new(0),
+            ax_ms: AtomicU64::new(0),
+            lock_ms: AtomicU64::new(0),
         }
     }
 }
@@ -55,6 +68,10 @@ impl Default for Probe {
 impl Probe {
     pub(super) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
+    }
+
+    pub(super) fn ws_timed_out(&self) -> bool {
+        self.ws_timed_out.load(Ordering::Acquire)
     }
 
     pub(super) fn lock_timed_out(&self) -> bool {
@@ -65,19 +82,49 @@ impl Probe {
         self.ax_timed_out.load(Ordering::Acquire)
     }
 
+    pub(super) fn set_ws_timed_out(&self, timed_out: bool) {
+        self.ws_timed_out.store(timed_out, Ordering::Release);
+    }
+
     pub(super) fn incomplete(&self, lock_timed_out: bool, ax_timed_out: bool) {
         self.lock_timed_out.store(lock_timed_out, Ordering::Release);
         self.ax_timed_out.store(ax_timed_out, Ordering::Release);
     }
 
+    pub(super) fn record_gather(&self) {
+        self.gathers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn add_ax_ms(&self, ms: u64) {
+        self.ax_ms.fetch_add(ms, Ordering::AcqRel);
+    }
+
+    pub(super) fn add_lock_ms(&self, ms: u64) {
+        self.lock_ms.fetch_add(ms, Ordering::AcqRel);
+    }
+
+    pub(super) fn gathers(&self) -> u64 {
+        self.gathers.load(Ordering::Acquire)
+    }
+
+    pub(super) fn ax_ms(&self) -> u64 {
+        self.ax_ms.load(Ordering::Acquire)
+    }
+
+    pub(super) fn lock_ms(&self) -> u64 {
+        self.lock_ms.load(Ordering::Acquire)
+    }
+
     /// Why the final gather is incomplete, for the log.
     pub(super) fn label(&self, facts: &BackgroundTargetFacts) -> Option<&'static str> {
-        if facts.app_unresponsive || facts.screen_locked {
+        if facts.app_unresponsive || (facts.screen_locked && !self.ws_timed_out()) {
             None
         } else if self.lock_timed_out() {
             Some("hard_timeout_lock")
+        } else if self.ax_timed_out() {
+            Some("ax_timeout")
         } else {
-            self.ax_timed_out().then_some("ax_timeout")
+            self.ws_timed_out().then_some("hard_timeout_ws")
         }
     }
 }
@@ -92,6 +139,8 @@ pub(super) struct LiveFacts {
     deadline: Instant,
     /// The window as the caller, then the latest gather, described it.
     pub(super) window: Option<WindowDescription>,
+    /// Optional window description published concurrently by `px_frame`.
+    shared_window: Option<SharedWindow>,
     gathered: bool,
     window_same_pid: bool,
     pub(super) focused_window: Option<AxWindowId>,
@@ -103,10 +152,22 @@ pub(super) struct LiveFacts {
 }
 
 impl LiveFacts {
+    #[cfg(test)]
     pub(super) fn new_anchored(
         asked: Asked,
         element: Option<usize>,
         window: Option<WindowDescription>,
+        probe: Arc<Probe>,
+        anchor: Instant,
+    ) -> Self {
+        Self::new_anchored_shared(asked, element, window, None, probe, anchor)
+    }
+
+    pub(super) fn new_anchored_shared(
+        asked: Asked,
+        element: Option<usize>,
+        window: Option<WindowDescription>,
+        shared_window: Option<SharedWindow>,
         probe: Arc<Probe>,
         anchor: Instant,
     ) -> Self {
@@ -120,6 +181,7 @@ impl LiveFacts {
             started,
             deadline: started + budget,
             window,
+            shared_window,
             gathered: false,
             window_same_pid: false,
             focused_window: None,
@@ -128,6 +190,18 @@ impl LiveFacts {
             ax_ms: 0,
             lock_ms: 0,
         }
+    }
+
+    /// Consume the live `WindowDescription` published by `px_frame` at most
+    /// once during a concurrent `beside_with_window` call. Skipping
+    /// `still_described` here is safe because `gather` still reads live AX
+    /// membership/minimized/hidden facts and `Early::still` re-admits if any
+    /// desktop epoch drifted.
+    fn take_shared_window(&self) -> Option<WindowDescription> {
+        let slot = self.shared_window.as_ref()?;
+        let desc = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        (desc.window_id == self.asked.window_id && desc.pid == self.asked.pid && desc.layer >= 0)
+            .then_some(desc)
     }
 }
 
@@ -170,14 +244,20 @@ pub(super) fn nothing_known(has_element: bool) -> BackgroundTargetFacts {
 impl FactSource for LiveFacts {
     fn gather(&mut self) -> BackgroundTargetFacts {
         self.probe.incomplete(false, false);
+        self.probe.set_ws_timed_out(false);
         self.ax_target_exact = false;
         if self.probe.cancelled() {
             return nothing_known(self.element.is_some());
         }
+        self.probe.record_gather();
         let now = desktop().snapshot();
-        let known = self.window.take().filter(|_| {
-            !self.gathered || still_described(self.window_same_pid, &self.desktop, &now)
-        });
+        let known = self
+            .window
+            .take()
+            .filter(|_| {
+                !self.gathered || still_described(self.window_same_pid, &self.desktop, &now)
+            })
+            .or_else(|| self.take_shared_window());
         let found = gather_background_facts_with_cache_within(
             self.asked.pid,
             self.asked.window_id,
@@ -198,6 +278,9 @@ impl FactSource for LiveFacts {
         self.ax_target_exact = found.ax_target_exact;
         self.ax_ms = self.ax_ms.saturating_add(found.ax_ms);
         self.lock_ms = self.lock_ms.saturating_add(found.lock_ms);
+        self.probe.add_ax_ms(found.ax_ms);
+        self.probe.add_lock_ms(found.lock_ms);
+        self.probe.set_ws_timed_out(found.ws_timed_out);
         self.probe.incomplete(
             found.lock_probe_timed_out,
             found.ipc_stop == Some(AxIpcStop::Timeout),
@@ -277,5 +360,35 @@ mod tests {
         let started = Instant::now();
         source.pause(Duration::from_secs(5));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn shared_window_is_consumed_once_and_filtered_by_target() {
+        let asked = Asked::new(42, 7, BackgroundAction::WindowPointer);
+        let slot: SharedWindow = Arc::new(Mutex::new(Some(crate::windows::fixture(
+            7,
+            42,
+            0,
+            [0.0, 0.0, 300.0, 200.0],
+        ))));
+        let source = LiveFacts::new_anchored_shared(
+            asked,
+            None,
+            None,
+            Some(Arc::clone(&slot)),
+            Arc::default(),
+            Instant::now(),
+        );
+        assert_eq!(source.take_shared_window().map(|w| w.window_id), Some(7));
+        assert!(source.take_shared_window().is_none(), "consumed once");
+
+        for bad in [
+            crate::windows::fixture(8, 42, 0, [0.0, 0.0, 300.0, 200.0]),
+            crate::windows::fixture(7, 99, 0, [0.0, 0.0, 300.0, 200.0]),
+            crate::windows::fixture(7, 42, -1, [0.0, 0.0, 300.0, 200.0]),
+        ] {
+            *slot.lock().unwrap() = Some(bad);
+            assert!(source.take_shared_window().is_none());
+        }
     }
 }

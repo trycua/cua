@@ -91,7 +91,9 @@ pub(crate) struct ResponseParts<'a> {
 
 impl ResponseParts<'_> {
     /// Write the tree and the text part that names the window. The rows are
-    /// returned for the focus probe.
+    /// returned for the focus probe. A `text_only` answer drops the structured
+    /// rows, so they are not built, except on Linux, where they say which rows
+    /// the text shows and where those are.
     pub fn tree<S>(
         &mut self,
         walked: Option<Walked<S>>,
@@ -99,6 +101,7 @@ impl ResponseParts<'_> {
         query: Option<&str>,
         mut image: Option<&mut WindowImage>,
         facts: Option<&WindowFacts>,
+        text_only: bool,
     ) -> Option<FocusProbe> {
         let (pid, window_id) = self.window.key();
         let mut summary = format!("window_id={window_id} pid={pid}");
@@ -123,7 +126,8 @@ impl ResponseParts<'_> {
         walk(&walked, facts, self.structured);
         let mut tree = walked.tree;
         let mut markdown = std::mem::take(&mut tree.text).into_string();
-        let (mut rows, focus) = (tree.nodes.project)(snapshot, query, &markdown);
+        let text_only = text_only && !matches!(tree.source, TreeSource::Process(_));
+        let (mut rows, focus) = (tree.nodes.project)(snapshot, query, &markdown, text_only);
         if !walked.bound {
             // The rows may be of another window of the app.
             rows.observations = None;
@@ -322,6 +326,7 @@ pub(crate) fn window_response<S: crate::observations::SnapshotPayload>(
         view.key.query.as_deref(),
         image.as_mut(),
         facts.as_ref(),
+        !view.observation_only && view.options.text_only(),
     );
     parts.frame(update, image, failure.as_ref(), &view);
     parts.content.extend(notes.into_iter().map(Content::text));

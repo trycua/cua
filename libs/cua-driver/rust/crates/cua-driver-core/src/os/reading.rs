@@ -80,8 +80,8 @@ impl TreeWalk {
 }
 
 pub(crate) type FocusProbe = Box<dyn Fn() -> Option<String> + Send>;
-type Project =
-    dyn for<'q> FnOnce(Option<u32>, Option<&'q str>, &str) -> (Projection<'q>, FocusProbe) + Send;
+type Project = dyn for<'q> FnOnce(Option<u32>, Option<&'q str>, &str, bool) -> (Projection<'q>, FocusProbe)
+    + Send;
 
 /// Own the native rows until projection. Borrow labels directly and defer
 /// asking the app for focus until the caller requests it.
@@ -100,8 +100,9 @@ impl TreeRows {
         Self {
             empty: nodes.is_empty(),
             actionable: nodes.iter().any(|n| row(n).index.is_some()),
-            project: Box::new(move |snapshot, query, text| {
-                let projection = Projection::new(nodes.iter().map(&row), snapshot, query, text);
+            project: Box::new(move |snapshot, query, text, text_only| {
+                let rows = nodes.iter().map(&row);
+                let projection = Projection::new(rows, snapshot, query, text, text_only);
                 let focus = move || {
                     let index = focused(&nodes)?;
                     let node = nodes.iter().map(&row).find(|n| n.index == Some(index))?;

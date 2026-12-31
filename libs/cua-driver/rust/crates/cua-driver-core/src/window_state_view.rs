@@ -164,6 +164,11 @@ pub fn extend_input_schema(mut schema: Value) -> Value {
 }
 
 impl ViewOptions {
+    /// Whether [`apply`] drops the structured rows from the answer.
+    pub(crate) fn text_only(&self) -> bool {
+        !self.full_output && self.tree_format == TreeFormat::Markdown
+    }
+
     /// Whether the public response keeps the advisory background input report.
     pub fn retains_background_input(&self, degraded: bool) -> bool {
         self.full_output || self.verbose || degraded
@@ -469,10 +474,7 @@ fn shape(
                 obj.remove("tree_markdown");
             }
             if structured.get("truncated").and_then(Value::as_bool) == Some(true) {
-                if let (Some(sid), Some(last)) = (
-                    &snapshot_id,
-                    parse_rows(&md).iter().filter_map(|row| row.index).max(),
-                ) {
+                if let (Some(sid), Some(last)) = (&snapshot_id, row_indices(&md).max()) {
                     header_extra.push_str(&format!(
                         "\nthis read stops at row [{last}]: rows past it from a larger read are not in {sid}"
                     ));
@@ -544,6 +546,13 @@ fn shape(
     // capture, snapshot, and revision ids were already stamped on the header above.
     rewrite_tree_block(content, &md, &header_extra, &shown);
     drop_walk_diagnostics(opts, structured);
+}
+
+/// Whether [`long_static_texts`] can find a text to cut in a row that has
+/// `texts`. No text holds more characters than bytes.
+pub(crate) fn may_cut(role: &str, texts: [Option<&str>; 4]) -> bool {
+    let mut texts = texts.into_iter().flatten();
+    texts.any(|text| text.len() > STATIC_TEXT_CHARS) && STATIC_TEXT_ROLES.contains(&role)
 }
 
 /// The long static texts of a read, longest first, each with what a Markdown
@@ -705,17 +714,12 @@ pub const SINCE_LATEST: &str = "latest";
 /// The header line telling the caller how to address rows, with this read's
 /// real snapshot id and, for a truncated read, where its rows end.
 fn token_hint(snapshot_id: &str, md: &str, truncated: bool) -> String {
-    let rows = parse_rows(md);
-    let example = rows
-        .iter()
-        .filter_map(|row| row.index)
-        .find(|index| *index > 0)
-        .unwrap_or(0);
+    let example = row_indices(md).find(|index| *index > 0).unwrap_or(0);
     let mut hint = format!(
         "\nelement_token for row [N] = {snapshot_id}:N (row [{example}] is \"{snapshot_id}:{example}\")"
     );
     if truncated {
-        if let Some(last) = rows.iter().filter_map(|row| row.index).max() {
+        if let Some(last) = row_indices(md).max() {
             hint.push_str(&format!(
                 "; this read stops at row [{last}], so rows past it from a larger read are not in {snapshot_id}"
             ));
@@ -739,6 +743,16 @@ fn fallback_text(reason: &str) -> &'static str {
     }
 }
 
+/// `text.find(md)`, for a tree of many lines. A substring search studies its
+/// whole needle first. Searching for the first line and comparing from there
+/// does not, and skips no match: two occurrences of a line cannot overlap.
+fn find_tree(text: &str, md: &str) -> Option<usize> {
+    let first = md.split_inclusive('\n').next()?;
+    text.match_indices(first)
+        .map(|(at, _)| at)
+        .find(|&at| text[at..].starts_with(md))
+}
+
 /// Replace the markdown inside the platform's text block with `body`, and add
 /// `header_extra` to the end of that block's first line.
 fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) -> bool {
@@ -749,7 +763,9 @@ fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, bod
         let Content::Text { text, .. } = part else {
             continue;
         };
-        let Some(pos) = text.find(md) else { continue };
+        let Some(pos) = find_tree(text, md) else {
+            continue;
+        };
         let prefix = &text[..pos];
         let suffix = &text[pos + md.len()..];
         let mut out = String::with_capacity(text.len());
@@ -907,19 +923,27 @@ enum DiffError {
     TooLarge,
 }
 
+/// The index of a row, given what follows its `- `, and the text after it.
+fn split_index(row: &str) -> Option<(u64, &str)> {
+    let (index, after) = row.strip_prefix('[')?.split_once(']')?;
+    Some((index.parse().ok()?, after))
+}
+
+/// The indices of the rows in `md`, in order.
+fn row_indices(md: &str) -> impl Iterator<Item = u64> + '_ {
+    md.lines()
+        .filter_map(|line| split_index(line.trim_start().strip_prefix("- ")?))
+        .map(|(index, _)| index)
+}
+
 fn parse_rows(md: &str) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     for line in md.lines() {
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("- ") {
             let indent = line.len() - trimmed.len();
-            let (index, after) = match rest.strip_prefix('[') {
-                Some(r) => match r.split_once(']') {
-                    Some((n, tail)) if n.parse::<u64>().is_ok() => {
-                        (n.parse::<u64>().ok(), tail.trim_start())
-                    }
-                    _ => (None, rest),
-                },
+            let (index, after) = match split_index(rest) {
+                Some((index, after)) => (Some(index), after.trim_start()),
                 None => (None, rest),
             };
             rows.push(Row {
@@ -1480,6 +1504,36 @@ mod tests {
         let md = "- [0] AXWindow\n  - [1] AXButton \"x\" [actions=[press,name:move\ntarget:0x0\nselector:(null)]]\n  - [2] AXButton \"y\"";
         assert_eq!(parse_rows(md).len(), 3);
         assert!(diff_markdown(md, md).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tree_is_found_where_a_substring_search_finds_it() {
+        // Every text of up to 9 characters and tree of up to 4.
+        let strings = |longest: u32| {
+            (1..=longest).flat_map(|len| {
+                (0..1u32 << len).map(move |bits| -> String {
+                    let char = |at| if bits >> at & 1 == 1 { '\n' } else { 'é' };
+                    (0..len).map(char).collect()
+                })
+            })
+        };
+        let trees: Vec<_> = strings(4).collect();
+        for text in strings(9) {
+            for tree in &trees {
+                assert_eq!(find_tree(&text, tree), text.find(tree), "{text:?} {tree:?}");
+            }
+        }
+        assert_eq!(find_tree("- a\n- a\n- b\n", "- a\n- b\n"), Some(4));
+    }
+
+    #[test]
+    fn row_indices_are_those_of_the_parsed_rows() {
+        let md = "- [0] AXWindow \"A\"\n  - AXStaticText = \"b\"\n    - [12] AXButton \"c\n\
+                  [7] not a row\n- [x] AXGroup\n- [3 AXGroup\n- [] AXGroup\n-[4] AXGroup\n\
+                  \n- [18446744073709551616] AXGroup\n- [5]\n";
+        let parsed: Vec<_> = parse_rows(md).iter().filter_map(|row| row.index).collect();
+        assert_eq!(row_indices(md).collect::<Vec<_>>(), parsed);
+        assert_eq!(parsed, [0, 12, 5]);
     }
 
     #[test]

@@ -144,6 +144,8 @@
     </div>
   </fieldset>
 
+  <!-- One grid cell, so that the second fieldset moves nothing else. -->
+  <div>
   <fieldset>
     <legend>child_window</legend>
     <div class="row">
@@ -151,6 +153,17 @@
       <span class="mirror" id="lbl-child-window-state" data-cua-id="lbl-child-window-state">child_windows=0</span>
     </div>
   </fieldset>
+
+  <fieldset>
+    <legend>plain_scroll</legend>
+    <!-- Keep this box without a role, name, ARIA attribute, tabindex or
+         handler: Chromium then leaves it out of UI Automation's control view. -->
+    <div id="scroll-plain" data-cua-id="scroll-plain" style="height:48px;overflow-y:auto;">
+      <button>Plain first</button>
+      <div style="height:300px"></div>
+    </div>
+  </fieldset>
+  </div>
 
   <fieldset>
     <legend>checkable_controls</legend>
@@ -388,7 +401,7 @@
         const entry = { text: (element.textContent || '').trim() };
         if ('value' in element) entry.value = element.value;
         if ('checked' in element) entry.checked = element.checked;
-        if (element.dataset.cuaId === 'scroll-tall') {
+        if (['scroll-tall', 'scroll-plain'].includes(element.dataset.cuaId)) {
           // Scroll-event mirrors can lag the actual DOM offset.
           entry.scrollTop = element.scrollTop;
           entry.clientHeight = element.clientHeight;

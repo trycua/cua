@@ -697,6 +697,65 @@ fn with_page_uncovered(wid: u64, action: impl FnOnce()) {
     wait_for_top_window(middle, sentinel, "the sentinel does not cover the page");
 }
 
+fn wait_for_scroll(journal: &FixtureJournal, id: &str, scrolled: &ToolResponse) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let element = &journal.snapshot()[id];
+        if element["scrollTop"].as_f64().unwrap_or(0.0) > 0.0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{id} did not scroll: {element}; response={}",
+            scrolled.raw
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Chromium keeps a scroll box with no role, name or handler out of UI
+/// Automation's control view. It has a row all the same, and scrolls by its
+/// token while another window covers the page.
+#[test]
+#[ignore]
+fn harness_electron_scroll_plain_box_background() {
+    let case = native_background_case(
+        "electron",
+        "scroll_plain_box",
+        Targeting::Ax,
+        DriverRoute::UiaScroll,
+    );
+    let token = RefCell::new(String::new());
+    run_web_case_with_preparation(
+        case,
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, _| {
+            let state = page_snapshot(driver, pid, wid);
+            let index = ax::element_index_by_id(state.tree_text(), "scroll-plain")
+                .unwrap_or_else(|| panic!("the plain box has no row: {}", state.tree_text()));
+            token.replace(state.element_token(index).to_owned());
+        },
+        |pid, wid, driver, journal| {
+            assert_eq!(journal.snapshot()["scroll-plain"]["scrollTop"], 0);
+            let scrolled = driver.call(
+                "scroll",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid,
+                    "element_token": token.borrow().as_str(),
+                    "direction": "down", "by": "page", "amount": 1,
+                    "delivery_mode": "background"
+                }),
+            );
+            assert!(!scrolled.is_error(), "scroll failed: {}", scrolled.raw);
+            wait_for_scroll(journal, "scroll-plain", &scrolled);
+            assert_eq!(scrolled.action_route(), Some("accessibility"));
+        },
+        |(), passed| Observation::delivered_with_fixture_state(passed),
+    );
+}
+
 /// A pixel scroll reaches a visible page behind another foreground window.
 #[test]
 #[ignore]
@@ -741,20 +800,7 @@ fn harness_electron_scroll_px_background_visible() {
                     }),
                 );
                 assert!(!scrolled.is_error(), "scroll failed: {}", scrolled.raw);
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while journal.snapshot()["scroll-tall"]["scrollTop"]
-                    .as_f64()
-                    .unwrap_or(0.0)
-                    <= 0.0
-                {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the page did not scroll: {}; response={}",
-                        journal.snapshot()["scroll-tall"],
-                        scrolled.raw
-                    );
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                wait_for_scroll(journal, "scroll-tall", &scrolled);
             });
         },
         |(), passed| Observation::delivered_with_fixture_state(passed),

@@ -9,6 +9,8 @@
 //! Parts without a filename are skipped, and anything after the file part is
 //! ignored. Header blocks are limited to [`MAX_HEADER_BYTES`].
 
+use memchr::memmem;
+
 /// Largest header block of one part.
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 
@@ -48,8 +50,8 @@ enum State {
 pub struct FirstFile {
     /// `--boundary`
     open: Vec<u8>,
-    /// `\r\n--boundary`
-    delimiter: Vec<u8>,
+    /// `\r\n--boundary`, searched for in every byte of the file.
+    delimiter: memmem::Finder<'static>,
     buf: Vec<u8>,
     state: State,
     filename: Option<String>,
@@ -121,22 +123,14 @@ fn filename_of(disposition: &str) -> Option<String> {
     None
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 impl FirstFile {
     /// A reader for a body delimited by `boundary`.
     pub fn new(boundary: &str) -> Self {
         let open = format!("--{boundary}").into_bytes();
-        let mut delimiter = b"\r\n".to_vec();
-        delimiter.extend_from_slice(&open);
+        let delimiter = [b"\r\n", open.as_slice()].concat();
         Self {
             open,
-            delimiter,
+            delimiter: memmem::Finder::new(&delimiter).into_owned(),
             buf: Vec::new(),
             state: State::Preamble,
             filename: None,
@@ -167,7 +161,7 @@ impl FirstFile {
                     let at = if self.buf.starts_with(&self.open) {
                         Some(0)
                     } else {
-                        find(&self.buf, &self.delimiter).map(|i| i + 2)
+                        self.delimiter.find(&self.buf).map(|i| i + 2)
                     };
                     match at {
                         Some(i) => {
@@ -176,7 +170,7 @@ impl FirstFile {
                         }
                         None => {
                             // Keep only what could still begin a boundary.
-                            let keep = self.delimiter.len().saturating_sub(1);
+                            let keep = self.delimiter.needle().len() - 1;
                             if self.buf.len() > keep {
                                 let cut = self.buf.len() - keep;
                                 self.buf.drain(..cut);
@@ -193,7 +187,7 @@ impl FirstFile {
                         return Err(Error::NoFilePart);
                     }
                     // Transport padding (spaces, tabs) may precede the CRLF.
-                    let Some(end) = find(&self.buf, b"\r\n") else {
+                    let Some(end) = memmem::find(&self.buf, b"\r\n") else {
                         if self.buf.len() > 1024 {
                             return Err(Error::Malformed("boundary line too long"));
                         }
@@ -211,7 +205,7 @@ impl FirstFile {
                     let end = if self.buf.starts_with(b"\r\n") {
                         Some((0, 2))
                     } else {
-                        find(&self.buf, b"\r\n\r\n").map(|i| (i, i + 4))
+                        memmem::find(&self.buf, b"\r\n\r\n").map(|i| (i, i + 4))
                     };
                     let Some((block_end, consumed)) = end else {
                         if self.buf.len() > MAX_HEADER_BYTES {
@@ -240,11 +234,11 @@ impl FirstFile {
                     self.state = State::Body { file };
                 }
                 State::Body { file } => {
-                    if let Some(i) = find(&self.buf, &self.delimiter) {
+                    if let Some(i) = self.delimiter.find(&self.buf) {
                         if file {
                             out.extend_from_slice(&self.buf[..i]);
                         }
-                        self.buf.drain(..i + self.delimiter.len());
+                        self.buf.drain(..i + self.delimiter.needle().len());
                         if file {
                             self.state = State::Done;
                             self.buf.clear();
@@ -253,7 +247,7 @@ impl FirstFile {
                         self.state = State::AfterBoundary;
                     } else {
                         // Everything but a possible partial delimiter is body.
-                        let keep = self.delimiter.len() - 1;
+                        let keep = self.delimiter.needle().len() - 1;
                         if self.buf.len() > keep {
                             let cut = self.buf.len() - keep;
                             if file {
@@ -361,6 +355,29 @@ mod tests {
             let (got, name) = read("bound", &data, step).unwrap();
             assert!(got == content, "step {step}");
             assert_eq!(name.as_deref(), Some("f.bin"));
+        }
+    }
+
+    #[test]
+    fn near_boundaries_stay_in_the_file_at_every_split() {
+        // A dashed boundary, as curl and browsers send. Each miss below shares
+        // a prefix with the delimiter that ends the file.
+        let boundary = "----form--7";
+        let delimiter = format!("\r\n--{boundary}").into_bytes();
+        let mut content = Vec::new();
+        for length in 0..delimiter.len() {
+            content.extend_from_slice(&delimiter[..length]);
+            content.extend_from_slice(&delimiter[..length]);
+            content.push(b'\r');
+        }
+        // The file ends inside a delimiter of its own.
+        content.extend_from_slice(&delimiter[..delimiter.len() - 1]);
+        let headers = "Content-Disposition: form-data; name=\"file\"; filename=\"f\"";
+        let data = body(boundary, &[(headers, &content), ("X: y", b"after")]);
+        for step in 1..=data.len() {
+            let (got, name) = read(boundary, &data, step).unwrap();
+            assert!(got == content, "step {step}");
+            assert_eq!(name.as_deref(), Some("f"));
         }
     }
 

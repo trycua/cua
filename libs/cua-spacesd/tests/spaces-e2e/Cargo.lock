@@ -2951,6 +2951,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "memchr",
  "mime_guess",
  "native-tls",
  "notify",

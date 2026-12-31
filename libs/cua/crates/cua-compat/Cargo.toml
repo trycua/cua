@@ -35,6 +35,7 @@ hex.workspace = true
 globset = "0.4"
 hmac = "0.12"
 md-5 = "0.11"
+memchr = "2"
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true

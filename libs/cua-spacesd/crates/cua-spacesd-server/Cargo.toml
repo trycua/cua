@@ -46,6 +46,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc = "0.2"
+memchr = "2"
 mime_guess = "2"
 # Not used directly: turns on OpenSSL `vendored` for tokio-tungstenite
 # (see the workspace entry), so the Linux driver has no libssl.so dependency.

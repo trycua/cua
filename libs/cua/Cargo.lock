@@ -2633,6 +2633,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
+ "memchr",
  "pbjson-types",
  "proptest",
  "prost",

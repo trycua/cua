@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.91.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.91.0...cua-driver-rs-v0.91.1) (2026-12-31)
+
+
+### Features
+
+* **cua-driver:** add an opt-in include_menu_bar to CaptureFilter ([#11564](https://github.com/trycua/cua/issues/11564)) ([6d91142](https://github.com/trycua/cua/commit/6d911425c55b94d2d84f23450159f5990682ea94))
+
+
+### Bug Fixes
+
+* **cua-driver:** accept create({ embedded: true }) and connect() in TypeScript ([#11651](https://github.com/trycua/cua/issues/11651)) ([d00f357](https://github.com/trycua/cua/commit/d00f35791df8d876da519563fd4cd9fbc66488cc))
+* **cua-driver:** allow macOS focus handback to windowless Regular apps ([#11641](https://github.com/trycua/cua/issues/11641)) ([c2c9810](https://github.com/trycua/cua/commit/c2c9810c80f81e118efb0c077ba35a8b0039dde9))
+* **cua-driver:** attribute X11 windows of sandboxed apps to their host process ([#11619](https://github.com/trycua/cua/issues/11619)) ([9e44794](https://github.com/trycua/cua/commit/9e4479498a8651e21ed29b17f16cb118ade082ce)), closes [#11600](https://github.com/trycua/cua/issues/11600)
+* **cua-driver:** cancel disconnected calls and share foreground handback ([#11598](https://github.com/trycua/cua/issues/11598)) ([df19a55](https://github.com/trycua/cua/commit/df19a554a3d7d192a54ba5a17085983c5c8545a1))
+* **cua-driver:** choose Chrome &lt;select&gt; options on macOS ([#11630](https://github.com/trycua/cua/issues/11630)) ([7165cf7](https://github.com/trycua/cua/commit/7165cf7d6c96191d6681a7691d10bb1f5e55aa54))
+* **cua-driver:** choose Chrome &lt;select&gt; options on macOS ([#11630](https://github.com/trycua/cua/issues/11630)) ([7c01691](https://github.com/trycua/cua/commit/7c016917660675259b6cf79044029a73b28f5449))
+* **cua-driver:** eliminate macOS shared_display panel-check stalls ([#11660](https://github.com/trycua/cua/issues/11660)) ([1018888](https://github.com/trycua/cua/commit/10188882824a045d4e5129cb2beb155bd0b5e408))
+* **cua-driver:** keep shared-mode file drags going to their drop on Windows and Linux ([#11613](https://github.com/trycua/cua/issues/11613)) ([f1d81ca](https://github.com/trycua/cua/commit/f1d81ca3666657917270ea75dd5d50798849cf44)), closes [#11417](https://github.com/trycua/cua/issues/11417)
+* **cua-driver:** let clicks reach macOS "quit unexpectedly" alerts ([#11610](https://github.com/trycua/cua/issues/11610)) ([c45d85b](https://github.com/trycua/cua/commit/c45d85b8c5b7e1e3b480bc35869eb69ab8045ec2)), closes [#11015](https://github.com/trycua/cua/issues/11015)
+* **cua-driver:** refuse instead of panicking when WindowServer stalls a pixel lookup ([#11585](https://github.com/trycua/cua/issues/11585)) ([f4dac5e](https://github.com/trycua/cua/commit/f4dac5ea56549defef7c97d962e3651503f42291))
+* **cua-driver:** release the perception install lock explicitly ([#11575](https://github.com/trycua/cua/issues/11575)) ([498e2b8](https://github.com/trycua/cua/commit/498e2b80c3fa1da70fb4e4b245f5c736f838ba31))
+* **cua-driver:** render recordings with more than 80 separate clicks ([#11671](https://github.com/trycua/cua/issues/11671)) ([fffc1a4](https://github.com/trycua/cua/commit/fffc1a40ec382f3cc5704ecb32f35a1824e069d9))
+* **cua-driver:** return a view that is current after a drag ([#11614](https://github.com/trycua/cua/issues/11614)) ([5f833f1](https://github.com/trycua/cua/commit/5f833f10e9dfb9b93dd5df0a4f17c9cd491e2b16)), closes [#11231](https://github.com/trycua/cua/issues/11231)
+* **cua-driver:** track Linux URL handlers through window mapping ([#11609](https://github.com/trycua/cua/issues/11609)) ([7d0a67e](https://github.com/trycua/cua/commit/7d0a67eff12c215720fba285531afa3da8751180))
+* **cua-driver:** wait for macOS popup selections to commit before the next action ([#11625](https://github.com/trycua/cua/issues/11625)) ([e4b90c6](https://github.com/trycua/cua/commit/e4b90c6042580c89a9af2f3414b452ee0bfbbe82))
+
+
+### Performance Improvements
+
+* **cua-driver:** add macOS launch_app fast path and drop redundant app scans ([#10666](https://github.com/trycua/cua/issues/10666)) ([415e409](https://github.com/trycua/cua/commit/415e4097a9d5234f0ded03dca757cc8191f8f074)), closes [#10383](https://github.com/trycua/cua/issues/10383)
+* **cua-driver:** answer an unchanged window read 10x faster ([#11618](https://github.com/trycua/cua/issues/11618)) ([fdf468f](https://github.com/trycua/cua/commit/fdf468fefa8eda4eff921da0589222145a7b91d9))
+* **cua-driver:** build a Markdown window read 20x faster ([#11608](https://github.com/trycua/cua/issues/11608)) ([0b7744c](https://github.com/trycua/cua/commit/0b7744c7294de4eb72ca89131cdf40a8cb4de53a))
+* **cua-driver:** copy Python SDK payloads to Rust in bulk ([#11570](https://github.com/trycua/cua/issues/11570)) ([70b01d2](https://github.com/trycua/cua/commit/70b01d273459ad3d16ea902dd462fae6fb06be03))
+* **cua-driver:** decode typed window snapshots 2 to 18 times faster ([#11644](https://github.com/trycua/cua/issues/11644)) ([6a4d6b5](https://github.com/trycua/cua/commit/6a4d6b5fa117ba1fcf3436e505de820918358750))
+* **cua-driver:** diff large window trees in a certified LCS band ([#11571](https://github.com/trycua/cua/issues/11571)) ([bb206db](https://github.com/trycua/cua/commit/bb206dbad1eb59886eccfb474ce63f9c0e75e22a))
+* **cua-driver:** encode large JPEG screenshots on several threads ([#11603](https://github.com/trycua/cua/issues/11603)) ([48a9792](https://github.com/trycua/cua/commit/48a9792a82854ae2280b587f2aaae07bbbc2050b))
+* **cua-driver:** encode large PNG screenshots on several threads ([#11583](https://github.com/trycua/cua/issues/11583)) ([f5b8920](https://github.com/trycua/cua/commit/f5b8920de3e35b7ab8b2842cece3d00bad3eb410))
+* **cua-driver:** parse macOS window lists 2.5x faster ([#11577](https://github.com/trycua/cua/issues/11577)) ([79e81c2](https://github.com/trycua/cua/commit/79e81c275d080ef3de328969f05b20c493dde58c))
+* **cua-driver:** render each daemon tool reply once instead of three times ([#11574](https://github.com/trycua/cua/issues/11574)) ([e49af6f](https://github.com/trycua/cua/commit/e49af6f04cc910b9397c3b4cc4425832e9a04808))
+* **cua-driver:** resize and unpremultiply captured windows faster ([#11565](https://github.com/trycua/cua/issues/11565)) ([5249875](https://github.com/trycua/cua/commit/5249875d5a7a52b8fa2aa4801497694782eb0c97))
+* **cua-driver:** start the perception worker 2.6 times faster on arm64 ([#11626](https://github.com/trycua/cua/issues/11626)) ([6ae62ee](https://github.com/trycua/cua/commit/6ae62eebf85384b18da3cda7b9ca31fc9f8bd82c))
+
 ## [0.91.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.90.0...cua-driver-rs-v0.91.0) (2026-12-31)
 
 

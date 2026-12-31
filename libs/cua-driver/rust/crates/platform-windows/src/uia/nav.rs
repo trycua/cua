@@ -17,7 +17,7 @@
 use std::sync::OnceLock;
 
 use cua_driver_core::accessibility::walk::visit_siblings;
-use windows::core::{Interface, Result, HRESULT};
+use windows::core::{Interface, Result, BSTR, HRESULT};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -42,6 +42,9 @@ const RIBBON: &str = "UIRibbonCommandBarDock";
 /// The UIA framework id of the shell's private UI toolkit.
 const DIRECT_UI: &str = "DirectUI";
 
+/// The UIA framework id of Chromium and everything built on it.
+const CHROMIUM: &str = "Chrome";
+
 /// UIA client objects with nothing about any window in them.
 pub(crate) struct Client {
     pub(crate) automation: IUIAutomation,
@@ -62,16 +65,22 @@ pub(crate) struct Client {
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
 
-/// The control view, plus every element that can scroll. Chromium leaves a
-/// scroll box with no role, name, focus or click handler out of the control
-/// view, although it is the only element that scrolls its content.
+/// The control view, plus every Chromium element that can scroll. Chromium
+/// leaves a scroll box with no role, name, focus or click handler out of the
+/// control view, although it is the only element that scrolls its content.
+/// Elsewhere such an element is a part of a control that scrolls by itself,
+/// such as the viewer inside a WPF text box.
 unsafe fn view(automation: &IUIAutomation) -> Result<IUIAutomationCondition> {
     let can_scroll = |property| automation.CreatePropertyCondition(property, &true.into());
     automation.CreateOrCondition(
         &automation.ControlViewCondition()?,
-        &automation.CreateOrCondition(
-            &can_scroll(UIA_ScrollVerticallyScrollablePropertyId)?,
-            &can_scroll(UIA_ScrollHorizontallyScrollablePropertyId)?,
+        &automation.CreateAndCondition(
+            &automation
+                .CreatePropertyCondition(UIA_FrameworkIdPropertyId, &BSTR::from(CHROMIUM).into())?,
+            &automation.CreateOrCondition(
+                &can_scroll(UIA_ScrollVerticallyScrollablePropertyId)?,
+                &can_scroll(UIA_ScrollHorizontallyScrollablePropertyId)?,
+            )?,
         )?,
     )
 }

@@ -224,7 +224,9 @@ export function parseInline(text: string): Inline[] {
       const { length, close } = codeSpan(i);
       if (close > i) {
         flush();
-        out.push({ type: "code", text: text.slice(i + length, close).replace(/^ (.*) $/, "$1") });
+        const raw = text.slice(i + length, close).replace(/\r\n?|\n/g, " ");
+        const code = raw.startsWith(" ") && raw.endsWith(" ") && /[^ ]/.test(raw) ? raw.slice(1, -1) : raw;
+        out.push({ type: "code", text: code });
         i = close + length;
         continue;
       }

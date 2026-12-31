@@ -154,4 +154,30 @@ describe("hostile and half-typed text", () => {
       { type: "text", text: "` c" },
     ]);
   });
+
+  it("normalizes line endings to spaces inside a code span", () => {
+    expect(parseInline("`inline\ncode`")).toEqual([{ type: "code", text: "inline code" }]);
+    expect(parseInline("`a\r\nb`")).toEqual([{ type: "code", text: "a b" }]);
+    expect(parseInline("`a\rb`")).toEqual([{ type: "code", text: "a b" }]);
+    expect(parseInline("` hello\nworld `")).toEqual([{ type: "code", text: "hello world" }]);
+    expect(parseInline("` a `")).toEqual([{ type: "code", text: "a" }]);
+    expect(parseInline("` `")).toEqual([{ type: "code", text: " " }]);
+    expect(parseInline("`  `")).toEqual([{ type: "code", text: "  " }]);
+    expect(parseInline("`\n\n`")).toEqual([{ type: "code", text: "  " }]);
+    expect(parseInline("before `a\nb\nc` after")).toEqual([
+      { type: "text", text: "before " },
+      { type: "code", text: "a b c" },
+      { type: "text", text: " after" },
+    ]);
+  });
+
+  it("normalizes newlines across paragraph continuation in parseBlocks + parseInline", () => {
+    const blocks = parseBlocks("The call is `myFunction(longArg1,\nlongArg2)` which works.");
+    const inline = parseInline((blocks[0]!.block as { text: string }).text);
+    expect(inline).toEqual([
+      { type: "text", text: "The call is " },
+      { type: "code", text: "myFunction(longArg1, longArg2)" },
+      { type: "text", text: " which works." },
+    ]);
+  });
 });

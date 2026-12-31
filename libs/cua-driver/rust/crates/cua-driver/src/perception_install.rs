@@ -261,7 +261,7 @@ impl PerceptionClientResolver for Store {
 /// that keeps a second command out, and deletes its contents when dropped.
 struct Staging {
     path: PathBuf,
-    _lock: File,
+    lock: File,
 }
 
 impl Staging {
@@ -273,7 +273,7 @@ impl Staging {
         let path = home.join(".perception-staging");
         remove_tree(&path)?;
         create_private_dir(&path)?;
-        Ok(Self { path, _lock: lock })
+        Ok(Self { path, lock })
     }
 }
 
@@ -281,6 +281,9 @@ impl Drop for Staging {
     fn drop(&mut self) {
         // A leftover is removed by the next install or remove.
         let _ = remove_tree(&self.path);
+        // Closing the file is not enough: a child process forked by another
+        // thread shares the lock until it execs. Unlocking releases it for all.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -780,6 +783,18 @@ mod tests {
             2,
             "only the lock and `extensions` stay: {left:?}"
         );
+    }
+
+    #[test]
+    fn a_finished_install_releases_a_lock_that_a_child_inherited() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = Staging::new(home.path()).unwrap();
+        // Shares the lock, as the descriptor in a forked child does.
+        let inherited = staging.lock.try_clone().unwrap();
+        assert!(Staging::new(home.path()).is_err(), "the lock is held");
+        drop(staging);
+        Staging::new(home.path()).unwrap();
+        drop(inherited);
     }
 
     #[test]

@@ -43,7 +43,11 @@ pub(super) fn element_at(pid: i32, window_id: u32, (x, y): (f64, f64)) -> Option
 /// The menu check already reads the role of the element at the point.
 pub(super) struct HitElement {
     element: Ax,
-    role: Option<String>,
+    focusable_role: bool,
+}
+
+pub(super) fn focusable_role(role: Option<&str>) -> bool {
+    !role.is_some_and(is_window_role)
 }
 
 /// Refuse a background pixel click that would open a menu and so raise its window. Returns the
@@ -59,21 +63,25 @@ pub(super) async fn refuse_menu_at(
     let mut windows = std::mem::take(snapshot.on_screen_mut());
     let read = spawn_blocking(move || {
         let mut waited = false;
-        let hit = element_at(pid, wid, point).map(|element| HitElement {
-            role: unsafe { copy_string_attr(*element, "AXRole") },
-            element,
-        });
+        let element = element_at(pid, wid, point);
+        let role = element
+            .as_ref()
+            .and_then(|element| unsafe { copy_string_attr(**element, "AXRole") });
         windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
-        let refusal = hit.as_ref().and_then(|hit| {
+        let refusal = element.as_ref().and_then(|element| {
             menu::raise::background_menu_refusal(
                 (pid, wid),
                 None,
-                *hit.element,
-                hit.role.as_deref().unwrap_or(""),
+                **element,
+                role.as_deref().unwrap_or(""),
                 context,
                 &mut windows,
                 &mut waited,
             )
+        });
+        let hit = element.map(|element| HitElement {
+            element,
+            focusable_role: focusable_role(role.as_deref()),
         });
         (refusal, hit, windows, waited)
     })
@@ -160,15 +168,15 @@ pub(super) enum HitTestTarget {
     Element(Ax),
 }
 
-/// Reuse the menu check's hit and role, including a miss or an unreadable role.
+/// Reuse the menu check's hit and focusability, including a miss or an unreadable role.
 /// A wait during the check invalidates both observations.
 fn resolve_hit_test_target(
     under_point: Option<Option<HitElement>>,
     focus_only: bool,
     read_hit: impl FnOnce() -> Option<Ax>,
 ) -> Option<HitTestTarget> {
-    let (hit, cached_role) = match under_point {
-        Some(Some(hit)) => (hit.element, Some(hit.role)),
+    let (hit, cached_focusable) = match under_point {
+        Some(Some(hit)) => (hit.element, Some(hit.focusable_role)),
         Some(None) => return None,
         None => (read_hit()?, None),
     };
@@ -186,7 +194,11 @@ fn resolve_hit_test_target(
     }
     hit_test_acts_on(
         focus_only,
-        || cached_role.unwrap_or_else(|| unsafe { copy_string_attr(element, "AXRole") }),
+        || {
+            cached_focusable.unwrap_or_else(|| {
+                focusable_role(unsafe { copy_string_attr(element, "AXRole") }.as_deref())
+            })
+        },
         || web_path.is_some() || unsafe { in_web_area(element) },
         || unsafe { crate::ax::bindings::copy_action_names(element) },
     )
@@ -199,12 +211,12 @@ fn resolve_hit_test_target(
 /// (#5484).
 pub(super) fn hit_test_acts_on(
     focus_only: bool,
-    hit_role: impl FnOnce() -> Option<String>,
+    focusable: impl FnOnce() -> bool,
     in_web_content: impl FnOnce() -> bool,
     advertised: impl FnOnce() -> Vec<String>,
 ) -> bool {
     if focus_only {
-        return !hit_role().as_deref().is_some_and(is_window_role);
+        return focusable();
     }
     !in_web_content() && advertised().iter().any(|action| action == "AXPress")
 }

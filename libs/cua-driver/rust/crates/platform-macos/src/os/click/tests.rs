@@ -219,25 +219,18 @@ fn an_erroring_toggle_press_counts_only_when_its_value_settles() {
 #[test]
 fn hit_test_acts_only_on_an_advertised_native_press_or_a_focus() {
     let native = || false;
-    let unread_role = || panic!("a press does not read the hit role");
-    assert!(hit_test_acts_on(false, unread_role, native, || vec![
+    let unread_focus = || panic!("a press does not check focusability");
+    assert!(hit_test_acts_on(false, unread_focus, native, || vec![
         "AXPress".into()
     ]));
-    assert!(!hit_test_acts_on(false, unread_role, native, || vec![
+    assert!(!hit_test_acts_on(false, unread_focus, native, || vec![
         "AXShowMenu".into()
     ]));
-    // A window without AXPress falls through to the guarded pointer route.
-    let read_window = Cell::new(false);
-    let window = || {
-        read_window.set(true);
-        Some("AXWindow".into())
-    };
-    assert!(!hit_test_acts_on(false, window, native, Vec::new));
-    assert!(!read_window.get());
+    assert!(!hit_test_acts_on(false, unread_focus, native, Vec::new));
     let unread_actions = || panic!("only a native press reads actions");
     assert!(!hit_test_acts_on(
         false,
-        unread_role,
+        unread_focus,
         || true,
         unread_actions
     ));
@@ -245,7 +238,7 @@ fn hit_test_acts_only_on_an_advertised_native_press_or_a_focus() {
     let focus = |role: Option<&str>| {
         hit_test_acts_on(
             true,
-            || role.map(str::to_owned),
+            || focusable_role(role),
             || panic!("focus does not inspect web ancestry"),
             unread_actions,
         )

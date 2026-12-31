@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.28.16](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.15...cua-spacesd-v0.28.16) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua:** bound the queues of viewer input, media control and replica links ([#11655](https://github.com/trycua/cua/issues/11655)) ([2f7ef8e](https://github.com/trycua/cua/commit/2f7ef8e493abb6dac966bde9787057f8db03cc6e))
+
+
+### Performance Improvements
+
+* **cua-relay:** use VecDeque for the meter event buffer ([#11675](https://github.com/trycua/cua/issues/11675)) ([05627fb](https://github.com/trycua/cua/commit/05627fb9d3601415a41c216873cba01e323c9d92))
+* **cua-spacesd:** list folders of over 1,000 entries 2 to 6 times faster ([#11646](https://github.com/trycua/cua/issues/11646)) ([daf1736](https://github.com/trycua/cua/commit/daf1736c4cf1e34935b1e5dc2a4970881250105a))
+
 ## [0.28.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.14...cua-spacesd-v0.28.15) (2026-12-31)
 
 

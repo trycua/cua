@@ -12,6 +12,7 @@ cua-spacesd.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict, Optional
 
@@ -66,7 +67,7 @@ class AgentlessTransport(Transport):
         shot = await self._handle.guest_screenshot()
         data = bytes(shot.image)
         if format.lower() in ("jpeg", "jpg"):
-            data = convert_screenshot(data, "jpeg", quality)
+            data = await asyncio.to_thread(convert_screenshot, data, "jpeg", quality)
         return data
 
     async def get_screen_size(self) -> Dict[str, int]:

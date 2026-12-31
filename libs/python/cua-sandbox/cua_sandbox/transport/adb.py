@@ -27,6 +27,18 @@ from cua_sandbox.transport.base import Transport
 _START_SERVER_TIMEOUT = 30
 
 
+def _png_to_jpeg(png: bytes, quality: int) -> bytes:
+    """Blocks for tens of milliseconds, so not for the event loop."""
+    from io import BytesIO
+
+    from PIL import Image as PILImage
+
+    img = PILImage.open(BytesIO(png)).convert("RGB")
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
 class ADBTransport(Transport):
     """Transport backed by ADB (Android Debug Bridge)."""
 
@@ -186,14 +198,7 @@ class ADBTransport(Transport):
             raise RuntimeError(f"ADB screenshot failed: {result.stderr.decode(errors='replace')}")
 
         if format.lower() in ("jpeg", "jpg"):
-            from io import BytesIO
-
-            from PIL import Image as PILImage
-
-            img = PILImage.open(BytesIO(result.stdout)).convert("RGB")
-            buf = BytesIO()
-            img.save(buf, format="JPEG", quality=quality, optimize=True)
-            return buf.getvalue()
+            return await asyncio.to_thread(_png_to_jpeg, result.stdout, quality)
 
         return result.stdout
 

@@ -287,15 +287,15 @@ impl SdkAdapter {
             }
         }
 
-        let result = match self
+        let result = self
             .driver
-            .call_tool_on_transport(name, arguments, owner)
+            .call_tool_json_on_transport(name, arguments, owner)
             .await
-        {
-            Ok(result) => serde_json::from_str::<Value>(&result.raw_json)
-                .map_err(|error| format!("{name} returned invalid SDK result JSON: {error}")),
-            Err(error) => Err(error.to_string()),
-        };
+            .map_err(|error| error.to_string())
+            .and_then(|reply| {
+                cua_driver_core::mcp_result::readable_by_client(reply)
+                    .map_err(|error| format!("{name} returned invalid SDK result JSON: {error}"))
+            });
         if let Some(session) = &mirror_session {
             let mut sessions = self.public_sessions.lock().unwrap();
             let succeeded = result.as_ref().is_ok_and(|value| value["isError"] != true);

@@ -664,9 +664,8 @@ fn classify_tool_completion(
 
     let output_type = classify_output_type(result);
     let output_size_bucket = result
-        .and_then(serialized_size_without_retaining)
-        .map(size_bucket)
-        .unwrap_or(OutputSizeBucket::Empty);
+        .map(serialized_size)
+        .map_or(OutputSizeBucket::Empty, size_bucket);
 
     ToolCompletionObservation {
         computer_action: is_computer_action(&timer.tool_name),
@@ -703,22 +702,44 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
     ToolRefusalCode::None
 }
 
-fn serialized_size_without_retaining(value: &serde_json::Value) -> Option<usize> {
-    struct ByteCounter(usize);
-    impl std::io::Write for ByteCounter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+/// Bytes `serde_json` writes for `value`, without writing them. A reply can
+/// carry a multi-megabyte image, so strings are counted, not escaped.
+fn serialized_size(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    /// Brackets and the commas between `items` entries.
+    fn delimiters(items: usize) -> usize {
+        2 + items.saturating_sub(1)
     }
+    match value {
+        Value::String(text) => serialized_str_size(text),
+        Value::Array(items) => {
+            delimiters(items.len()) + items.iter().map(serialized_size).sum::<usize>()
+        }
+        Value::Object(fields) => {
+            let entry = |(key, value): (&String, &Value)| {
+                serialized_str_size(key) + 1 + serialized_size(value)
+            };
+            delimiters(fields.len()) + fields.iter().map(entry).sum::<usize>()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.to_string().len(),
+    }
+}
 
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value).ok()?;
-    Some(counter.0)
+fn serialized_str_size(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    // A `u8` tally per chunk, and `|` rather than `||`, let this vectorize.
+    let is_escaped = |&byte: &u8| u8::from((byte < b' ') | (byte == b'"') | (byte == b'\\'));
+    let escaped: usize = bytes
+        .chunks(usize::from(u8::MAX))
+        .map(|chunk| usize::from(chunk.iter().map(is_escaped).sum::<u8>()))
+        .sum();
+    let quoted = bytes.len() + 2 + escaped;
+    if escaped == 0 {
+        return quoted;
+    }
+    // `\n` and its like add one byte, `\u001b` five.
+    let unnamed = |byte: &&u8| **byte < b' ' && !matches!(byte, 8 | b'\t' | b'\n' | 12 | b'\r');
+    quoted + 4 * bytes.iter().filter(unnamed).count()
 }
 
 fn structured_error_class(result: Option<&serde_json::Value>) -> ToolErrorClass {
@@ -1156,6 +1177,24 @@ mod observation_tests {
     use super::*;
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_counted_size_is_the_serialized_size() {
+        let every_ascii: String = (0..=0x7f_u8).map(char::from).collect();
+        for value in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!([[], {}, [null, true, false]]),
+            json!([0, -1, u64::MAX, i64::MIN, 0.5, -0.0, 1e300, 10.0]),
+            json!({"": "", "é\n\"": "日本語 🙂 \u{2028}"}),
+            json!({"content": [{"type": "text", "text": every_ascii}], "isError": false}),
+            json!([every_ascii.repeat(100), "iVBORw0K".repeat(1000)]),
+            json!(["\"".repeat(255), "\"".repeat(256), "\u{1}".repeat(1000)]),
+        ] {
+            assert_eq!(serialized_size(&value), value.to_string().len(), "{value}");
+        }
+    }
 
     struct CapturingProvider {
         owner: Mutex<Option<String>>,

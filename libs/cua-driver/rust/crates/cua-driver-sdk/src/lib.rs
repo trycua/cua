@@ -1840,15 +1840,28 @@ impl CuaDriverSession {
         self.invoke(name, arguments).await
     }
 
+    /// The reply [`Self::call_tool`] returns, as the JSON value a protocol
+    /// adapter forwards. See [`CuaDriver::call_tool_json_on_transport`].
+    #[doc(hidden)]
+    pub async fn call_tool_json(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {
+        let raw = self.invoke_raw(name, arguments).await?;
+        validate_result(name, &raw)?;
+        Ok(raw)
+    }
+
     async fn invoke(&self, name: &str, arguments: Value) -> Result<ToolResult, DriverError> {
+        normalize_result(name, self.invoke_raw(name, arguments).await?)
+    }
+
+    async fn invoke_raw(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {
         if !arguments.is_object() {
             return Err(DriverError::InvalidArguments {
                 tool: name.into(),
                 reason: "arguments must be a JSON object".into(),
             });
         }
-        let raw = match &self.backend {
-            SessionBackend::Embedded(runtime) => runtime.invoke(name, arguments).await?,
+        match &self.backend {
+            SessionBackend::Embedded(runtime) => runtime.invoke(name, arguments).await,
             SessionBackend::PrivateWorker {
                 client,
                 session_handle,
@@ -1859,17 +1872,16 @@ impl CuaDriverSession {
                 }
                 client
                     .invoke(name, arguments, Some(session_handle.clone()))
-                    .await?
+                    .await
             }
             SessionBackend::Service { client, closed } => {
                 if closed.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(DriverError::Shutdown);
                 }
-                client.invoke(name, arguments).await?
+                client.invoke(name, arguments).await
             }
-            SessionBackend::Remote(session) => session.invoke(name, arguments).await?,
-        };
-        normalize_result(name, raw)
+            SessionBackend::Remote(session) => session.invoke(name, arguments).await,
+        }
     }
 }
 
@@ -1878,20 +1890,38 @@ impl CuaDriver {
     /// caller-supplied reserved arguments before passing its own transport
     /// evidence. Public SDK callers must use [`Self::call_tool`].
     #[doc(hidden)]
-    pub async fn call_tool_from_trusted_adapter(
+    pub async fn call_tool_on_transport(
         &self,
         name: &str,
         arguments: Value,
+        owner: Option<&str>,
     ) -> Result<ToolResult, DriverError> {
-        self.call_tool_on_transport(name, arguments, None).await
+        let raw = self.invoke_raw_on_transport(name, arguments, owner).await?;
+        normalize_result(name, raw)
     }
+
+    /// [`Self::call_tool_on_transport`] for an adapter that forwards the reply
+    /// as JSON. It passes the same checks, but the images and the envelope
+    /// are not copied into a [`ToolResult`], whose `raw_json` the adapter
+    /// would only parse again.
     #[doc(hidden)]
-    pub async fn call_tool_on_transport(
+    pub async fn call_tool_json_on_transport(
+        &self,
+        name: &str,
+        arguments: Value,
+        owner: Option<&str>,
+    ) -> Result<Value, DriverError> {
+        let raw = self.invoke_raw_on_transport(name, arguments, owner).await?;
+        validate_result(name, &raw)?;
+        Ok(raw)
+    }
+
+    async fn invoke_raw_on_transport(
         &self,
         name: &str,
         mut arguments: Value,
         owner: Option<&str>,
-    ) -> Result<ToolResult, DriverError> {
+    ) -> Result<Value, DriverError> {
         if !arguments.is_object() {
             return Err(DriverError::InvalidArguments {
                 tool: name.into(),
@@ -1899,10 +1929,7 @@ impl CuaDriver {
             });
         }
         if let DriverBackend::Embedded(runtime) = &self.backend {
-            let raw = runtime
-                .invoke_trusted(name, arguments, owner, false)
-                .await?;
-            return normalize_result(name, raw);
+            return runtime.invoke_trusted(name, arguments, owner, false).await;
         }
 
         // Trust evidence is local to the adapter/runtime boundary. A private
@@ -1912,7 +1939,7 @@ impl CuaDriver {
         if !matches!(&self.backend, DriverBackend::PrivateWorker(_)) {
             cua_driver_core::tool_args::sanitize_reserved_args(&mut arguments);
         }
-        self.invoke(name, arguments).await
+        self.invoke_raw(name, arguments).await
     }
 
     /// Read a raw, display-only frame through the same admission and publication
@@ -2021,16 +2048,20 @@ impl CuaDriver {
     }
 
     async fn invoke(&self, name: &str, arguments: Value) -> Result<ToolResult, DriverError> {
+        normalize_result(name, self.invoke_raw(name, arguments).await?)
+    }
+
+    async fn invoke_raw(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {
         if !arguments.is_object() {
             return Err(DriverError::InvalidArguments {
                 tool: name.into(),
                 reason: "arguments must be a JSON object".into(),
             });
         }
-        let raw = match &self.backend {
-            DriverBackend::Embedded(runtime) => runtime.invoke(name, arguments).await?,
-            DriverBackend::PrivateWorker(worker) => worker.invoke(name, arguments, None).await?,
-            DriverBackend::Remote(remote) => remote.invoke(name, arguments).await?,
+        match &self.backend {
+            DriverBackend::Embedded(runtime) => runtime.invoke(name, arguments).await,
+            DriverBackend::PrivateWorker(worker) => worker.invoke(name, arguments, None).await,
+            DriverBackend::Remote(remote) => remote.invoke(name, arguments).await,
             DriverBackend::Daemon(daemon) => {
                 daemon.compatible_metadata().await?;
                 let socket_path = daemon.socket_path.clone();
@@ -2069,10 +2100,9 @@ impl CuaDriver {
                 }
                 response.result.ok_or_else(|| DriverError::Protocol {
                     reason: format!("{name} response omitted result"),
-                })?
+                })
             }
-        };
-        normalize_result(name, raw)
+        }
     }
 }
 
@@ -2202,13 +2232,45 @@ fn parse_arguments(tool: &str, arguments_json: &str) -> Result<Value, DriverErro
     Ok(value)
 }
 
-fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
+/// The checks every tool result passes before it leaves the SDK: it is an
+/// object, and a successful action carries a valid [`ActionResult`], which is
+/// returned.
+fn validate_result(tool: &str, raw: &Value) -> Result<Option<ActionResult>, DriverError> {
     let object = raw.as_object().ok_or_else(|| DriverError::Protocol {
         reason: "tool result must be a JSON object".into(),
     })?;
+    if is_error_result(raw) || !cua_driver_core::action_record::is_action_tool(tool) {
+        return Ok(None);
+    }
+    let structured = object
+        .get("structuredContent")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| DriverError::Protocol {
+            reason: format!("{tool} response omitted ActionResult"),
+        })?;
+    let action = serde_json::from_value::<ActionResult>(structured.clone()).map_err(|error| {
+        DriverError::Protocol {
+            reason: format!("{tool} returned an invalid ActionResult: {error}"),
+        }
+    })?;
+    action
+        .validate_invariants()
+        .map_err(|error| DriverError::Protocol {
+            reason: format!("{tool} returned an invalid ActionResult: {error}"),
+        })?;
+    Ok(Some(action))
+}
+
+fn is_error_result(raw: &Value) -> bool {
+    raw.get("isError").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
+    let action = validate_result(tool, &raw)?;
+    let is_error = is_error_result(&raw);
     let mut text_parts = Vec::new();
     let mut images = Vec::new();
-    if let Some(content) = object.get("content").and_then(Value::as_array) {
+    if let Some(content) = raw.get("content").and_then(Value::as_array) {
         for item in content.iter().filter_map(Value::as_object) {
             match item.get("type").and_then(Value::as_str) {
                 Some("text") => {
@@ -2232,7 +2294,7 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
         }
     }
 
-    let structured = object
+    let structured = raw
         .get("structuredContent")
         .filter(|value| value.is_object());
     let error_code = structured.and_then(|value| {
@@ -2242,29 +2304,6 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
             .or_else(|| value.get("refusal")?.get("code")?.as_str())
             .map(str::to_owned)
     });
-    let is_error = object
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let action = if !is_error && cua_driver_core::action_record::is_action_tool(tool) {
-        let structured = structured.ok_or_else(|| DriverError::Protocol {
-            reason: format!("{tool} response omitted ActionResult"),
-        })?;
-        let action =
-            serde_json::from_value::<ActionResult>(structured.clone()).map_err(|error| {
-                DriverError::Protocol {
-                    reason: format!("{tool} returned an invalid ActionResult: {error}"),
-                }
-            })?;
-        action
-            .validate_invariants()
-            .map_err(|error| DriverError::Protocol {
-                reason: format!("{tool} returned an invalid ActionResult: {error}"),
-            })?;
-        Some(action)
-    } else {
-        None
-    };
     let degraded = structured
         .and_then(|value| value.get("degraded"))
         .and_then(Value::as_bool)
@@ -2472,19 +2511,21 @@ mod tests {
                 .await
                 .unwrap();
             let trusted_screen = driver
-                .call_tool_from_trusted_adapter(
+                .call_tool_on_transport(
                     "get_desktop_state",
                     serde_json::json!({"session": "dpi-embedded-abi","metadata_only":"display"}),
+                    None,
                 )
                 .await
                 .unwrap();
             let trusted_desktop = driver
-                .call_tool_from_trusted_adapter(
+                .call_tool_on_transport(
                     "get_desktop_state",
                     serde_json::json!({
                         "session": "dpi-embedded-abi",
                         "screenshot_out_file": trusted_output.to_string_lossy().into_owned()
                     }),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -2781,7 +2822,7 @@ mod tests {
         let action_driver = driver.clone();
         let action = tokio::spawn(async move {
             action_driver
-                .call_tool_from_trusted_adapter("health_report", serde_json::json!({}))
+                .call_tool_on_transport("health_report", serde_json::json!({}), None)
                 .await
         });
         tokio::time::timeout(

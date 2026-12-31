@@ -203,6 +203,26 @@ pub fn tool_error_result(message: impl Into<String>, structured: Value) -> Value
     })
 }
 
+/// Refuse a reply that nests deeper than a client's `serde_json` reads, with
+/// the error that client would report. The stdio relay treats a record it
+/// cannot parse as a lost daemon, so such a reply must not reach the wire.
+pub fn readable_by_client(reply: Value) -> serde_json::Result<Value> {
+    /// `serde_json` stops at the 128th open array or object.
+    const MAX_NESTING: usize = 127;
+    fn fits(value: &Value, levels: usize) -> bool {
+        match value {
+            Value::Array(items) => levels > 0 && items.iter().all(|v| fits(v, levels - 1)),
+            Value::Object(fields) => levels > 0 && fields.values().all(|v| fits(v, levels - 1)),
+            _ => true,
+        }
+    }
+    if fits(&reply, MAX_NESTING) {
+        Ok(reply)
+    } else {
+        serde_json::from_str(&reply.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The boundary is asserted the way a strict MCP client sees it: every
@@ -228,6 +248,29 @@ mod tests {
             compiled.is_valid(structured),
             "advertised schema rejected {structured}"
         );
+    }
+
+    #[test]
+    fn a_reply_is_refused_exactly_when_a_client_cannot_parse_it() {
+        for array in [true, false] {
+            for depth in [0, 1, 126, 127, 128, 129, 400] {
+                let nested = (0..depth).fold(json!(1), |inner, _| {
+                    if array {
+                        json!([inner])
+                    } else {
+                        json!({ "k": inner })
+                    }
+                });
+                let parsed = serde_json::from_str::<Value>(&nested.to_string());
+                match (readable_by_client(nested), parsed) {
+                    (Ok(kept), Ok(parsed)) => assert_eq!(kept, parsed),
+                    (Err(refused), Err(error)) => {
+                        assert_eq!(refused.to_string(), error.to_string())
+                    }
+                    other => panic!("depth {depth}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

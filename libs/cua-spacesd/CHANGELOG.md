@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.11...cua-spacesd-v0.28.12) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua-driver:** encode large PNG screenshots on several threads ([#11583](https://github.com/trycua/cua/issues/11583)) ([f5b8920](https://github.com/trycua/cua/commit/f5b8920de3e35b7ab8b2842cece3d00bad3eb410))
+
 ## [0.28.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.10...cua-spacesd-v0.28.11) (2026-12-31)
 
 

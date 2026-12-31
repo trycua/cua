@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     apps,
-    ax::bindings::AXUIElementRef,
+    ax::bindings::{AXUIElementRef, Ax},
     focus::key_focus::FocusGuard,
     input::{
         mouse::{button_named, click_desktop, click_pid, Aim, PidClick},
@@ -52,7 +52,7 @@ use element::{
     ensure_enabled, ensure_observed_identity, ensure_sheet_target, resolve_element_click_action,
     validate_click_action, Admitted, AdmittedClick, ElementClick,
 };
-use hit_test::{press_under_point, refuse_menu_at, UnderPoint};
+use hit_test::{press_under_point, refuse_menu_at};
 use link::{resolve_live_link_point, PixelElementOrigin};
 use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -108,7 +108,7 @@ pub(crate) struct PixelClick {
 struct PixelFacts {
     snapshot: ActionWindowSnapshot,
     /// The element read at the point, or `None` when it must be read again.
-    under_point: Option<UnderPoint>,
+    under_point: Option<Option<Ax>>,
     /// A press of the element there failed, with this app in front before it.
     failed_press: Option<Option<i32>>,
 }

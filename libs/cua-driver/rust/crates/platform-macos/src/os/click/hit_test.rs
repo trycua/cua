@@ -40,12 +40,6 @@ pub(super) fn element_at(pid: i32, window_id: u32, (x, y): (f64, f64)) -> Option
     }
 }
 
-/// The menu check already reads the element at the point, and its focusability for `focus`.
-pub(super) struct UnderPoint {
-    element: Option<Ax>,
-    focusable_role: Option<bool>,
-}
-
 pub(super) fn focusable_role(role: Option<&str>) -> bool {
     !role.is_some_and(is_window_role)
 }
@@ -59,40 +53,40 @@ pub(super) async fn refuse_menu_at(
     point: (f64, f64),
     context: bool,
     focus_only: bool,
-) -> Result<Option<UnderPoint>, Refusal> {
+) -> Result<Option<Option<Ax>>, Refusal> {
     snapshot.invalidate_on_screen_if_epoch_changed();
     let mut windows = std::mem::take(snapshot.on_screen_mut());
     let read = spawn_blocking(move || {
         let mut waited = false;
-        let mut focusable = None;
-        let hit = element_at(pid, wid, point);
+        let mut hit = element_at(pid, wid, point);
         windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
+        let mut reject_focus = false;
         let refusal = hit.as_ref().and_then(|element| {
-            let role = unsafe { copy_string_attr(**element, "AXRole") };
-            if focus_only {
-                focusable = Some(focusable_role(role.as_deref()));
+            let role = unsafe { copy_string_attr(**element, "AXRole") }.unwrap_or_default();
+            if focus_only && is_window_role(&role) {
+                reject_focus = true;
             }
             menu::raise::background_menu_refusal(
                 (pid, wid),
                 None,
                 **element,
-                role.as_deref().unwrap_or(""),
+                &role,
                 context,
                 &mut windows,
                 &mut waited,
             )
         });
-        (refusal, hit, focusable, windows, waited)
+        if reject_focus {
+            hit = None;
+        }
+        (refusal, hit, windows, waited)
     })
     .await;
     match read {
         Ok((Some(refusal), ..)) => Err(refusal),
-        Ok((None, element, focusable_role, windows, false)) => {
+        Ok((None, hit, windows, false)) => {
             *snapshot.on_screen_mut() = windows;
-            Ok(Some(UnderPoint {
-                element,
-                focusable_role,
-            }))
+            Ok(Some(hit))
         }
         Ok(_) | Err(_) => {
             snapshot.invalidate_after_mutation();
@@ -116,7 +110,7 @@ pub(super) async fn press_under_point(
     wid: u32,
     point: (f64, f64),
     focus_only: bool,
-    under_point: Option<UnderPoint>,
+    under_point: Option<Option<Ax>>,
 ) -> Result<DeliveryOutcome, Option<FailedPress>> {
     let watch_page = watches_page_after_press();
     let mut read = std::mem::take(snapshot);
@@ -170,20 +164,17 @@ pub(super) enum HitTestTarget {
     Element(Ax),
 }
 
-/// Reuse the menu check's hit and focusability, including a miss or an unreadable role.
+/// Reuse the menu check's hit, including a miss or a window container declined for `focus`.
 /// A wait during the check invalidates both observations.
 fn resolve_hit_test_target(
-    under_point: Option<UnderPoint>,
+    under_point: Option<Option<Ax>>,
     focus_only: bool,
     read_hit: impl FnOnce() -> Option<Ax>,
 ) -> Option<HitTestTarget> {
-    let (hit, cached_focusable) = match under_point {
-        Some(UnderPoint {
-            element: Some(element),
-            focusable_role,
-        }) => (element, focusable_role),
-        Some(UnderPoint { element: None, .. }) => return None,
-        None => (read_hit()?, None),
+    let (hit, role_checked) = match under_point {
+        Some(Some(element)) => (element, focus_only),
+        Some(None) => return None,
+        None => (read_hit()?, false),
     };
     let element = *hit;
     // An item of an open web popup takes an AXPress: the
@@ -200,9 +191,8 @@ fn resolve_hit_test_target(
     hit_test_acts_on(
         focus_only,
         || {
-            cached_focusable.unwrap_or_else(|| {
-                focusable_role(unsafe { copy_string_attr(element, "AXRole") }.as_deref())
-            })
+            role_checked
+                || focusable_role(unsafe { copy_string_attr(element, "AXRole") }.as_deref())
         },
         || web_path.is_some() || unsafe { in_web_area(element) },
         || unsafe { crate::ax::bindings::copy_action_names(element) },

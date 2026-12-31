@@ -196,23 +196,21 @@ class _UniffiRustBufferBuilder:
             rbuf = self.finalize()
             rbuf.free()
 
-    @contextlib.contextmanager
-    def _reserve(self, num_bytes):
-        if self.rbuf.len + num_bytes > self.rbuf.capacity:
-            self.rbuf = _UniffiRustBuffer.reserve(self.rbuf, num_bytes)
-        yield None
-        self.rbuf.len += num_bytes
-
     def _pack_into(self, size, format, value):
-        with self._reserve(size):
-            # XXX TODO: I feel like I should be able to use `struct.pack_into` here but can't figure it out.
-            for i, byte in enumerate(struct.pack(format, value)):
-                self.rbuf.data[self.rbuf.len + i] = byte
+        self.write(struct.pack(format, value))
 
     def write(self, value):
-        with self._reserve(len(value)):
-            for i, byte in enumerate(value):
-                self.rbuf.data[self.rbuf.len + i] = byte
+        size = len(value)
+        data = value if isinstance(value, bytes) else bytes(value)
+        if len(data) != size:
+            # A view with multi-byte items: callers prefix the item count, so write one byte per item.
+            data = bytes(iter(value))
+        rbuf = self.rbuf
+        if rbuf.len + size > rbuf.capacity:
+            rbuf = self.rbuf = _UniffiRustBuffer.reserve(rbuf, size)
+        # One bulk copy. Assigning through `rbuf.data[i]` runs the interpreter once per byte.
+        ctypes.memmove(ctypes.addressof(rbuf.data.contents) + rbuf.len, data, size)
+        rbuf.len += size
 
     def write_i8(self, v):
         self._pack_into(1, ">b", v)

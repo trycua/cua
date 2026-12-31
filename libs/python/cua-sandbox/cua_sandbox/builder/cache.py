@@ -74,9 +74,12 @@ def content_digest(path: str | Path) -> str:
     if _identity(path) != before:
         raise RuntimeError(f"{path} changed while it was being read; try again")
     if large:
-        guard_write(remembered)
-        with atomic_file(remembered) as partial:
-            partial.write_text(digest, encoding="ascii")
+        try:
+            guard_write(remembered)
+            with atomic_file(remembered) as partial:
+                partial.write_text(digest, encoding="ascii")
+        except OSError as error:  # e.g. a read-only cua home
+            logger.debug(f"Cannot remember the digest of {path}: {error}")
     return digest
 
 

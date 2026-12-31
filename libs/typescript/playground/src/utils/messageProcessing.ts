@@ -20,8 +20,9 @@ export function toAction(value: unknown): Fields {
   const action: Fields = {};
   for (const [key, field] of Object.entries(value)) {
     if (key === 'keys') action.keys = Array.isArray(field) ? field.map(toText) : [toText(field)];
-    else if (key === 'path') action.path = Array.isArray(field) ? field : [];
-    else action[key] = isObject(field) || Array.isArray(field) ? toText(field) : field;
+    else if (key === 'path' && value.type === 'drag') {
+      action.path = Array.isArray(field) ? field : [];
+    } else action[key] = isObject(field) || Array.isArray(field) ? toText(field) : field;
   }
   return { ...action, type: toText(value.type) || 'unknown' };
 }

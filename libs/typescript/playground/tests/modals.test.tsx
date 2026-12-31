@@ -483,6 +483,44 @@ describe('TrajectoryViewer', () => {
     expect(container.textContent).toContain('Type "{"a":1}"');
   });
 
+  it.each<[string, Record<string, unknown>]>([
+    ['Press ctrl + c', { type: 'keypress', keys: ['ctrl', 'c'] }],
+    ['Press ctrl + c', { type: 'hotkey', keys: ['ctrl', 'c'] }],
+    ['Click (1, 2)', { type: 'click', x: 1, y: 2, button: 'left' }],
+    ['Right click (1, 2)', { type: 'click', x: 1, y: 2, button: 'right' }],
+    ['Double Click (1, 2)', { type: 'double_click', x: 1, y: 2 }],
+    ['Move to (0, 0)', { type: 'move', x: 0, y: 0 }],
+    ['Scroll down 3', { type: 'scroll', scroll_direction: 'down', scroll_amount: 3 }],
+    ['Scroll (0, 300) at (1, 2)', { type: 'scroll', scroll_x: 0, scroll_y: 300, x: 1, y: 2 }],
+    ['Drag to (3, 4)', { type: 'drag', start_x: 1, start_y: 2, end_x: 3, end_y: 4 }],
+    ['Run ls -la /tmp', { type: 'shell', command: 'ls -la /tmp' }],
+    ['Open /tmp/a.txt', { type: 'open', path: '/tmp/a.txt' }],
+    ['Launch firefox', { type: 'launch', app: 'firefox' }],
+    ['screenshot', { type: 'screenshot' }],
+    ['constructor {"ms":5}', { type: 'constructor', ms: 5 }],
+  ])('says what an action did: %s', async (description, action) => {
+    const response = JSON.stringify({ response: { output: [{ type: 'computer_call', action }] } });
+    await render(
+      <TrajectoryViewer files={[file('run/turn_001/turn_001_agent_response.json', response)]} />
+    );
+    await settle();
+    const labels = [...button('Turn 001').querySelectorAll('svg + span')];
+    expect(labels.map((label) => label.textContent)).toEqual([description]);
+  });
+
+  it('shows the tools a turn called', async () => {
+    const output = [
+      { type: 'function_call', call_id: '1', name: 'bash', arguments: '{"command":"ls"}' },
+    ];
+    const response = JSON.stringify({ response: { output } });
+    await render(
+      <TrajectoryViewer files={[file('run/turn_001/turn_001_agent_response.json', response)]} />
+    );
+    await settle();
+    expect(container.textContent).toContain('Call bash {"command":"ls"}');
+    expect(container.textContent).not.toContain('No response');
+  });
+
   it.each<[string, unknown]>([
     [
       'pairs',

@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDarkMode } from '../../hooks/useDarkMode';
 import { getErrorMessage } from '../../utils/errors';
 import { fetchBounded } from '../../utils/boundedFetch';
+import { describeAction } from '../../utils/describeAction';
 import { toAction, toText } from '../../utils/messageProcessing';
 import { loadTrajectoryZip } from '../../utils/trajectoryZip';
 
@@ -86,8 +87,6 @@ interface FileEntry {
 
 interface Action {
   type: string;
-  text: string;
-  keys: string[];
   start_x: number;
   start_y: number;
   end_x: number;
@@ -122,6 +121,22 @@ function withDragEnds(action: Action & { path?: unknown[] }): Action {
   const [start_x, start_y] = points[0];
   const [end_x, end_y] = points[points.length - 1];
   return { ...action, start_x, start_y, end_x, end_y };
+}
+
+const ACTION_ICONS: Record<string, typeof Terminal> = {
+  click: MousePointerClick,
+  double_click: MousePointerClick,
+  move: MousePointer,
+  drag: MousePointer,
+  type: Keyboard,
+  keypress: Keyboard,
+  hotkey: Keyboard,
+};
+
+function ActionIcon({ type }: { type: string }) {
+  // The type comes from the trajectory, so `constructor` must not find an inherited value
+  const Icon = Object.hasOwn(ACTION_ICONS, type) ? ACTION_ICONS[type] : Terminal;
+  return <Icon size={14} className="flex-shrink-0" />;
 }
 
 type Point = [number, number];
@@ -400,10 +415,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
             }
           } else if (outputType === 'computer_call') {
             if (Object.keys(output.action || {}).length > 0) {
-              const action = withDragEnds({
-                keys: [],
-                ...toAction(output.action),
-              } as unknown as Action);
+              const action = withDragEnds(toAction(output.action) as unknown as Action);
               result.actions.push(action);
               // Extract cursor position if available
               const points: unknown[][] =
@@ -429,6 +441,13 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
               //   result.actionType = 'dragging';
               // }
             }
+          } else if (outputType === 'function_call') {
+            const { name, arguments: args } = output;
+            result.actions.push({
+              type: outputType,
+              name: toText(name),
+              arguments: toText(args),
+            } as unknown as Action);
           }
         }
 
@@ -1445,45 +1464,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                                       key={index}
                                       className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-neutral-600 text-xs dark:text-neutral-400"
                                     >
-                                      {action.type === 'click' || action.type === 'double_click' ? (
-                                        <>
-                                          <MousePointerClick size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            {action.type === 'double_click'
-                                              ? 'Double Click'
-                                              : 'Click'}{' '}
-                                            ({action.x}, {action.y})
-                                          </span>
-                                        </>
-                                      ) : action.type === 'drag' ? (
-                                        <>
-                                          <MousePointer size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            Drag to ({action.end_x}, {action.end_y})
-                                          </span>
-                                        </>
-                                      ) : action.type === 'type' ? (
-                                        <>
-                                          <Keyboard size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            Type "{action.text}"
-                                          </span>
-                                        </>
-                                      ) : action.type === 'hotkey' ? (
-                                        <>
-                                          <Keyboard size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            Press {action.keys.join(' + ')}
-                                          </span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Terminal size={14} className="flex-shrink-0" />
-                                          <span className="overflow-hidden text-ellipsis">
-                                            {action.type}
-                                          </span>
-                                        </>
-                                      )}
+                                      <ActionIcon type={action.type} />
+                                      <span className="min-w-0 break-words">
+                                        {describeAction(action)}
+                                      </span>
                                     </div>
                                   ))}
                                 </div>

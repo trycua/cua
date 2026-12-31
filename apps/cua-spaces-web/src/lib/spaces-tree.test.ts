@@ -224,6 +224,27 @@ describe("child Spaces in the tree", () => {
     expect([studio.tasks, build.tasks]).toEqual(["5 running", "4 running"]);
   });
 
+  it("includes people from nested Spaces on the computer's card", () => {
+    const sharedGrand = {
+      ...GRAND,
+      access: {
+        kind: "mine" as const,
+        role: "owner" as const,
+        place: "Studio Mac mini",
+        people: [{ who: "sam@example.com", name: "Sam", role: "editor" as const }],
+        canPower: false,
+        canTeleport: false,
+        canShare: false,
+        canRename: false,
+        canDelete: false,
+        canLeave: false,
+      },
+    };
+    const t = withKids({ spaces: [...SPACES, KID_A, KID_B, sharedGrand], me: "f@trycua.com" });
+    const studio = t.roots[1]!;
+    expect(studio.people).toContain("Sam");
+  });
+
   it("reads Offline with its computer, not Stopped with its parent, when the parent is stopped", () => {
     const stoppedParent = SPACES.map((s) => (s.id === BUILD ? { ...s, power: { control: "stop" as const, off: true } } : s));
     const t = withKids({ spaces: [...stoppedParent, KID_A, KID_B, GRAND] });

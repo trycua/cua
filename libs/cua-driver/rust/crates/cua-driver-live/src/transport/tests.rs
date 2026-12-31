@@ -574,3 +574,41 @@ fn stdin_reads_on_after_a_line_it_cannot_use() {
     assert_eq!(next(), Some(Ok(json!(9))));
     assert_eq!(next(), None);
 }
+
+#[test]
+fn stdin_reads_content_length_frames_alongside_unusable_jsonl_lines() {
+    let first = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let second = br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+    let long = insert(3, &"x".repeat(MAX_COMMAND));
+    let mut input = Vec::new();
+    input.extend_from_slice(
+        format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+            first.len()
+        )
+        .as_bytes(),
+    );
+    input.extend_from_slice(first);
+    input.extend_from_slice(b"\"\xff\"\n");
+    input.extend_from_slice(long.as_bytes());
+    input.extend_from_slice(format!("Content-Length: {}\r\n\r\n", second.len()).as_bytes());
+    input.extend_from_slice(second);
+    input.extend_from_slice(PING.trim_end().as_bytes());
+
+    let mut input = &input[..];
+    let mut next = || {
+        let message = read_message(&mut input).unwrap()?;
+        Some(message.map(|req| req.id.unwrap()).map_err(|reply| {
+            let ResponseBody::Error { error } = reply.body else {
+                panic!("expected an error")
+            };
+            error.code
+        }))
+    };
+    assert_eq!(next(), Some(Ok(json!(1))));
+    assert_eq!(next(), Some(Err(-32700)));
+    assert_eq!(next(), Some(Err(-32600)));
+    assert_eq!(next(), Some(Ok(json!(2))));
+    assert_eq!(next(), Some(Ok(json!(9))));
+    assert_eq!(next(), None);
+}

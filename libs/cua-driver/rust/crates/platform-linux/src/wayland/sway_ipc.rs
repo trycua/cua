@@ -27,6 +27,7 @@ use cua_driver_core::desktop_state::foreground::operation_deadline;
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const RUN_COMMAND: u32 = 0;
+const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
 const QUERY_CAP: Duration = Duration::from_secs(1);
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
@@ -252,6 +253,41 @@ pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct SwayOutput {
+    name: String,
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    primary: bool,
+}
+
+fn parse_preferred_output(bytes: &[u8]) -> Option<String> {
+    let outputs: Vec<SwayOutput> = serde_json::from_slice(bytes).ok()?;
+    let active: Vec<&SwayOutput> = outputs
+        .iter()
+        .filter(|output| output.active && !output.name.trim().is_empty())
+        .collect();
+    active
+        .iter()
+        .find(|output| output.focused)
+        .or_else(|| active.iter().find(|output| output.primary))
+        .or_else(|| active.first())
+        .map(|output| output.name.clone())
+}
+
+/// Best active output name for single-output video recording: focused, else
+/// primary, else the first active output reported by Sway IPC.
+pub fn preferred_output_name() -> Option<String> {
+    if std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty()) {
+        return None;
+    }
+    let reply = request(GET_OUTPUTS, b"", operation_deadline(QUERY_CAP)).ok()?;
+    parse_preferred_output(&reply)
+}
+
 fn configured() -> bool {
     std::env::var_os("SWAYSOCK").is_some()
 }
@@ -288,6 +324,10 @@ impl WaylandCompositor for Adapter {
 
     fn focused_pid(&self) -> Outcome<Option<u32>> {
         Outcome::when(configured(), || Ok(focused_pid(focused)))
+    }
+
+    fn preferred_output(&self) -> Option<String> {
+        preferred_output_name()
     }
 
     fn focus(
@@ -453,5 +493,31 @@ mod tests {
         assert_eq!(windows[1].pid, 200);
         assert_eq!(windows[1].title, "XTerm");
         assert_eq!(windows[1].app_id, "XTerm");
+    }
+
+    #[test]
+    fn preferred_output_prefers_focused_then_primary_then_first_active() {
+        let focused = br#"[
+            {"name": "HDMI-A-1", "active": false, "focused": true, "primary": true},
+            {"name": "DP-1", "active": true, "focused": false, "primary": true},
+            {"name": "DP-2", "active": true, "focused": true, "primary": false}
+        ]"#;
+        assert_eq!(parse_preferred_output(focused), Some("DP-2".to_owned()));
+
+        let primary = br#"[
+            {"name": "DP-1", "active": true, "focused": false, "primary": false},
+            {"name": "DP-2", "active": true, "focused": false, "primary": true}
+        ]"#;
+        assert_eq!(parse_preferred_output(primary), Some("DP-2".to_owned()));
+
+        let first_active = br#"[
+            {"name": "HDMI-A-1", "active": false},
+            {"name": "HEADLESS-1", "active": true},
+            {"name": "HEADLESS-2", "active": true}
+        ]"#;
+        assert_eq!(
+            parse_preferred_output(first_active),
+            Some("HEADLESS-1".to_owned())
+        );
     }
 }

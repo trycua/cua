@@ -15,9 +15,9 @@ machine() { uname -m; }
 # Prints the desktop.env lines that turn Firefox's and Chromium's sandboxes
 # down to what the runtime supports, and nothing where they work as shipped.
 #
-# Firefox under gVisor: its content/RDD/GPU children die with
+# Firefox under gVisor: on arm64 its content/RDD/GPU children die with
 # "VideoBridgeParent ... AbnormalShutdown" and no window maps, so its inner
-# sandboxes go off there.
+# sandboxes go off there. gVisor on x86_64 keeps the full Firefox sandbox.
 #
 # Chromium keeps its namespace sandbox wherever the runtime has one:
 # - No unprivileged user namespaces (docker's default seccomp profile): no
@@ -34,11 +34,15 @@ browser_sandbox_env() {
     local gvisor=0
     under_gvisor && gvisor=1
     if [ "$gvisor" = 1 ]; then
-        local v
-        for v in MOZ_DISABLE_CONTENT_SANDBOX MOZ_DISABLE_GMP_SANDBOX MOZ_DISABLE_RDD_SANDBOX \
-            MOZ_DISABLE_SOCKET_PROCESS_SANDBOX MOZ_DISABLE_UTILITY_SANDBOX; do
-            echo "$v=1"
-        done
+        case "$(machine)" in
+        aarch64 | arm64)
+            local v
+            for v in MOZ_DISABLE_CONTENT_SANDBOX MOZ_DISABLE_GMP_SANDBOX MOZ_DISABLE_RDD_SANDBOX \
+                MOZ_DISABLE_SOCKET_PROCESS_SANDBOX MOZ_DISABLE_UTILITY_SANDBOX; do
+                echo "$v=1"
+            done
+            ;;
+        esac
     fi
     if [ -n "${CUA_DRIVER_BROWSER_NO_SANDBOX:-}" ] || [ -n "${CUA_DRIVER_BROWSER_NO_SECCOMP_SANDBOX:-}" ]; then
         [ -n "${CUA_DRIVER_BROWSER_NO_SANDBOX:-}" ] \

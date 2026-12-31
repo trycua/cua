@@ -125,7 +125,8 @@ pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
     ]
     .iter()
     .any(|key| args.get(key).is_some_and(|v| !v.is_null()))
-        || args.get("pid").is_some() != args.get("window_id").is_some()
+        || args.get("pid").is_some_and(|v| !v.is_null())
+            != args.get("window_id").is_some_and(|v| !v.is_null())
     {
         return Err(ToolResult::error(
             "Hover requires x and y, without a click count, modifiers, hold or element action.",

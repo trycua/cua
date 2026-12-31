@@ -3,7 +3,7 @@
 
 //! Which window of a process a call means when it names only the pid.
 
-use cua_driver_core::window_target::WindowTargetCandidate;
+use cua_driver_core::window_target::{WindowOwnerLookup, WindowTargetCandidate};
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::x11::WindowInfo>,
@@ -29,6 +29,39 @@ pub(crate) fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidat
         return Vec::new();
     };
     window_target_candidates_for_pid(crate::wayland::list_windows_dispatch(Some(pid)), pid)
+}
+
+/// Classify ownership of `window_id` from a checked Wayland window listing.
+/// Distinguishes confirmed missing windows (`NotFound`) from live windows
+/// without PID metadata (`Unattributed`) and transient listing failures
+/// (`Unavailable`).
+fn wayland_window_owner_from_listing(
+    listing: anyhow::Result<Vec<crate::x11::WindowInfo>>,
+    window_id: u64,
+) -> WindowOwnerLookup {
+    match listing {
+        Err(error) => WindowOwnerLookup::Unavailable(error.to_string()),
+        Ok(windows) => match windows.into_iter().find(|window| window.xid == window_id) {
+            Some(window) => match window.pid.filter(|&pid| pid != 0) {
+                Some(pid) => WindowOwnerLookup::Owned(pid),
+                None => WindowOwnerLookup::Unattributed,
+            },
+            None => WindowOwnerLookup::NotFound,
+        },
+    }
+}
+
+/// Resolve the owning PID of a live window ID across Wayland and X11 without
+/// conflating live unattributed windows or transient enumeration errors with
+/// confirmed missing windows.
+pub(crate) fn window_owner_lookup(window_id: u64) -> WindowOwnerLookup {
+    if crate::wayland::is_wayland() {
+        return wayland_window_owner_from_listing(
+            crate::wayland::list_windows_checked(None),
+            window_id,
+        );
+    }
+    crate::x11::window_owner_lookup(window_id)
 }
 
 /// Topmost on-screen window of `pid` covering a desktop-frame point.
@@ -272,6 +305,36 @@ mod pid_window_target_tests {
             resolve_pid_window_target(candidates),
             PidWindowTargetResolution::Ambiguous(windows)
                 if windows.iter().map(|window| window.window_id).collect::<Vec<_>>() == [7, 8]
+        ));
+    }
+
+    #[test]
+    fn wayland_window_owner_distinguishes_owned_missing_pidless_and_listing_error() {
+        let mut pidless = window(10, 42);
+        pidless.pid = None;
+        let mut zero_pid = window(11, 42);
+        zero_pid.pid = Some(0);
+        let listed = vec![window(7, 42), pidless, zero_pid];
+
+        assert_eq!(
+            wayland_window_owner_from_listing(Ok(listed.clone()), 7),
+            WindowOwnerLookup::Owned(42)
+        );
+        assert_eq!(
+            wayland_window_owner_from_listing(Ok(listed.clone()), 999),
+            WindowOwnerLookup::NotFound
+        );
+        assert_eq!(
+            wayland_window_owner_from_listing(Ok(listed.clone()), 10),
+            WindowOwnerLookup::Unattributed
+        );
+        assert_eq!(
+            wayland_window_owner_from_listing(Ok(listed), 11),
+            WindowOwnerLookup::Unattributed
+        );
+        assert!(matches!(
+            wayland_window_owner_from_listing(Err(anyhow::anyhow!("compositor IPC failed")), 7),
+            WindowOwnerLookup::Unavailable(msg) if msg.contains("compositor IPC failed")
         ));
     }
 }

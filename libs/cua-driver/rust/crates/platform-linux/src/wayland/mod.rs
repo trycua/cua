@@ -41,7 +41,7 @@ mod kwin_gate;
 pub mod kwin_helper;
 #[cfg(feature = "portal-input")]
 mod kwin_keystate;
-mod layout;
+pub(crate) mod layout;
 // RemoteDesktop/libei input is portable and ships in release binaries.
 #[cfg(feature = "portal-input")]
 pub mod libei;

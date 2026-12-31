@@ -8,8 +8,8 @@ use super::{
     budget::foreground_budget,
     cursor,
     element::{
-        desktop_input_space, local_point, parse_mouse_button, rounded, screen_point,
-        screenshot_scale, window_local_to_screen,
+        checked_x11_screen_points, desktop_input_space, local_point, parse_mouse_button, rounded,
+        screen_point, screenshot_scale,
     },
     reach,
     refuse::{input_refusal, invalid, unmodified_only, worked},
@@ -30,13 +30,14 @@ use crate::{
             self, Action,
             DeliveryRoute::{self, Background, Foreground},
         },
-        is_inject_mode, is_wayland, seat_input, window_local_to_output, AimedPoint,
+        is_inject_mode, is_wayland, seat_input, window_geometry, window_local_to_output,
+        AimedPoint,
     },
 };
 use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,
-    desktop_state::{spawn_blocking, Window},
+    desktop_state::Window,
     drag_path::DragPath,
     os::{Aimed, DeliveryOutcome, Drag, Input, Refusal},
 };
@@ -177,20 +178,35 @@ impl Native {
             }
         }
         if seat.is_none() && !is_wayland() {
-            let local_for_screen = local.clone();
-            let on_screen = move || {
-                map_points(&local_for_screen, |(x, y)| {
-                    window_local_to_screen(xid, x, y)
-                })
-            };
+            let screen = checked_x11_screen_points(xid, local.clone()).await?;
             return Ok(Aim {
                 xid,
                 local,
-                screen: DragPath::through(
-                    worked(spawn_blocking(on_screen).await)?,
-                    drag.path.step_count(),
-                ),
+                screen: DragPath::through(screen, drag.path.step_count()),
                 route: if gtk3 { Route::Gtk3 } else { Route::X11 },
+            });
+        }
+        if seat.is_none() && is_inject_mode() {
+            let geom = window_geometry(xid);
+            let screen = local
+                .iter()
+                .copied()
+                .map(|point| match geom {
+                    Some((wx, wy, _, _)) => {
+                        let (x, y) = rounded(point);
+                        (
+                            f64::from(wx.saturating_add(x)),
+                            f64::from(wy.saturating_add(y)),
+                        )
+                    }
+                    None => point,
+                })
+                .collect();
+            return Ok(Aim {
+                xid,
+                local,
+                screen: DragPath::through(screen, drag.path.step_count()),
+                route: Route::Inject,
             });
         }
         let on_output = |point| {
@@ -204,7 +220,6 @@ impl Native {
             .collect();
         let route = match seat {
             Some(route) => Route::Seat(route),
-            None if is_inject_mode() => Route::Inject,
             None => Route::Wayland(aimed),
         };
         Ok(Aim {

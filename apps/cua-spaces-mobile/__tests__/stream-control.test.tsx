@@ -12,10 +12,20 @@ import { BackendProvider } from "../src/state/backend";
 import { usePrefs } from "../src/state/prefs";
 import { ThemeProvider } from "../src/theme/theme";
 
-// Touches are not made here, and the gesture library needs the native animation runtime to draw.
+interface Handlers {
+  onStart?(e: object): void;
+  onChange?(e: object): void;
+}
+type Drawn = { toGestureArray(): { config: { minPointers?: number; enabled?: boolean }; handlers: Handlers }[] };
+let mockDrawn: Drawn | null = null;
+
+// The gesture library needs the native animation runtime to draw, so a test makes its touches on the gestures it was given.
 jest.mock("react-native-gesture-handler", () => ({
   ...jest.requireActual("react-native-gesture-handler"),
-  GestureDetector: ({ children }: { children: unknown }) => children,
+  GestureDetector: ({ gesture, children }: { gesture: Drawn; children: unknown }) => {
+    mockDrawn = gesture;
+    return children;
+  },
 }));
 
 const authenticate = LocalAuthentication.authenticateAsync as jest.Mock;
@@ -180,5 +190,55 @@ describe("typing on a desktop", () => {
       { type: "type", text: "l" },
       { type: "key", key: "backspace", modifiers: [] },
     ]);
+  });
+});
+
+describe("scrolling a desktop with two fingers", () => {
+  /** The wheel lines a computer makes of the calls, by its own rules (`cua-spacesd-desktop`): 40 points a line, each call on its own. */
+  const lines = {
+    linux: (calls: InputAction[]) => calls.reduce((n, a) => n + (a.type === "scroll" ? Math.round(a.dy / 40) : 0), 0),
+    // A Mac or PC scrolls at least one line for a call, down unless the call says up.
+    macOrPc: (calls: InputAction[]) =>
+      calls.reduce((n, a) => n + (a.type === "scroll" ? (a.dy >= 0 ? 1 : -1) * Math.min(50, Math.max(1, Math.round(Math.abs(a.dy) / 40))) : 0), 0),
+  };
+  const desktop = async () => {
+    const got: InputAction[] = [];
+    await render(view(liveBackend({ sendInput: async (_s, a) => void got.push(a) }), { controlled: true }));
+    await waitFor(() => expect(page()).toBeTruthy());
+    /** Two fingers that move by `step` points in each of `events` touch events. */
+    const swipe = (step: number, events: number) =>
+      act(async () => {
+        const g = mockDrawn!.toGestureArray().find((x) => x.config.minPointers === 2)!;
+        expect(g.config.enabled).toBe(true);
+        g.handlers.onStart?.({});
+        for (let i = 0; i < events; i++) {
+          g.handlers.onChange!({ x: 0.5, y: 0.5, changeX: 0, changeY: step });
+          // The computer takes each call before the next touch event, so nothing adds up while it waits.
+          for (let t = 0; t < 5; t++) await Promise.resolve();
+        }
+      });
+    return { got, swipe };
+  };
+
+  it.each([
+    ["slowly up the page", 0.25, 1_600, -10],
+    ["slowly down the page", -0.25, 1_600, 10],
+    ["at a reading pace", -8, 50, 10],
+    ["in one flick", -80, 5, 10],
+  ])("goes as far as the fingers did, %s, on every computer", async (_how, step, events, want) => {
+    const { got, swipe } = await desktop();
+    await swipe(step, events);
+    expect({ linux: lines.linux(got), macOrPc: lines.macOrPc(got) }).toEqual({ linux: want, macOrPc: want });
+    expect(got.length).toBeLessThanOrEqual(10);
+  });
+
+  it("fingers that rest or barely move scroll nothing, and nothing is left for the next swipe", async () => {
+    const { got, swipe } = await desktop();
+    await swipe(0, 20);
+    await swipe(-1, 39);
+    await swipe(-1, 39);
+    expect(got).toEqual([]);
+    await swipe(-1, 40);
+    expect(got).toEqual([expect.objectContaining({ type: "scroll", dx: 0, dy: 40 })]);
   });
 });

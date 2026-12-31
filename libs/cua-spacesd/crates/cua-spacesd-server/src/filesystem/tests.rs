@@ -398,3 +398,159 @@ async fn a_file_with_the_longest_name_is_written() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"content");
     assert_eq!(parts(dir.path()), 0);
 }
+
+/// Every entry of a listing fetched `take` at a time, each page from the
+/// token of the one before, with the number of entries on each page.
+#[cfg(unix)]
+fn pages(root: &Path, depth: u32, hidden: bool, take: usize) -> (Vec<EntryInfo>, Vec<usize>) {
+    let (mut all, mut sizes) = (Vec::new(), Vec::new());
+    let mut after = ListPosition::default();
+    loop {
+        let (entries, end) =
+            list_dir_blocking(root, depth, hidden, &after, take, xattr::DEFAULT_NAMESPACE).unwrap();
+        sizes.push(entries.len());
+        all.extend(entries);
+        match end {
+            Some(end) => after = ListPosition::parse(&end.token()).unwrap(),
+            None => return (all, sizes),
+        }
+    }
+}
+
+/// The listing as it is documented, built without pages: depth first, a
+/// directory before what it holds, each level in byte order.
+#[cfg(unix)]
+fn whole_listing(dir: &Path, depth: u32, hidden: bool, out: &mut Vec<EntryInfo>) {
+    let Ok(children) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<_> = children.map(|c| c.unwrap().path()).collect();
+    children.sort();
+    for path in children {
+        let dot = path.file_name().unwrap().to_string_lossy().starts_with('.');
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if dot && !hidden {
+            continue;
+        }
+        out.push(entry_info_with_metadata(
+            &path,
+            &meta,
+            xattr::DEFAULT_NAMESPACE,
+            false,
+        ));
+        if meta.is_dir() && depth > 1 {
+            whole_listing(&path, depth - 1, hidden, out);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pages_of_any_size_add_up_to_the_whole_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // As text, `a-` and `a.x` sort before `a/b`; as names, after `a`.
+    for made in [
+        "a/b/c/d",
+        "a/empty",
+        "a-",
+        ".git/refs",
+        "closed",
+        "names",
+        "z/.h",
+    ] {
+        std::fs::create_dir_all(root.join(made)).unwrap();
+    }
+    for file in [
+        "a.x",
+        "a/b.txt",
+        "a/b/c/d/deep",
+        "a/b/z",
+        "a-/1",
+        ".git/HEAD",
+        ".env",
+        "closed/in",
+        "names/in",
+        "z/.h/x",
+        "Upper",
+        "caf\u{e9}",
+        "with space",
+        "zz",
+    ] {
+        std::fs::write(root.join(file), file).unwrap();
+    }
+    // Linux only: APFS takes no name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = root.join(std::ffi::OsStr::from_bytes(b"raw\xff\xfe"));
+        std::fs::create_dir(&raw).unwrap();
+        std::fs::write(raw.join("inside"), "x").unwrap();
+    }
+    std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.join("z/broken")).unwrap();
+    // One cannot be read; the other names its files but not what they are.
+    for (name, mode) in [("closed", 0o000), ("names", 0o400)] {
+        std::fs::set_permissions(root.join(name), PermissionsExt::from_mode(mode)).unwrap();
+    }
+    for depth in [1, 2, 3, 64] {
+        for hidden in [false, true] {
+            let mut expected = Vec::new();
+            whole_listing(root, depth, hidden, &mut expected);
+            for take in 1..=expected.len() + 1 {
+                let (entries, sizes) = pages(root, depth, hidden, take);
+                assert_eq!(entries, expected, "depth {depth}, {take} at a time");
+                let full: Vec<_> = expected.chunks(take).map(<[_]>::len).collect();
+                assert_eq!(sizes, full, "depth {depth}, {take} at a time");
+            }
+        }
+    }
+    for name in ["closed", "names"] {
+        std::fs::set_permissions(root.join(name), PermissionsExt::from_mode(0o700)).unwrap();
+    }
+}
+
+/// What is added or removed before the place a page ended neither repeats
+/// nor hides the entries after it.
+#[cfg(unix)]
+#[test]
+fn a_page_goes_on_where_the_last_one_ended_in_a_changed_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["b/1", "b/2", "b/3", "c/1", "d"] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, name).unwrap();
+    }
+    let list = |after: &ListPosition, take| {
+        let (entries, end) =
+            list_dir_blocking(root, 9, true, after, take, xattr::DEFAULT_NAMESPACE).unwrap();
+        let names = entries.iter().map(|entry| {
+            let path = Path::new(&entry.path).strip_prefix(root).unwrap();
+            path.display().to_string()
+        });
+        (names.collect::<Vec<_>>(), end)
+    };
+    let (first, end) = list(&ListPosition::default(), 3);
+    assert_eq!(first, ["b", "b/1", "b/2"]);
+    let end = end.unwrap();
+    std::fs::write(root.join("a"), "new").unwrap();
+    std::fs::remove_file(root.join("b/2")).unwrap();
+    assert_eq!(list(&end, 9).0, ["b/3", "c", "c/1", "d"]);
+    std::fs::remove_dir_all(root.join("b")).unwrap();
+    assert_eq!(list(&end, 9).0, ["c", "c/1", "d"]);
+}
+
+#[test]
+fn a_list_position_survives_its_token_and_nothing_else_is_one() {
+    for names in [&[&b"a"[..]][..], &[b"a", b"b c", b"\xff\n"]] {
+        let position = ListPosition(names.iter().map(|name| name.to_vec()).collect());
+        assert_eq!(ListPosition::parse(&position.token()), Some(position));
+    }
+    for token in ["1000", "0", "a", "L2E=", "../..", "YQ"] {
+        assert_eq!(ListPosition::parse(token), None, "{token}");
+    }
+}

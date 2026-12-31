@@ -21,6 +21,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use cua_proto::env::v1::filesystem_service_server::{FilesystemService, FilesystemServiceServer};
 use cua_proto::env::v1::read_file_response::Message as ReadMessage;
 use cua_proto::env::v1::watch_dir_response::Message as WatchMessageProto;
@@ -484,41 +486,88 @@ async fn stat(path: &Path, follow: bool, namespace: &str) -> Result<EntryInfo, S
         .map_err(|e| crate::error::internal(e.to_string()))
 }
 
-/// Depth-first listing, directories before their contents, sorted by name.
+/// Where a page of a listing ended: the names that lead from the listed
+/// directory to the last entry, so the next page goes straight there instead
+/// of walking everything before it again.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ListPosition(Vec<Vec<u8>>);
+
+impl ListPosition {
+    fn of(entry: &Path, root: &Path) -> Self {
+        let relative = entry.strip_prefix(root).unwrap_or(entry);
+        Self(
+            relative
+                .iter()
+                .map(|name| name.as_encoded_bytes().to_vec())
+                .collect(),
+        )
+    }
+
+    /// The names, each after a `/`, in base64: a name need not be UTF-8.
+    fn token(&self) -> String {
+        let mut path = Vec::new();
+        for name in &self.0 {
+            path.push(b'/');
+            path.extend_from_slice(name);
+        }
+        URL_SAFE_NO_PAD.encode(path)
+    }
+
+    fn parse(token: &str) -> Option<Self> {
+        let path = URL_SAFE_NO_PAD.decode(token).ok()?;
+        let names = path.strip_prefix(b"/")?;
+        Some(Self(
+            names.split(|b| *b == b'/').map(<[u8]>::to_vec).collect(),
+        ))
+    }
+}
+
+/// Depth-first listing, directories before their contents, sorted by name:
+/// the `take` entries that follow `after`, and where they end if more follow.
 fn list_dir_blocking(
     root: &Path,
     depth: u32,
     include_hidden: bool,
-    skip: usize,
+    after: &ListPosition,
     take: usize,
     namespace: &str,
-) -> std::io::Result<(Vec<EntryInfo>, bool)> {
+) -> std::io::Result<(Vec<EntryInfo>, Option<ListPosition>)> {
     struct Walk<'a> {
         namespace: &'a str,
         max_depth: u32,
         include_hidden: bool,
-        skip: usize,
         take: usize,
-        seen: usize,
         out: Vec<EntryInfo>,
+        last: PathBuf,
         more: bool,
     }
     impl Walk<'_> {
-        fn visit(&mut self, dir: &Path, level: u32) -> std::io::Result<()> {
-            let mut children: Vec<_> = std::fs::read_dir(dir)?.filter_map(Result::ok).collect();
-            children.sort_by_key(|e| e.file_name());
-            for child in children {
+        /// `after` leads from `dir` to the last entry already listed; it is
+        /// empty when nothing in `dir` was.
+        fn visit(&mut self, dir: &Path, level: u32, after: &[Vec<u8>]) -> std::io::Result<()> {
+            let (reached, below) = match after.split_first() {
+                Some((name, below)) => (Some(name.as_slice()), below),
+                None => (None, after),
+            };
+            let mut names: Vec<_> = std::fs::read_dir(dir)?
+                .filter_map(|child| Some(child.ok()?.file_name()))
+                .filter(|name| reached.is_none_or(|reached| name.as_encoded_bytes() >= reached))
+                .collect();
+            names.sort_unstable();
+            for name in names {
                 if self.more {
                     return Ok(());
                 }
-                if !self.include_hidden && child.file_name().to_string_lossy().starts_with('.') {
+                if !self.include_hidden && name.to_string_lossy().starts_with('.') {
                     continue;
                 }
-                let path = child.path();
+                let path = dir.join(&name);
                 let Ok(meta) = std::fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if self.seen >= self.skip {
+                // Listed already, but what is below it may not be.
+                let listed = reached == Some(name.as_encoded_bytes());
+                if !listed {
                     if self.out.len() == self.take {
                         self.more = true;
                         return Ok(());
@@ -529,11 +578,11 @@ fn list_dir_blocking(
                         self.namespace,
                         false,
                     ));
+                    self.last.clone_from(&path);
                 }
-                self.seen += 1;
                 if meta.is_dir() && level < self.max_depth {
                     // Unreadable subdirectories are listed but not descended.
-                    let _ = self.visit(&path, level + 1);
+                    let _ = self.visit(&path, level + 1, if listed { below } else { &[] });
                 }
             }
             Ok(())
@@ -543,14 +592,14 @@ fn list_dir_blocking(
         namespace,
         max_depth: depth.max(1),
         include_hidden,
-        skip,
         take,
-        seen: 0,
         out: Vec::new(),
+        last: PathBuf::new(),
         more: false,
     };
-    walk.visit(root, 1)?;
-    Ok((walk.out, walk.more))
+    walk.visit(root, 1, &after.0)?;
+    let end = walk.more.then(|| ListPosition::of(&walk.last, root));
+    Ok((walk.out, end))
 }
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -615,20 +664,19 @@ impl FilesystemService for FilesystemServiceImpl {
             0 => 1000,
             n => n.min(10_000),
         } as usize;
-        let skip: usize = if body.page_token.is_empty() {
-            0
+        let after = if body.page_token.is_empty() {
+            ListPosition::default()
         } else {
-            body.page_token
-                .parse()
-                .map_err(|_| crate::error::invalid("invalid page_token"))?
+            ListPosition::parse(&body.page_token)
+                .ok_or_else(|| crate::error::invalid("invalid page_token"))?
         };
         let root = path.clone();
-        let (entries, more) = tokio::task::spawn_blocking(move || {
+        let (entries, end) = tokio::task::spawn_blocking(move || {
             list_dir_blocking(
                 &root,
                 body.depth,
                 body.include_hidden,
-                skip,
+                &after,
                 page_size,
                 &namespace,
             )
@@ -636,14 +684,9 @@ impl FilesystemService for FilesystemServiceImpl {
         .await
         .map_err(|e| crate::error::internal(e.to_string()))?
         .map_err(|e| io_status(&e, &path))?;
-        let next_page_token = if more {
-            (skip + entries.len()).to_string()
-        } else {
-            String::new()
-        };
         Ok(Response::new(ListDirResponse {
             entries,
-            next_page_token,
+            next_page_token: end.map(|end| end.token()).unwrap_or_default(),
         }))
     }
 

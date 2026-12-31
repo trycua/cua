@@ -3018,7 +3018,7 @@ pub fn run<'a>(
             }
             let o = env
                 .run(shell::with_opts(
-                    shell::command_of(&guest_argv(&env, &name, &command).await),
+                    shell::command_of(&guest_argv(&env, &name, &command).await?),
                     flags.opts(Some(120_000)),
                 ))
                 .await?;
@@ -3060,13 +3060,13 @@ pub fn run<'a>(
             let name = at.apply(&name)?;
             let env = env_of(cua, &name).await?;
             if !command.is_empty() && !util::interactive() {
-                let argv = guest_argv(&env, &name, &command).await;
+                let argv = guest_argv(&env, &name, &command).await?;
                 return shell::exec(&env, &argv, out).await;
             }
             let cmd = if command.is_empty() {
                 None
             } else {
-                Some(guest_argv(&env, &name, &command).await)
+                Some(guest_argv(&env, &name, &command).await?)
             };
             shell::interactive(&env, cmd, cols, rows).await
         }),
@@ -3511,40 +3511,122 @@ fn exec_line(args: &[String]) -> String {
         .join(" ")
 }
 
-/// [`exec_line`] for a Windows guest. `cmd.exe` knows no single quotes: the
-/// characters it acts on are escaped with `^`, except between double quotes,
-/// where it takes both them and `^` as they are.
+/// The commands `cmd.exe` runs itself. They take the text after their name as
+/// it is: a `"` in it is a quote, and `\"` is a backslash and a quote.
+const CMD_BUILTINS: [&str; 44] = [
+    "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+    "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+    "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+    "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol", "cmd",
+];
+
+/// [`exec_line`] for a Windows guest, whose `cmd.exe` knows no single quotes.
+/// A word with a space (or an empty one) goes in double quotes, so it arrives
+/// as one argument. The characters `cmd.exe` acts on are escaped with `^`
+/// outside double quotes; between them it takes both as they are. `%NAME%` is
+/// the guest shell's to expand, quoted or not.
 fn cmd_line(args: &[String]) -> String {
     if let [line] = args {
         return line.clone();
     }
-    let mut line = String::new();
-    let mut quoted = false;
-    for (i, a) in args.iter().enumerate() {
-        if i > 0 {
-            line.push(' ');
-        }
+    let mut words = Vec::with_capacity(args.len());
+    let mut program: Option<&str> = None;
+    for a in args {
         if OPERATORS.contains(&a.as_str()) {
-            line.push_str(a);
+            // The next word names another program.
+            if matches!(a.as_str(), "|" | "||" | "&" | "&&") {
+                program = None;
+            }
+            words.push(a.clone());
             continue;
         }
-        for c in a.chars() {
-            quoted ^= c == '"';
-            if !quoted && matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^') {
-                line.push('^');
-            }
-            line.push(c);
-        }
+        // `cmd.exe` itself reads the name of the program, and all the words
+        // of its own commands; other programs split theirs themselves.
+        let for_cmd = program.is_none_or(|p| {
+            let p = p.rsplit(['\\', '/']).next().unwrap_or(p).to_lowercase();
+            CMD_BUILTINS.contains(&p.strip_suffix(".exe").unwrap_or(&p))
+        });
+        program.get_or_insert(a);
+        words.push(if for_cmd {
+            cmd_word(a)
+        } else {
+            program_word(a)
+        });
     }
-    line
+    words.join(" ")
+}
+
+/// Whether `cmd.exe` acts on `c` outside double quotes.
+fn cmd_syntax(c: char) -> bool {
+    matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^')
+}
+
+/// A word that `cmd.exe` itself reads. One with its own quotes keeps them.
+fn cmd_word(word: &str) -> String {
+    if word.is_empty() || (word.contains(char::is_whitespace) && !word.contains('"')) {
+        return format!("\"{word}\"");
+    }
+    let mut out = String::new();
+    let mut quoted = false;
+    for (i, c) in word.char_indices() {
+        if c == '"' {
+            // One that nothing closes would quote the rest of the line.
+            if quoted || word[i + 1..].contains('"') {
+                quoted = !quoted;
+            } else {
+                out.push('^');
+            }
+        } else if !quoted && cmd_syntax(c) {
+            out.push('^');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A word of any other program, which splits its command line by the C
+/// runtime's rules: `\"` is a quote, and backslashes double in front of one.
+fn program_word(word: &str) -> String {
+    let has_quotes = word.contains('"');
+    let wrap = word.is_empty() || has_quotes || word.contains(char::is_whitespace);
+    // `cmd.exe` takes the `"` of a `\"` for the end of a quoted part, so where
+    // it would see quoted text no longer matches the word. With every quote
+    // escaped too it sees none, and only drops the `^`.
+    let quote = if has_quotes { "^\"" } else { "\"" };
+    let mut out = String::new();
+    if wrap {
+        out.push_str(quote);
+    }
+    let mut backslashes = 0;
+    for c in word.chars() {
+        if c == '"' {
+            out.extend(std::iter::repeat_n('\\', backslashes + 1));
+            out.push_str(quote);
+        } else {
+            if cmd_syntax(c) && (has_quotes || !wrap) {
+                out.push('^');
+            }
+            out.push(c);
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+    }
+    if wrap {
+        out.extend(std::iter::repeat_n('\\', backslashes));
+        out.push_str(quote);
+    }
+    out
 }
 
 /// The argv that runs the words of `command` in `env`'s guest.
-async fn guest_argv(env: &cua_sdk::SpacesdClient, name: &str, command: &[String]) -> Vec<String> {
+async fn guest_argv(
+    env: &cua_sdk::SpacesdClient,
+    name: &str,
+    command: &[String],
+) -> Result<Vec<String>, CuaError> {
     if shell::is_windows(env).await {
-        shell::windows_argv(&cmd_line(command))
+        shell::cmd_argv(env, &cmd_line(command)).await
     } else {
-        shell::sh_argv(&image_defaults(name, exec_line(command)))
+        Ok(shell::sh_argv(&image_defaults(name, exec_line(command))))
     }
 }
 
@@ -4436,6 +4518,133 @@ mod tests {
         );
         // Between double quotes cmd takes them literally, `^` too.
         assert_eq!(cmd_line(&v(&["echo", r#""a&b"&c"#])), r#"echo "a&b"^&c"#);
+        // A quote that nothing closes does not swallow the operator after it.
+        assert_eq!(
+            cmd_line(&v(&["echo", r#"5"&6"#, "|", "more"])),
+            r#"echo 5^"^&6 | more"#
+        );
+    }
+
+    #[test]
+    fn exec_words_with_spaces_are_quoted_for_a_windows_guest() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (args, want) in [
+            (
+                &["type", r"C:\Program Files\x.txt"][..],
+                r#"type "C:\Program Files\x.txt""#,
+            ),
+            (&["mkdir", "a b"], r#"mkdir "a b""#),
+            (&["mkdir", "a", "b"], "mkdir a b"),
+            (&["mkdir", "a b & c^d (1)"], r#"mkdir "a b & c^d (1)""#),
+            (&["dir", r"C:\my dir\"], r#"dir "C:\my dir\""#),
+            // Quotes typed by hand are not doubled.
+            (
+                &["type", r#""C:\Program Files\x.txt""#],
+                r#"type "C:\Program Files\x.txt""#,
+            ),
+            // The program itself, and an empty argument.
+            (
+                &[r"C:\Program Files\app\x.exe", "", "a b"],
+                r#""C:\Program Files\app\x.exe" "" "a b""#,
+            ),
+            // A trailing backslash would escape the closing quote.
+            (&["x.exe", r"C:\my dir\"], r#"x.exe "C:\my dir\\""#),
+            (&["x.exe", r"C:\dir\", "b"], r"x.exe C:\dir\ b"),
+            (
+                &["powershell", "-Command", r#"Write-Output "a b"; exit 7"#],
+                r#"powershell -Command ^"Write-Output \^"a b\^"; exit 7^""#,
+            ),
+            // What follows an operator is another program.
+            (
+                &[
+                    "type", "a b", "|", "find", "/c", r#"""#, "&&", "echo", r#""x y""#,
+                ],
+                r#"type "a b" | find /c ^"\^"^" && echo "x y""#,
+            ),
+        ] {
+            assert_eq!(cmd_line(&v(args)), want);
+        }
+        // One argument is a line as typed.
+        let line = r#"powershell -NoProfile -Command "throw 12345""#;
+        assert_eq!(cmd_line(&v(&[line])), line);
+    }
+
+    /// What a program gets of `line`: `cmd.exe` drops each `^` outside double
+    /// quotes (and must see no operator there), then the C runtime splits it.
+    fn windows_words(line: &str) -> Vec<String> {
+        let (mut passed, mut quoted) = (String::new(), false);
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '^' if !quoted => passed.extend(chars.next()),
+                '"' => {
+                    quoted = !quoted;
+                    passed.push(c);
+                }
+                c => {
+                    assert!(quoted || !cmd_syntax(c), "cmd acts on {c:?} in {line}");
+                    passed.push(c);
+                }
+            }
+        }
+        assert!(!quoted, "an open quote in {line}");
+        let (mut words, mut word) = (Vec::new(), None::<String>);
+        let (mut quoted, mut backslashes) = (false, 0);
+        for c in passed.chars() {
+            if c == '\\' {
+                backslashes += 1;
+                continue;
+            }
+            let n = std::mem::take(&mut backslashes);
+            let literal = if c == '"' { n / 2 } else { n };
+            if n > 0 {
+                let w = word.get_or_insert_default();
+                w.extend(std::iter::repeat_n('\\', literal));
+            }
+            match c {
+                '"' if n % 2 == 1 => word.get_or_insert_default().push('"'),
+                '"' => {
+                    quoted = !quoted;
+                    word.get_or_insert_default();
+                }
+                ' ' if !quoted => words.extend(word.take()),
+                c => word.get_or_insert_default().push(c),
+            }
+        }
+        if backslashes > 0 {
+            let w = word.get_or_insert_default();
+            w.extend(std::iter::repeat_n('\\', backslashes));
+        }
+        words.extend(word);
+        words
+    }
+
+    #[test]
+    fn exec_words_arrive_whole_in_a_windows_program() {
+        let args = [
+            "x.exe",
+            "plain",
+            "",
+            "a b",
+            r"C:\Program Files\x.txt",
+            r"C:\my dir\",
+            r"C:\dir\",
+            r"\\server\a share\\",
+            r#"say "a b" & exit 7"#,
+            r#"""#,
+            r#""quoted""#,
+            r#"a\"b"#,
+            r#"a b\\"#,
+            r#"[Console]::Error.WriteLine("x|y"); exit (3 -shl 1)"#,
+            "https://h/?a=1&b=2",
+            "x|y>z<w^v",
+            "a & b",
+            "5\" disk",
+            "last",
+        ]
+        .map(String::from);
+        let line = cmd_line(&args);
+        assert_eq!(windows_words(&line), args, "{line}");
     }
 
     fn direct_info(name: &str, id: &str) -> SandboxInfo {

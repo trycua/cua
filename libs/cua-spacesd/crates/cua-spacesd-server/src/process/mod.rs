@@ -4,6 +4,7 @@
 //! `ProcessService`: detached, reattachable processes with a bounded
 //! scrollback ring, PTYs, sequenced input, signals and exit retention.
 
+pub mod command_line;
 #[cfg(windows)]
 mod conpty;
 pub mod ledger;

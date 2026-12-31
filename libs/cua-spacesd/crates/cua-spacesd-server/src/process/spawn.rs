@@ -192,11 +192,15 @@ pub struct Spawned {
 
 fn base_command(spec: &SpawnSpec) -> Command {
     let mut command = Command::new(&spec.command);
-    command
-        .args(&spec.args)
-        .env_clear()
-        .envs(&spec.env)
-        .kill_on_drop(false);
+    // `args` writes a `"` as `\"`, which cmd.exe does not read as a quote.
+    #[cfg(windows)]
+    match super::command_line::split_shell_line(&spec.command, &spec.args) {
+        Some((head, line)) => command.args(head).raw_arg(line),
+        None => command.args(&spec.args),
+    };
+    #[cfg(not(windows))]
+    command.args(&spec.args);
+    command.env_clear().envs(&spec.env).kill_on_drop(false);
     // For another user the directory is entered after the identity switch
     // (`install_user_switch`): std changes directory first, as the agent,
     // which without root cannot enter a 0750 home of the user.

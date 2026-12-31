@@ -24,7 +24,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Create root pdm.lock file
         run: touch pdm.lock
@@ -32,7 +32,7 @@ jobs:
       - name: Install PDM
         uses: pdm-project/setup-pdm@544d7237314ee09c256785bd360f6b30add38b37 # v4.6
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: true
 
       - name: Initialize PDM in package directory

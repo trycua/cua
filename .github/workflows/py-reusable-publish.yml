@@ -28,7 +28,7 @@ on:
         description: "Build interpreter required by the selected package"
         required: false
         type: string
-        default: "3.11"
+        default: "3.12"
     secrets:
       PYPI_TOKEN:
         required: true
@@ -100,9 +100,6 @@ jobs:
           INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          # Install toml parser
-          pip install toml
-
           # Verify version matches using script (exits with error if mismatch)
           python ${GITHUB_WORKSPACE}/.github/scripts/get_pyproject_version.py \
             "${GITHUB_WORKSPACE}/${INPUT_PACKAGE_DIR}/pyproject.toml" \

@@ -12,6 +12,7 @@ a gate round trip.
 from __future__ import annotations
 
 import pathlib
+import re
 import subprocess
 
 import yaml
@@ -115,6 +116,17 @@ def test_pypi_upload_tools_are_installed_by_hash():
         assert "secrets.PYPI_TOKEN" in text and "--require-hashes" in text, name
         installs = [line for line in text.splitlines() if "pip install" in line and "twine" in line]
         assert not installs, installs
+
+
+def test_release_workflows_pin_the_python_packages_they_install_from_pypi():
+    tool = re.compile(r"(?<![\w./-])(?:pip|build|hatchling|twine|toml)(?![\w./=-])")
+    unpinned = []
+    for path in [*sorted(WORKFLOWS.glob("cd-*.yml")), WORKFLOWS / "py-reusable-publish.yml"]:
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            _, found, packages = line.partition("pip install ")
+            if found and not line.lstrip().startswith("#") and tool.search(packages.split("&&")[0]):
+                unpinned.append(f"{path.name}:{number}: {line.strip()}")
+    assert not unpinned, unpinned
 
 
 def test_actionlint_install_builds_from_the_go_proxy_when_github_releases_fail(tmp_path):

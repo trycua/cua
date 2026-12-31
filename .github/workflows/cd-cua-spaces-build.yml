@@ -378,7 +378,7 @@ jobs:
     name: Web UI
     needs: plan
     if: needs.plan.outputs.shadow == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -679,6 +679,8 @@ jobs:
         include:
           - { label: win32-x64, runner: windows-latest, target: x86_64-pc-windows-msvc }
           - { label: win32-arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc }
+          # Linux stays on 22.04 on purpose: these binaries link the runner's
+          # glibc, and 24.04 would raise the floor from 2.35 to 2.39.
           - { label: linux-x64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { label: linux-arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
     defaults:
@@ -856,7 +858,7 @@ jobs:
   electron-linux-pkg:
     name: Electron linux (${{ matrix.arch }})
     needs: [plan, electron-native, web]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: read

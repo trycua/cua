@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.80](https://github.com/trycua/cua/compare/bench-v0.4.79...bench-v0.4.80) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-bench:** use retention.format_size in cb prune to avoid rounding to 1024 ([#11710](https://github.com/trycua/cua/issues/11710)) ([d573c58](https://github.com/trycua/cua/commit/d573c583ddd00c167707ea8f7e1d677e9f6a0a92))
+
 ## [0.4.79](https://github.com/trycua/cua/compare/bench-v0.4.78...bench-v0.4.79) (2026-12-31)
 
 

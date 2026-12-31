@@ -203,7 +203,6 @@ fn focused_element_holds_point(
         copy_bool_attr, copy_string_attr, element_at_screen_position, element_screen_rect,
         focused_element_of_pid, Ax,
     };
-    use crate::ax::tree::is_web_content_role;
     let Some(wid) = window_id else {
         return false;
     };
@@ -227,70 +226,64 @@ fn focused_element_holds_point(
             hit.is_some_and(|hit| crate::ax::bindings::is_self_or_ancestor(*focused, **hit));
         let hit_reports_focus =
             hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
-        let hit_role = hit.and_then(|hit| copy_string_attr(**hit, "AXRole"));
-        let hit_is_web_document = (focused_within_hit || hit_reports_focus)
-            && hit_role.as_deref().is_some_and(is_web_content_role);
+        let hit_role = hit_role_for_focus(focused_within_hit, hit_reports_focus, || {
+            hit.and_then(|hit| copy_string_attr(**hit, "AXRole"))
+        });
         let evidence = PixelFocusEvidence {
             focused_covers_point: element_screen_rect(*focused)
                 .is_some_and(|rect| holds(rect, (screen_x, screen_y))),
             focused_within_hit,
-            focused_is_text_input: focused_role
-                .as_deref()
-                .is_some_and(text::is_text_input_role),
-            focused_is_web_document: focused_role.as_deref().is_some_and(is_web_content_role),
-            focused_is_window: focused_role.as_deref().is_some_and(is_window_role),
+            focused_role: focused_role.as_deref(),
             hit_reports_focus,
-            hit_is_web_document,
-            hit_is_window: hit_role.as_deref().is_some_and(is_window_role),
+            hit_role: hit_role.as_deref(),
         };
         focus_holds_pixel(evidence)
     }
 }
 
-/// Whether `role` is a container the whole window sits in: a window or the
-/// application itself. Such an element can report `AXFocused` while no
-/// particular control holds the caret (Zed and other GPUI apps, #11569).
-fn is_window_role(role: &str) -> bool {
-    matches!(role, "AXWindow" | "AXApplication")
+/// An unrelated hit cannot prove focus, so spare the AXRole round trip.
+fn hit_role_for_focus(
+    focused_within_hit: bool,
+    hit_reports_focus: bool,
+    read_role: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    (focused_within_hit || hit_reports_focus)
+        .then(read_role)
+        .flatten()
+}
+
+/// These containers can report `AXFocused` without identifying the control
+/// that holds the caret (Zed and other GPUI apps, #11569).
+pub(super) fn is_window_role(role: &str) -> bool {
+    matches!(role, "AXWindow" | "AXSheet" | "AXApplication")
 }
 
 /// What the accessibility tree says about keyboard focus at a pixel.
 #[derive(Clone, Copy, Debug)]
-struct PixelFocusEvidence {
+struct PixelFocusEvidence<'a> {
     /// The application's focused element's rect contains the point.
     focused_covers_point: bool,
     /// The focused element is the element hit-tested at the point, or inside
     /// it (Chromium's omnibox hit-tests to an enclosing `AXGroup`).
     focused_within_hit: bool,
-    /// The focused element has a text input role.
-    focused_is_text_input: bool,
-    /// The focused element is a page, which Chromium reports when its `body` has the focus.
-    focused_is_web_document: bool,
-    /// The focused element is a window or the application itself, which covers
-    /// every point in it without saying which control has the caret (#11569).
-    focused_is_window: bool,
+    focused_role: Option<&'a str>,
     /// The element hit-tested at the point reports `AXFocused` itself.
     hit_reports_focus: bool,
-    /// The element at the point is a page: Chromium's cached hit-test can return it for any point
-    /// (#9747).
-    hit_is_web_document: bool,
-    /// The element at the point is a window or the application itself (#11569).
-    hit_is_window: bool,
+    hit_role: Option<&'a str>,
 }
 
 /// A pixel holds the focus when its field does. A focused element around the point is not enough:
 /// Firefox reports the page while the input in it has no focus (#5384). It must also be the hit
 /// element or inside it, or a text input. A page (#9747) or a window (#11569) as the hit or the
 /// focus proves nothing.
-fn focus_holds_pixel(evidence: PixelFocusEvidence) -> bool {
-    (evidence.hit_reports_focus && !evidence.hit_is_web_document && !evidence.hit_is_window)
+fn focus_holds_pixel(evidence: PixelFocusEvidence<'_>) -> bool {
+    let container = |role: &str| is_window_role(role) || crate::ax::tree::is_web_content_role(role);
+    let hit_can_prove_focus = !evidence.hit_role.is_some_and(container);
+    (evidence.hit_reports_focus && hit_can_prove_focus)
         || (evidence.focused_covers_point
-            && !evidence.focused_is_web_document
-            && !evidence.focused_is_window
-            && ((evidence.focused_within_hit
-                && !evidence.hit_is_web_document
-                && !evidence.hit_is_window)
-                || evidence.focused_is_text_input))
+            && !evidence.focused_role.is_some_and(container)
+            && ((evidence.focused_within_hit && hit_can_prove_focus)
+                || evidence.focused_role.is_some_and(text::is_text_input_role)))
 }
 
 #[cfg(test)]
@@ -344,16 +337,41 @@ mod tests {
     }
 
     #[test]
+    fn only_window_containers_are_window_roles() {
+        for role in ["AXWindow", "AXSheet", "AXApplication"] {
+            assert!(is_window_role(role), "{role}");
+        }
+        for role in [
+            "AXTextField",
+            "AXGroup",
+            "AXButton",
+            "AXWebArea",
+            "AXDocumentWeb",
+        ] {
+            assert!(!is_window_role(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn only_a_hit_that_can_prove_focus_reads_its_role() {
+        assert_eq!(
+            hit_role_for_focus(false, false, || panic!("unrelated hit")),
+            None
+        );
+        for (inside, reports) in [(true, false), (false, true), (true, true)] {
+            let role = hit_role_for_focus(inside, reports, || Some("AXSheet".into()));
+            assert_eq!(role.as_deref(), Some("AXSheet"));
+        }
+    }
+
+    #[test]
     fn only_the_field_at_the_point_holds_it() {
         let elsewhere = PixelFocusEvidence {
             focused_covers_point: false,
             focused_within_hit: false,
-            focused_is_text_input: false,
-            focused_is_web_document: false,
-            focused_is_window: false,
+            focused_role: None,
             hit_reports_focus: false,
-            hit_is_web_document: false,
-            hit_is_window: false,
+            hit_role: None,
         };
         let around = PixelFocusEvidence {
             focused_covers_point: true,
@@ -361,10 +379,11 @@ mod tests {
         };
         let inside = PixelFocusEvidence {
             focused_within_hit: true,
+            hit_role: Some("AXGroup"),
             ..around
         };
         let field = PixelFocusEvidence {
-            focused_is_text_input: true,
+            focused_role: Some("AXTextField"),
             ..inside
         };
         for held in [
@@ -376,63 +395,57 @@ mod tests {
                 focused_within_hit: false,
                 ..field
             },
-            // Chromium's cached hit-test returns the page for a focused field.
-            PixelFocusEvidence {
-                hit_is_web_document: true,
-                ..field
-            },
             // Tauri in the background: only the control reports its focus.
             PixelFocusEvidence {
-                focused_is_web_document: true,
+                focused_role: Some("AXWebArea"),
                 hit_reports_focus: true,
+                hit_role: Some("AXTextField"),
                 ..elsewhere
             },
         ] {
             assert!(focus_holds_pixel(held), "{held:?}");
         }
-        for missed in [
-            // Firefox (#5384): the page around the input has the focus.
-            PixelFocusEvidence {
-                focused_is_web_document: true,
-                ..around
-            },
-            // Chromium (#9747): the page has it, and the cached hit-test
-            // returns the same page for any point.
-            PixelFocusEvidence {
-                focused_is_web_document: true,
-                hit_reports_focus: true,
-                hit_is_web_document: true,
-                ..inside
-            },
-            // The same with an ancestor of the page as the hit.
-            PixelFocusEvidence {
-                focused_is_web_document: true,
-                ..inside
-            },
-            PixelFocusEvidence {
-                hit_is_web_document: true,
-                ..inside
-            },
-            // WhatsApp: focus stayed on the transcript above the composer.
-            PixelFocusEvidence {
-                focused_is_text_input: true,
-                ..elsewhere
-            },
-            // Zed (#11569): the whole window reports the focus, and the hit-test
-            // returns the same window for every point in it.
-            PixelFocusEvidence {
-                focused_is_window: true,
-                hit_reports_focus: true,
-                hit_is_window: true,
-                ..inside
-            },
-            // The same window as the focus, with an ordinary hit inside it.
-            PixelFocusEvidence {
-                focused_is_window: true,
-                ..inside
-            },
-        ] {
-            assert!(!focus_holds_pixel(missed), "{missed:?}");
+        // WhatsApp: focus stayed on the transcript above the composer.
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_role: Some("AXTextField"),
+            ..elsewhere
+        }));
+        for role in ["AXWebArea", "AXWindow", "AXSheet", "AXApplication"] {
+            let container = Some(role);
+            // A focused field still counts when the hit-test returns its page (#9747).
+            assert!(focus_holds_pixel(PixelFocusEvidence {
+                hit_role: container,
+                ..field
+            }));
+            for missed in [
+                // Firefox (#5384): the page around the input has the focus.
+                PixelFocusEvidence {
+                    focused_role: container,
+                    ..around
+                },
+                PixelFocusEvidence {
+                    focused_role: container,
+                    ..inside
+                },
+                PixelFocusEvidence {
+                    hit_role: container,
+                    ..inside
+                },
+                PixelFocusEvidence {
+                    hit_role: container,
+                    hit_reports_focus: true,
+                    ..elsewhere
+                },
+                // Zed (#11569): the same focused window is hit at every point.
+                PixelFocusEvidence {
+                    focused_role: container,
+                    hit_role: container,
+                    hit_reports_focus: true,
+                    ..inside
+                },
+            ] {
+                assert!(!focus_holds_pixel(missed), "{missed:?}");
+            }
         }
     }
 

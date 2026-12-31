@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     apps,
-    ax::bindings::{AXUIElementRef, Ax},
+    ax::bindings::AXUIElementRef,
     focus::key_focus::FocusGuard,
     input::{
         mouse::{button_named, click_desktop, click_pid, Aim, PidClick},
@@ -52,7 +52,7 @@ use element::{
     ensure_enabled, ensure_observed_identity, ensure_sheet_target, resolve_element_click_action,
     validate_click_action, Admitted, AdmittedClick, ElementClick,
 };
-use hit_test::{press_under_point, refuse_menu_at};
+use hit_test::{press_under_point, refuse_menu_at, HitElement};
 use link::{resolve_live_link_point, PixelElementOrigin};
 use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -62,6 +62,8 @@ use std::{
     },
     time::Instant,
 };
+
+pub(super) const POINT_NOT_FOCUSED: &str = "point_not_focused";
 
 /// The app to go back to: a target that a failed AX press brought to the front is not it.
 fn effective_prior_front(
@@ -106,7 +108,7 @@ pub(crate) struct PixelClick {
 struct PixelFacts {
     snapshot: ActionWindowSnapshot,
     /// The element read at the point, or `None` when it must be read again.
-    under_point: Option<Option<Ax>>,
+    under_point: Option<Option<HitElement>>,
     /// A press of the element there failed, with this app in front before it.
     failed_press: Option<Option<i32>>,
 }
@@ -298,7 +300,7 @@ impl Native {
                             || "nothing at the point takes the focus".into(),
                             |failed| failed.error,
                         );
-                        Err(Refusal::background(why).reason("point_not_focused"))
+                        Err(Refusal::background(why).reason(POINT_NOT_FOCUSED))
                     }
                     Err(failed) => {
                         facts.failed_press = failed.map(|failed| failed.prior_front);

@@ -19,6 +19,7 @@ use crate::{
     os::{
         guarded::{act_guarded, changes_since},
         menu,
+        pixel_focus::is_window_role,
     },
     windows::ActionWindowSnapshot,
 };
@@ -39,6 +40,12 @@ pub(super) fn element_at(pid: i32, window_id: u32, (x, y): (f64, f64)) -> Option
     }
 }
 
+/// The menu check already reads the role of the element at the point.
+pub(super) struct HitElement {
+    element: Ax,
+    role: Option<String>,
+}
+
 /// Refuse a background pixel click that would open a menu and so raise its window. Returns the
 /// element read at the point, or `None` when it must be read again.
 pub(super) async fn refuse_menu_at(
@@ -47,20 +54,22 @@ pub(super) async fn refuse_menu_at(
     wid: u32,
     point: (f64, f64),
     context: bool,
-) -> Result<Option<Option<Ax>>, Refusal> {
+) -> Result<Option<Option<HitElement>>, Refusal> {
     snapshot.invalidate_on_screen_if_epoch_changed();
     let mut windows = std::mem::take(snapshot.on_screen_mut());
     let read = spawn_blocking(move || {
         let mut waited = false;
-        let hit = element_at(pid, wid, point);
+        let hit = element_at(pid, wid, point).map(|element| HitElement {
+            role: unsafe { copy_string_attr(*element, "AXRole") },
+            element,
+        });
         windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
-        let refusal = hit.as_ref().and_then(|element| {
-            let role = unsafe { copy_string_attr(**element, "AXRole") }.unwrap_or_default();
+        let refusal = hit.as_ref().and_then(|hit| {
             menu::raise::background_menu_refusal(
                 (pid, wid),
                 None,
-                **element,
-                &role,
+                *hit.element,
+                hit.role.as_deref().unwrap_or(""),
                 context,
                 &mut windows,
                 &mut waited,
@@ -97,13 +106,13 @@ pub(super) async fn press_under_point(
     wid: u32,
     point: (f64, f64),
     focus_only: bool,
-    under_point: Option<Option<Ax>>,
+    under_point: Option<Option<HitElement>>,
 ) -> Result<DeliveryOutcome, Option<FailedPress>> {
     let watch_page = watches_page_after_press();
     let mut read = std::mem::take(snapshot);
     let turn = spawn_blocking(move || {
-        let element = under_point.unwrap_or_else(|| element_at(pid, wid, point));
-        let target = element.and_then(|element| resolve_hit_test_target(element, focus_only));
+        let target =
+            resolve_hit_test_target(under_point, focus_only, || element_at(pid, wid, point));
         // An AXPress or AXFocused write can make a background app self-activate or
         // open a window, so it is guarded and watched like a token press.
         let pressed = target.map(|target| {
@@ -151,9 +160,18 @@ pub(super) enum HitTestTarget {
     Element(Ax),
 }
 
-/// What a background PX click presses on `hit`, the element at its point, or
-/// `None` when the routed pixel click takes over. Reads only.
-pub(super) fn resolve_hit_test_target(hit: Ax, focus_only: bool) -> Option<HitTestTarget> {
+/// Reuse the menu check's hit and role, including a miss or an unreadable role.
+/// A wait during the check invalidates both observations.
+fn resolve_hit_test_target(
+    under_point: Option<Option<HitElement>>,
+    focus_only: bool,
+    read_hit: impl FnOnce() -> Option<Ax>,
+) -> Option<HitTestTarget> {
+    let (hit, cached_role) = match under_point {
+        Some(Some(hit)) => (hit.element, Some(hit.role)),
+        Some(None) => return None,
+        None => (read_hit()?, None),
+    };
     let element = *hit;
     // An item of an open web popup takes an AXPress: the
     // routed click would close the popup first (#7696).
@@ -168,6 +186,7 @@ pub(super) fn resolve_hit_test_target(hit: Ax, focus_only: bool) -> Option<HitTe
     }
     hit_test_acts_on(
         focus_only,
+        || cached_role.unwrap_or_else(|| unsafe { copy_string_attr(element, "AXRole") }),
         || web_path.is_some() || unsafe { in_web_area(element) },
         || unsafe { crate::ax::bindings::copy_action_names(element) },
     )
@@ -180,10 +199,14 @@ pub(super) fn resolve_hit_test_target(hit: Ax, focus_only: bool) -> Option<HitTe
 /// (#5484).
 pub(super) fn hit_test_acts_on(
     focus_only: bool,
+    hit_role: impl FnOnce() -> Option<String>,
     in_web_content: impl FnOnce() -> bool,
     advertised: impl FnOnce() -> Vec<String>,
 ) -> bool {
-    focus_only || (!in_web_content() && advertised().iter().any(|action| action == "AXPress"))
+    if focus_only {
+        return !hit_role().as_deref().is_some_and(is_window_role);
+    }
+    !in_web_content() && advertised().iter().any(|action| action == "AXPress")
 }
 
 /// Dispatch the AX mutation for a resolved background PX hit-test target.

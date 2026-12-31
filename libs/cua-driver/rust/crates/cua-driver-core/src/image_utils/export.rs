@@ -3,7 +3,7 @@
 
 //! Screenshot encoding, file export and wire-format options.
 
-use super::{ensure_rgba_len, PixelFormat, RgbaFrame};
+use super::{ensure_rgba_len, png_bands, PixelFormat, RgbaFrame};
 use anyhow::{anyhow, bail, Result};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageBuffer, ImageEncoder};
@@ -122,6 +122,16 @@ impl RgbaFrame {
                 bytes = encode_rgba_to_png(&self.pixels, width, height)?;
             }
             ScreenshotEncoding::Png => {
+                if let Some(bytes) =
+                    png_bands::encode_large(&self.pixels, self.format, (width, height))?
+                {
+                    return Ok(EncodedScreenshot {
+                        width,
+                        height,
+                        bytes,
+                        encoding,
+                    });
+                }
                 let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
                 encoder.set_color(png::ColorType::Rgba);
                 encoder.set_depth(png::BitDepth::Eight);
@@ -310,9 +320,14 @@ pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
 /// bytes. `Sub` and `Up` are faster still, but each predicts from one
 /// direction only, so a plain gradient along it grows 20-30x.
 ///
+/// A large frame is compressed on a few threads, into the same bytes.
+///
 /// Caller guarantees `rgba.len() == w * h * 4`.
 pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     ensure_rgba_len(rgba.len(), w, h, "encode_rgba_to_png")?;
+    if let Some(png) = png_bands::encode_large(rgba, PixelFormat::Rgba8, (w, h))? {
+        return Ok(png);
+    }
     // Encode the caller's slice directly instead of allocating a second
     // full-size pixel buffer for DynamicImage.
     let mut out = Vec::new();

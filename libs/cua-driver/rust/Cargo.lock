@@ -1010,6 +1010,7 @@ dependencies = [
  "async-trait",
  "base64",
  "cua-driver-contract",
+ "fdeflate",
  "futures-util",
  "icu_normalizer",
  "image",

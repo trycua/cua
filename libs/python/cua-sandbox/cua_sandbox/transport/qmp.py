@@ -406,7 +406,7 @@ class QMPTransport(Transport):
 
         Raises ``ValueError``, and types nothing, when a character has no key there.
         """
-        text = text.replace("\r\n", "\n")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
         unmapped = sum(ch not in _TEXT_KEYS for ch in text)
         if unmapped:
             raise ValueError(

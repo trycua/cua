@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from cua_sandbox.interfaces.mouse import Mouse
-from cua_sandbox.transport.qmp import QMPTransport, _abs_coord
+from cua_sandbox.transport.qmp import _TEXT_KEYS, QMPTransport, _abs_coord
 
 
 class _RecordingQMP(QMPTransport):
@@ -234,3 +234,55 @@ async def test_drag_releases_a_press_that_qemu_did_not_answer(qmp: _RecordingQMP
     with pytest.raises(type(error)):
         await qmp.send("drag", path=[[5, 6], [10, 10]])
     assert qmp.calls == [("up", 5, 6, "left")]
+
+
+# ── _type_text carriage-return handling ──────────────────────────────────
+
+
+class _KeyRecordingQMP(QMPTransport):
+    """Records send-key commands without needing a QEMU connection."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.key_calls: list[dict] = []
+
+    async def _execute(self, command: str, arguments: dict | None = None) -> dict:
+        if command == "send-key":
+            self.key_calls.append(arguments or {})
+        return {"return": {}}
+
+
+@pytest_asyncio.fixture
+async def key_qmp():
+    transport = _KeyRecordingQMP()
+    try:
+        yield transport
+    finally:
+        await transport.disconnect()
+
+
+async def test_type_text_bare_cr_treated_as_newline(key_qmp: _KeyRecordingQMP) -> None:
+    """A bare \\r (classic Mac line ending) must type Enter, not raise ValueError."""
+    await key_qmp._type_text("a\rb")
+    keys_typed = [call["keys"][-1]["data"] for call in key_qmp.key_calls]
+    assert keys_typed == ["a", "ret", "b"]
+
+
+async def test_type_text_crlf_treated_as_single_newline(key_qmp: _KeyRecordingQMP) -> None:
+    """\\r\\n must produce one Enter, not two."""
+    await key_qmp._type_text("x\r\ny")
+    keys_typed = [call["keys"][-1]["data"] for call in key_qmp.key_calls]
+    assert keys_typed == ["x", "ret", "y"]
+
+
+async def test_type_text_mixed_line_endings(key_qmp: _KeyRecordingQMP) -> None:
+    """All three line-ending styles produce Enter keystrokes."""
+    await key_qmp._type_text("a\nb\rc\r\nd")
+    keys_typed = [call["keys"][-1]["data"] for call in key_qmp.key_calls]
+    assert keys_typed == ["a", "ret", "b", "ret", "c", "ret", "d"]
+
+
+def test_bare_cr_not_in_text_keys() -> None:
+    """Bare \\r is not a typeable key on its own; the fix is in _type_text's
+    normalization, not in _TEXT_KEYS."""
+    assert "\r" not in _TEXT_KEYS

@@ -28,7 +28,7 @@ pub mod policy;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -872,6 +872,32 @@ fn io(e: std::io::Error) -> Error {
     Error::from(e)
 }
 
+/// The number of the entry on `line`, from the start of the line alone: every
+/// entry is written as `{"v":<v>,"seq":<seq>,...`. `None` for a line that
+/// starts another way, which has to be parsed to know.
+fn line_seq(line: &[u8]) -> Option<u64> {
+    let digits = |b: &[u8]| b.iter().take_while(|c| c.is_ascii_digit()).count();
+    let rest = line.strip_prefix(br#"{"v":"#)?;
+    let rest = rest[digits(rest)..].strip_prefix(br#","seq":"#)?;
+    let (seq, rest) = rest.split_at(digits(rest));
+    if !rest.starts_with(b",") {
+        return None;
+    }
+    std::str::from_utf8(seq).ok()?.parse().ok()
+}
+
+/// The entry on `line`, when it is whole and `wanted` takes its number. A line
+/// whose start already gives an unwanted number is not parsed: a segment has
+/// thousands of entries, and most reads want its last few.
+fn entry_on(line: &[u8], wanted: impl Fn(u64) -> bool) -> Option<ThreadEntry> {
+    if line_seq(line).is_some_and(|seq| !wanted(seq)) {
+        return None;
+    }
+    serde_json::from_slice::<ThreadEntry>(line)
+        .ok()
+        .filter(|e| wanted(e.seq))
+}
+
 impl ThreadStore {
     /// The thread of `space` (a Space id) under `cua_home`.
     pub fn open(cua_home: &Path, space: &str) -> ThreadStore {
@@ -1173,18 +1199,41 @@ impl ThreadStore {
         v
     }
 
+    /// The segment starting at `first`, or `None` when there is none.
+    fn open_segment(&self, first: u64) -> Result<Option<std::fs::File>> {
+        match std::fs::File::open(self.log_dir().join(segment_name(first))) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io(e)),
+        }
+    }
+
     /// Every entry of the segment starting at `first`.
     pub fn read_segment(&self, first: u64) -> Result<Vec<ThreadEntry>> {
-        let raw = match std::fs::read(self.log_dir().join(segment_name(first))) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(io(e)),
+        let mut out = vec![];
+        self.collect_segment(first, |_| true, usize::MAX, &mut out)?;
+        Ok(out)
+    }
+
+    /// Adds the entries whose number is `wanted` of the segment starting at
+    /// `first` to `out`, until it holds `limit`.
+    fn collect_segment(
+        &self,
+        first: u64,
+        wanted: impl Fn(u64) -> bool,
+        limit: usize,
+        out: &mut Vec<ThreadEntry>,
+    ) -> Result<()> {
+        let Some(f) = self.open_segment(first)? else {
+            return Ok(());
         };
-        Ok(raw
-            .split(|b| *b == b'\n')
-            .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
-            .filter_map(|l| serde_json::from_slice(l).ok())
-            .collect())
+        let mut lines = std::io::BufReader::with_capacity(64 * 1024, f);
+        let mut line = vec![];
+        while out.len() < limit && lines.read_until(b'\n', &mut line).map_err(io)? > 0 {
+            out.extend(entry_on(&line, &wanted));
+            line.clear();
+        }
+        Ok(())
     }
 
     /// Up to `limit` entries after `after`, in order.
@@ -1198,13 +1247,9 @@ impl ThreadStore {
             {
                 continue;
             }
-            for e in self.read_segment(*first)? {
-                if e.seq > after {
-                    out.push(e);
-                    if out.len() >= limit {
-                        return Ok(out);
-                    }
-                }
+            self.collect_segment(*first, |seq| seq > after, limit, &mut out)?;
+            if out.len() >= limit {
+                break;
             }
         }
         Ok(out)
@@ -1223,8 +1268,16 @@ impl ThreadStore {
         // whether older ones exist.
         let mut newest_first = vec![];
         for first in self.segments().into_iter().rev().filter(|s| *s < bound) {
-            let entries = self.read_segment(first)?;
-            newest_first.extend(entries.into_iter().rev().filter(|e| e.seq < bound));
+            let Some(mut f) = self.open_segment(first)? else {
+                continue;
+            };
+            let mut raw = vec![];
+            f.read_to_end(&mut raw).map_err(io)?;
+            newest_first.extend(
+                raw.rsplit(|b| *b == b'\n')
+                    .filter_map(|line| entry_on(line, |seq| seq < bound))
+                    .take(limit.saturating_add(1) - newest_first.len()),
+            );
             if newest_first.len() > limit {
                 break;
             }
@@ -1755,6 +1808,81 @@ mod tests {
         let all = s.read(0, 10).unwrap();
         assert_eq!(all.len(), 3);
         assert_eq!(s.read(1, 10).unwrap()[0].text, "b");
+    }
+
+    /// Pages skip the lines outside them by how each line starts. They hold
+    /// what parsing every line of the log gives, also next to lines that are
+    /// torn, blank, repeated or written another way.
+    #[test]
+    fn a_page_is_what_parsing_every_line_gives() {
+        let (_d, s) = store();
+        let e = msg_entry(&s);
+        let line = |seq: u64| {
+            serde_json::to_string(&ThreadEntry {
+                seq,
+                text: format!("\"seq\":{} é", seq * 7),
+                ..e.clone()
+            })
+            .unwrap()
+        };
+        assert_eq!(line_seq(line(12).as_bytes()), Some(12), "the fast path");
+        let mut reordered: Map<String, Value> = serde_json::from_str(&line(5)).unwrap();
+        let v = reordered.remove("v").unwrap();
+        reordered.insert("v".into(), v);
+        let segments = [
+            (
+                1,
+                vec![
+                    line(1),
+                    line(2),
+                    String::new(),
+                    "  ".into(),
+                    line(3).replacen(',', " , ", 1),
+                    line(4)[..40].into(),
+                    line(4),
+                    Value::Object(reordered).to_string(),
+                    line(6).replacen("\"seq\":6,", "\"seq\":6.5,", 1),
+                    line(7).replacen("\"seq\":7,", "\"seq\":07,", 1),
+                    line(8).replacen("\"seq\":8,", "\"seq\":99999999999999999999,", 1),
+                    line(9).replacen("\"seq\":9,", "\"seq\":9,\"seq\":10,", 1),
+                    line(10),
+                    line(10),
+                ],
+            ),
+            (11, vec![]),
+            (
+                12,
+                vec![line(12), line(15), line(14), line(16)[..60].into()],
+            ),
+        ];
+        let mut all: Vec<ThreadEntry> = vec![];
+        for (first, lines) in &segments {
+            let path = s.log_dir().join(segment_name(*first));
+            std::fs::write(path, lines.join("\n")).unwrap();
+            all.extend(lines.iter().filter_map(|l| serde_json::from_str(l).ok()));
+        }
+        let seqs: Vec<u64> = all.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 10, 10, 12, 15, 14]);
+        for at in 0..18 {
+            for limit in [1, 2, 3, 7, usize::MAX] {
+                let want: Vec<_> = all.iter().filter(|e| e.seq > at).take(limit).collect();
+                assert_eq!(
+                    s.read(at, limit).unwrap().iter().collect::<Vec<_>>(),
+                    want,
+                    "{limit} after {at}"
+                );
+                let older: Vec<_> = all.iter().filter(|e| e.seq < at).collect();
+                let skip = older.len().saturating_sub(limit);
+                let (page, more) = s.read_before(Some(at), limit).unwrap();
+                assert_eq!(
+                    page.iter().collect::<Vec<_>>(),
+                    older[skip..],
+                    "{limit} before {at}"
+                );
+                assert_eq!(more, skip > 0, "{limit} before {at}");
+            }
+        }
+        assert_eq!(s.read_segment(1).unwrap(), all[..7]);
     }
 
     #[test]

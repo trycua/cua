@@ -3,7 +3,8 @@
 
 use super::{element::*, hit_test::*, link::*, *};
 use crate::{
-    ax::{bindings, exact_target::AxWindowId},
+    ax::{bindings, exact_target::AxWindowId, web_effect::PageChange},
+    element_effect::toggle_press_shows,
     events::AxWait,
     os::gate,
     window_change_detector::{Changes, WindowEvent},
@@ -145,6 +146,35 @@ fn a_suspected_noop_escalates_unless_the_press_opened_a_window() {
     assert_eq!(clicked(true, confirmed()).noop_suspicion(), None);
     let unadvertised = Some(NoopSuspicion::UnadvertisedAction);
     assert_eq!(clicked(true, sent()).noop_suspicion(), unadvertised);
+}
+
+#[test]
+fn only_the_control_can_confirm_a_web_press() {
+    for (page, effect) in [
+        (PageChange::Changed, ActionEffect::Unverifiable),
+        (PageChange::Unknown, ActionEffect::Unverifiable),
+        (PageChange::Unchanged, ActionEffect::SuspectedNoop),
+    ] {
+        let mut click = Clicked {
+            page,
+            ..Clicked::from(sent())
+        };
+        let suspicion = click.noop_suspicion();
+        assert_eq!(suspected(sent(), suspicion).record.effect, effect);
+        click.sent = press::Change::Control.confirm(click.sent);
+        assert_eq!(click.noop_suspicion(), None);
+        let record = click.sent.record;
+        assert_eq!(record.evidence[0].kind, EvidenceKind::AccessibilityReadback);
+        let result = record.public_result().unwrap();
+        assert_eq!(result.effect, ActionEffect::Confirmed);
+        assert!(result.escalation.is_none());
+        let evidence = result.evidence.unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            evidence[0].kind,
+            cua_driver_contract::ActionEvidenceKind::ValueReadback
+        );
+    }
 }
 
 /// #6082: only a press or show-menu on a control that owns its menu waits.
@@ -306,28 +336,36 @@ fn a_gate_covers_the_pointer_only_when_read_at_once_unchanged_and_visible() {
 
 #[test]
 fn a_hit_test_press_says_what_it_acted_on() {
-    let quiet = Changes::no_change();
-    let press = |outcome, focus| hit_test_press(outcome, focus, &quiet);
-    let pressed = press(HitTestPress::Acted(None), false);
-    assert_eq!(pressed.action.as_deref(), Some("AXPress"));
-    assert_eq!(pressed.record.effect, ActionEffect::Unverifiable);
-    let witnessed = press(HitTestPress::Acted(Some(press::Change::Sibling)), false);
+    let press = hit_test_press(false, None);
+    assert_eq!(press.action.as_deref(), Some("AXPress"));
+    assert_eq!(press.record.effect, ActionEffect::Unverifiable);
+    let witnessed = press::Change::Sibling.confirm(press);
     assert_eq!(witnessed.record.effect, ActionEffect::Confirmed);
     assert_eq!(
         witnessed.record.evidence[0].kind,
         EvidenceKind::AccessibilityReadback
     );
-    let focused = press(HitTestPress::Acted(None), true);
-    assert_eq!(focused.action.as_deref(), Some("AXFocused"));
+    assert_eq!(
+        hit_test_press(true, None).action.as_deref(),
+        Some("AXFocused")
+    );
 
-    let popup = HitTestPress::WebPopupItem {
-        role: "AXMenuItem".to_owned(),
-        unchanged: true,
-    };
-    let popup = press(popup, false);
+    let popup = Clicked {
+        page: PageChange::Unchanged,
+        ..Clicked::from(hit_test_press(false, Some("AXMenuItem")))
+    }
+    .finish();
+    assert!(popup
+        .record
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("AXMenuItem"));
     assert_eq!(popup.record.effect, ActionEffect::SuspectedNoop);
-    let foreground = Some(EscalationKind::RetryWithForegroundDelivery);
-    assert_eq!(escalation(&popup), foreground);
+    assert_eq!(
+        escalation(&popup),
+        Some(EscalationKind::RetryWithForegroundDelivery)
+    );
 }
 
 #[test]

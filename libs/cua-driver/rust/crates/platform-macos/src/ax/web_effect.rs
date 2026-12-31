@@ -21,7 +21,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use cua_driver_core::pacing::poll_until;
+use crate::events::AxWait;
+use cua_driver_core::desktop_state::Dispatch;
 
 use super::batch::{NodeAttr, NodeAttributes, PAGE_ATTRS};
 use super::bindings::Ax;
@@ -30,7 +31,6 @@ use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read
 /// How long after the press the page may take to show its change. A press the
 /// page handled showed up in the tree within about 100 ms on Chrome.
 pub(crate) const SETTLE: Duration = Duration::from_millis(500);
-const POLL: Duration = Duration::from_millis(40);
 /// A window bigger than this reads as `Unknown`: no no-op claim on a window
 /// the probe did not read whole.
 const MAX_NODES: usize = 4_000;
@@ -74,19 +74,32 @@ impl PageProbe {
 
     /// Watch the window until it changes or `SETTLE` after `pressed_at` runs
     /// out.
-    pub(crate) fn settle(&self, pressed_at: Instant) -> PageChange {
-        watch(
+    pub(crate) fn settle(&self, wait: &AxWait<'_>, pressed_at: Instant) -> PageChange {
+        let settle = pressed_at + SETTLE;
+        let until = Dispatch::current().limit(settle);
+        let outcome = watch(
+            wait,
             self.before,
-            SETTLE.saturating_sub(pressed_at.elapsed()),
+            until.saturating_duration_since(Instant::now()),
             || unsafe { read_window(self.pid, &self.window) },
-        )
+        );
+        if outcome == PageChange::Unchanged && until < settle {
+            PageChange::Unknown
+        } else {
+            outcome
+        }
     }
 }
 
 /// Read until the page differs from `before` or `limit` runs out.
 /// A read that fails makes the outcome `Unknown`.
-fn watch(before: u64, limit: Duration, mut read: impl FnMut() -> Option<u64>) -> PageChange {
-    poll_until(limit, POLL, || match read() {
+fn watch(
+    wait: &AxWait<'_>,
+    before: u64,
+    limit: Duration,
+    mut read: impl FnMut() -> Option<u64>,
+) -> PageChange {
+    wait.readback(limit, |_| match read() {
         None => Some(PageChange::Unknown),
         Some(now) => (now != before).then_some(PageChange::Changed),
     })
@@ -216,9 +229,14 @@ mod tests {
 
     /// Scripted reads, then the page as it was.
     fn run(limit: Duration, reads: &[Option<u64>]) -> (PageChange, usize) {
+        let signals = crate::events::AxSignals::new();
+        let wait = signals.arm(42, &[crate::events::AxSignal::ValueChanged]);
         let mut count = 0;
-        let outcome = watch(7, limit, || {
+        let outcome = watch(&wait, 7, limit, || {
             count += 1;
+            if count < reads.len() {
+                signals.notify(42, crate::events::AxSignal::ValueChanged);
+            }
             reads.get(count - 1).copied().unwrap_or(Some(7))
         });
         (outcome, count)
@@ -227,9 +245,12 @@ mod tests {
     #[test]
     fn a_page_that_never_changes_is_unchanged_after_the_settle_window() {
         assert_eq!(run(Duration::ZERO, &[]), (PageChange::Unchanged, 1));
-        let (outcome, reads) = run(POLL, &[]);
+        let (outcome, reads) = run(Duration::from_millis(30), &[]);
         assert_eq!(outcome, PageChange::Unchanged);
-        assert!(reads >= 2, "read once more when the window is spent");
+        assert_eq!(
+            reads, 2,
+            "only the initial and final reads without a notice"
+        );
     }
 
     #[test]

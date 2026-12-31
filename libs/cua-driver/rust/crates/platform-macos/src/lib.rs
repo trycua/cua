@@ -34,6 +34,8 @@ pub mod cursor;
 pub mod display_awake;
 #[cfg(target_os = "macos")]
 pub mod document_edit;
+#[cfg(any(target_os = "macos", test))]
+mod element_effect;
 #[cfg(target_os = "macos")]
 mod event_cache;
 #[cfg(target_os = "macos")]

@@ -1,191 +1,192 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Native presses can update a display beside the button. The existing
-//! process AXObserver wakes a bounded readback. A notice, a focus change
-//! or a successful AXPress is never evidence by itself.
+//! An advertised press can change the control itself, or, for a native
+//! button, a nearby display. Retain the actual handles across dispatch.
 
-use super::element::{state_value, toggle_press_shows};
+use super::element::Clicked;
 use crate::{
-    ax::bindings::{
-        ax_get_window_id, copy_children_limited, copy_element_attr, copy_string_attr, Ax,
+    ax::{
+        bindings::{
+            ax_get_window_id, copy_children_limited, copy_element_attr, copy_string_attr, Ax,
+        },
+        web_effect::PageProbe,
     },
+    element_effect::{supports_press, Action, State},
     events::AxWait,
 };
-use cua_driver_core::{action_record::EvidenceKind, desktop_state::Dispatch, os::DeliveryOutcome};
+use cua_driver_core::{
+    action_record::{ActionEffect, EvidenceKind},
+    desktop_state::Dispatch,
+    os::DeliveryOutcome,
+};
 use std::time::{Duration, Instant};
 
-// No tree walk. Inspect one small set of peers, and only read values from
-// static text or the addressed toggle. Never enumerate a menu's children.
+// No tree walk. Only inspect one small set of native peers. Never enumerate
+// a menu's children or use a web sibling as evidence.
 const MAX_CHILDREN: usize = 12;
 const MAX_LABELS: usize = 3;
-const BEFORE: Duration = Duration::from_millis(12);
+pub(super) const BEFORE: Duration = Duration::from_millis(12);
 const AFTER: Duration = Duration::from_millis(20);
+/// An unrelated frame may change the page before Chromium publishes the
+/// button's label. Allow the control one rendering turn independently.
+const WEB_AFTER: Duration = Duration::from_millis(100);
 
 pub(super) struct PressProbe {
-    window: Ax,
-    role: String,
-    values: Vec<(Ax, String)>,
+    target: Ax,
+    before: State<Ax>,
+    web_pid: Option<i32>,
+    displays: Vec<(Ax, State<Ax>)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Change {
-    Toggle,
+    Control,
     Sibling,
 }
 
 impl Change {
     pub(super) fn confirm(self, sent: DeliveryOutcome) -> DeliveryOutcome {
-        // The contents of a neighbouring label are not part of a receipt.
+        // Never include the contents of an AX attribute in a receipt.
         let detail = match self {
-            Self::Toggle => "the pressed control's AXValue changed",
+            Self::Control => "the pressed control's label, value or selection changed",
             Self::Sibling => "a sibling display's AXValue changed in the target window",
         };
         sent.verified(EvidenceKind::AccessibilityReadback, detail)
     }
 }
 
-fn role_of(element: &Ax, until: Instant) -> Option<String> {
-    element.read_until(until, |el| unsafe { copy_string_attr(el, "AXRole") })
-}
-
-fn window_of(element: &Ax, until: Instant) -> Option<Ax> {
-    element.read_until(until, |el| unsafe { copy_element_attr(el, "AXWindow") })
-}
-
 impl PressProbe {
-    pub(super) fn supports(role: &str) -> bool {
-        matches!(
-            role,
-            "AXButton" | "AXCheckBox" | "AXRadioButton" | "AXSwitch"
-        )
-    }
-
-    /// Called only for an advertised native AXPress. Retain exact handles
-    /// across the action, so reordering or replacing a label cannot count.
-    pub(super) fn before(target: &Ax, wid: u32) -> Option<Self> {
+    pub(super) fn before(target: &Ax, wid: u32, web_pid: Option<i32>) -> Option<Self> {
         let until = Dispatch::current().limit(Instant::now() + BEFORE);
-        let role = role_of(target, until)?;
-        if !Self::supports(&role) {
+        let before = State::read(target, until)?;
+        if !supports_press(&before.role)
+            || before
+                .window
+                .read_until(until, |win| unsafe { ax_get_window_id(win) })?
+                != wid
+        {
             return None;
         }
-        let window = window_of(target, until)?;
-        if window.read_until(until, |win| unsafe { ax_get_window_id(win) })? != wid {
-            return None;
-        }
-        let values = if role == "AXButton" {
-            let parent =
-                target.read_until(until, |el| unsafe { copy_element_attr(el, "AXParent") })?;
-            if !matches!(
-                role_of(&parent, until)?.as_str(),
-                "AXGroup" | "AXWindow" | "AXSheet"
-            ) {
-                return None;
-            }
-            let children = parent.read_until(until, |el| unsafe {
-                Some(copy_children_limited(el, MAX_CHILDREN))
-            })?;
-            if !children.contains(target) {
-                return None;
-            }
-            children
-                .into_iter()
-                .filter_map(|peer| {
-                    if peer == *target
-                        || role_of(&peer, until)? != "AXStaticText"
-                        || window_of(&peer, until)? != window
-                    {
-                        return None;
-                    }
-                    let value = peer.read_until(until, state_value)?;
-                    Some((peer, value))
-                })
-                .take(MAX_LABELS)
-                .collect()
+        let displays = if web_pid.is_none() && before.role == "AXButton" {
+            native_displays(target, &before.window, until).unwrap_or_default()
         } else {
-            vec![(target.clone(), target.read_until(until, state_value)?)]
+            Vec::new()
         };
-        (!values.is_empty()).then_some(Self {
-            window,
-            role,
-            values,
+        (before.accepts_press() || !displays.is_empty()).then(|| Self {
+            target: target.clone(),
+            before,
+            web_pid,
+            displays,
         })
     }
 
-    pub(super) fn after(self, wait: &AxWait<'_>, allow_wait: bool) -> Option<Change> {
-        let until = Dispatch::current().limit(Instant::now() + AFTER);
-        // Live plans and explicit post_action_wait:"none" defer the
-        // structural report. Still take a synchronous readback, without
-        // parking or waiting for any future notification.
-        let cap = if allow_wait {
-            until.saturating_duration_since(Instant::now())
-        } else {
-            Duration::ZERO
-        };
-        wait.until(cap, |_| {
-            self.values.iter().find_map(|(control, before)| {
-                let now = control.read_until(until, state_value)?;
-                if &now == before {
-                    return None;
-                }
-                changed(
-                    &self.role,
-                    before,
-                    &now,
-                    window_of(control, until)? == self.window,
-                    &role_of(control, until)?,
-                )
-            })
+    pub(super) fn value(&self) -> Option<&str> {
+        self.before.value.as_deref()
+    }
+
+    fn changed(&self, until: Instant) -> Option<Change> {
+        let now = State::read(&self.target, until)?;
+        if self.before.changed(&now, Action::Press) {
+            return Some(Change::Control);
+        }
+        // Loss or replacement of the button also disqualifies its old peers.
+        if !self.before.same_scope(&now) {
+            return None;
+        }
+        self.displays.iter().find_map(|(display, before)| {
+            let now = State::read(display, until)?;
+            before
+                .changed(&now, Action::Display)
+                .then_some(Change::Sibling)
         })
     }
 }
 
-fn changed(
-    target_role: &str,
-    before: &str,
-    now: &str,
-    same_window: bool,
-    observed_role: &str,
-) -> Option<Change> {
-    if !same_window || before == now {
+fn native_displays(target: &Ax, window: &Ax, until: Instant) -> Option<Vec<(Ax, State<Ax>)>> {
+    let parent = target.read_until(until, |el| unsafe { copy_element_attr(el, "AXParent") })?;
+    let role = parent.read_until(until, |el| unsafe { copy_string_attr(el, "AXRole") })?;
+    if !matches!(role.as_str(), "AXGroup" | "AXWindow" | "AXSheet") {
         return None;
     }
-    match (target_role, observed_role) {
-        ("AXButton", "AXStaticText") => Some(Change::Sibling),
-        ("AXCheckBox" | "AXRadioButton" | "AXSwitch", role)
-            if role == target_role && toggle_press_shows(role, before, now) =>
-        {
-            Some(Change::Toggle)
-        }
-        _ => None,
+    let children = parent.read_until(until, |el| unsafe {
+        Some(copy_children_limited(el, MAX_CHILDREN))
+    })?;
+    if !children.contains(target) {
+        return None;
     }
+    Some(
+        children
+            .into_iter()
+            .filter_map(|peer| {
+                if peer == *target
+                    || peer.read_until(until, |el| unsafe { copy_string_attr(el, "AXRole") })?
+                        != "AXStaticText"
+                {
+                    return None;
+                }
+                let state = State::read(&peer, until)?;
+                (state.role == "AXStaticText" && state.window == *window && state.value.is_some())
+                    .then_some((peer, state))
+            })
+            .take(MAX_LABELS)
+            .collect(),
+    )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::events::{AxSignal, AxSignals};
-
-    #[test]
-    fn a_notice_needs_a_different_value_on_the_same_kind_of_control_in_this_window() {
-        let signals = AxSignals::new();
-        let wait = signals.arm(42, &[AxSignal::ValueChanged]);
-        signals.notify(42, AxSignal::ValueChanged);
-        let display = |value, same, role| changed("AXButton", "0", value, same, role);
-        assert_eq!(
-            wait.until(Duration::ZERO, |_| display("0", true, "AXStaticText")),
-            None
+impl Clicked {
+    /// A page change can only rule out a suspected no-op. A covered Chromium
+    /// window also flushes pending AX updates during the page read, so read
+    /// the retained control again afterwards.
+    pub(super) fn observe(
+        mut self,
+        probe: Option<PressProbe>,
+        page: Option<PageProbe>,
+        wait: &AxWait<'_>,
+        pressed_at: Instant,
+        allow_wait: bool,
+    ) -> Self {
+        if self.unadvertised || self.sent.record.effect == ActionEffect::Confirmed {
+            return self;
+        }
+        if let Some(page) = page {
+            if let Some(change) = probe
+                .as_ref()
+                .and_then(|p| p.changed(Dispatch::current().limit(Instant::now() + AFTER)))
+            {
+                self.sent = change.confirm(self.sent);
+                return self;
+            }
+            self.page = page.settle(wait, pressed_at);
+        }
+        let Some(probe) = probe else { return self };
+        let budget = if allow_wait && probe.web_pid.is_some() {
+            WEB_AFTER.saturating_sub(pressed_at.elapsed())
+        } else {
+            AFTER
+        };
+        let change = wait.element_readback(
+            budget.max(AFTER),
+            allow_wait && !budget.is_zero(),
+            |until, last| {
+                // A large window may have no digest, or its animation may
+                // have ended the page watch before a silent label update.
+                // Ask covered Chromium to publish once at the final read.
+                if let Some(pid) = probe.web_pid.filter(|_| last) {
+                    unsafe {
+                        crate::ax::enablement::flush_pending_web_updates_within(
+                            pid,
+                            *probe.before.window,
+                            Some(until),
+                        );
+                    }
+                }
+                probe.changed(until)
+            },
         );
-        assert_eq!(display("1", false, "AXStaticText"), None);
-        assert_eq!(display("1", true, "AXTextField"), None);
-        assert_eq!(display("1", true, "AXStaticText"), Some(Change::Sibling));
-        assert_eq!(
-            changed("AXRadioButton", "1", "0", true, "AXRadioButton"),
-            None
-        );
-        assert_eq!(
-            changed("AXCheckBox", "1", "0", true, "AXCheckBox"),
-            Some(Change::Toggle)
-        );
+        if let Some(change) = change {
+            self.sent = change.confirm(self.sent);
+        }
+        self
     }
 }

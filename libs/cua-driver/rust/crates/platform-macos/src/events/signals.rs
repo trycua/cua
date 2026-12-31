@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const KINDS: usize = 8;
+const KINDS: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AxSignal {
@@ -33,6 +33,7 @@ pub(crate) enum AxSignal {
     Selection,
     /// A window or another element got a new title.
     Title,
+    Destroyed,
     /// The displays or the login session's screens changed. macOS reports it,
     /// not an app; see [`note_displays`].
     Displays,
@@ -48,6 +49,7 @@ impl AxSignal {
             "AXValueChanged" => Self::ValueChanged,
             "AXSelectedChildrenChanged" | "AXSelectedRowsChanged" => Self::Selection,
             "AXTitleChanged" => Self::Title,
+            "AXUIElementDestroyed" => Self::Destroyed,
             _ => return None,
         })
     }
@@ -144,6 +146,21 @@ impl AxWait<'static> {
         SIGNALS.arm(pid, signals)
     }
 
+    /// Arm before a press or key post. Even events on another element can
+    /// wake a reader, but only a fresh read can confirm the action.
+    pub(crate) fn for_element(pid: i32) -> Self {
+        Self::arm(
+            pid,
+            &[
+                AxSignal::ValueChanged,
+                AxSignal::Title,
+                AxSignal::Selection,
+                AxSignal::FocusedElement,
+                AxSignal::Destroyed,
+            ],
+        )
+    }
+
     /// Arm before a display is asked to change. The driver's own pid stands in
     /// for macOS: the driver never counts accessibility notices of its own.
     pub(crate) fn for_displays() -> Self {
@@ -176,47 +193,88 @@ impl AxWait<'_> {
     /// Park until a notice beyond `noticed`, or for `left`.
     fn park(&self, noticed: u64, left: Duration) {
         // The first notice wakes at once. Later ones share a read.
-        let earliest = Instant::now()
-            + if noticed == 0 {
-                Duration::ZERO
+        let start = Instant::now();
+        let earliest = if noticed == 0 {
+            Duration::ZERO
+        } else {
+            left.min(NOTICE_GAP)
+        };
+        let mut slots = self.hub.lock();
+        loop {
+            let limit = if self.noticed_in(&slots) == noticed {
+                left
             } else {
-                left.min(NOTICE_GAP)
+                earliest
             };
-        let slots = self
-            .hub
-            .changed
-            .wait_timeout_while(self.hub.lock(), left, |slots| {
-                self.noticed_in(slots) == noticed
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        drop(slots);
-        std::thread::sleep(earliest.saturating_duration_since(Instant::now()));
+            let Some(remaining) = limit.checked_sub(start.elapsed()) else {
+                return;
+            };
+            (slots, _) = self
+                .hub
+                .changed
+                .wait_timeout(slots, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Ask `read`, with the number of notices since arming, now, on every
     /// further notice and a last time at `cap`, until it answers. `Again` may
     /// name the longest time until the next read.
-    fn run<T>(&self, cap: Duration, mut read: impl FnMut(u64) -> Look<T>) -> Option<T> {
+    fn run<T>(&self, cap: Duration, mut read: impl FnMut(u64, bool) -> Look<T>) -> Option<T> {
         let deadline = Instant::now() + cap;
         let mut reread = FIRST_REREAD;
         loop {
             // Counted before the read, so a notice that races it wakes again.
             let noticed = self.noticed_in(&self.hub.lock());
             let expired = Instant::now() >= deadline;
-            let within = match read(noticed) {
+            let within = match read(noticed, expired) {
                 Look::Done(answer) => return Some(answer),
-                Look::Again(within) => within,
+                Look::Again(within) => within.min(reread),
+                Look::OnNotice(within) => within,
             };
             if expired {
                 return None;
             }
             let left = deadline
                 .saturating_duration_since(Instant::now())
-                .min(reread)
                 .min(within);
             reread = (reread * 2).min(LAST_REREAD);
             self.park(noticed, left);
         }
+    }
+
+    /// Read immediately and on new AX notifications. Some controls change
+    /// their description silently, so make one final read at the cap. A
+    /// zero cap requests just the synchronous read. The argument tells
+    /// the reader when this is its last chance to flush buffered updates.
+    pub(crate) fn readback<T>(
+        &self,
+        cap: Duration,
+        mut read: impl FnMut(bool) -> Option<T>,
+    ) -> Option<T> {
+        self.run(cap, |_, last| {
+            read(last).map_or(Look::OnNotice(Duration::MAX), Look::Done)
+        })
+    }
+
+    /// Reserve the tail of the observation budget for the last AX call.
+    /// A read started at the deadline would always be discarded as late.
+    pub(crate) fn element_readback<T>(
+        &self,
+        budget: Duration,
+        allow_wait: bool,
+        mut read: impl FnMut(Instant, bool) -> Option<T>,
+    ) -> Option<T> {
+        let until =
+            cua_driver_core::desktop_state::Dispatch::current().limit(Instant::now() + budget);
+        let cap = if allow_wait {
+            until
+                .saturating_duration_since(Instant::now())
+                .saturating_sub((budget / 4).min(Duration::from_millis(15)))
+        } else {
+            Duration::ZERO
+        };
+        self.readback(cap, |last| read(until, allow_wait && last))
     }
 
     /// Ask `read`, with the number of notices since arming, until it answers or
@@ -226,7 +284,7 @@ impl AxWait<'_> {
         cap: Duration,
         mut read: impl FnMut(u64) -> Option<T>,
     ) -> Option<T> {
-        self.run(cap, |noticed| {
+        self.run(cap, |noticed, _| {
             read(noticed).map_or(Look::Again(Duration::MAX), Look::Done)
         })
     }
@@ -242,7 +300,25 @@ impl AxWait<'_> {
         hold: Duration,
         read: impl FnMut() -> Option<T>,
     ) -> Option<T> {
-        self.held(cap, hold, true, read)
+        // A silent toggle must still have time to hold its value. Reserve
+        // that interval and one AX round trip for the final observation.
+        let last_start = Instant::now() + cap.saturating_sub(hold + FIRST_REREAD);
+        self.held(
+            cap,
+            hold,
+            true,
+            |within| {
+                let next = if within == Duration::MAX {
+                    last_start
+                        .checked_duration_since(Instant::now())
+                        .unwrap_or(within)
+                } else {
+                    within
+                };
+                Look::OnNotice(next)
+            },
+            read,
+        )
     }
 
     /// The first answer of `read` that held for the whole `hold`, for a state
@@ -254,17 +330,17 @@ impl AxWait<'_> {
         hold: Duration,
         read: impl FnMut() -> Option<T>,
     ) -> Option<T> {
-        self.held(cap, hold, false, read)
+        self.held(cap, hold, false, Look::Again, read)
     }
 
-    /// [`Self::until_settled`] for a condition.
+    /// A condition that may need periodic reads even without a notice.
     pub(crate) fn until_held(
         &self,
         cap: Duration,
         hold: Duration,
         mut ready: impl FnMut() -> bool,
     ) -> bool {
-        self.until_settled(cap, hold, || ready().then_some(()))
+        self.held(cap, hold, true, Look::Again, || ready().then_some(()))
             .is_some()
     }
 
@@ -273,13 +349,14 @@ impl AxWait<'_> {
         cap: Duration,
         hold: Duration,
         notice_suffices: bool,
+        retry: impl Fn(Duration) -> Look<T>,
         mut read: impl FnMut() -> Option<T>,
     ) -> Option<T> {
         let mut held: Option<(T, Instant)> = None;
-        self.run(cap, |noticed| {
+        self.run(cap, |noticed, _| {
             let Some(now) = read() else {
                 held = None;
-                return Look::Again(Duration::MAX);
+                return retry(Duration::MAX);
             };
             let (value, since) = match held.take() {
                 Some((value, since)) if value == now => (value, since),
@@ -291,7 +368,7 @@ impl AxWait<'_> {
                 return Look::Done(value);
             }
             held = Some((value, since));
-            Look::Again(left)
+            retry(left)
         })
     }
 }
@@ -325,6 +402,8 @@ impl AxNotices {
 /// What one read said.
 enum Look<T> {
     Done(T),
+    /// No timer retries before the deadline or the end of a stability hold.
+    OnNotice(Duration),
     /// Not yet. Read again within this time.
     Again(Duration),
 }
@@ -367,6 +446,7 @@ mod tests {
             ("AXSelectedChildrenChanged", AxSignal::Selection),
             ("AXSelectedRowsChanged", AxSignal::Selection),
             ("AXTitleChanged", AxSignal::Title),
+            ("AXUIElementDestroyed", AxSignal::Destroyed),
         ] {
             assert_eq!(AxSignal::of(name), Some(signal), "{name}");
             assert!(super::super::NOTIFICATIONS.contains(&name), "{name}");
@@ -505,6 +585,43 @@ mod tests {
         // 0, 5, 15, 35, 75, 115, 155, 195 and 200 ms. A loaded host reads less
         // often; a timer that fires early adds a read at the end.
         assert!((2..=12).contains(&reads), "{reads} reads");
+    }
+
+    #[test]
+    fn element_readback_only_retries_on_a_new_notice_or_at_the_deadline() {
+        let hub = AxSignals::new();
+        let wait = hub.arm(PID as i32, &[AxSignal::Title]);
+        let mut reads = 0;
+        let answer = wait.readback(Duration::from_millis(50), |last| {
+            reads += 1;
+            assert_eq!(last, reads == 3);
+            if reads == 1 {
+                // A same-process notice racing the first read must wake
+                // another read, but must not count as a change.
+                hub.notify(PID, AxSignal::Title);
+            }
+            None::<()>
+        });
+        assert_eq!((answer, reads), (None, 3));
+        let mut reads = 0;
+        let _ = wait.element_readback(CAP, false, |_, last| {
+            assert!(!last);
+            reads += 1;
+            None::<()>
+        });
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn a_silent_toggle_is_read_again_only_at_the_end_of_its_hold() {
+        let hub = AxSignals::new();
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
+        let mut reads = 0;
+        let settled = wait.until_settled(CAP, Duration::from_millis(30), || {
+            reads += 1;
+            Some(true)
+        });
+        assert_eq!((settled, reads), (Some(true), 2));
     }
 
     #[test]

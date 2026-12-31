@@ -31,7 +31,7 @@ use super::{
 use crate::{
     apps,
     ax::{
-        bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef, Ax},
+        bindings::{AXUIElementRef, Ax},
         exact_target::{
             addressed_or_focused, nearest_window_ancestor_bounded, owning_window_id_within,
             probe_focused_element_of_pid_within, read_role_within, window_has_sheet_child_within,
@@ -41,7 +41,8 @@ use crate::{
         responsiveness::AxIpcStop,
         snapshot::RetainedElement,
     },
-    events::{active_focused_element_observer_state, AxSignal, AxWait},
+    element_effect::{Action, State},
+    events::{active_focused_element_observer_state, AxWait},
     input::{
         ax_actions,
         keyboard::{
@@ -62,19 +63,13 @@ use cua_driver_core::{
     action_record::{ActionTransport, EscalationKind, EvidenceKind},
     background_input::{refusal_codes, BackgroundAction, BackgroundRefusal},
     command::DeliveryMode,
-    desktop_state::{desktop, spawn_blocking},
+    desktop_state::{desktop, spawn_blocking, Dispatch},
     os::{notes, Aimed, Attempt, DeliveryOutcome, Input, Key, Refusal},
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct AxKeyState {
-    value: Option<String>,
-    selected: Option<bool>,
-}
 
 fn validate_post_target(pid: i32) -> anyhow::Result<()> {
     // Posting is a void call that proves nothing, but a process that is gone can be refused before.
@@ -83,56 +78,42 @@ fn validate_post_target(pid: i32) -> anyhow::Result<()> {
     })
 }
 
-fn read_native_ax_key_state(element_ptr: usize) -> Option<AxKeyState> {
-    let element = element_ptr as AXUIElementRef;
-    let state = AxKeyState {
-        value: unsafe { copy_string_attr(element, "AXValue") },
-        selected: unsafe { copy_bool_attr(element, "AXSelected") },
-    };
-    (state.value.is_some() || state.selected.is_some()).then_some(state)
-}
-
-fn dispatch_with_ax_oracle_with<E>(
+fn dispatch_with_ax_oracle_with<E, W: PartialEq>(
     resolve_element: impl FnOnce() -> Option<E>,
     mut classify_web_area: impl FnMut(&E) -> WebAreaClassification,
-    mut read_state: impl FnMut(&E) -> Option<AxKeyState>,
+    mut read_state: impl FnMut(&E, Instant) -> Option<State<W>>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
-    poll: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+    wait: &AxWait<'_>,
 ) -> anyhow::Result<bool> {
-    let element = resolve_element();
-    // The element does not change, so a definitive answer holds; an incomplete read is repeated.
-    let mut cached_classification: Option<WebAreaClassification> = None;
-    let mut is_untrusted = |el: &E| match cached_classification {
-        Some(class) => web_readback_is_untrusted(class),
-        None => {
-            let class = classify_web_area(el);
-            if matches!(
-                class,
-                WebAreaClassification::WebContent | WebAreaClassification::NonWebContent
-            ) {
-                cached_classification = Some(class);
+    let baseline = resolve_element().and_then(|el| {
+        let area = classify_web_area(&el);
+        if web_readback_is_untrusted(area) {
+            return None;
+        }
+        let until = Dispatch::current().limit(Instant::now() + AX_ORACLE_WAIT);
+        let before = read_state(&el, until)?;
+        before.accepts_key().then_some((el, area, before))
+    });
+    dispatch()?;
+    let Some((el, mut area, before)) = baseline else {
+        return Ok(false);
+    };
+    // An incomplete ancestor walk is provisional. Never credit a web echo
+    // (or a still-unclassified control) for a PID-routed key.
+    let changed = wait.element_readback(AX_ORACLE_WAIT, true, |until, _| {
+        if area == WebAreaClassification::Incomplete {
+            area = classify_web_area(&el);
+        }
+        match area {
+            WebAreaClassification::Incomplete => None,
+            WebAreaClassification::NonWebContent => {
+                let now = read_state(&el, until)?;
+                before.changed(&now, Action::Key).then_some(true)
             }
-            web_readback_is_untrusted(class)
+            _ => Some(false),
         }
-    };
-    let before = element
-        .as_ref()
-        .and_then(|el| (!is_untrusted(el)).then(|| read_state(el)).flatten());
-    let result = dispatch();
-    // Native controls publish their new value on the next turn. The exact element is read, so that
-    // a focus move confirms nothing.
-    let changed = match (&before, element.as_ref()) {
-        (Some(before), Some(el)) => {
-            let mut check = || {
-                !is_untrusted(el)
-                    && read_state(el).is_some_and(|after| ax_state_changed(before, &after))
-            };
-            poll(&mut check)
-        }
-        _ => false,
-    };
-    result?;
-    Ok(changed)
+    });
+    Ok(changed.unwrap_or(false))
 }
 
 fn dispatch_with_ax_oracle(
@@ -142,29 +123,21 @@ fn dispatch_with_ax_oracle(
     cached_focused: Option<Option<Ax>>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let wait = AxWait::arm(pid, &[AxSignal::ValueChanged, AxSignal::Selection]);
+    let wait = AxWait::for_element(pid);
     dispatch_with_ax_oracle_with(
         || match (explicit_element_ptr, cached_focused) {
             (None, Some(element)) => element,
             _ => addressed_or_focused(pid, window_id, explicit_element_ptr),
         },
         |el| classify_target_web_area(pid, Some(**el as usize), window_id),
-        |el| read_native_ax_key_state(**el as usize),
+        State::read,
         dispatch,
-        |check| {
-            wait.until(AX_ORACLE_WAIT, |_| check().then_some(()))
-                .is_some()
-        },
+        &wait,
     )
 }
 
 /// Longest the oracle waits for the element to publish the key's effect.
 const AX_ORACLE_WAIT: Duration = Duration::from_millis(60);
-
-fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
-    matches!((&before.value, &after.value), (Some(before), Some(after)) if before != after)
-        || matches!((before.selected, after.selected), (Some(before), Some(after)) if before != after)
-}
 
 /// The outcome of a posted key. `chromium` marks an unverifiable background key
 /// for a Chromium or Electron app, which may drop it.
@@ -1342,12 +1315,13 @@ mod tests {
         ));
     }
 
-    /// The web check runs once when it is definite, and again on each tick
-    /// while it is not: a page's echo is no evidence.
+    /// The web check runs once when definite. An incomplete walk cannot
+    /// establish native evidence until it reaches the window.
     #[test]
     fn the_oracle_trusts_only_a_native_value_that_changed() {
         use WebAreaClassification::{Incomplete, NonWebContent, WebContent};
         // Classifications by check, and the read at which the value changes.
+        let wait = AxWait::arm(0, &[]);
         let run = |areas: &[WebAreaClassification], changes_at: usize| {
             let (checks, reads) = (Cell::new(0), Cell::new(0));
             let changed = dispatch_with_ax_oracle_with(
@@ -1357,37 +1331,79 @@ mod tests {
                     checks.set(checks.get() + 1);
                     area
                 },
-                |_| {
+                |element, _| {
+                    assert_eq!(*element, 7);
                     reads.set(reads.get() + 1);
                     let value = if reads.get() > changes_at {
                         "after"
                     } else {
                         "before"
                     };
-                    Some(AxKeyState {
+                    Some(State {
+                        window: 1,
+                        role: "AXTextField".into(),
                         value: Some(value.into()),
-                        selected: None,
+                        ..Default::default()
                     })
                 },
                 || Ok(()),
-                |check| (0..10).any(|_| check()),
+                &wait,
             );
             (changed.unwrap(), checks.get(), reads.get())
         };
-        assert_eq!(run(&[NonWebContent], 5), (true, 1, 6));
-        assert_eq!(run(&[NonWebContent], 99), (false, 1, 11));
+        assert_eq!(run(&[NonWebContent], 1), (true, 1, 2));
+        assert_eq!(run(&[NonWebContent], 2), (true, 1, 3));
+        assert_eq!(run(&[NonWebContent], 99), (false, 1, 3));
         assert_eq!(run(&[WebContent], 1), (false, 1, 0));
-        assert_eq!(run(&[Incomplete, Incomplete, WebContent], 2), (false, 3, 2));
-        assert_eq!(run(&[Incomplete, NonWebContent], 4), (true, 2, 5));
+        assert_eq!(run(&[Incomplete], 1), (false, 3, 1));
+        assert_eq!(run(&[Incomplete, Incomplete, WebContent], 1), (false, 3, 1));
+        assert_eq!(run(&[Incomplete, NonWebContent], 1), (true, 2, 2));
         // Nothing focused: the key goes out, and nothing is read.
-        let unfocused = dispatch_with_ax_oracle_with::<usize>(
+        let unfocused = dispatch_with_ax_oracle_with::<usize, u32>(
             || None,
             |_| panic!("not read"),
-            |_| panic!("not read"),
+            |_, _| panic!("not read"),
             || Ok(()),
-            |_| panic!("not read"),
+            &wait,
         );
         assert!(!unfocused.unwrap());
+    }
+
+    #[test]
+    fn a_ticking_scrubber_cannot_confirm_background_space_in_chromium() {
+        use WebAreaClassification::{Incomplete, NonWebContent, WebContent};
+        for area in [WebContent, Incomplete, NonWebContent] {
+            let posted = Cell::new(false);
+            let confirmed = dispatch_with_ax_oracle_with(
+                || Some(7),
+                |_| area,
+                |_, _| {
+                    Some(State {
+                        window: 1,
+                        role: "AXSlider".into(),
+                        value: Some(if posted.get() { "12.2" } else { "12.1" }.into()),
+                        ..Default::default()
+                    })
+                },
+                || {
+                    posted.set(true);
+                    Ok(())
+                },
+                &AxWait::arm(0, &[]),
+            )
+            .unwrap();
+            assert!(posted.get());
+            let result = pressed(confirmed, DeliveryMode::BackgroundPreferred, true).record;
+            assert_eq!(
+                result.effect,
+                cua_driver_core::action_record::ActionEffect::Unverifiable
+            );
+            assert!(result.public_result().unwrap().evidence.is_none());
+            assert_eq!(
+                result.escalation.unwrap().kind,
+                EscalationKind::RetryWithForegroundDelivery
+            );
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]

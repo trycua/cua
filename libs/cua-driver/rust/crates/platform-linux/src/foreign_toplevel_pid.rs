@@ -557,48 +557,36 @@ pub(crate) fn parse_environ_hint(raw: &[u8], pid: u32) -> ProcessEnvHint {
     hint
 }
 
-fn split_desktop_exec_tokens(exec_raw: &str) -> Vec<String> {
+/// Split before substituting field codes so a URL or filename is always a
+/// single argument. Identity matching drops the codes, launching needs them.
+pub(crate) fn desktop_exec_tokens(exec_raw: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = exec_raw.chars().peekable();
+    let mut started = false;
+    let mut chars = exec_raw.chars();
     while let Some(ch) = chars.next() {
         match quote {
             Some(q) if ch == q => quote = None,
-            Some('"') if ch == '\\' => {
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            }
+            Some('"') if ch == '\\' => current.push(chars.next()?),
             Some(_) => current.push(ch),
             None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == '\\' => {
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            }
+            None if ch == '\\' => current.push(chars.next()?),
             None if ch.is_whitespace() => {
-                if !current.is_empty() {
+                if started {
                     tokens.push(std::mem::take(&mut current));
+                    started = false;
                 }
+                continue;
             }
             None => current.push(ch),
         }
+        started = true;
     }
-    if !current.is_empty() {
+    if started {
         tokens.push(current);
     }
-    tokens
-        .into_iter()
-        .filter(|tok| {
-            !(tok.starts_with('%') && tok.len() == 2)
-                && tok != "@@"
-                && tok != "@@u"
-                && tok != "@@U"
-                && tok != "@@f"
-                && tok != "@@F"
-        })
-        .collect()
+    quote.is_none().then_some(tokens)
 }
 
 fn is_field_code_or_empty(tok: &str) -> bool {
@@ -740,7 +728,11 @@ fn normalize_abs_path(raw: &str) -> Option<String> {
 
 /// Parse an XDG desktop entry `Exec=` string into normalized matching metadata.
 pub(crate) fn parse_desktop_exec(exec_raw: &str) -> ParsedDesktopExec {
-    let tokens = split_desktop_exec_tokens(exec_raw);
+    let mut tokens = desktop_exec_tokens(exec_raw).unwrap_or_default();
+    tokens.retain(|tok| {
+        !is_field_code_or_empty(tok)
+            && !matches!(tok.as_str(), "@@" | "@@u" | "@@U" | "@@f" | "@@F")
+    });
     let mut i = 0;
 
     // Skip leading `env [FLAGS] [KEY=VAL ...]`.

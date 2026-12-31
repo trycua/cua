@@ -5,6 +5,9 @@
 //! Select on managed clients too: reparenting WMs only deliver frame events
 //! on the root. FocusIn preserves a switch back between two property reads.
 
+mod startup;
+pub(crate) use startup::BackgroundLaunch;
+
 use super::X;
 use anyhow::Result;
 use cua_driver_core::desktop_state::{desktop, Event, Window};
@@ -14,7 +17,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::{
     damage::{ConnectionExt as _, ReportLevel},
     xfixes::{ConnectionExt as _, CursorNotifyMask},
-    xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, NotifyMode},
+    xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, NotifyMode, Property},
     Event as XEvent,
 };
 
@@ -52,6 +55,7 @@ struct Source {
     x: X,
     clients: HashMap<u32, Client>,
     wm_state: u32,
+    startup: startup::Hints,
     modal: u32,
     damage: bool,
 }
@@ -73,8 +77,10 @@ impl Source {
                 .check()?;
         }
         let atom = |name: &[u8]| -> Result<u32> { Ok(c.intern_atom(false, name)?.reply()?.atom) };
+        let wm_state = atom(b"_NET_WM_STATE")?;
         let mut source = Self {
-            wm_state: atom(b"_NET_WM_STATE")?,
+            wm_state,
+            startup: startup::Hints::open(&x, wm_state)?,
             modal: atom(b"_NET_WM_STATE_MODAL")?,
             damage: c
                 .damage_query_version(1, 1)
@@ -122,6 +128,8 @@ impl Source {
             if self.clients.contains_key(&id) {
                 continue;
             }
+            // Also cover window managers that do not reparent clients.
+            startup::managed(x, id);
             let mask =
                 EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
             if x.conn
@@ -182,6 +190,19 @@ impl Source {
     fn run(mut self) -> Result<()> {
         loop {
             let event = match self.x.conn.wait_for_event()? {
+                XEvent::CreateNotify(e) if !e.override_redirect => {
+                    // A client can disappear before its properties are read.
+                    let _ = self.startup.created(&self.x, e);
+                    continue;
+                }
+                XEvent::ReparentNotify(e) if e.parent != self.x.root => {
+                    startup::managed(&self.x, e.window);
+                    continue;
+                }
+                XEvent::DestroyNotify(e) => {
+                    startup::forget(e.window);
+                    continue;
+                }
                 XEvent::PropertyNotify(e) if e.window == self.x.root => {
                     if e.atom == self.x.atoms.net_client_list {
                         self.refresh(false)?;
@@ -199,6 +220,12 @@ impl Source {
                     Event::Focus(self.window(e.event))
                 }
                 XEvent::PropertyNotify(e) if e.atom == self.wm_state => {
+                    if !self.clients.contains_key(&e.window) {
+                        if e.state == Property::DELETE {
+                            let _ = startup::state_cleared(&self.x, e.window);
+                        }
+                        continue;
+                    }
                     let modal = self.is_modal(e.window);
                     let Some(event) = self
                         .clients

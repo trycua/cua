@@ -212,13 +212,42 @@ fn desktop_files(xdg: &Xdg, mut visit: impl FnMut(&Path, String)) {
     }
 }
 
-/// Use the exact file behind the admitted desktop ID. GIO interprets the
-/// desktop entry's Exec field codes without involving a shell.
-pub(crate) fn launcher(identifier: &str) -> Option<PathBuf> {
+/// The unexpanded entry behind an exact desktop ID. Unlike a list_apps
+/// launch_path, it still says where to put each URL or filename.
+#[derive(Debug)]
+pub(crate) struct Launcher {
+    pub path: PathBuf,
+    pub identifier: String,
+    pub name: String,
+    pub startup_wm_class: Option<String>,
+    pub exec: Option<String>,
+    pub icon: Option<String>,
+    pub directory: Option<String>,
+    pub terminal: bool,
+}
+
+pub(crate) fn launcher(identifier: &str) -> Option<Launcher> {
+    let parse = |path: &Path| {
+        let section = extract_desktop_entry_section(&read(path)?)?;
+        let info = super::desktop_entry_info(&section, identifier)?;
+        if info.name.trim().is_empty() {
+            return None;
+        }
+        Some(Launcher {
+            path: path.to_owned(),
+            identifier: info.desktop_id,
+            name: info.name,
+            startup_wm_class: info.startup_wm_class,
+            exec: string_key(&section, "Exec"),
+            icon: string_key(&section, "Icon"),
+            directory: string_key(&section, "Path"),
+            terminal: bool_key(&section, "Terminal"),
+        })
+    };
     let mut launcher = None;
     desktop_files(&Xdg::current(), |path, id| {
-        if id == identifier && desktop_entry(path, &id).is_some() {
-            launcher = Some(path.to_owned());
+        if id == identifier {
+            launcher = parse(path);
         }
     });
     launcher

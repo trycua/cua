@@ -436,12 +436,16 @@ impl RemoteListener for Invalidator {
     }
 }
 
-fn parent_of(key: &str) -> String {
+fn parent_key(key: &str) -> &str {
     let k = key.trim_end_matches('/');
     match k.rfind('/') {
-        Some(i) => k[..=i].to_string(),
-        None => String::new(),
+        Some(i) => &k[..=i],
+        None => "",
     }
+}
+
+fn parent_of(key: &str) -> String {
+    parent_key(key).to_string()
 }
 
 fn name_of(key: &str) -> &str {
@@ -804,13 +808,23 @@ impl Vfs {
 
     /// Size and time of `key`'s unsaved writes, if there are any to see.
     fn dirty_attr(&self, key: &str) -> Option<(u64, u64)> {
-        if !self.dirty.lock().unwrap().contains_key(key) || !self.may(key, Mode::Read) {
+        let (spool, mtime_ms) = {
+            let d = self.dirty.lock().unwrap();
+            let x = d.get(key)?;
+            (x.spool.clone(), x.mtime_ms)
+        };
+        if !self.may(key, Mode::Read) {
             return None;
         }
-        let d = self.dirty.lock().unwrap();
-        let x = d.get(key)?;
-        let size = fs::metadata(&x.spool).map(|m| m.len()).unwrap_or(0);
-        Some((size, x.mtime_ms))
+        match fs::metadata(&spool) {
+            Ok(m) => Some((m.len(), mtime_ms)),
+            Err(_) => {
+                let d = self.dirty.lock().unwrap();
+                let x = d.get(key)?;
+                let size = fs::metadata(&x.spool).map(|m| m.len()).unwrap_or(0);
+                Some((size, x.mtime_ms))
+            }
+        }
     }
 
     /// Attributes of an inode.
@@ -932,7 +946,7 @@ impl Vfs {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| parent_of(k) == p.key)
+            .filter(|k| parent_key(k) == p.key)
             .cloned()
             .collect();
         for key in pending {
@@ -4040,5 +4054,139 @@ mod tests {
         let _v = Vfs::new(&d, Context::user(), None, None, &state).unwrap();
         let mode = fs::metadata(state.join("spool")).unwrap().permissions();
         assert_eq!(mode.mode() & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn dirty_files_in_other_dirs_do_not_slow_a_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let v = Vfs::new(&d, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let public = find(&v, "public").await.unwrap();
+        d.session(Context::user())
+            .mkdir("agents/ada/")
+            .await
+            .unwrap();
+        let ada = find(&v, "agents/ada").await.unwrap();
+        for name in ["a.md", "b.md", "c.md"] {
+            let f = v.create(ada.ino, name).await.unwrap();
+            v.write(f.ino, 0, name.as_bytes()).await.unwrap();
+        }
+        let p = v.create(public.ino, "note.md").await.unwrap();
+        v.write(p.ino, 0, b"hello").await.unwrap();
+        assert_eq!(v.pending().len(), 4);
+        let public_entries = v.readdir(public.ino).await.unwrap();
+        assert_eq!(public_entries.len(), 1);
+        assert_eq!(public_entries[0].0, "note.md");
+        assert_eq!(public_entries[0].1.size, 5);
+        let ada_entries = v.readdir(ada.ino).await.unwrap();
+        assert_eq!(ada_entries.len(), 3);
+        let names: Vec<&str> = ada_entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a.md", "b.md", "c.md"]);
+        let root_entries = v.readdir(ROOT).await.unwrap();
+        let root_names: Vec<&str> = root_entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(root_names, ["agents", "public", "spaces"]);
+    }
+
+    #[test]
+    fn parent_key_matches_parent_of() {
+        for key in ["", "a", "a/b", "a/b/c", "a/b/", "a/", "/"] {
+            assert_eq!(
+                parent_key(key),
+                parent_of(key).as_str(),
+                "mismatch for {key:?}"
+            );
+        }
+        assert_eq!(parent_key("a/b/c"), "a/b/");
+        assert_eq!(parent_key("top"), "");
+        assert_eq!(parent_key("a/b/"), "a/");
+        assert_eq!(parent_key(""), "");
+    }
+
+    #[tokio::test]
+    async fn dirty_attr_returns_none_after_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let v = Vfs::new(&d, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let public = find(&v, "public").await.unwrap();
+        let f = v.create(public.ino, "data.bin").await.unwrap();
+        v.write(f.ino, 0, b"payload").await.unwrap();
+        let key = "public/data.bin";
+        assert!(v.dirty_attr(key).is_some());
+        let attr_before = v.getattr(f.ino).await.unwrap();
+        assert_eq!(attr_before.size, 7);
+        v.flush(key).await.unwrap();
+        assert!(
+            v.dirty_attr(key).is_none(),
+            "dirty_attr must be None after flush, not Some((0, _))"
+        );
+        let attr_after = v.getattr(f.ino).await.unwrap();
+        assert_eq!(attr_after.size, 7, "uploaded size must be preserved");
+    }
+
+    #[tokio::test]
+    async fn dirty_attr_returns_none_after_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let v = Vfs::new(&d, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let public = find(&v, "public").await.unwrap();
+        let f = v.create(public.ino, "gone.txt").await.unwrap();
+        v.write(f.ino, 0, b"content").await.unwrap();
+        let key = "public/gone.txt";
+        assert!(v.dirty_attr(key).is_some());
+        v.unlink(public.ino, "gone.txt").await.unwrap();
+        assert!(
+            v.dirty_attr(key).is_none(),
+            "dirty_attr must be None after unlink"
+        );
+        assert!(
+            v.getattr(f.ino).await.is_err(),
+            "getattr must fail after unlink"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_getattr_never_sees_zero_size_during_flush() {
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let v = Vfs::new(&d, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let public = find(&v, "public").await.unwrap();
+        let f = v.create(public.ino, "race.bin").await.unwrap();
+        v.write(f.ino, 0, b"non-empty-payload").await.unwrap();
+        let key = "public/race.bin";
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_zero = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let v = v.clone();
+                let stop = stop.clone();
+                let saw_zero = saw_zero.clone();
+                let ino = f.ino;
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Ok(attr) = v.getattr(ino).await
+                            && attr.size == 0
+                        {
+                            saw_zero.store(true, Ordering::Relaxed);
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..20 {
+            v.flush(key).await.unwrap();
+            tokio::task::yield_now().await;
+            v.write(f.ino, 0, b"non-empty-payload").await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.await.unwrap();
+        }
+        assert!(
+            !saw_zero.load(Ordering::Relaxed),
+            "getattr must never observe size == 0 for a non-empty file during upload completion"
+        );
     }
 }

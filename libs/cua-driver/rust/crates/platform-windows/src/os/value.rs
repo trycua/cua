@@ -164,8 +164,11 @@ impl Native {
     /// The viewer can see *where* the agent is acting, as for a click.
     async fn value_show(&self, act: &Act) {
         let target = &act.aim.target;
-        self.pin(&act.input.call, target.hwnd);
-        self.glide(&act.input.call, center(target));
+        let (hwnd, pt) = (target.hwnd, center(target));
+        self.pin(&act.input.call, hwnd);
+        let has_rect = target.element().is_some_and(|e| e.rect.is_some());
+        let visual = super::target::cursor_point_in_window(hwnd, pt, has_rect);
+        self.glide(&act.input.call, visual);
     }
 
     fn value_front(&self, act: &Act) -> Option<Front> {
@@ -194,7 +197,10 @@ impl Native {
             None
         };
         target.refuse_blocked()?;
-        self.pulse(&act.input.call, center(&target));
+        let pt = center(&target);
+        let has_rect = target.element().is_some_and(|e| e.rect.is_some());
+        let visual = super::target::cursor_point_in_window(target.hwnd, pt, has_rect);
+        self.pulse(&act.input.call, visual);
         let value = act.input.action.clone();
         let front = mode.is_foreground();
         let ((written, at), watched) = blocking(move || {

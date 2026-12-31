@@ -4,11 +4,13 @@
 //! The agent cursor overlay, in four layers:
 //!
 //! 1. [`state`]: every session's cursor and how it moves.
-//! 2. [`raster`]: one cursor drawn into one small tile.
+//! 2. [`raster`]: one cursor drawn into one small tile, from the pictures in
+//!    `art`.
 //! 3. [`host`]: the process-wide [`OVERLAY`], its thread and its clock.
 //! 4. An [`OverlaySurface`] per OS, in the platform crates, that puts tiles
 //!    on screen in click-through windows.
 
+mod art;
 pub mod capture_exclusion;
 pub mod host;
 pub mod raster;
@@ -20,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub use art::is_body_color;
 pub use host::{
     draws_cursor, Blank, Concealed, Display, Opened, OverlayHost, OverlaySurface, SurfaceLost,
     OVERLAY, RESTACK_EVERY,
@@ -28,7 +31,7 @@ pub use raster::{
     sanitize_session_label, session_fill, Pose, Tile, BADGE_CENTER_X, BADGE_HEIGHT,
     BADGE_MAX_WIDTH, BADGE_TOP,
 };
-pub use state::{ease_out, GLIDE_SECS};
+pub use state::{ease_out, AgentCursorState, GLIDE_SECS};
 
 /// The session that owns a cursor. `"default"` is the anonymous cursor, which
 /// no session end removes.
@@ -59,6 +62,13 @@ pub enum OverlayCommand {
     /// The session acted without pointing: show its cursor and restart the
     /// idle clock.
     Touch,
+    /// An action began: show what the session does until some time after
+    /// `EndWork`.
+    BeginWork(AgentCursorState),
+    EndWork,
+    /// Show this state whatever the session does, such as while its host waits
+    /// for an approval. `None` follows the session's actions again.
+    SetState(Option<AgentCursorState>),
     SetEnabled(bool),
     /// Stack the cursor directly above a window.
     PinAbove(u64),
@@ -68,13 +78,33 @@ pub enum OverlayCommand {
     SetSessionLabelVisible(bool),
 }
 
+/// `--cursor-reduced-motion`: whether the cursor snaps instead of gliding and
+/// shows a click as a still rim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReducedMotion {
+    /// Follow the system, where the overlay can read its setting.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl ReducedMotion {
+    pub fn applies(self, system: bool) -> bool {
+        match self {
+            Self::Auto => system,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
 /// Overlay settings from the command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CursorConfig {
     /// `--no-overlay` turns it off for the whole process.
     pub enabled: bool,
-    /// `--cursor-reduced-motion on`: snap instead of gliding.
-    pub reduced_motion: bool,
+    pub reduced_motion: ReducedMotion,
     /// `--idle-hide-ms`: rest this long before fading out; 0 never fades.
     pub idle_hide_ms: f64,
 }
@@ -83,7 +113,7 @@ impl Default for CursorConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            reduced_motion: false,
+            reduced_motion: ReducedMotion::Auto,
             idle_hide_ms: cua_driver_core::agent_cursor::default_idle_hide_ms(),
         }
     }

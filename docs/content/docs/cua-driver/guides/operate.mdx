@@ -475,13 +475,16 @@ Keep the variable set when you run the installer again to update.
 
 ## Personalize the cursor
 
-The agent's cursor is an overlay, not the real pointer: a plain
-session-colored arrow. Its color tells agents apart. It is a visual aid, not an
-authorization signal. It glides straight to each target, shows a ring where it
-clicks, and fades out when it has been idle for a while. The glide never delays
-an action.
+The agent's cursor is an overlay, not the real pointer: a dark arrow whose rim
+shows what the agent does. The rim is ice white at rest, cyan while the agent
+acts, and white to cyan while it types. A Rust host that draws the overlay can
+also show it waiting for an approval (amber) or blocked (slate). The cursor is a
+visual aid, not an authorization signal. It glides straight to each target,
+flashes for a quarter of a second when it clicks, and fades out when it has been
+idle for a while. The glide never delays an action.
 
-The cursor shows its session name while two or more agent cursors are on screen.
+The cursor shows its session name while two or more agent cursors are on screen,
+on a label in the session's own color.
 The `cursor.badges` setting changes this for every cursor at once: `minimal`
 (the default), `verbose` (always show the name), or `off`:
 
@@ -503,8 +506,10 @@ Live cursor controls require a running overlay. If the renderer is unavailable
 or the session carries human input, the tools return `facility_unavailable`.
 Check `refusal.reason` for the cause.
 
-To move the cursor without gliding, start the daemon with
-`--cursor-reduced-motion on`. To run without a cursor, use `--no-overlay`.
+With Reduce Motion on macOS, or with animation effects off on Windows, the cursor
+moves without gliding and only its rim lights up for a click. To choose this
+yourself, start the daemon with `--cursor-reduced-motion on` or `off`. To run
+without a cursor, use `--no-overlay`.
 
 ## Record a trajectory
 

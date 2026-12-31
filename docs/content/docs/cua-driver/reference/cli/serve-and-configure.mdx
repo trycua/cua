@@ -93,7 +93,7 @@ cua-driver mcp [OPTIONS]
 | <span id="cua-driver-mcp--image-quality"></span>`--image-quality` | integer |  | Default JPEG quality (1 to 95). Overrides image.quality for this connection. |
 | <span id="cua-driver-mcp--host-bundle-id"></span>`--host-bundle-id` | string |  | Host bundle id label echoed in check_permissions output (embedded mode). |
 | <span id="cua-driver-mcp--idle-hide-ms"></span>`--idle-hide-ms` | number |  | How long an idle agent cursor stays visible, in milliseconds. 0 never hides it. |
-| <span id="cua-driver-mcp--cursor-reduced-motion"></span>`--cursor-reduced-motion` | `auto` \| `on` \| `off` |  | on moves the agent cursor without gliding; auto and off glide. |
+| <span id="cua-driver-mcp--cursor-reduced-motion"></span>`--cursor-reduced-motion` | `auto` \| `on` \| `off` |  | on moves the agent cursor without gliding and lights only its rim for a click; off always animates. auto (default) follows the system setting on macOS and Windows, and animates on Linux. |
 | <span id="cua-driver-mcp--direct"></span>`--direct` | boolean | `false` | Own the runtime in this MCP process. On macOS, desktop permissions then attach to the process that launched it. |
 | <span id="cua-driver-mcp--text-only"></span>`--text-only` | boolean | `false` | Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note. |
 | <span id="cua-driver-mcp--legacy-mcp"></span>`--legacy-mcp` | boolean | `false` | List the full registry, including the individual browser tools. |
@@ -448,7 +448,7 @@ cua-driver serve [OPTIONS]
 | <span id="cua-driver-serve--grant"></span>`--grant` | string |  | Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile. |
 | <span id="cua-driver-serve--host-bundle-id"></span>`--host-bundle-id` | string |  | Host bundle id label echoed in check_permissions output (embedded mode). |
 | <span id="cua-driver-serve--idle-hide-ms"></span>`--idle-hide-ms` | number |  | How long an idle agent cursor stays visible, in milliseconds. 0 never hides it. |
-| <span id="cua-driver-serve--cursor-reduced-motion"></span>`--cursor-reduced-motion` | `auto` \| `on` \| `off` |  | on moves the agent cursor without gliding; auto and off glide. |
+| <span id="cua-driver-serve--cursor-reduced-motion"></span>`--cursor-reduced-motion` | `auto` \| `on` \| `off` |  | on moves the agent cursor without gliding and lights only its rim for a click; off always animates. auto (default) follows the system setting on macOS and Windows, and animates on Linux. |
 | <span id="cua-driver-serve--dangerously-bypass-approvals"></span>`--dangerously-bypass-approvals` | boolean | `false` | Select unrestricted mode and acknowledge its risk. |
 | <span id="cua-driver-serve--approve-capability-manifest"></span>`--approve-capability-manifest` | boolean | `false` | Trusted-launcher confirmation that the exact capability manifest was reviewed. |
 | <span id="cua-driver-serve--no-permissions-gate"></span>`--no-permissions-gate` | boolean | `false` | Skip the macOS first-launch permissions gate. |

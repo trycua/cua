@@ -163,8 +163,11 @@ impl Native {
     }
 
     async fn click_show(&self, act: &Act) {
-        self.pin(&act.input.call, act.aim.target.hwnd);
-        self.glide(&act.input.call, act.aim.at);
+        let hwnd = act.aim.target.hwnd;
+        self.pin(&act.input.call, hwnd);
+        let has_rect = act.aim.target.element().is_none_or(|e| e.rect.is_some());
+        let visual = super::target::cursor_point_in_window(hwnd, act.aim.at, has_rect);
+        self.glide(&act.input.call, visual);
     }
 
     fn click_front(&self, act: &Act) -> Option<Front> {
@@ -187,7 +190,9 @@ impl Native {
             // Use the live center for both the pulse and the post.
             aim.read_live_center(action).await?;
         }
-        self.pulse(&input.call, aim.at);
+        let has_rect = aim.target.element().is_none_or(|e| e.rect.is_some());
+        let visual = super::target::cursor_point_in_window(aim.target.hwnd, aim.at, has_rect);
+        self.pulse(&input.call, visual);
         if aim.pixel.is_some() {
             return if background {
                 aim.press_at_pixel(action).await

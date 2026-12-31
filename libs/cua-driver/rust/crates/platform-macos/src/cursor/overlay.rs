@@ -228,6 +228,11 @@ unsafe fn observe_desktop() {
         "NSApplicationDidChangeScreenParametersNotification",
         || OVERLAY.displays_changed(),
     );
+    observe(
+        &workspace,
+        "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+        || OVERLAY.displays_changed(),
+    );
     std::mem::forget(queue);
     // Clicking an already-frontmost, already-focused window raises it above the
     // normal-level overlay without emitting AX or workspace notifications.
@@ -263,6 +268,14 @@ fn displays() -> Vec<Display> {
             pixels_per_unit: display.backing_scale(),
         })
         .collect()
+}
+
+/// "Reduce motion" in the accessibility settings.
+fn reduce_motion() -> bool {
+    unsafe {
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        msg_send![&*workspace, accessibilityDisplayShouldReduceMotion]
+    }
 }
 
 /// `display` in AppKit's coordinates, where the main display is
@@ -793,6 +806,10 @@ impl OverlaySurface for AppKitSurface {
         Ok(known(self))
     }
 
+    fn prefers_reduced_motion(&self) -> bool {
+        reduce_motion()
+    }
+
     fn present(&mut self, tiles: &[Tile]) -> Result<(), SurfaceLost> {
         let place = self.restack(tiles);
         let here = self.here(tiles);
@@ -1215,6 +1232,17 @@ mod tests {
             frame(-4333.0, -1440.0, 5120.0, 1440.0),
             (-4333.0, 1117.0, 5120.0, 1440.0)
         );
+    }
+
+    /// What `defaults` says; no value means that it was never turned on.
+    #[test]
+    fn reduce_motion_is_the_systems_own_setting() {
+        let read = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.Accessibility", "ReduceMotionEnabled"])
+            .output()
+            .unwrap();
+        let on = String::from_utf8_lossy(&read.stdout).trim() == "1";
+        assert_eq!(reduce_motion(), on);
     }
 
     #[test]

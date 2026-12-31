@@ -127,7 +127,12 @@ impl Native {
         let (call, target) = (&act.input.call, &act.aim.target);
         if let Some(element) = target.element() {
             self.pin(call, target.hwnd);
-            self.glide(call, element.center);
+            let visual = super::target::cursor_point_in_window(
+                target.hwnd,
+                element.center,
+                element.rect.is_some(),
+            );
+            self.glide(call, visual);
         } else if act.input.point.is_none() {
             // Untargeted text still gives a named session visible feedback:
             // its remembered position, or the window centre on the first action.
@@ -158,7 +163,12 @@ impl Native {
                 return Ok(Attempt::Fallback);
             };
             target.refuse_blocked()?;
-            self.pulse(&input.call, element.center);
+            let visual = super::target::cursor_point_in_window(
+                target.hwnd,
+                element.center,
+                element.rect.is_some(),
+            );
+            self.pulse(&input.call, visual);
             return write_through_uia(element, target.hwnd, text).await;
         }
         if let Some(element) = target.element() {

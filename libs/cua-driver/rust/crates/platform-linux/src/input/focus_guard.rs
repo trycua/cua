@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus,
-    MapState, PropMode, Window, WindowClass,
+    KeyButMask, MapState, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -303,7 +303,7 @@ impl X {
             .unwrap_or_default()
     }
 
-    /// `window` says it is a tooltip, notification or drag icon: mapped and
+    /// `window` is a tooltip, notification or drag icon: mapped and
     /// override-redirect, but it holds no grab.
     pub(super) fn passive_popup(&self, window: Window) -> bool {
         // Preserve the ATOM type check. A client with an ill-typed list
@@ -317,16 +317,43 @@ impl X {
         let queries = names.map(|n| self.conn.intern_atom(true, n));
         let [kind, tooltip, notice, drag] =
             queries.map(|c| c.ok()?.reply().ok().map(|r| r.atom).filter(|id| *id != 0));
-        let Some(kind) = kind else { return false };
+        let Some(kind) = kind else {
+            return self.is_drag_picture(window);
+        };
         let passive = [tooltip, notice, drag];
         self.conn
             .get_property(false, window, kind, AtomEnum::ATOM, 0, 8)
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some_and(|r| {
+                if r.type_ == x11rb::NONE {
+                    return self.is_drag_picture(window);
+                }
                 r.value32()
                     .is_some_and(|mut v| v.any(|id| passive.contains(&Some(id))))
             })
+    }
+
+    /// GTK 4 states no type for the picture of what a drag carries. An XDND
+    /// source owns `XdndSelection` from before it shows that picture until the
+    /// drop is done, so an untyped popup of the same X client while a button
+    /// is down is the picture. Menus of such toolkits do state their type.
+    fn is_drag_picture(&self, window: Window) -> bool {
+        let source = || {
+            let atom = self.conn.intern_atom(true, b"XdndSelection").ok()?;
+            let atom = atom.reply().ok()?.atom;
+            if atom == x11rb::NONE {
+                return None;
+            }
+            let owner = self.conn.get_selection_owner(atom).ok()?;
+            let pointer = self.conn.query_pointer(self.root).ok()?;
+            let buttons = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
+            let owner = owner.reply().ok()?.owner;
+            let held = pointer.reply().ok()?.mask.intersects(buttons);
+            (held && owner != x11rb::NONE).then_some(owner)
+        };
+        let ids = self.conn.setup().resource_id_mask;
+        source().is_some_and(|owner| super::foreground::same_x11_client(window, owner, ids))
     }
 
     /// Mapped override-redirect children of the root: menus, combo popups,

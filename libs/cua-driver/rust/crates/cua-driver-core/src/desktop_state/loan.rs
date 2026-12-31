@@ -144,8 +144,17 @@ pub(super) struct Loan {
     last_input: Instant,
     ended: Instant,
     ticket: u64,
+    drag: Option<HeldDrag>,
     restore: Option<Restore>,
     release: Release,
+}
+
+/// Our own button is down for a drag in the target; see [`Dispatch::drag`].
+#[derive(Clone, Copy)]
+struct HeldDrag {
+    since: Instant,
+    /// The hard limit while the button is down.
+    until: Instant,
 }
 
 impl State {
@@ -177,6 +186,7 @@ impl Loan {
             last_input: now,
             ended: now,
             ticket: 0,
+            drag: None,
             restore: None,
             release: Release::Request,
         }
@@ -201,6 +211,9 @@ impl Loan {
             return Some(end);
         }
         (self.mode == Mode::Borrowed).then(|| {
+            if let Some(drag) = self.drag {
+                return drag.until;
+            }
             let wall = self.started + MAX_BORROW_DURATION;
             if self.phase == Phase::Acquiring || self.busy {
                 wall
@@ -208,6 +221,25 @@ impl Loan {
                 wall.min(self.last_input.max(self.ended) + MAX_IDLE_GAP)
             }
         })
+    }
+
+    /// Answers whether the drag is under way: a loan that has ended stays so.
+    fn begin_drag(&mut self, now: Instant, length: Duration) -> bool {
+        self.expire(now);
+        let holds = self.phase == Phase::Holding && self.release == Release::Request;
+        self.drag = holds.then(|| HeldDrag {
+            since: now,
+            until: now + length + MAX_BORROW_DURATION,
+        });
+        holds
+    }
+
+    /// The time the button was down does not count as borrowed, so a long drag
+    /// leaves the rest of the action the budget it had before the press.
+    fn end_drag(&mut self, now: Instant) {
+        if let Some(drag) = self.drag.take() {
+            self.started += now.saturating_duration_since(drag.since);
+        }
     }
 
     fn revoke(&mut self, why: &'static str) {
@@ -360,6 +392,11 @@ impl Loan {
             Event::Focus(w) if w == Window::default() => return,
             Event::Modal(w) | Event::Menu(w, true) if w.pid == 0 => return,
             Event::Configure(w) if w.id == target.id => return,
+            // A program can show a window of its own for what a drag carries
+            // (File Explorer does). While our button is down that is the drag
+            // itself. A dialog or menu, or a window that takes the focus,
+            // still ends the loan through its own notice.
+            Event::Open(w) if self.drag.is_some() && w.id != 0 && w.id != target.id => {}
             Event::Open(w) if affects_target(w) => return,
             Event::Close(w) if affects_target(w) && (w.id == 0 || w.id == target.id) => return,
             Event::Focus(w) => {
@@ -483,6 +520,16 @@ impl Dispatch {
         });
     }
 
+    /// A drag of `length` is about to press the button. Until the returned
+    /// guard drops, the loan lasts as long as the drag does, and a window that
+    /// the target opens for what it carries does not end it. Every other
+    /// interruption still does. Take it before the press is admitted, and drop
+    /// it once the button is up.
+    pub fn drag(&self, length: Duration) -> DragHold {
+        let begun = self.on_loan(|loan| loan.begin_drag(Instant::now(), length));
+        DragHold(self.owner.clone().filter(|_| begun == Some(true)))
+    }
+
     /// Check cancellation without extending the native input idle deadline.
     /// An activation can race the deadline worker while still Acquiring.
     pub fn check(&self) -> Result<()> {
@@ -604,6 +651,19 @@ fn self_activated(
         && seen.focus.is_some_and(|w| allowed(w.id))
 }
 
+/// A drag's button is down; see [`Dispatch::drag`].
+#[must_use]
+pub struct DragHold(Option<Arc<Owner>>);
+impl Drop for DragHold {
+    fn drop(&mut self) {
+        if let Some(owner) = &self.0 {
+            owner.with_loan(|loan| loan.end_drag(Instant::now()));
+            // The deadline can be nearer again than the one the timer awaits.
+            desktop().changed.notify_all();
+        }
+    }
+}
+
 #[must_use]
 pub struct PendingRelease(());
 impl Drop for PendingRelease {
@@ -714,6 +774,7 @@ impl Worker {
                 last_input: now,
                 ended: now,
                 ticket,
+                drag: None,
                 restore: Some(Box::new(restore)),
                 release: Release::Request,
             });
@@ -1175,6 +1236,7 @@ mod tests {
             last_input: start,
             ended: start,
             ticket: 0,
+            drag: None,
             restore: None,
             release: Release::Request,
         }
@@ -1207,6 +1269,124 @@ mod tests {
         assert_eq!(acquiring.phase, Phase::Acquiring);
         acquiring.expire(start + MAX_BORROW_DURATION);
         assert_eq!(acquiring.phase, Phase::Draining);
+    }
+
+    /// A window `TARGET`'s program opens for what a drag carries.
+    const PICTURE: Window = Window { id: 104, pid: 10 };
+
+    fn dragging(start: Instant, length: Duration) -> Loan {
+        let mut held = loan(start);
+        held.busy = true;
+        assert!(held.begin_drag(start, length));
+        held
+    }
+
+    #[test]
+    fn a_drag_survives_the_window_its_own_program_opens_for_it() {
+        let start = Instant::now();
+        // Without a drag, a new window of the target still needs fresh proof.
+        let mut held = loan(start);
+        held.observe(Event::Open(PICTURE), 1);
+        assert_eq!(held.ticket, 0);
+
+        let mut held = dragging(start, Duration::from_millis(500));
+        let shown = [
+            Event::Open(PICTURE),
+            Event::Configure(PICTURE),
+            Event::Close(PICTURE),
+        ];
+        for (event, epoch) in shown.into_iter().zip(1..) {
+            held.observe(event, epoch);
+            assert_eq!(held.ticket, epoch, "{event:?}");
+        }
+        assert_eq!(held.phase, Phase::Holding);
+        assert!(held.owner.stopped.get().is_none());
+
+        // Once the button is up, the next window is news again.
+        held.end_drag(start);
+        held.observe(Event::Open(PICTURE), 4);
+        assert_eq!(held.ticket, 3);
+    }
+
+    #[test]
+    fn a_drag_is_still_cut_by_every_real_interruption() {
+        let start = Instant::now();
+        let length = Duration::from_millis(500);
+        for event in [
+            Event::Focus(PRIOR),
+            Event::Focus(PICTURE),
+            Event::Focus(Window { id: 99, pid: 99 }),
+            Event::Modal(TARGET),
+            Event::Modal(PICTURE),
+            Event::Menu(TARGET, true),
+            Event::Menu(PICTURE, true),
+            Event::Close(TARGET),
+            Event::Disconnected,
+        ] {
+            let mut held = dragging(start, length);
+            held.observe(event, 1);
+            assert_eq!(held.phase, Phase::Draining, "{event:?}");
+            assert_eq!(held.ticket, 0, "{event:?}");
+        }
+        // An unidentified or reopened window proves nothing about the target.
+        for event in [
+            Event::Open(TARGET),
+            Event::Open(Window { id: 0, ..TARGET }),
+            Event::Configure(TARGET),
+            Event::Focus(Window::default()),
+            Event::Menu(Window::default(), true),
+        ] {
+            let mut held = dragging(start, length);
+            held.observe(event, 1);
+            assert_eq!(held.ticket, 0, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_extends_the_wall_by_its_own_length_only() {
+        let start = Instant::now();
+        let length = Duration::from_secs(5);
+        let mut held = dragging(start, length);
+        held.expire(start + length);
+        assert_eq!(held.phase, Phase::Holding);
+        held.expire(start + length + MAX_BORROW_DURATION);
+        assert_eq!(held.phase, Phase::Draining);
+        assert_eq!(
+            held.owner.stopped.get().copied(),
+            Some("borrowed focus expired")
+        );
+
+        // The rest of the action keeps the budget it had before the press.
+        let spent = Duration::from_millis(700);
+        let mut held = loan(start);
+        held.busy = true;
+        assert!(held.begin_drag(start + spent, length));
+        held.end_drag(start + spent + length);
+        let end = start + length + MAX_BORROW_DURATION;
+        assert_eq!(held.deadline(), Some(end));
+        held.expire(end - Duration::from_nanos(1));
+        assert_eq!(held.phase, Phase::Holding);
+        held.expire(end);
+        assert_eq!(held.phase, Phase::Draining);
+    }
+
+    #[test]
+    fn a_drag_never_revives_a_loan_that_has_ended() {
+        let start = Instant::now();
+        let length = Duration::from_secs(5);
+        let mut expired = loan(start);
+        expired.busy = true;
+        assert!(!expired.begin_drag(start + MAX_BORROW_DURATION, length));
+        assert_eq!(expired.phase, Phase::Draining);
+        let mut cut = loan(start);
+        cut.observe(Event::Focus(PRIOR), 1);
+        assert!(!cut.begin_drag(start, length));
+        let mut acquiring = loan(start);
+        acquiring.phase = Phase::Acquiring;
+        assert!(!acquiring.begin_drag(start, length));
+        for held in [expired, cut, acquiring] {
+            assert!(held.drag.is_none());
+        }
     }
 
     #[test]
@@ -1673,6 +1853,56 @@ mod tests {
                 .expect("a busy worker pauses the borrowed idle clock");
             let next = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).map(|w| w.first);
             assert!(matches!(next, Ok(false)), "{next:?}");
+        })
+        .await
+        .unwrap();
+
+        // A drag past the wall whose target shows a window for what it
+        // carries. Admission holds to the end, and the action after it too.
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            worker
+                .run(|| {
+                    let dispatch = Dispatch::current();
+                    let started = Instant::now();
+                    let length = MAX_BORROW_DURATION + Duration::from_millis(200);
+                    let held = dispatch.drag(length);
+                    dispatch.admit()?;
+                    desktop().publish(Event::Open(PICTURE));
+                    while started.elapsed() < length {
+                        dispatch.admit()?;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    drop(held);
+                    desktop().publish(Event::Close(PICTURE));
+                    dispatch.admit()
+                })
+                .expect("the drag was cut short");
+            // The user takes another window while the button is down.
+            let error = worker
+                .run(|| {
+                    let dispatch = Dispatch::current();
+                    let _held = dispatch.drag(Duration::from_secs(5));
+                    dispatch.admit()?;
+                    desktop().publish(Event::Focus(PRIOR));
+                    dispatch.admit()
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains(FOCUS_MOVED), "{error:#}");
+        })
+        .await
+        .unwrap();
+
+        // So does a request that is cancelled.
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            let dispatch = Dispatch::current();
+            let _held = dispatch.drag(Duration::from_secs(5));
+            dispatch.admit().unwrap();
+            dispatch.interrupt("request ended");
+            assert!(dispatch.admit().is_err());
         })
         .await
         .unwrap();

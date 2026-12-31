@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use cua_driver_core::desktop_state::Dispatch;
+use cua_driver_core::desktop_state::{Dispatch, DragHold};
 
 /// One tool call: its deadline, whether its caller stopped waiting, and
 /// the desktop lease of the task that started it.
@@ -241,6 +241,14 @@ impl<'a> Request<'a> {
         match self.action {
             Some(action) => action.admit_hold(send)?.map_err(Into::into),
             None => self.send(send),
+        }
+    }
+
+    /// A drag is about to press its button; see [`Dispatch::drag`].
+    pub(super) fn drag(self, length: Duration) -> DragHold {
+        match self.action {
+            Some(action) => action.watch.drag(length),
+            None => Dispatch::current().drag(length),
         }
     }
 

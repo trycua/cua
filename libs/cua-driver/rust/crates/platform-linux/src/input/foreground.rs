@@ -338,7 +338,7 @@ fn run_with_deadline<T: Send + 'static>(
 /// Whether two X resource ids were allocated by the same client: the server
 /// hands each client a base and lets it fill in the bits under
 /// `resource_id_mask`.
-fn same_x11_client(a: Window, b: Window, resource_id_mask: u32) -> bool {
+pub(super) fn same_x11_client(a: Window, b: Window, resource_id_mask: u32) -> bool {
     a & !resource_id_mask == b & !resource_id_mask
 }
 

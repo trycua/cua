@@ -14,7 +14,7 @@ use crate::lanes::{DesktopLease, WindowLease};
 pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
-    request, FocusCleanupError, Mode, OnDialog, PendingRelease, Release, Worker,
+    request, DragHold, FocusCleanupError, Mode, OnDialog, PendingRelease, Release, Worker,
     MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
 pub use machine::{

@@ -115,7 +115,7 @@ pub(crate) enum Backend {
     Injected,
     /// zwlr_screencopy for outputs, verified IPC geometry for a crop.
     Wlr,
-    /// COSMIC's zcosmic_toplevel_manager_v1 activation.
+    /// Explicit raises via COSMIC's zcosmic_toplevel_manager_v1.
     Cosmic,
     /// ext-foreign-toplevel-list and ext-image-copy-capture.
     Ext,
@@ -136,17 +136,17 @@ pub(crate) const LISTING_ROUTES: [Backend; 8] = {
     [Niri, Hyprland, Umbriel, Gnome, KWin, Sway, Ext, Wlr]
 };
 
-/// Activation before focus-bound input. A KWin handle is recognised by the
-/// handle itself. The Shell helper is last: it may hold ids that a wlroots
-/// session's title match also reaches.
+/// Explicit raises and activation before focus-bound input. COSMIC only
+/// serves raises. KWin recognises its own handles. The Shell helper is last
+/// because a wlroots session's title match may also reach its ids.
 pub(crate) const ACTIVATION_ROUTES: [Backend; 8] = {
     use Backend::*;
     [KWin, Niri, Hyprland, Umbriel, Injected, Cosmic, Wlr, Gnome]
 };
 
-/// Foreground transactions with a confirmed target. Hyprland and the nested
-/// compositor have none; they are asked so that the generic protocol never
-/// acts in their session.
+/// COSMIC, Hyprland and the nested compositor decline foreground transactions
+/// but still block the generic wlroots fallback in their sessions. On COSMIC
+/// an activated window can sit beneath a layer that owns the keyboard.
 pub(crate) const FOREGROUND_ROUTES: [Backend; 8] = {
     use Backend::*;
     [Niri, Sway, Umbriel, KWin, Gnome, Cosmic, Hyprland, Injected]
@@ -468,11 +468,10 @@ mod tests {
             ACTIVATION_ROUTES,
             [KWin, Niri, Hyprland, Umbriel, Injected, Cosmic, Wlr, Gnome]
         );
-        // The generic protocol runs a foreground transaction only once none
-        // of these runs the session, so it is no entry of its own.
-        for dedicated in [Niri, Sway, Umbriel, KWin, Gnome, Hyprland, Cosmic, Injected] {
-            assert!(FOREGROUND_ROUTES.contains(&dedicated), "{dedicated:?}");
-        }
+        assert_eq!(
+            FOREGROUND_ROUTES,
+            [Niri, Sway, Umbriel, KWin, Gnome, Cosmic, Hyprland, Injected]
+        );
         assert!(!FOREGROUND_ROUTES.contains(&Wlr));
     }
 

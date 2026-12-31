@@ -508,7 +508,7 @@ pub(crate) fn typing_budget(keys: usize) -> Option<Duration> {
 
 /// Whether a loaded helper lets the driver activate an exact window.
 pub(crate) fn activates_by_helper() -> bool {
-    [Backend::KWin, Backend::Gnome, Backend::Cosmic]
+    [Backend::KWin, Backend::Gnome]
         .into_iter()
         .filter_map(Backend::compositor)
         .any(|compositor| compositor.activates_by_helper())

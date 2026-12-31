@@ -78,6 +78,27 @@ pub(super) struct Global<'a, S: 'static> {
     pub(super) qh: &'a QueueHandle<S>,
 }
 
+/// A global whose initial events are only needed after another protocol
+/// confirms support. Discard it on a matching registry removal.
+pub(super) struct DeferredGlobal {
+    registry: WlRegistry,
+    name: u32,
+    version: u32,
+}
+
+impl DeferredGlobal {
+    pub(super) fn name(&self) -> u32 {
+        self.name
+    }
+
+    pub(super) fn bind<I: Proxy + 'static, S: Dispatch<I, ()> + 'static>(
+        &self,
+        qh: &QueueHandle<S>,
+    ) -> I {
+        self.registry.bind(self.name, self.version, qh, ())
+    }
+}
+
 impl<S: 'static> Global<'_, S> {
     /// Bind this global when it is an `I`, at `max` or the advertised version.
     pub(super) fn bind<I: Proxy + 'static>(&self, max: u32) -> Option<I>
@@ -107,6 +128,17 @@ impl<S: 'static> Global<'_, S> {
     {
         if let Some(object) = self.bind(max) {
             *slot = Some(object);
+        }
+    }
+
+    /// Save a matching global for a later [`DeferredGlobal::bind`].
+    pub(super) fn defer_to<I: Proxy + 'static>(&self, slot: &mut Option<DeferredGlobal>, max: u32) {
+        if self.interface == I::interface().name {
+            *slot = Some(DeferredGlobal {
+                registry: self.registry.clone(),
+                name: self.name,
+                version: self.version.min(max),
+            });
         }
     }
 

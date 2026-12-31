@@ -8,6 +8,12 @@
 set -euo pipefail
 DESKTOP_USER="${CUA_DESKTOP_USER:-cua}"
 install -d -m 0700 -o "$DESKTOP_USER" -g "$DESKTOP_USER" /run/cua-desktop
+# Programs started without desktop.env (plain docker exec, supervisord) look
+# for the session bus at /run/user/<uid>/bus; link it to the desktop's bus
+# (#11215).
+DESKTOP_UID="$(id -u "$DESKTOP_USER")"
+install -d -m 0700 -o "$DESKTOP_USER" -g "$DESKTOP_USER" "/run/user/$DESKTOP_UID"
+ln -sfn /run/cua-desktop/bus "/run/user/$DESKTOP_UID/bus"
 install -d -m 1777 /tmp/.X11-unix /tmp/.ICE-unix
 install -d -m 0755 /var/log/supervisor
 # The system bus runs as messagebus and creates its socket here.

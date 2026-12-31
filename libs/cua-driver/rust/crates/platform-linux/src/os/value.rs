@@ -8,11 +8,12 @@ use super::{
     budget::foreground_budget,
     cursor,
     element::{
-        element_local_center, prove_token_element, refuse_if_disabled, rounded,
-        window_local_to_screen,
+        live_local_center, prove_token_element, refuse_if_disabled, rounded, window_local_to_screen,
     },
     reach::admit_keys,
-    refuse::{atspi_write, cautioned, element_refusal, input_refusal, invalid, worked},
+    refuse::{
+        atspi_write, cautioned, element_refusal, input_refusal, invalid, stale_element, worked,
+    },
     sent::{background_click, typed, Keystrokes},
     Native,
 };
@@ -244,7 +245,7 @@ impl Native {
     ) -> Result<(), Refusal> {
         let Aim { window, token } = &act.aim;
         let xid = window.id;
-        let at = element_local_center(window.pid, token, xid).map_err(input_refusal)?;
+        let at = click_point(window.pid, token, xid)?;
         let clicked = match held {
             Held::Front(front) => front.run(|req| {
                 let (x, y) = rounded(window_local_to_screen(xid, at.0, at.1)?);
@@ -307,6 +308,18 @@ impl Native {
         settle_client(act.aim.window.id, COMMIT_SETTLE);
         Ok(Committed::default())
     }
+}
+
+/// Where to click the field. An element with no such place inside its window is
+/// refused before any input: the click would land on whatever is there instead.
+fn click_point(pid: u32, token: &TokenElement, xid: u64) -> Result<(f64, f64), Refusal> {
+    live_local_center(pid, token, xid).map_err(|error| {
+        stale_element(token.index, &error).unwrap_or_else(|| {
+            let detail = format!("element [{}] cannot be clicked: {error}", token.index);
+            Refusal::new(RefusalCode::ElementNotVisible, detail)
+                .reason("element_bounds_unavailable")
+        })
+    })
 }
 
 fn typed_by(foreground: bool) -> ActionTransport {
@@ -404,7 +417,7 @@ fn pick_from_popup(
     foreground: bool,
 ) -> anyhow::Result<(Option<FocusGuardReport>, Option<String>)> {
     let (req, xid) = (hold.request(), window.id);
-    let (lx, ly) = element_local_center(window.pid, token, xid)?;
+    let (lx, ly) = click_point(window.pid, token, xid)?;
     let popup_open = || crate::atspi::options_showing_token(token);
     let escape = Keystrokes::Chord("Escape", &[]);
     let close_popup = |req: Request<'_>| -> anyhow::Result<()> {

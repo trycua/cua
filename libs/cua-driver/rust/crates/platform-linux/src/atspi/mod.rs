@@ -924,6 +924,15 @@ pub fn token_bounds(
     if let Some(bounds) = token.observed.bounds {
         return Ok(bounds);
     }
+    token_bounds_now(pid, xid, token)
+}
+
+/// Where the token's element is now, ignoring the bounds its snapshot saw.
+pub(crate) fn token_bounds_now(
+    pid: u32,
+    xid: Option<u64>,
+    token: &TokenElement,
+) -> Result<(i32, i32, u32, u32)> {
     let object = token.object()?;
     let read =
         native::element_bounds_ref(object, pid, xid.unwrap_or(0), token.observed.in_web_content);

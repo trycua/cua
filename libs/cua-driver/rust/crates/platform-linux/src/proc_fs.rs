@@ -281,17 +281,23 @@ pub(crate) fn live_process_name(pid: u32) -> Option<String> {
 /// Linux `PF_KTHREAD` (`include/linux/sched.h`) bit in `/proc/<pid>/stat` field 9.
 const PF_KTHREAD: u64 = 0x0020_0000;
 
-/// Check `/proc/<pid>/status` for `Kthread:` (Linux 6.4+), returning `None`
-/// when absent or unrecognized.
+/// Check `/proc/<pid>/status` for `Kthread:` (Linux 6.4+) or `VmSize:`
+/// (emitted only for tasks with a user-space `mm_struct`, which kernel
+/// threads lack), returning `None` when neither identifies the task.
 fn is_kernel_thread_from_status(status: &str) -> Option<bool> {
-    status.lines().find_map(|line| {
-        let value = line.strip_prefix("Kthread:")?.trim();
-        match value {
-            "1" => Some(true),
-            "0" => Some(false),
-            _ => None,
+    let mut has_vm_size = false;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("Kthread:") {
+            match value.trim() {
+                "1" => return Some(true),
+                "0" => return Some(false),
+                _ => {}
+            }
+        } else if line.starts_with("VmSize:") {
+            has_vm_size = true;
         }
-    })
+    }
+    has_vm_size.then_some(false)
 }
 
 /// Fall back to `PF_KTHREAD` in `/proc/<pid>/stat` field 9 (`flags`) for
@@ -1101,6 +1107,18 @@ pub(crate) mod tests {
             Some(false)
         );
         assert_eq!(
+            super::is_kernel_thread_from_status(
+                "Name:\tbash\nState:\tS (sleeping)\nVmSize:\t12345 kB\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            super::is_kernel_thread_from_status(
+                "Name:\tkthreadd\nState:\tS (sleeping)\nVmSize:\t12345 kB\nKthread:\t1\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
             super::is_kernel_thread_from_status("Name:\tbash\nState:\tS (sleeping)\n"),
             None
         );
@@ -1177,13 +1195,22 @@ pub(crate) mod tests {
             None,
             b"",
         );
+        // PID 7: legacy kernel (< 6.4) user-space process with VmSize: present;
+        // must be kept from status alone without reading stat.
+        write_proc(
+            7,
+            "Name:\tlegacy-vm-app\nState:\tS (sleeping)\nTgid:\t7\nPid:\t7\nPPid:\t1\nVmSize:\t12345 kB\n",
+            Some("7 (legacy-vm-app) S 1 7 7 0 -1 2129984 0"),
+            b"/usr/bin/legacy-vm-app\0",
+        );
 
         let procs = super::list_processes_in(dir.path());
         let pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
-        assert_eq!(pids, vec![1, 2, 5]);
+        assert_eq!(pids, vec![1, 2, 5, 7]);
         assert_eq!(procs[0].cmdline, "/sbin/systemd");
         assert_eq!(procs[1].name, "worker-daemon");
         assert_eq!(procs[2].name, "legacy-daemon");
+        assert_eq!(procs[3].cmdline, "/usr/bin/legacy-vm-app");
     }
 
     #[test]

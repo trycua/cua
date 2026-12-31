@@ -18,7 +18,7 @@ import type { CoreClient } from "@/bridge/core";
 import { t } from "@/i18n";
 
 import type { TaskWhere } from "./ask-first";
-import type { TreeNode } from "./spaces-tree";
+import { descendants, type TreeNode } from "./spaces-tree";
 
 /** `pool::PoolResources`. */
 export interface PoolResources {
@@ -179,11 +179,11 @@ export function reasonText(row: PlaceRow): string {
   }
 }
 
-/** The Space ids whose agents count as this computer's jobs: its own desktop and every Space made on it. */
+/** The Space ids whose agents count as this computer's jobs: its own desktop and every Space made on it, the ones its Spaces made too. */
 export function computerSpaceIds(node: TreeNode, machine: Pick<Machine, "id" | "current" | "relayId">): Set<string> {
   const ids = new Set<string>();
   if (node.space) ids.add(node.space.id);
-  for (const c of node.children) if (c.space) ids.add(c.space.id);
+  for (const c of descendants(node)) if (c.space) ids.add(c.space.id);
   ids.add(`relay:${machine.id}`);
   if (machine.current) {
     ids.add("this-mac");

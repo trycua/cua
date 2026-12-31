@@ -228,9 +228,9 @@ impl Connection {
                 };
                 let name = request.name.unwrap_or_default();
                 let arguments = request.args.unwrap_or_else(empty_object);
-                match trusted.session.call_tool(name, arguments.to_string()).await {
-                    Ok(result) => respond(
-                        serde_json::from_str(&result.raw_json).map_err(|error| {
+                match trusted.session.call_tool_json(&name, arguments).await {
+                    Ok(reply) => respond(
+                        cua_driver_core::mcp_result::readable_by_client(reply).map_err(|error| {
                             format!("trusted session returned invalid result: {error}")
                         }),
                         70,
@@ -736,6 +736,130 @@ mod session_tests {
         assert_eq!(reverse["code"], "session_owned_by_other_transport");
         assert_eq!(reverse["owner_transport"], "cli");
         assert!(ran(&daemon.send(call("start_session", label, cli)).await));
+        daemon.stop().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reply_tests {
+    //! The bytes a client reads for one `call`, and what they cost.
+
+    use super::DaemonRequest;
+    use crate::test_support::TestDaemon;
+    use serde_json::{json, Value};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::time::{Duration, Instant};
+
+    fn probe(args: Value) -> Vec<u8> {
+        let request = DaemonRequest {
+            name: Some("list_windows".into()),
+            args: Some(args),
+            observation_origin: Some(cua_driver_core::daemon::ToolObservationOrigin::Direct),
+            ..DaemonRequest::new("call")
+        };
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        line
+    }
+
+    fn window(id: u64) -> Value {
+        json!({"window_id": id, "pid": 7, "app_name": "Notes", "title": format!("Note \"{id}\"\n"),
+            "bounds": {"x": 10.5, "y": -0.1, "width": 1e3, "height": 24.0},
+            "is_on_screen": true, "z_index": null})
+    }
+
+    /// A client must not be able to tell how the daemon carries a reply. The
+    /// expected lines were read from a daemon that still rendered and parsed
+    /// each reply on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_reaches_the_client_byte_for_byte() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        for (args, expected) in [
+            (
+                json!({}),
+                r#"{"ok":true,"result":{"content":[{"text":"probe ran","type":"text"}]}}"#,
+            ),
+            (
+                json!({"image_len": 16}),
+                r#"{"ok":true,"result":{"content":[{"text":"probe ran","type":"text"},{"data":"iVBORw0KiVBORw0K","mimeType":"image/png","type":"image"}]}}"#,
+            ),
+            (
+                json!({"structured": {"windows": [window(3)]}}),
+                r#"{"ok":true,"result":{"content":[{"text":"probe ran","type":"text"}],"structuredContent":{"windows":[{"app_name":"Notes","bounds":{"height":24.0,"width":1000.0,"x":10.5,"y":-0.1},"is_on_screen":true,"pid":7,"title":"Note \"3\"\n","window_id":3,"z_index":null}]}}}"#,
+            ),
+            (
+                json!({"structured": {"windows": []}, "is_error": true}),
+                r#"{"ok":true,"result":{"content":[{"text":"probe ran","type":"text"}],"isError":true,"structuredContent":{"windows":[]}}}"#,
+            ),
+            (
+                json!({"nesting": 130}),
+                r#"{"ok":false,"error":"list_windows returned invalid SDK result JSON: recursion limit exceeded at line 1 column 204","exit_code":1}"#,
+            ),
+        ] {
+            let socket = daemon.socket();
+            let line = tokio::task::spawn_blocking(move || {
+                let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+                stream.write_all(&probe(args)).unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                line
+            })
+            .await
+            .unwrap();
+            assert_eq!(line.strip_suffix('\n'), Some(expected));
+        }
+        daemon.stop().await;
+    }
+
+    /// Run with `cargo test --release -p cua-driver reply_latency -- --ignored --nocapture`.
+    #[ignore = "local transport microbenchmark"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reply_latency() {
+        const MIB: usize = 1024 * 1024;
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        let socket = daemon.socket();
+        tokio::task::spawn_blocking(move || {
+            let windows: Vec<Value> = (0..400).map(window).collect();
+            for (label, args, rounds) in [
+                ("text only", json!({}), 5000),
+                (
+                    "400 windows",
+                    json!({"structured": {"windows": windows}}),
+                    500,
+                ),
+                ("1 MiB screenshot", json!({"image_len": MIB}), 200),
+                ("3 MiB screenshot", json!({"image_len": 3 * MIB}), 200),
+            ] {
+                let request = probe(args);
+                let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+                let mut reader = BufReader::with_capacity(MIB, stream.try_clone().unwrap());
+                let mut line = Vec::with_capacity(4 * MIB);
+                let mut times = Vec::<Duration>::with_capacity(rounds);
+                for round in 0..rounds + rounds / 10 {
+                    line.clear();
+                    let started = Instant::now();
+                    stream.write_all(&request).unwrap();
+                    reader.read_until(b'\n', &mut line).unwrap();
+                    if round >= rounds / 10 {
+                        times.push(started.elapsed());
+                    }
+                }
+                assert!(line.starts_with(br#"{"ok":true"#));
+                times.sort_unstable();
+                println!(
+                    "{label:<18} reply {:>8} B  p50 {:>10.3?}  p90 {:>10.3?}",
+                    line.len(),
+                    times[rounds / 2],
+                    times[rounds * 9 / 10],
+                );
+            }
+        })
+        .await
+        .unwrap();
         daemon.stop().await;
     }
 }

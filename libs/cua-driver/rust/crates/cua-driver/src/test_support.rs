@@ -25,9 +25,9 @@ pub async fn probe_sdk() -> (
                 idempotent: true,
                 open_world: false,
             },
-            |_| async {
+            |args| async move {
                 CALLS.fetch_add(1, Ordering::SeqCst);
-                cua_driver_core::protocol::ToolResult::text("probe ran")
+                probe_reply(&args)
             },
         );
     }
@@ -50,6 +50,28 @@ pub async fn probe_sdk() -> (
         .await
         .expect("SDK adapter");
     (driver, sdk, &CALLS)
+}
+
+/// `probe ran`, with a screenshot of `args.image_len` base64 bytes, the
+/// `args.structured` payload, one nested `args.nesting` levels deep or an error
+/// flag when the caller asks for them.
+fn probe_reply(args: &serde_json::Value) -> cua_driver_core::protocol::ToolResult {
+    use cua_driver_core::protocol::{Content, ToolResult};
+    let mut reply = ToolResult::text("probe ran");
+    if let Some(len) = args["image_len"].as_u64() {
+        reply
+            .content
+            .push(Content::image_png("iVBORw0K".repeat(len as usize / 8)));
+    }
+    if let Some(structured) = args.get("structured") {
+        reply.structured_content = Some(structured.clone());
+    }
+    if let Some(levels) = args["nesting"].as_u64() {
+        let nested = (0..levels).fold(serde_json::json!(1), |inner, _| serde_json::json!([inner]));
+        reply.structured_content = Some(serde_json::json!({"windows": [], "nested": nested}));
+    }
+    reply.is_error = args["is_error"].as_bool();
+    reply
 }
 
 /// Held by every test that owns the process-wide runtime.
@@ -81,11 +103,15 @@ impl TestDaemon {
         Self { directory, server }
     }
 
+    pub fn socket(&self) -> std::path::PathBuf {
+        self.directory.path().join("d.sock")
+    }
+
     pub async fn send(
         &self,
         request: cua_driver_core::daemon::DaemonRequest,
     ) -> cua_driver_core::daemon::DaemonResponse {
-        let socket = self.directory.path().join("d.sock");
+        let socket = self.socket();
         tokio::task::spawn_blocking(move || {
             cua_driver_core::daemon::send_request(socket.to_str().unwrap(), &request)
         })

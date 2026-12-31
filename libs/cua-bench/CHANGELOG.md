@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.78](https://github.com/trycua/cua/compare/bench-v0.4.77...bench-v0.4.78) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-bench:** prevent format_size from rounding to 1024 of a unit ([#11688](https://github.com/trycua/cua/issues/11688)) ([2e737ca](https://github.com/trycua/cua/commit/2e737ca5a3f267d89b02c177e1a32d36d345ef53))
+
+
+### Performance Improvements
+
+* **cua-bench:** build aguvis datasets 2 to 3 times faster ([#11645](https://github.com/trycua/cua/issues/11645)) ([fc45e37](https://github.com/trycua/cua/commit/fc45e37703dd15d201fed4f97ad29be077d1d11f))
+* **cua-bench:** open traces 14 times faster or more in the viewer ([#11659](https://github.com/trycua/cua/issues/11659)) ([8a75845](https://github.com/trycua/cua/commit/8a75845f2a4549457d4ac4bb2e3a03e7204da552))
+* **cua-bench:** save trace screenshots 9 times faster by keeping their PNGs ([#11652](https://github.com/trycua/cua/issues/11652)) ([5e5b711](https://github.com/trycua/cua/commit/5e5b711c87da43a77a2b312f5decd8134ac5e05c))
+
 ## [0.4.77](https://github.com/trycua/cua/compare/bench-v0.4.76...bench-v0.4.77) (2026-12-31)
 
 

@@ -224,8 +224,7 @@ impl Manifest {
                 || f.name == "."
                 || f.name == ".."
                 || f.name.contains('\0')
-                // On Windows `C:x` in a directory is a path on drive C.
-                || (f.dir.is_some() && f.name.contains(':'))
+                || f.name.contains(':')
             {
                 return Err(Error::Invalid(format!("bad file name {:?}", f.name)));
             }
@@ -398,8 +397,12 @@ mod tests {
             |m: &mut Manifest| m.files[1].id = "f0".into(),
             |m: &mut Manifest| m.files[1].id = "../x".into(),
             |m: &mut Manifest| m.name = "../w0".into(),
-            // A path on another drive, on Windows.
+            // Colons create NTFS alternate data streams on Windows.
             |m: &mut Manifest| m.files[0].name = "C:x".into(),
+            |m: &mut Manifest| {
+                m.files[1].name = "disk:stream".into();
+                m.files[1].dir = None;
+            },
             // Sizes that do not add up, or two for one content.
             |m: &mut Manifest| m.files[0].size = u64::MAX,
             |m: &mut Manifest| m.files[1].sha256 = "a".repeat(64),

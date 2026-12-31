@@ -6,6 +6,7 @@ import { buildRows } from "../src/features/thread/timeline";
 import { foldThread } from "../src/data/thread/fold";
 import { entry, ME, CLAUDE, CHECKOUT_TOOL_ROWS_WIRE } from "../src/data/demo/data";
 import { toolRowsFromTool } from "../src/data/thread/phone-protocol";
+import type { AgentMember } from "../src/data/thread/protocol";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
 
 beforeAll(installFixtureCore);
@@ -127,7 +128,7 @@ describe("the timeline", () => {
   });
 });
 
-import { firstMention, mentionRuns } from "../src/data/thread/mentions";
+import { firstMention, mentionRuns, runningAgentFor } from "../src/data/thread/mentions";
 import { parseBlocks, parseInline } from "../src/features/thread/markdown";
 
 describe("markdown in an agent's message (safe while it streams)", () => {
@@ -174,5 +175,30 @@ describe("what counts as a mention", () => {
       { t: "mention", v: "@sam" },
       { t: "text", v: "." },
     ]);
+  });
+});
+
+describe("the running agent a queued or steered message goes to", () => {
+  const agent = (name: string, status: string, handle?: string) => ({ name, status, ...(handle ? { handle } : {}) }) as AgentMember;
+  const room = [agent("claude-2", "working", "claude"), agent("codex", "working"), agent("hermes", "idle")];
+  const live = [{ agent: "claude", stage: "thinking" }];
+
+  it("is the one the text names, by its handle or its key, in any case", () => {
+    expect(runningAgentFor("@Claude go on", room, live)).toBe("claude-2");
+    expect(runningAgentFor("@claude and @claude-2, go on", room, live)).toBe("claude-2");
+    expect(runningAgentFor("go on, @codex.", room, live)).toBe("codex");
+    expect(runningAgentFor("mail me@codex the notes", room, live)).toBe("claude-2");
+  });
+
+  it("is the one the message replies to when the text names none", () => {
+    expect(runningAgentFor("go on", room, live, "agent:codex")).toBe("codex");
+    expect(runningAgentFor("go on", room, live, "agent:hermes")).toBeNull();
+    expect(runningAgentFor("@claude go on", room, live, "agent:codex")).toBe("claude-2");
+    expect(runningAgentFor("go on", room, live, "acct:sam")).toBe("claude-2");
+  });
+
+  it("is nobody while the names cannot be told yet", () => {
+    expect(runningAgentFor("@codex go on", [], live)).toBeNull();
+    expect(runningAgentFor("go on", [], live)).toBe("claude");
   });
 });

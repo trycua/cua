@@ -10,7 +10,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ensureUnlocked } from "../../auth/lock";
 import { approvalsView, cacheLine, diffLabels, type PendingApproval } from "../../core/phone";
-import { firstMention } from "../../data/thread/mentions";
+import { firstMention, handleOf, memberNamed, runningAgentFor, runningAgents } from "../../data/thread/mentions";
 import type { AgentMember, SpaceSummary } from "../../data/types";
 import { useBackend, useSpaceList, useThread, useToolRows } from "../../state/backend";
 import { usePrefs } from "../../state/prefs";
@@ -82,7 +82,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
   const listRef = useRef<FlashListRef<Row>>(null);
   const seen = useRef(0);
 
-  const nameOf = useCallback((handle: string) => thread.members.find((m) => m.name === handle)?.identity?.displayName ?? handle, [thread.members]);
+  const nameOf = useCallback((handle: string) => memberNamed(thread.members, handle)?.identity?.displayName ?? handle, [thread.members]);
   const rows = useMemo(
     () => buildRows({ items: thread.items, me: thread.me, live: thread.live, pending: thread.pending, tools, now: Date.now(), agentName: nameOf }),
     [thread.items, thread.me, thread.live, thread.pending, tools, nameOf],
@@ -146,7 +146,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
   const running = thread.live.length > 0 || thread.members.some((m) => m.status === "working");
   const mentionables: Mentionable[] = [
     ...thread.members.map<Mentionable>((m) => ({
-      handle: m.name,
+      handle: handleOf(m),
       name: m.identity?.displayName ?? m.name,
       kind: "agent",
       note: m.status === "asleep" ? "asleep" : m.status === "working" ? "working" : null,
@@ -158,23 +158,22 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
   const guest = thread.role === "guest" || space?.role === "viewer";
   const defaultTo = thread.members.length === 1 ? thread.members[0]! : null;
 
-  /** The agent that is working now (the one Steer interrupts). */
-  const runningAgent = thread.live[0]?.agent.replace(/^@/, "") ?? thread.members.find((m) => m.status === "working")?.name ?? null;
   const send = useCallback(
     async (text: string, how: SendHow = "send", withScreen = false) => {
       let t = text;
       // One agent in the room and no mention: the message is for it (an asleep agent wakes on it).
-      if (defaultTo && firstMention(t) === null) t = `@${defaultTo.name} ${t}`;
+      if (defaultTo && firstMention(t) === null) t = `@${handleOf(defaultTo)} ${t}`;
+      const repliesTo = replyTo ? (thread.entries.find((e) => e.seq === replyTo.seq)?.author.id ?? null) : null;
       await thread.post(t, {
         replyTo: replyTo?.seq ?? null,
         view: withScreen ? { kind: "desktop", app: null, title: null, windowId: null } : null,
         mode: how,
-        agent: how !== "send" ? runningAgent : null,
+        agent: how !== "send" ? runningAgentFor(t, thread.members, thread.live, repliesTo) : null,
       });
       setReplyTo(null);
       setTimeout(() => listRef.current?.scrollToEnd({ animated: !reduceMotion }), 60);
     },
-    [defaultTo, thread, replyTo, reduceMotion, runningAgent],
+    [defaultTo, thread, replyTo, reduceMotion],
   );
 
   const onScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -485,7 +484,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
           onSendWithScreen={(t) => send(t, "send", true)}
           onStop={() =>
             void backend
-              .stopAgent(spaceId, runningAgent ?? "")
+              .stopAgent(spaceId, runningAgents(thread.members, thread.live)[0] ?? "")
               .catch((e: unknown) => Alert.alert("Could not stop the agent", e instanceof Error ? e.message : String(e)))
           }
         />

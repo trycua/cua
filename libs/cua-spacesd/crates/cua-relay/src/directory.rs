@@ -1099,6 +1099,31 @@ mod tests {
         }
     }
 
+    fn assert_no_account_ref(path: &std::path::Path, account: &str) {
+        let content = std::fs::read_to_string(path).unwrap();
+        let records: Vec<serde_json::Value> = serde_json::from_str(&content).unwrap();
+        for r in &records {
+            assert_ne!(
+                r["owner"]["id"].as_str(),
+                Some(account),
+                "owner.id still references {account}"
+            );
+            for field in ["allow", "viewers", "hidden_for"] {
+                if let Some(arr) = r[field].as_array() {
+                    assert!(
+                        !arr.iter().any(|v| v.as_str() == Some(account)),
+                        "{field} still references {account}"
+                    );
+                }
+            }
+            assert_ne!(
+                r.get("host_owner").and_then(|v| v.as_str()),
+                Some(account),
+                "host_owner still references {account}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_removed_computers_id_waits_for_its_owner_while_its_spaces_are_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -1149,10 +1174,27 @@ mod tests {
             .await
             .is_err());
         d.forget_account("ada").await.unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("ada"));
+        assert_no_account_ref(&path, "ada");
         d.register(&bob, "computer-0001", None, None, true)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn forget_account_with_all_hex_name_does_not_match_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dir.json");
+        let d = Directory::open(path.clone(), 32).unwrap();
+        let (ada, bob) = (who("ada", None), who("bob", None));
+        d.register(&ada, "comp-0001", None, None, true)
+            .await
+            .unwrap();
+        d.register(&bob, "comp-0002", None, None, true)
+            .await
+            .unwrap();
+        d.remove("comp-0001").await.unwrap();
+        d.forget_account("ada").await.unwrap();
+        assert_no_account_ref(&path, "ada");
     }
 
     #[tokio::test]

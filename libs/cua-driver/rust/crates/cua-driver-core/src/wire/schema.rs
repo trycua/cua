@@ -455,6 +455,14 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
             .entry(crate::post_action_wait::POST_ACTION_WAIT_ARG)
             .or_insert_with(crate::post_action_wait::schema);
     }
+    if crate::post_action_verify::accepts(tool_name) {
+        properties
+            .entry(crate::post_action_verify::SCREENSHOT_AFTER_ARG)
+            .or_insert_with(crate::post_action_verify::screenshot_after_schema);
+        properties
+            .entry(crate::post_action_verify::INCLUDE_TREE_ARG)
+            .or_insert_with(crate::post_action_verify::include_tree_schema);
+    }
     // Dispatch checks `ui_tree_revision` before delivery (see
     // `crate::ui_tree_revision`).
     if crate::ui_tree_revision::accepts(tool_name) {

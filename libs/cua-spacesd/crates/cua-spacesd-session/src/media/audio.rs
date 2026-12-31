@@ -63,7 +63,8 @@ pub struct AudioTrackConfig {
 impl AudioTrackConfig {
     /// Samples per channel in one frame.
     pub fn frame_samples(&self) -> u16 {
-        (u64::from(self.sample_rate_hz) * u64::from(self.frame_ms) / 1000) as u16
+        let samples = u64::from(self.sample_rate_hz) * u64::from(self.frame_ms) / 1000;
+        u16::try_from(samples).unwrap_or(u16::MAX)
     }
 }
 
@@ -224,6 +225,25 @@ mod tests {
         });
         assert_eq!(pcm.bitrate_kbps, 0);
         assert!(!pcm.fec && !pcm.dtx);
+    }
+
+    #[test]
+    fn frame_samples_saturates_instead_of_wrapping() {
+        let large = AudioTrackConfig {
+            sample_rate_hz: 48_000,
+            frame_ms: 1400,
+            ..config()
+        };
+        // 48000 * 1400 / 1000 = 67200, which exceeds u16::MAX (65535).
+        assert_eq!(large.frame_samples(), u16::MAX);
+
+        let boundary = AudioTrackConfig {
+            sample_rate_hz: 48_000,
+            frame_ms: 1365,
+            ..config()
+        };
+        // 48000 * 1365 / 1000 = 65520, fits in u16.
+        assert_eq!(boundary.frame_samples(), 65520);
     }
 
     #[test]

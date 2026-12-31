@@ -639,10 +639,12 @@ fn emit_stroke(sink: &mut impl KeySink, pressed: &mut Vec<u32>, key: Key, group:
     let modifiers = key.modifier_codes();
     pressed.extend_from_slice(modifiers);
     pressed.push(key.code);
-    // Older niri honors the absolute mask; current niri forwards the real
-    // modifier key events. Press the modifiers first, then apply the mask
-    // before the chord key: applying the mask before the key presses cancels
-    // their state on niri 26.04.
+    // Right Alt, for example, can mean Alt in one layout and AltGr in another.
+    if key.group != group && !modifiers.is_empty() {
+        sink.modifiers(0, 0, 0, key.group);
+    }
+    // Press the keys first so their transitions can't cancel the mask.
+    // The mask also supplies modifiers with no usable physical key.
     for &code in modifiers {
         sink.key(code, KEY_PRESSED);
     }
@@ -1338,6 +1340,7 @@ mod tests {
         assert_eq!(
             sink.0,
             [
+                WireEvent::Modifiers(0, 0),
                 WireEvent::Key(29, KEY_PRESSED),
                 WireEvent::Key(42, KEY_PRESSED),
                 WireEvent::Modifiers(key.modifiers, 0),
@@ -1349,6 +1352,24 @@ mod tests {
             ]
         );
         assert_eq!(pressed, [29, 42, 41]);
+    }
+
+    #[test]
+    fn a_same_layout_stroke_starts_with_the_modifier_key() {
+        let key = plan_key(xkb1().unwrap(), US_DE, 1, &[], "EuroSign").unwrap();
+        let mut sink = WireRecorder::default();
+        emit_stroke(&mut sink, &mut Vec::new(), key, 1);
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Key(100, KEY_PRESSED),
+                WireEvent::Modifiers(1 << 7, 1),
+                WireEvent::Key(18, KEY_PRESSED),
+                WireEvent::Key(18, KEY_RELEASED),
+                WireEvent::Key(100, KEY_RELEASED),
+                WireEvent::Modifiers(0, 1),
+            ]
+        );
     }
 
     #[test]
@@ -1383,6 +1404,19 @@ mod tests {
         // German has no plain `grave` keysym (only a dead key).
         let grave = plan_key(xkb1().unwrap(), US_DE, 1, &[], "grave").unwrap();
         assert_eq!((grave.code, grave.group), (41, 0));
+        // Without a physical modifier there is no need for a separate
+        // layout change before setting the mask.
+        let mut sink = WireRecorder::default();
+        emit_stroke(&mut sink, &mut Vec::new(), grave, 1);
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Modifiers(0, 0),
+                WireEvent::Key(41, KEY_PRESSED),
+                WireEvent::Key(41, KEY_RELEASED),
+                WireEvent::Modifiers(0, 1),
+            ]
+        );
     }
 
     #[test]

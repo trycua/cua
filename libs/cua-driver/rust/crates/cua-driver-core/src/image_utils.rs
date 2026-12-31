@@ -407,12 +407,17 @@ fn build_lanczos3_weights(src_len: usize, dst_len: usize) -> FilterWeights {
     FilterWeights { bounds, values }
 }
 
+/// Most threads one resize uses, the calling thread included.
+#[cfg(any(not(debug_assertions), test))]
+const RESIZE_MAX_WORKERS: usize = 4;
+/// Source pixels that keep one thread busy for well over the cost of starting it.
+#[cfg(any(not(debug_assertions), test))]
+const RESIZE_PIXELS_PER_WORKER: usize = 1 << 18;
+
 /// Safe, fused row-by-row separable Lanczos3 resizer for RGBA8 buffers.
 ///
-/// Computes one vertically resampled scanline at a time in Q4 `i32` precision
-/// (matching `image`'s unclamped vertical-then-horizontal `Rgba32FImage` pass
-/// without the full-frame intermediate allocation or column-striding reads),
-/// then immediately convolves it horizontally into the output row.
+/// Output rows depend only on the source, so large frames are resized in bands
+/// on a few threads. The arithmetic is integer: every split gives the same bytes.
 #[cfg(any(not(debug_assertions), test))]
 fn resize_rgba8_lanczos3_fixed(
     src: &[u8],
@@ -421,19 +426,72 @@ fn resize_rgba8_lanczos3_fixed(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let vw = build_lanczos3_weights(sh, dh);
-    let hw = build_lanczos3_weights(sw, dw);
-    let src_stride = sw * 4;
-    let dst_stride = dw * 4;
-    let mut dst = vec![0u8; dst_stride * dh];
-    let mut acc = vec![0i32; src_stride];
+    let workers = (src.len() / 4 / RESIZE_PIXELS_PER_WORKER).min(RESIZE_MAX_WORKERS);
+    let workers = if workers > 1 {
+        workers.min(std::thread::available_parallelism().map_or(1, usize::from))
+    } else {
+        1
+    };
+    resize_rgba8_lanczos3_on(workers, src, (src_w, src_h), (dst_w, dst_h))
+}
 
-    for (out_y, dst_row) in dst.chunks_exact_mut(dst_stride).enumerate() {
-        let (top, voff, vcnt) = vw.bounds[out_y];
+#[cfg(any(not(debug_assertions), test))]
+fn resize_rgba8_lanczos3_on(
+    workers: usize,
+    src: &[u8],
+    (src_w, src_h): (u32, u32),
+    (dst_w, dst_h): (u32, u32),
+) -> Vec<u8> {
+    let vertical = build_lanczos3_weights(src_h as usize, dst_h as usize);
+    let horizontal = build_lanczos3_weights(src_w as usize, dst_w as usize);
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    let mut dst = vec![0u8; dst_stride * dst_h as usize];
+    if workers <= 1 {
+        resize_rows(src, src_stride, &vertical, &horizontal, 0, &mut dst);
+        return dst;
+    }
+
+    // Bands are small and taken on demand, so a slow core does not hold up the
+    // rest, and the calling thread finishes alone if no helper could start.
+    let band_rows = (dst_h as usize).div_ceil(workers * 4);
+    let bands = std::sync::Mutex::new(dst.chunks_mut(dst_stride * band_rows).enumerate());
+    let work = || loop {
+        let next = bands.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some((band, rows)) = next else { break };
+        let first = band * band_rows;
+        resize_rows(src, src_stride, &vertical, &horizontal, first, rows);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let helper = std::thread::Builder::new().name("cua-resize".into());
+            if helper.spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    dst
+}
+
+/// Resize into `dst`, whole output rows starting at row `first`.
+///
+/// Computes one vertically resampled scanline at a time in Q4 `i32` precision
+/// (matching `image`'s unclamped vertical-then-horizontal `Rgba32FImage` pass
+/// without the full-frame intermediate allocation or column-striding reads),
+/// then immediately convolves it horizontally into the output row.
+#[cfg(any(not(debug_assertions), test))]
+fn resize_rows(
+    src: &[u8],
+    src_stride: usize,
+    vw: &FilterWeights,
+    hw: &FilterWeights,
+    first: usize,
+    dst: &mut [u8],
+) {
+    let mut acc = vec![0i32; src_stride];
+    let rows = dst.chunks_exact_mut(hw.bounds.len() * 4);
+    for (dst_row, &(top, voff, vcnt)) in rows.zip(&vw.bounds[first..]) {
         acc.fill(LANCZOS_INTER_HALF);
         // Fold two source rows per accumulator update to halve row traffic.
         let weights = &vw.values[voff..voff + vcnt];
@@ -476,7 +534,6 @@ fn resize_rgba8_lanczos3_fixed(
             dpx[3] = (a >> LANCZOS_FINAL_SHIFT).clamp(0, 255) as u8;
         }
     }
-    dst
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
@@ -951,6 +1008,42 @@ mod tests {
             assert_eq!(at(20, 45), [0, 0, 255, 255], "BL blue");
             assert_eq!(at(60, 45), [255, 255, 0, 255], "BR yellow");
         }
+    }
+
+    #[test]
+    fn a_resize_split_over_threads_gives_the_same_bytes() {
+        let mut state = 0x9E37_79B9_u32;
+        let mut noise = |len: usize| -> Vec<u8> {
+            let next = |_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            };
+            (0..len).map(next).collect()
+        };
+        for (from, to) in [
+            ((301, 203), (120, 81)),
+            ((64, 97), (63, 96)),
+            ((17, 13), (9, 7)),
+            ((500, 3), (125, 1)),
+            ((40, 30), (80, 60)),
+        ] {
+            let src = noise((from.0 * from.1 * 4) as usize);
+            let whole = resize_rgba8_lanczos3_on(1, &src, from, to);
+            for workers in [2, 3, 4, 7] {
+                let split = resize_rgba8_lanczos3_on(workers, &src, from, to);
+                assert!(split == whole, "{from:?}->{to:?} on {workers} threads");
+            }
+        }
+
+        // Large enough for the public path to use threads.
+        let (from, to) = ((1100, 1000), (550, 500));
+        let src = noise(1100 * 1000 * 4);
+        assert!(
+            resize_rgba8_lanczos3_fixed(&src, from.0, from.1, to.0, to.1)
+                == resize_rgba8_lanczos3_on(1, &src, from, to)
+        );
     }
 
     #[test]

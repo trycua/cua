@@ -135,16 +135,29 @@ unsafe fn premultiplied(image: *const c_void, size: (usize, usize)) -> anyhow::R
 /// Convert premultiplied RGBA8 to straight alpha in place. Returns whether
 /// any pixel is visible (alpha > 0).
 fn unpremultiply(rgba: &mut [u8]) -> bool {
+    /// Pixels tested together for being opaque, as nearly all of a window is.
+    const RUN: usize = 16;
+
     let mut visible = false;
-    for pixel in rgba.chunks_exact_mut(4) {
-        let alpha = u16::from(pixel[3]);
-        if alpha == 0 {
+    for run in rgba.as_chunks_mut::<4>().0.chunks_mut(RUN) {
+        // Whole pixels, not their alpha bytes: that compiles to vector code.
+        let all = run
+            .iter()
+            .fold(u32::MAX, |all, pixel| all & u32::from_ne_bytes(*pixel));
+        if all.to_ne_bytes()[3] == 255 {
+            visible = true;
             continue;
         }
-        visible = true;
-        if alpha < 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+        for pixel in run {
+            let alpha = u16::from(pixel[3]);
+            if alpha == 0 {
+                continue;
+            }
+            visible = true;
+            if alpha < 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
             }
         }
     }
@@ -178,5 +191,38 @@ mod tests {
 
         let blank = of_window_server(&image([0; 4])).unwrap_err();
         assert!(blank.to_string().contains("fully transparent"), "{blank}");
+    }
+
+    #[test]
+    fn alpha_is_divided_out_of_every_pixel_whatever_surrounds_it() {
+        let straight = |[r, g, b, a]: [u8; 4]| {
+            let divide = |channel: u8| match u32::from(a) {
+                0 => channel,
+                alpha => ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8,
+            };
+            [divide(r), divide(g), divide(b), a]
+        };
+        // Every channel and alpha value, each at every place among opaque pixels.
+        for opaque_before in 0..17 {
+            let mut pixels = Vec::new();
+            for alpha in 0..=255 {
+                for channel in 0..=255u8 {
+                    pixels.extend(vec![[9, 8, 7, 255]; opaque_before]);
+                    pixels.push([channel, 255 - channel, channel / 2, alpha]);
+                }
+            }
+            let expected: Vec<[u8; 4]> = pixels.iter().copied().map(straight).collect();
+            let mut actual = pixels.concat();
+            assert!(unpremultiply(&mut actual));
+            assert!(actual == expected.concat(), "{opaque_before} opaque before");
+        }
+
+        // One visible pixel is found wherever it is, and none is not.
+        assert!(!unpremultiply(&mut [0; 37 * 4]));
+        for at in 0..37 {
+            let mut pixels = [0; 37 * 4];
+            pixels[at * 4 + 3] = 1;
+            assert!(unpremultiply(&mut pixels), "pixel {at}");
+        }
     }
 }

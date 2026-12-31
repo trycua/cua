@@ -3654,6 +3654,21 @@ impl Runtime for QemuRuntime {
                     (st, None)
                 }
                 Err(VmmError::NotFound(_)) => {
+                    // A cross-architecture Windows guest needs TCG by default.
+                    // Refuse before resolving an OCI disk (which can download
+                    // gigabytes). Keep the launch-time check for existing VMs
+                    // and other cases where the chosen accelerator can change.
+                    if spec.os == GuestOs::Windows
+                        && spec.effective_arch() != Arch::host()
+                        && matches!(&spec.image, ImageSource::Oci { .. })
+                    {
+                        refuse_windows_software_emulation(
+                            spec.os,
+                            self.cfg.accel.as_deref().unwrap_or("tcg"),
+                            self.cfg.accel.is_some(),
+                            spec.effective_arch(),
+                        )?;
+                    }
                     crate::disk::ensure_space(
                         &self.cfg.root,
                         crate::disk::GIB,
@@ -6223,6 +6238,77 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(VmmError::invalid("stop here"))
         }
+    }
+
+    // On Apple Silicon the x64 Windows image can only run under TCG.
+    // The resolver is the observable pull boundary, and deliberately stops
+    // before any disk, network request or VM is created.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn cross_arch_windows_is_refused_before_resolving_the_image() {
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let resolver = Arc::new(CountingResolver(Default::default()));
+        let r = QemuRuntime::new(QemuConfig {
+            root: tmp.path().join("runtime"),
+            resolver: Some(resolver.clone()),
+            preflight_tools: false,
+            ..Default::default()
+        });
+        let spec = StartSpec::new("win-x64", ImageSource::oci("example.invalid/windows:2022"))
+            .os(GuestOs::Windows)
+            .arch(Arch::X86_64);
+        let err = r.start(&spec).await.unwrap_err();
+        let pulls = resolver.0.load(Ordering::SeqCst);
+        eprintln!("x64 Windows: resolver calls={pulls}; {err}");
+        if software_emulation_allowed() {
+            assert_eq!(pulls, 1, "{err}");
+            assert!(err.to_string().contains("stop here"), "{err}");
+        } else {
+            assert_eq!(pulls, 0, "{err}");
+            assert!(
+                err.to_string().contains(ALLOW_EMULATION_ENV)
+                    && err.to_string().contains("windows:11"),
+                "{err}"
+            );
+        }
+        assert!(matches!(r.load("win-x64"), Err(VmmError::NotFound(_))));
+
+        // Native-architecture Windows and cross-architecture Linux can still
+        // reach the same resolver, as can an explicitly requested accelerator.
+        for (name, os, arch) in [
+            ("win-arm", GuestOs::Windows, Arch::Aarch64),
+            ("linux-x64", GuestOs::Linux, Arch::X86_64),
+        ] {
+            let before = resolver.0.load(Ordering::SeqCst);
+            let err = r
+                .start(
+                    &StartSpec::new(name, ImageSource::oci("example.invalid/control:1"))
+                        .os(os)
+                        .arch(arch),
+                )
+                .await
+                .unwrap_err();
+            let delta = resolver.0.load(Ordering::SeqCst) - before;
+            eprintln!("{name}: resolver calls={delta}; {err}");
+            assert_eq!(delta, 1, "{err}");
+            assert!(err.to_string().contains("stop here"), "{err}");
+        }
+
+        let explicit = QemuRuntime::new(QemuConfig {
+            root: tmp.path().join("explicit"),
+            resolver: Some(resolver.clone()),
+            preflight_tools: false,
+            accel: Some("tcg".into()),
+            ..Default::default()
+        });
+        let before = resolver.0.load(Ordering::SeqCst);
+        let err = explicit.start(&spec).await.unwrap_err();
+        let delta = resolver.0.load(Ordering::SeqCst) - before;
+        eprintln!("explicit TCG: resolver calls={delta}; {err}");
+        assert_eq!(delta, 1, "{err}");
+        assert!(err.to_string().contains("stop here"), "{err}");
     }
 
     #[tokio::test]

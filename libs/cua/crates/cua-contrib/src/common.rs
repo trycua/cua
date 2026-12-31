@@ -502,6 +502,13 @@ where
     Err(Error::Timeout(format!("{what} within {timeout:?}")))
 }
 
+/// How many polls fit in `budget` at `interval`, plus one for the final
+/// check. Saturates at `u32::MAX` instead of overflowing.
+pub fn poll_count(budget: Duration, interval: Duration) -> u32 {
+    let n = (budget.as_secs() / interval.as_secs().max(1)).max(1);
+    n.saturating_add(1).min(u64::from(u32::MAX)) as u32
+}
+
 /// Shell-quotes one argument for `sh -c`.
 pub fn sh_quote(s: &str) -> String {
     if !s.is_empty()
@@ -642,5 +649,35 @@ mod tests {
         assert_eq!(server_message(br#"{"message":"nope"}"#), "nope");
         assert_eq!(server_message(br#"{"error":{"message":"deep"}}"#), "deep");
         assert_eq!(server_message(b"plain"), "plain");
+    }
+
+    #[test]
+    fn poll_count_does_not_overflow_on_large_budgets() {
+        assert_eq!(
+            poll_count(Duration::from_secs(10), Duration::from_secs(2)),
+            6
+        );
+        assert_eq!(
+            poll_count(Duration::from_secs(0), Duration::from_secs(5)),
+            2
+        );
+        assert_eq!(poll_count(Duration::from_secs(0), Duration::ZERO), 2);
+        assert_eq!(
+            poll_count(Duration::from_millis(500), Duration::from_millis(250)),
+            2
+        );
+        assert_eq!(
+            poll_count(Duration::MAX, Duration::from_secs(1)),
+            u32::MAX,
+            "saturates instead of overflowing"
+        );
+        assert_eq!(
+            poll_count(Duration::from_secs(u64::MAX), Duration::from_secs(1)),
+            u32::MAX,
+        );
+        assert_eq!(
+            poll_count(Duration::from_secs(u32::MAX as u64), Duration::from_secs(1)),
+            u32::MAX,
+        );
     }
 }

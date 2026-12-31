@@ -115,7 +115,7 @@ impl Daytona {
     }
 
     fn polls(&self, budget: Duration) -> u32 {
-        (budget.as_secs() / self.config.poll.as_secs().max(1)).max(1) as u32 + 1
+        common::poll_count(budget, self.config.poll)
     }
 
     /// The snapshot for `spec`, built when missing (or failed). Returns its

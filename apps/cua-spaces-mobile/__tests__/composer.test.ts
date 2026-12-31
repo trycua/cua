@@ -86,6 +86,45 @@ describe("the timeline", () => {
     const tools = rows.find((r) => r.type === "tools") as { calls: { line: string }[] };
     expect(tools.calls.map((c) => c.line)).toEqual(["Ran a", "Ran b"]);
   });
+
+  describe("a message that names several agents (the daemon tasks the others on copies of it)", () => {
+    const text = "@claude @codex @reviewer review this";
+    const CODEX = { ...CLAUDE, id: "agent:codex", name: "codex" };
+    const at = now - 60_000;
+    const asks = [
+      entry(1, at, ME, text, { task: { to: "claude", session: null } }),
+      entry(2, at + 1, ME, text, { task: { to: "codex", session: null }, fanoutOf: 1 }),
+      entry(3, at + 2, ME, text, { task: { to: "reviewer", session: null }, fanoutOf: 1 }),
+    ];
+    const ran = (agent: string, afterSeq: number, atMs: number) => ({
+      afterSeq,
+      agent,
+      calls: [{ id: agent, cat: "ran", line: `Ran ${agent}`, detail: "", state: "done" as const, atMs }],
+    });
+    const build = (entries: typeof asks, tools: ReturnType<typeof ran>[] = []) =>
+      buildRows({ items: foldThread(entries, { me: ME.id }), me: ME.id, live: [], pending: [], tools, now, agentName: (h) => h });
+
+    it("shows the calls of every agent it tasked under the one message", () => {
+      const rows = build(asks, [ran("claude", 1, 30), ran("codex", 2, 10), ran("reviewer", 3, 20)]);
+      expect(rows.map((r) => r.type)).toEqual(["day", "message", "tools"]);
+      expect(rows.flatMap((r) => (r.type === "tools" ? r.calls.map((c) => c.line) : []))).toEqual(["Ran codex", "Ran reviewer", "Ran claude"]);
+    });
+
+    it("shows them when the message is itself a reply", () => {
+      const rows = build([entry(0, at - 1, CLAUDE, "Done."), { ...asks[0]!, replyTo: 0 }, asks[1]!], [ran("codex", 2, 10)]);
+      expect(rows.map((r) => r.type)).toEqual(["day", "message", "message", "tools"]);
+    });
+
+    it("quotes the message in a reply to a copy only when it is not right above", () => {
+      const rows = build([...asks, entry(4, at + 3, CODEX, "Looks good.", { replyTo: 2 }), entry(5, at + 4, CLAUDE, "One nit.", { replyTo: 1 })]);
+      expect(rows.flatMap((r) => (r.type === "message" ? [r.quote] : []))).toEqual([null, null, { author: ME.name, text }]);
+    });
+
+    it("still quotes it when only the copy is on the page read so far", () => {
+      const rows = build([asks[1]!, entry(4, at + 3, CODEX, "Looks good.", { replyTo: 2 })]);
+      expect(rows.flatMap((r) => (r.type === "message" ? [r.quote] : []))).toEqual([{ author: ME.name, text }]);
+    });
+  });
 });
 
 import { firstMention, mentionRuns } from "../src/data/thread/mentions";

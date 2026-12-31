@@ -29,6 +29,7 @@ use crate::observations::{Observations, ReadLog, SnapshotPayload};
 use crate::protocol::{Content, ToolResult};
 use crate::walk_defaults::{WalkDefaults, WalkLimits};
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 
 /// Default accessibility-node budget for a model-facing read. The platform
 /// walkers default to 2 000 (macOS) or 5 000 (Windows, Linux) nodes, which
@@ -42,8 +43,10 @@ const STATIC_TEXT_CHARS: usize = 500;
 /// Text a user reads but cannot edit, on macOS, Windows and Linux.
 const STATIC_TEXT_ROLES: [&str; 5] = ["AXStaticText", "Text", "label", "static", "paragraph"];
 
-/// Largest old-rows x new-rows product for the full LCS table.
+/// Largest old-rows x new-rows product for the exact LCS.
 const DIFF_CELL_LIMIT: usize = 6_000_000;
+/// Edits the first LCS band allows for. Most reads change fewer rows.
+const DIFF_FIRST_BAND: usize = 32;
 /// A diff larger than this share (percent) of the full markdown is not worth
 /// it: return the full read instead.
 const DIFF_MAX_PERCENT_OF_FULL: usize = 60;
@@ -1003,13 +1006,20 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
         let delta = run.map(|(_, _, delta)| delta);
         let mut ends_run = false;
         let mut used = vec![false; dels.len()];
+        // The removed rows of each identity, first one first.
+        let mut unpaired: HashMap<&str, VecDeque<usize>> = HashMap::new();
+        if !inss.is_empty() {
+            for (d, &o) in dels.iter().enumerate() {
+                unpaired.entry(&old[o].identity).or_default().push_back(d);
+            }
+        }
         for &i in inss.iter() {
-            let pair = dels
-                .iter()
-                .enumerate()
-                .find(|(d, &o)| !used[*d] && old[o].identity == new[i].identity);
+            let pair = unpaired
+                .get_mut(new[i].identity.as_str())
+                .and_then(VecDeque::pop_front);
             match pair {
-                Some((d, &o)) => {
+                Some(d) => {
+                    let o = dels[d];
                     used[d] = true;
                     ends_run |= old[o].index.is_some() && shift(o, i) != delta;
                     report.changed.push(new[i].clone());
@@ -1054,6 +1064,7 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
     Ok(report)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     Equal(usize, usize),
     Del(usize),
@@ -1082,7 +1093,9 @@ fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
     if a.len().saturating_mul(b.len()) > DIFF_CELL_LIMIT {
         sparse_diff(a, b, prefix, &mut ops)?;
     } else {
-        table_diff(a, b, prefix, &mut ops);
+        let mut ids = HashMap::new();
+        let (a, b) = (row_ids(a, &mut ids), row_ids(b, &mut ids));
+        banded_diff(&a, &b, prefix, &mut ops);
     }
     for k in 0..suffix {
         ops.push(Op::Equal(old.len() - suffix + k, new.len() - suffix + k));
@@ -1090,27 +1103,98 @@ fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
     Ok(ops)
 }
 
-fn table_diff(a: &[Row], b: &[Row], prefix: usize, ops: &mut Vec<Op>) {
-    let (n, m) = (a.len(), b.len());
-    // dp[i][j] = LCS length of a[i..] and b[j..].
-    let width = m + 1;
-    let mut dp = vec![0u32; (n + 1) * width];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i * width + j] = if same_row(&a[i], &b[j]) {
-                dp[(i + 1) * width + j + 1] + 1
-            } else {
-                dp[(i + 1) * width + j].max(dp[i * width + j + 1])
-            };
+/// Number the rows so that two are equal exactly when [`same_row`] says so.
+/// The LCS then compares integers instead of row texts.
+fn row_ids<'a>(rows: &'a [Row], ids: &mut HashMap<(usize, &'a str), u32>) -> Vec<u32> {
+    rows.iter()
+        .map(|row| {
+            let next = ids.len() as u32;
+            *ids.entry((row.indent, &row.key)).or_insert(next)
+        })
+        .collect()
+}
+
+/// `len[i][j]`, the LCS length of `a[i..]` and `b[j..]`, for the cells near the
+/// diagonal. A cell outside the band reads as 0, so no length is too large.
+struct LcsBand {
+    /// The first column kept for row 0, which moves right by one each row.
+    first: isize,
+    width: usize,
+    columns: usize,
+    len: Vec<u32>,
+}
+
+impl LcsBand {
+    /// Every path from (0, 0) to the end with at most `edits` removals and
+    /// insertions stays in the band. That is the whole table once `edits` is
+    /// `a.len() + b.len()`.
+    fn new(a: &[u32], b: &[u32], edits: usize) -> Self {
+        let (n, m) = (a.len(), b.len());
+        let spare = edits.saturating_sub(n.abs_diff(m)) / 2;
+        let columns = m + 1;
+        let mut band = Self {
+            first: -((n.saturating_sub(m) + spare) as isize),
+            width: (n.abs_diff(m) + 2 * spare + 1).min(columns),
+            columns,
+            len: Vec::new(),
+        };
+        band.len = vec![0; (n + 1) * band.width];
+        for i in (0..n).rev() {
+            let (start, below) = (band.start(i), band.start(i + 1));
+            let (rows, next) = band.len.split_at_mut((i + 1) * band.width);
+            let row = &mut rows[i * band.width..];
+            let next = &next[..band.width];
+            // A row starts where the next one does, or one column before it.
+            let shift = below - start;
+            let mut right = 0;
+            for at in (0..band.width.min(m - start)).rev() {
+                right = if a[i] == b[start + at] {
+                    next.get(at + 1 - shift).copied().unwrap_or(0) + 1
+                } else {
+                    let down = if at < shift { 0 } else { next[at - shift] };
+                    right.max(down)
+                };
+                row[at] = right;
+            }
+        }
+        band
+    }
+
+    fn start(&self, i: usize) -> usize {
+        (i as isize + self.first).clamp(0, (self.columns - self.width) as isize) as usize
+    }
+
+    fn get(&self, i: usize, j: usize) -> u32 {
+        match j.checked_sub(self.start(i)) {
+            Some(at) if at < self.width => self.len[i * self.width + at],
+            _ => 0,
         }
     }
+}
+
+/// The LCS edit script, a removal first where either edit would do.
+///
+/// A band whose own script needs no more edits than the band allows for holds
+/// every shortest script. Its lengths are then exact on all of them and too
+/// small nowhere that decides a step, so the script is the full table's.
+fn banded_diff(a: &[u32], b: &[u32], prefix: usize, ops: &mut Vec<Op>) {
+    let (n, m) = (a.len(), b.len());
+    let mut edits = n.abs_diff(m) + DIFF_FIRST_BAND;
+    let lcs = loop {
+        let band = LcsBand::new(a, b, edits);
+        let needed = n + m - 2 * band.get(0, 0) as usize;
+        if needed <= edits {
+            break band;
+        }
+        edits = needed.min(edits * 4);
+    };
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if same_row(&a[i], &b[j]) {
+        if a[i] == b[j] {
             ops.push(Op::Equal(prefix + i, prefix + j));
             i += 1;
             j += 1;
-        } else if dp[(i + 1) * width + j] >= dp[i * width + j + 1] {
+        } else if lcs.get(i + 1, j) >= lcs.get(i, j + 1) {
             ops.push(Op::Del(prefix + i));
             i += 1;
         } else {
@@ -1118,14 +1202,8 @@ fn table_diff(a: &[Row], b: &[Row], prefix: usize, ops: &mut Vec<Op>) {
             j += 1;
         }
     }
-    while i < n {
-        ops.push(Op::Del(prefix + i));
-        i += 1;
-    }
-    while j < m {
-        ops.push(Op::Ins(prefix + j));
-        j += 1;
-    }
+    ops.extend((i..n).map(|i| Op::Del(prefix + i)));
+    ops.extend((j..m).map(|j| Op::Ins(prefix + j)));
 }
 
 // Myers on the unmatched middle. Keep only short paths and limit rescans
@@ -2281,6 +2359,94 @@ mod tests {
         );
         assert_eq!(state["since_status"], "diff_too_large");
         assert_eq!(state["tree_markdown"], dense);
+    }
+
+    /// The whole LCS table, which the band has to agree with step for step.
+    fn table_diff(a: &[u32], b: &[u32]) -> Vec<Op> {
+        let (n, m) = (a.len(), b.len());
+        let mut len = vec![vec![0u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                len[i][j] = if a[i] == b[j] {
+                    len[i + 1][j + 1] + 1
+                } else {
+                    len[i + 1][j].max(len[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        let mut ops = Vec::new();
+        while i < n || j < m {
+            if i < n && j < m && a[i] == b[j] {
+                ops.push(Op::Equal(i, j));
+                (i, j) = (i + 1, j + 1);
+            } else if j == m || (i < n && len[i + 1][j] >= len[i][j + 1]) {
+                ops.push(Op::Del(i));
+                i += 1;
+            } else {
+                ops.push(Op::Ins(j));
+                j += 1;
+            }
+        }
+        ops
+    }
+
+    #[track_caller]
+    fn assert_band_is_the_table(a: &[u32], b: &[u32]) {
+        let mut ops = Vec::new();
+        banded_diff(a, b, 0, &mut ops);
+        assert!(ops == table_diff(a, b), "{a:?} -> {b:?}");
+    }
+
+    #[test]
+    fn a_band_gives_the_script_of_the_whole_table() {
+        // Every pair of short lists over three rows, ties included.
+        let lists: Vec<Vec<u32>> = (0..=4u32)
+            .flat_map(|len| {
+                (0..3u32.pow(len)).map(move |n| (0..len).map(|at| n / 3u32.pow(at) % 3).collect())
+            })
+            .collect();
+        for a in &lists {
+            for b in &lists {
+                assert_band_is_the_table(a, b);
+            }
+        }
+
+        // Longer lists, from a few edits to more than the first band holds,
+        // with rows that repeat often, sometimes or never.
+        let mut state = 1u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % below
+        };
+        for round in 0..240 {
+            let kinds = [2, 12, 100_000][round % 3];
+            let old: Vec<u32> = (0..random(160)).map(|_| random(kinds) as u32).collect();
+            let mut new = old.clone();
+            for _ in 0..[1, 6, 40, 150][round % 4] {
+                let at = random(new.len() + 1);
+                match random(4) {
+                    0 => new.insert(at, random(kinds) as u32),
+                    1 => new.rotate_left(at),
+                    2 if at < new.len() => new[at] = random(kinds) as u32,
+                    _ => drop(new.drain(at..(at + random(3)).min(new.len()))),
+                }
+            }
+            assert_band_is_the_table(&old, &new);
+        }
+    }
+
+    #[test]
+    fn changed_rows_pair_with_the_first_free_removal_of_their_identity() {
+        let old = "- [0] AXTextField \"A\" = \"1\"\n- [1] AXTextField \"B\" = \"1\"\n- [2] AXTextField \"A\" = \"2\"\n- [3] AXTextField \"A\" = \"3\"";
+        let new = "- [0] AXTextField \"A\" = \"4\"\n- [1] AXTextField \"A\" = \"5\"\n- [2] AXTextField \"C\" = \"1\"";
+        let report = diff_markdown(old, new).unwrap();
+        let indices = |rows: &[Row]| rows.iter().filter_map(|row| row.index).collect::<Vec<_>>();
+        assert_eq!(indices(&report.changed), [0, 1]);
+        assert_eq!(indices(&report.added), [2]);
+        assert_eq!(indices(&report.removed), [1, 3]);
     }
 
     #[test]

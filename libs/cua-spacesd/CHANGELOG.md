@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.10...cua-spacesd-v0.28.11) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-relay:** do not refuse a new share from a cached refusal ([#11551](https://github.com/trycua/cua/issues/11551)) ([836cd8f](https://github.com/trycua/cua/commit/836cd8f20c05a50e6d7445f3458d37a57e6405cb))
+
 ## [0.28.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.9...cua-spacesd-v0.28.10) (2026-12-30)
 
 

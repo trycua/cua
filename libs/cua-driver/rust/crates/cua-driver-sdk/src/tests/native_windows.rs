@@ -85,18 +85,15 @@ fn typed_methods_preserve_both_native_refusal_shapes() {
         json!({"status":"refused", "refusal":{"code":"surface_identity_unproven", "message":"Window is not proven"}}),
     ] {
         for tool in ["list_apps", "list_windows", "get_window_state", "click"] {
-            let result = normalize_result(
-                tool,
-                json!({
-                    "isError":true, "content":[{"type":"text","text":"Diagnostic details"}],
-                    "structuredContent":refusal
-                }),
-            )
-            .unwrap();
+            let reply = json!({
+                "isError":true, "content":[{"type":"text","text":"Diagnostic details"}],
+                "structuredContent":refusal
+            });
+            let result = normalize_result(tool, reply.clone()).unwrap();
             let error = match tool {
                 "list_apps" => result.typed_success::<ListAppsOutput>(tool).unwrap_err(),
                 "list_windows" => result.typed_success::<ListWindowsOutput>(tool).unwrap_err(),
-                "get_window_state" => result.window_state_success().unwrap_err(),
+                "get_window_state" => window_state_output(reply).unwrap_err(),
                 _ => result.typed_success::<ActionResult>(tool).unwrap_err(),
             };
             assert!(
@@ -124,7 +121,7 @@ fn typed_discovery_rejects_missing_and_malformed_success() {
             Err(DriverError::Protocol { .. })
         ));
         assert!(matches!(
-            success("get_window_state", structured).window_state_success(),
+            window_state_output(json!({"content":[],"structuredContent":structured})),
             Err(DriverError::Protocol { .. })
         ));
     }
@@ -148,10 +145,7 @@ fn snapshot_envelope() -> Value {
 
 #[test]
 fn typed_snapshot_preserves_all_images_and_observation_metadata() {
-    let output = normalize_result("get_window_state", snapshot_envelope())
-        .unwrap()
-        .window_state_success()
-        .unwrap();
+    let output = window_state_output(snapshot_envelope()).unwrap();
     assert_eq!(output.images.len(), 2);
     assert_eq!(output.images[0].data_base64, "cG5n");
     assert_eq!(output.images[1].data_base64, "bW9yZQ==");
@@ -162,6 +156,56 @@ fn typed_snapshot_preserves_all_images_and_observation_metadata() {
     );
     assert_eq!(output.degraded, Some(true));
     assert_eq!(output.truncated, Some(true));
+}
+
+/// A screenshot is megabytes of base64: the caller gets the reply's own buffer.
+#[test]
+fn typed_snapshot_takes_the_image_out_of_the_reply() {
+    let envelope = snapshot_envelope();
+    let data = |i: usize| envelope["content"][i]["data"].as_str().unwrap().as_ptr();
+    let sent = [data(0), data(1)];
+    let output = window_state_output(envelope).unwrap();
+    let received: Vec<_> = output
+        .images
+        .iter()
+        .map(|image| image.data_base64.as_ptr())
+        .collect();
+    assert_eq!(received, sent);
+}
+
+#[test]
+fn typed_snapshot_reports_what_is_wrong_with_the_reply() {
+    let mut no_array = snapshot_envelope();
+    no_array["content"] = json!({});
+    let mut bad_image = snapshot_envelope();
+    bad_image["content"][1]["data"] = Value::Null;
+    let mut no_size = snapshot_envelope();
+    no_size["structuredContent"]["screenshot_width"] = json!(1.0);
+    let mut no_metadata = snapshot_envelope();
+    no_metadata["content"] = json!([]);
+    no_metadata["structuredContent"] = json!([]);
+    for (reply, expected) in [
+        (json!([]), "tool result must be a JSON object"),
+        (no_array, "get_window_state content must be an array"),
+        (
+            bad_image,
+            "get_window_state returned a malformed image part",
+        ),
+        (
+            no_size,
+            "get_window_state image omitted valid screenshot_width",
+        ),
+        (
+            no_metadata,
+            "get_window_state response omitted structuredContent",
+        ),
+    ] {
+        let error = window_state_output(reply).unwrap_err();
+        assert!(
+            matches!(&error, DriverError::Protocol { reason } if reason == expected),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]
@@ -181,9 +225,7 @@ fn typed_snapshot_rejects_dropped_images_and_inconsistent_metadata() {
         *envelope.pointer_mut(pointer).unwrap() = value;
         assert!(
             matches!(
-                normalize_result("get_window_state", envelope)
-                    .unwrap()
-                    .window_state_success(),
+                window_state_output(envelope),
                 Err(DriverError::Protocol { .. })
             ),
             "{pointer}"
@@ -197,9 +239,10 @@ fn typed_snapshot_retains_capture_failure_and_file_only_states() {
         json!({"pid":42,"window_id":73,"screenshot_frame_valid":false,"degraded":true}),
         json!({"pid":42,"window_id":73,"screenshot_width":600,"screenshot_height":400,"screenshot_file_path":"/tmp/snapshot.png"}),
     ] {
-        let output = success("get_window_state", metadata)
-            .window_state_success()
-            .unwrap();
+        let output = window_state_output(json!({
+            "content":[], "structuredContent":metadata, "isError":false
+        }))
+        .unwrap();
         assert!(output.images.is_empty());
         assert!(
             output.screenshot_frame_valid == Some(false) || output.screenshot_file_path.is_some()

@@ -67,7 +67,7 @@ impl Server {
         Ok(server)
     }
 
-    /// A new, unmapped window of `pid`.
+    /// A new, unmapped window that says it is of `pid`.
     fn window(&mut self, pid: u32) -> anyhow::Result<u32> {
         let (conn, id) = (&self.conn, self.conn.generate_id()?);
         let at = 20 + 120 * self.windows.len() as i16;
@@ -323,8 +323,14 @@ async fn a_window_that_opens_late_is_seen_through_the_client_list() -> anyhow::R
 
 /// A warm browser that opens a tab: no user chose its window.
 #[tokio::test]
-#[ignore = "requires a bare live X11 server with MIT-SCREEN-SAVER (run under xvfb-run)"]
+#[ignore = "starts its own Xvfb"]
 async fn an_open_window_of_another_app_that_activates_itself_is_undone() -> anyhow::Result<()> {
+    const TEST: &str =
+        "os::launch::x11_tests::an_open_window_of_another_app_that_activates_itself_is_undone";
+    // One client plays both apps.
+    if !test_env::has_own_xvfb(TEST, test_env::Xvfb::TRUSTS_NET_WM_PID) {
+        return Ok(());
+    }
     let _lock = crate::test_env::x11_focus_lock().lock().await;
     let mut server = Server::open()?;
     let (atoms, pid) = (server.atoms, std::process::id());

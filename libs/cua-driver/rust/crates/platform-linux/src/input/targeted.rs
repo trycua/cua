@@ -209,9 +209,7 @@ fn atoms32(conn: &RustConnection, window: Window, name: &str, kind: impl Into<At
 }
 
 pub(crate) fn window_pid(conn: &RustConnection, window: Window) -> Option<u32> {
-    atoms32(conn, window, "_NET_WM_PID", AtomEnum::CARDINAL)
-        .first()
-        .copied()
+    crate::x11::get_window_pid(conn, window)
 }
 
 /// Where untargeted key events go when no window is active: the focus
@@ -1070,9 +1068,16 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "maps two windows on a private X11 server without a window manager"]
+    #[ignore = "starts its own Xvfb"]
     fn restacking_wakes_a_point_check_and_losing_the_target_refuses_it() -> anyhow::Result<()> {
+        use crate::test_env::{has_own_xvfb, Xvfb};
         use std::time::Instant;
+        const TEST: &str = "input::targeted::tests::\
+            restacking_wakes_a_point_check_and_losing_the_target_refuses_it";
+        // One client plays the target's process and the cover's.
+        if !has_own_xvfb(TEST, Xvfb::TRUSTS_NET_WM_PID) {
+            return Ok(());
+        }
         let (c, root) = connect()?;
         let target = c.generate_id()?;
         let cover = c.generate_id()?;

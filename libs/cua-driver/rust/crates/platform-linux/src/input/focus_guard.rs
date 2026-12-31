@@ -167,7 +167,7 @@ impl X {
     }
 
     pub(super) fn window_pid(&self, window: Window) -> Option<u32> {
-        self.first(window, self.atoms.net_wm_pid, AtomEnum::CARDINAL)
+        crate::x11::get_window_pid(&self.conn, window)
     }
 
     fn transient_for(&self, window: Window) -> Option<Window> {
@@ -907,38 +907,60 @@ fn resolve_managed_clients(
 mod own_dialog_tests {
     use super::*;
     use crate::input::handback::Owed;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use crate::test_env::Xvfb;
     use x11rb::protocol::xproto::ChangeWindowAttributesAux;
     use x11rb::wrapper::ConnectionExt as _;
 
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     fn set32(conn: &RustConnection, win: u32, name: &str, ty: AtomEnum, values: &[u32]) {
         let atom = crate::x11::get_atom(conn, name).unwrap();
         conn.change_property32(PropMode::REPLACE, win, atom, ty, values)
             .unwrap();
     }
+    /// The guard refuses background input when the owner it reads is not the
+    /// PID `list_windows` gave out.
+    #[test]
+    fn a_sandboxed_app_owns_its_windows_by_its_host_pid() {
+        // What the app calls itself in its PID namespace. Out here it is init.
+        const INNER: u32 = 1;
+        let host = std::process::id();
+        let server = Xvfb::start(&[]);
+        let (conn, screen) = RustConnection::connect(Some(&server.display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let window = |parent, popup: bool| {
+            let win = conn.generate_id().unwrap();
+            let (class, aux) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+            let aux = aux.override_redirect(u32::from(popup));
+            conn.create_window(0, win, parent, 0, 0, 50, 50, 0, class, 0, &aux)
+                .unwrap();
+            if parent == root {
+                set32(&conn, win, "_NET_WM_PID", AtomEnum::CARDINAL, &[INNER]);
+            }
+            conn.map_window(win).unwrap().check().unwrap();
+            win
+        };
+        let main = window(root, false);
+        let focused_child = window(main, false);
+        let dialog = window(root, false);
+        let menu = window(root, true);
+        let parent = [main];
+        set32(&conn, dialog, "WM_TRANSIENT_FOR", AtomEnum::WINDOW, &parent);
+        conn.get_input_focus().unwrap().reply().unwrap();
+
+        let x = X::on(RustConnection::connect(Some(&server.display)).unwrap()).unwrap();
+        for win in [main, focused_child, dialog, menu] {
+            assert_eq!(x.owner(win.into()), Some(host));
+        }
+        assert!(x.own_dialog(host, dialog));
+        assert!(!x.own_dialog(INNER, dialog));
+        assert_eq!(x.popup_pid(menu.into()), Some(host));
+        assert_eq!(x.popup_info(menu.into()).unwrap().pid, Some(host));
+    }
+
     #[test]
     fn focus_restore_leaves_focus_on_a_dialog_the_app_opened() {
-        let mut server = Server(
-            Command::new("Xvfb")
-                .args(["-displayfd", "1", "-nolisten", "tcp"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("install xvfb to run focus tests"),
-        );
-        let mut number = String::new();
-        BufReader::new(server.0.stdout.take().unwrap())
-            .read_line(&mut number)
-            .unwrap();
-        let name = format!(":{}", number.trim());
-        let (conn, screen) = RustConnection::connect(Some(&name)).unwrap();
+        let server = Xvfb::start(Xvfb::TRUSTS_NET_WM_PID);
+        let name = &server.display;
+        let (conn, screen) = RustConnection::connect(Some(name)).unwrap();
         let root = conn.setup().roots[screen].root;
         let window = |pid, transient| {
             let win = conn.generate_id().unwrap();
@@ -989,7 +1011,7 @@ mod own_dialog_tests {
             .unwrap()
             .check()
             .unwrap();
-        let x = X::on(RustConnection::connect(Some(&name)).unwrap()).unwrap();
+        let x = X::on(RustConnection::connect(Some(name)).unwrap()).unwrap();
         assert!(x.own_dialog(4242, dialog));
         assert!(x.own_dialog(4242, typed));
         for win in [sibling, foreign, pidless] {
@@ -1015,7 +1037,7 @@ mod own_dialog_tests {
         // SubstructureRedirect on the root, and the server releases a closed
         // client's selection when it gets to that disconnect, not when the
         // client drops it, so a second WM connection can get BadAccess.
-        let wm = std::sync::Arc::new(RustConnection::connect(Some(&name)).unwrap().0);
+        let wm = std::sync::Arc::new(RustConnection::connect(Some(name)).unwrap().0);
         wm.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),

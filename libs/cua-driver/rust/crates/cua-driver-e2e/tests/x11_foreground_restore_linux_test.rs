@@ -11,15 +11,18 @@
 //! The test process maps two titled toplevels: `prior`, which it activates
 //! first, and `target`, whose own connection counts key and button presses
 //! and, for the menu cases, maps an override-redirect popup a beat after the
-//! first press, as a toolkit menu is. The oracles are those events (fixture
-//! state) and the window manager's `_NET_ACTIVE_WINDOW` before and after the
-//! call (focus).
+//! first press, as a toolkit menu is. The popup of another application comes
+//! from a second process, this test run again. The oracles are those events
+//! (fixture state) and the window manager's `_NET_ACTIVE_WINDOW` before and
+//! after the call (focus).
 //!
 //! #[ignore] (needs an X11 display with a window manager). Run:
 //!   cargo test -p cua-driver-e2e --test x11_foreground_restore_linux_test -- --ignored --nocapture --test-threads=1
 
 #![cfg(target_os = "linux")]
 
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,14 +59,13 @@ fn atom(conn: &RustConnection, name: &[u8]) -> u32 {
         .atom
 }
 
-/// A white window owned by `owner` (`_NET_WM_PID`), mapped.
+/// A mapped white window of this process.
 fn map_window(
     conn: &RustConnection,
     root: Window,
     title: &str,
     (x, y, width, height): (i16, i16, u16, u16),
     aux: CreateWindowAux,
-    owner: u32,
 ) -> Window {
     let screen = &conn.setup().roots[0];
     let window = conn.generate_id().expect("allocate X11 window id");
@@ -94,7 +96,7 @@ fn map_window(
         window,
         atom(conn, b"_NET_WM_PID"),
         AtomEnum::CARDINAL,
-        &[owner],
+        &[pid()],
     )
     .expect("set _NET_WM_PID");
     // USPosition | USSize: the window manager keeps the asked-for place
@@ -117,19 +119,20 @@ fn map_window(
 }
 
 /// The target toplevel on its own connection: a thread counts the key and
-/// button presses it receives and, when `popup_owner` is set, maps a popup
-/// of that process after the first one: its own is a menu.
+/// button presses it receives and, when `expect` wants a popup, has one
+/// mapped after the first press: its own is a menu.
 struct Target {
     window: Window,
     presses: Arc<AtomicUsize>,
-    menu: Arc<AtomicUsize>,
+    menu: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Target {
-    fn map(popup_owner: Option<u32>) -> Self {
+    fn map(expect: Expect) -> Self {
         let (conn, root) = connect();
+        let mut foreign = (expect == Expect::RestoredPastForeignPopup).then(ForeignPopup::start);
         let window = map_window(
             &conn,
             root,
@@ -137,10 +140,9 @@ impl Target {
             (80, 80, 360, 240),
             CreateWindowAux::new()
                 .event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
-            pid(),
         );
         let presses = Arc::new(AtomicUsize::new(0));
-        let menu = Arc::new(AtomicUsize::new(0));
+        let menu = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let (presses, menu, stop) = (presses.clone(), menu.clone(), stop.clone());
@@ -154,22 +156,16 @@ impl Target {
                             _ => false,
                         };
                         if pressed && presses.fetch_add(1, Ordering::SeqCst) == 0 {
-                            menu_due = popup_owner.map(|_| Instant::now() + MENU_DELAY);
+                            menu_due = expect.popup().then(|| Instant::now() + MENU_DELAY);
                         }
                     }
-                    if let Some(owner) =
-                        popup_owner.filter(|_| menu_due.is_some_and(|due| Instant::now() >= due))
-                    {
+                    if menu_due.is_some_and(|due| Instant::now() >= due) {
                         menu_due = None;
-                        let popup = map_window(
-                            &conn,
-                            root,
-                            "CuaForegroundRestoreMenu",
-                            (120, 140, 160, 120),
-                            CreateWindowAux::new().override_redirect(1),
-                            owner,
-                        );
-                        menu.store(popup as usize, Ordering::SeqCst);
+                        match &mut foreign {
+                            Some(process) => process.map(),
+                            None => map_popup(&conn, root),
+                        }
+                        menu.store(true, Ordering::SeqCst);
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -193,7 +189,7 @@ impl Target {
     }
 
     fn menu_open(&self) -> bool {
-        self.menu.load(Ordering::SeqCst) != 0
+        self.menu.load(Ordering::SeqCst)
     }
 
     fn wait_menu(&self) -> bool {
@@ -211,6 +207,98 @@ impl Drop for Target {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+fn map_popup(conn: &RustConnection, root: Window) {
+    map_window(
+        conn,
+        root,
+        "CuaForegroundRestoreMenu",
+        (120, 140, 160, 120),
+        CreateWindowAux::new().override_redirect(1),
+    );
+    // The server has mapped it once it answers a later request.
+    conn.get_input_focus()
+        .expect("ask the X server")
+        .reply()
+        .expect("the popup is mapped");
+}
+
+/// Another application, which maps a popup when told to. The X server knows
+/// which process created a window, so this has to be one.
+struct ForeignPopup {
+    process: Child,
+    orders: Option<ChildStdin>,
+    said: BufReader<ChildStdout>,
+}
+
+impl ForeignPopup {
+    const TEST: &'static str = "x11_foreground_click_restores_past_another_process_popup";
+    const CHILD: &'static str = "CUA_TEST_FOREIGN_POPUP";
+    const READY: &'static str = "foreign popup ready";
+    const MAPPED: &'static str = "foreign popup mapped";
+
+    fn start() -> Self {
+        let exe = std::env::current_exe().expect("test executable");
+        let mut process = Command::new(exe)
+            .args(["--exact", Self::TEST, "--ignored", "--nocapture"])
+            .env(Self::CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the foreign popup process");
+        let mut popup = Self {
+            orders: process.stdin.take(),
+            said: BufReader::new(process.stdout.take().expect("piped stdout")),
+            process,
+        };
+        popup.wait_for(Self::READY);
+        popup
+    }
+
+    fn map(&mut self) {
+        let orders = self.orders.as_mut().expect("the process takes orders");
+        writeln!(orders, "map").expect("order the foreign popup");
+        self.wait_for(Self::MAPPED);
+    }
+
+    /// The test harness can print on the same line first.
+    fn wait_for(&mut self, message: &str) {
+        let mut line = String::new();
+        while !line.trim_end().ends_with(message) {
+            line.clear();
+            let read = self.said.read_line(&mut line).expect("read its output");
+            assert!(
+                read != 0,
+                "the foreign popup process ended before: {message}"
+            );
+        }
+    }
+
+    /// The other side: map the popup on the first order, keep it until the
+    /// orders end. False in a process that [`Self::start`] did not start.
+    fn ran() -> bool {
+        if std::env::var_os(Self::CHILD).is_none() {
+            return false;
+        }
+        let (conn, root) = connect();
+        println!("{}", Self::READY);
+        let mut orders = std::io::stdin().lines();
+        if orders.next().is_some() {
+            map_popup(&conn, root);
+            println!("{}", Self::MAPPED);
+        }
+        orders.for_each(drop);
+        true
+    }
+}
+
+impl Drop for ForeignPopup {
+    fn drop(&mut self) {
+        // It ends by itself when its orders do.
+        drop(self.orders.take());
+        let _ = self.process.wait();
     }
 }
 
@@ -307,14 +395,9 @@ enum Expect {
 }
 
 impl Expect {
-    /// The pid the popup that follows the first press says it belongs to.
-    fn popup_owner(self) -> Option<u32> {
-        match self {
-            Self::Restored => None,
-            Self::MenuKeptFocus => Some(pid()),
-            // init: never the target's process.
-            Self::RestoredPastForeignPopup => Some(1),
-        }
+    /// A popup follows the first press.
+    fn popup(self) -> bool {
+        self != Self::Restored
     }
 }
 
@@ -374,7 +457,7 @@ fn foreground_case(
         // With the post-action window watch off, the restore runs right after
         // the input, before the menu maps: only a restore that waits for a
         // late menu keeps it open.
-        let env: &[(&str, &str)] = if expect.popup_owner().is_some() {
+        let env: &[(&str, &str)] = if expect.popup() {
             &[("CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS", "0")]
         } else {
             &[]
@@ -383,14 +466,13 @@ fn foreground_case(
             .expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let desktop = Desktop::connect();
-        let target = Target::map(expect.popup_owner());
+        let target = Target::map(expect);
         let prior = map_window(
             &desktop.conn,
             desktop.root,
             "CuaForegroundRestorePrior",
             (520, 80, 360, 240),
             CreateWindowAux::new().event_mask(EventMask::EXPOSURE),
-            pid(),
         );
         desktop.activate(prior);
         assert!(
@@ -468,7 +550,6 @@ fn modal_activation(already_modal: bool) {
             title,
             (x, 80, 360, 240),
             CreateWindowAux::new().event_mask(EventMask::KEY_PRESS),
-            pid(),
         )
     };
     let dialog = map("CuaModalDialog", 80);
@@ -665,6 +746,9 @@ fn x11_foreground_type_text_that_opens_a_menu_succeeds_and_keeps_it_open() {
 #[test]
 #[ignore]
 fn x11_foreground_click_restores_past_another_process_popup() {
+    if ForeignPopup::ran() {
+        return;
+    }
     foreground_case(
         "left_click",
         Targeting::Px,

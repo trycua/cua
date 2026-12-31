@@ -209,7 +209,7 @@ impl LinuxPointerShape {
                 };
                 return Some(TopLevel {
                     id: u64::from(xid),
-                    pid: crate::x11::get_window_pid(conn, xid).ok().flatten(),
+                    pid: crate::x11::get_window_pid(conn, xid),
                     title: crate::x11::get_window_title(conn, xid).unwrap_or_default(),
                     client,
                     frame,

@@ -85,13 +85,11 @@ pub(crate) fn window_of(pid: u32) -> PidWindow {
 }
 
 /// Override-redirect windows include unrelated overlays, even unnamed
-/// screen-sized ones. A missing `_NET_WM_PID` is looked up via XRes before a
-/// popup counts as the app's.
+/// screen-sized ones. The popup may name its owner on a child only, and a
+/// sandboxed app names itself by a PID of its own namespace, so a popup that
+/// does not name `pid` is looked up via XRes before it counts as another's.
 fn is_popup_of(x: &X, popup: &PopupWindow, pid: u32) -> bool {
-    match popup.pid {
-        Some(owner) => owner == pid,
-        None => x11::window_belongs_to_pid_on(&x.conn, popup.window, pid),
-    }
+    popup.pid == Some(pid) || x11::window_belongs_to_pid_on(&x.conn, popup.window, pid)
 }
 
 fn refused(pid: u32, id: u64, code: RefusalCode, why: impl Into<Cow<'static, str>>) -> Refusal {

@@ -112,18 +112,19 @@ written capture for colour transitions (PIL or equivalent) proves coarse layout.
 What none of them prove is that a specific small control was activated. For that
 use an app that exposes a usable accessibility tree.
 
-**Windows without `_NET_WM_PID`.** Tk, many Java/AWT builds, Wine, and legacy
-Xlib/Xt clients do not publish `_NET_WM_PID`. On X11, `list_windows` then asks
-the X server's X-Resource extension (XRes 1.2 `LocalClientPID`) which local
-process created the window, so these windows still carry a `pid` and accept
-`get_window_state` / `click` by `pid` + `window_id`. The driver never guesses:
-`pid` stays `null` when XRes is missing or older than 1.2, when the client
-is remote (TCP, or SSH-forwarded with a `WM_CLIENT_MACHINE` naming another
-host), or when the X server cannot report the driver's own PID correctly
-(remote `DISPLAY`, container PID namespace). A `pid: null` window can only be
-reached through desktop scope. An SSH-forwarded client that publishes
-neither `_NET_WM_PID` nor `WM_CLIENT_MACHINE` is attributed to the local
-`ssh` process, because that is the socket peer the server sees.
+**Which process owns an X11 window.** `list_windows` asks the X server's
+X-Resource extension (XRes 1.2 `LocalClientPID`) which local process created
+the window. So a sandboxed app (Flatpak, a container) carries its host `pid`,
+not the one it has inside the sandbox and publishes as `_NET_WM_PID`, and Tk,
+many Java/AWT builds, Wine, and legacy Xlib/Xt clients, which publish none,
+carry a `pid` too. The published PID counts only when the server names no
+process: XRes is missing or older than 1.2, or the X server cannot report the
+driver's own PID correctly (remote `DISPLAY`, container PID namespace). It
+never counts for a client whose `WM_CLIENT_MACHINE` names another host, unless
+the kernel lists it as a PID of the process the server named. Otherwise `pid`
+is `null`, and the window can only be reached through desktop scope. An
+SSH-forwarded client that publishes no `WM_CLIENT_MACHINE` is attributed to the
+local `ssh` process, because that is the socket peer the server sees.
 
 **Keys while the app's own popup is open.** A Qt combo list / completer or a
 GTK/VCL menu holds a keyboard grab that makes the X server drop keys from the

@@ -50,7 +50,7 @@ fn defer_menu_button(
     windows: &mut crate::windows::OnScreenWindows,
     waited: &mut bool,
 ) -> Option<Refusal> {
-    if crate::os::popup::popup_menu_is_open(element)
+    if crate::input::ax_actions::popup_menu_is_open(element)
         || !menu_would_raise(pid, window_id, Some(&mut *windows))
     {
         return None;

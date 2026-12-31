@@ -6,7 +6,10 @@
 
 use crate::{
     ax::bindings::{raise_exact_window_of_pid, scan_dock_windows, DockRank, DockScan, DockWindow},
-    input::skylight,
+    input::{
+        ax_actions::{wait_for_ax, watch_window},
+        skylight,
+    },
     os::window_target::process_exists,
     windows::{
         is_description_indicator_shaped, overlap_area, WindowBounds, WindowDescription, WindowInfo,
@@ -14,7 +17,7 @@ use crate::{
 };
 use core_graphics::display::CGDisplay;
 use cua_driver_core::{
-    desktop_state::{desktop, spawn_blocking},
+    desktop_state::spawn_blocking,
     os::{
         await_process, borrow_window, bring_window, ActivateWindow, Activation, AppFront,
         FrontView, Refusal, RefusalCode, Requested, WindowTarget,
@@ -27,11 +30,9 @@ use std::time::{Duration, Instant};
 /// How long AppKit may lag the kernel (under 200 ms on the E2E guest) before a live pid counts as
 /// not an application.
 const APP_LOOKUP_GRACE: Duration = Duration::from_secs(1);
-const APP_LOOKUP_POLL: Duration = Duration::from_millis(20);
 /// How long a window may take to reach the screen, out of the Dock or with a
 /// switch to its Space.
 const REVEAL_TIMEOUT: Duration = Duration::from_secs(1);
-const REVEAL_POLL: Duration = Duration::from_millis(20);
 /// How long a hidden app may take to show a window before its minimized ones
 /// are looked at.
 const UNHIDE_GRACE: Duration = Duration::from_millis(300);
@@ -48,6 +49,7 @@ pub(crate) async fn bring_forward(target: &ActivateWindow) -> Result<Activation,
 fn activate(pid: u32, window: Option<u64>) -> Result<Activation, Refusal> {
     let mut app = App::running(pid as i32)?;
     let Some(window) = window else {
+        watch_window(pid as i32, 0);
         return Ok(app.bring_forward());
     };
     let id = u32::try_from(window).unwrap_or_default();
@@ -63,6 +65,7 @@ fn activate(pid: u32, window: Option<u64>) -> Result<Activation, Refusal> {
         );
         return Err(Refusal::new(RefusalCode::ForegroundUnavailable, layer).reason("not_ordinary"));
     }
+    watch_window(pid as i32, id);
     Ok(bring_window(&mut app, WindowTarget::new(pid, window)))
 }
 
@@ -122,11 +125,10 @@ impl App {
     /// Whether a user sees a window of the app within `wait`.
     fn shows_within(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
-        desktop()
-            .poll(deadline, REVEAL_POLL, || {
-                (observe_visible_windows(self.pid) > 0).then_some(())
-            })
-            .is_some()
+        wait_for_ax(deadline, || {
+            (observe_visible_windows(self.pid) > 0).then_some(())
+        })
+        .is_some()
     }
 
     /// Bring the app to the front and make sure it shows a window, out of the
@@ -168,7 +170,7 @@ impl App {
         if let Some(window) = docked {
             self.unminimize(window);
             let deadline = Instant::now() + REVEAL_TIMEOUT;
-            let restored = desktop().poll(deadline, REVEAL_POLL, || {
+            let restored = wait_for_ax(deadline, || {
                 (self.minimized(window) == Some(false)).then_some(())
             });
             if restored.is_some() {
@@ -306,7 +308,6 @@ fn running_application(pid: i32) -> Result<Retained<NSRunningApplication>, Refus
         || unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) },
         || process_exists(pid),
         APP_LOOKUP_GRACE,
-        APP_LOOKUP_POLL,
     )
 }
 
@@ -314,22 +315,18 @@ fn await_application<T>(
     mut lookup: impl FnMut() -> Option<T>,
     mut alive: impl FnMut() -> bool,
     grace: Duration,
-    poll: Duration,
 ) -> Result<T, Refusal> {
     let missing = |reason, detail| Refusal::failed(detail).reason(reason);
-    desktop()
-        .poll(Instant::now() + grace, poll, || match lookup() {
-            Some(app) => Some(Ok(app)),
-            None => {
-                (!alive()).then(|| Err(missing("process_not_found", "the process is not running")))
-            }
-        })
-        .unwrap_or_else(|| {
-            Err(missing(
-                "not_an_application",
-                "the process is not an application",
-            ))
-        })
+    wait_for_ax(Instant::now() + grace, || match lookup() {
+        Some(app) => Some(Ok(app)),
+        None => (!alive()).then(|| Err(missing("process_not_found", "the process is not running"))),
+    })
+    .unwrap_or_else(|| {
+        Err(missing(
+            "not_an_application",
+            "the process is not an application",
+        ))
+    })
 }
 
 /// Whether a user could see this window of `pid` once it is on screen.
@@ -507,14 +504,14 @@ mod tests {
             lookups += 1;
             (lookups == 3).then_some("app")
         };
-        let found = await_application(late, || true, ms(5000), Duration::ZERO);
+        let found = await_application(late, || true, ms(5000));
         assert_eq!((found.unwrap(), lookups), ("app", 3));
         let started = Instant::now();
         for (alive, grace, reason) in [
             (false, ms(5000), "process_not_found"),
             (true, ms(30), "not_an_application"),
         ] {
-            let missing = await_application(|| None::<()>, || alive, grace, ms(5));
+            let missing = await_application(|| None::<()>, || alive, grace);
             let refusal = missing.unwrap_err();
             assert_eq!(refusal.fault().unwrap().reason, Some(reason));
         }

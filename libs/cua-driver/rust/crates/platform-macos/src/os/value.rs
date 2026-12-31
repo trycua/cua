@@ -584,7 +584,7 @@ fn judge_commit(
 
 /// Whether the field has the focus, once that held.
 fn focus_settled(wait: &AxWait, timeout: Duration, mut focused: impl FnMut() -> bool) -> bool {
-    wait.until_held(timeout, FOCUS_HOLD, &mut focused) || focused()
+    ax_actions::wait_for_focus(timeout, FOCUS_HOLD, Some(wait), &mut focused) || focused()
 }
 
 impl Field {
@@ -631,12 +631,15 @@ impl Field {
     fn take_keyboard_focus(&self) -> bool {
         let element = self.element.as_ptr();
         let focused = || ax_actions::is_element_focused(self.pid, element);
-        focused()
-            || (0..2).any(|_| {
-                let wait = AxWait::arm(self.pid, &[AxSignal::FocusedElement]);
-                let _ = ax_actions::focus_element(element);
-                focus_settled(&wait, FOCUS_SETTLE, focused)
-            })
+        if focused() {
+            return true;
+        }
+        ax_actions::watch_window(self.pid, self.window);
+        (0..2).any(|_| {
+            let wait = AxWait::arm(self.pid, &[AxSignal::FocusedElement]);
+            let _ = ax_actions::focus_element(element);
+            focus_settled(&wait, FOCUS_SETTLE, focused)
+        })
     }
 
     /// Whether pid-routed keys would reach the field now: it holds keyboard

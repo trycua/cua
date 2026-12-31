@@ -81,6 +81,10 @@ impl PressProbe {
         })
     }
 
+    pub(super) fn role(&self) -> &str {
+        &self.before.role
+    }
+
     pub(super) fn value(&self) -> Option<&str> {
         self.before.value.as_deref()
     }

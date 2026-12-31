@@ -3,7 +3,7 @@
 
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
-    desktop_state::{desktop, spawn_blocking, DesktopMode, Dispatch},
+    desktop_state::{spawn_blocking, DesktopMode, Dispatch},
     os::{Attempt, DeliveryOutcome, Effect, Menu, Refusal, RefusalCode},
 };
 
@@ -24,12 +24,16 @@ use super::{
 };
 use crate::ax::bindings::{
     ax_get_window_id, copy_action_names, copy_bool_attr, copy_children, copy_element_attr,
-    copy_string_attr, kAXErrorSuccess, listed_window, perform_action, set_bool_attr_true,
-    window_of_app, AXError, AXUIElementRef, Ax,
+    copy_string_attr, listed_window, perform_action, set_bool_attr_true, window_of_app, AXError,
+    AXUIElementRef, Ax,
 };
 use crate::ax::exact_target::{owning_window_id_with_timeout, AxWindowId};
 use crate::ax::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 use crate::events::AxWait;
+use crate::input::ax_actions::{
+    settle_opened_menu, wait_for_ax, wait_for_focus, wait_for_new_menus_closed, watch_window,
+    AfterPress, MENU_SETTLE,
+};
 use crate::input::skylight::ACTIVATION_SIGNALS;
 use equivalent::{copy_cmd_modifiers, item_matches_combo, semantic_items, Combo, MAX_ITEMS};
 
@@ -204,20 +208,6 @@ unsafe fn resolve_prefix(
     Ok(bounded(current))
 }
 
-/// Longest a pressed menu item may take to open or close its menu.
-const MENU_SETTLE: Duration = Duration::from_millis(80);
-/// Longest gap between two looks at the menus when no menu event arrives.
-const MENU_TICK: Duration = Duration::from_millis(20);
-
-/// Wait until a hop's menu is on screen and its next item is `ready`: AppKit validates the items
-/// before it shows them. `before` holds the menu windows from before the press.
-fn settle_opened_menu(pid: i32, before: &[u32], mut ready: impl FnMut() -> bool) {
-    desktop().poll(Instant::now() + MENU_SETTLE, MENU_TICK, || {
-        let opened = crate::windows::new_menu_windows(pid, before).is_some_and(|open| open > 0);
-        (opened && ready()).then_some(())
-    });
-}
-
 /// What the last menu press of a path can still do to the menus on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuPress {
@@ -252,7 +242,7 @@ unsafe fn close_opened_menu(
     let open = || crate::windows::new_menu_windows(pid, menus_before);
     // A cancel sent before a late menu opens closes nothing, and one sent while
     // the chosen item still closes the menu could abort the choice.
-    desktop().poll(Instant::now() + MENU_SETTLE, MENU_TICK, || {
+    wait_for_ax(Instant::now() + MENU_SETTLE, || {
         open().is_none_or(|open| last.led_to(open)).then_some(())
     });
     if open()? == 0 {
@@ -266,7 +256,7 @@ unsafe fn close_opened_menu(
             let _ = perform_action(*child, "AXCancel");
         }
     }
-    crate::windows::wait_for_new_menus_closed(pid, menus_before)
+    wait_for_new_menus_closed(pid, menus_before)
 }
 
 /// The refusal for a path that failed after pressing a menu item, saying
@@ -326,10 +316,12 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), Refusal> {
                 MenuPress::Closing
             };
             let open = hop.then(|| crate::windows::menu_window_ids(pid).unwrap_or_default());
-            let error = perform_action(*target, action);
-            if error != kAXErrorSuccess {
-                return Err(press_failed(error));
-            }
+            let step = if hop {
+                AfterPress::Immediate
+            } else {
+                AfterPress::command(&target, &menus_before)
+            };
+            step.press(pid, &target, action).map_err(press_failed)?;
             if let Some(open) = open {
                 settle_opened_menu(pid, &open, || {
                     resolve_prefix(&app, &path[..=depth + 1], None)
@@ -397,13 +389,14 @@ fn not_in_front(window_id: u32, why: &str) -> Refusal {
 /// Make one exact window key before its menus are read. Activation alone can leave the window
 /// non-key, and macOS then disables contextual commands such as Move & Resize.
 fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), Refusal> {
+    watch_window(pid, window_id);
     let wait = AxWait::arm(pid, ACTIVATION_SIGNALS);
     if !crate::input::skylight::make_exact_window_key(pid, window_id) {
         if !app_is_front(pid, window_id) && !crate::apps::activate_pid(pid) {
             return Err(not_in_front(window_id, "its app could not be activated"));
         }
         // Both views of the front app must have followed the activation.
-        wait.until(Duration::from_millis(120), |_| {
+        wait_for_ax(Instant::now() + Duration::from_millis(120), || {
             (app_is_front(pid, window_id) && crate::apps::frontmost_pid_fresh() == Some(pid))
                 .then_some(())
         });
@@ -428,7 +421,7 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), Refusal> {
             && crate::ax::bindings::focused_window_id_of_pid(pid)
                 .is_some_and(|window| window.own == window_id)
     };
-    if !wait.until_held(ms(800), ms(120), ready) {
+    if !wait_for_focus(ms(800), ms(120), Some(&wait), ready) {
         return Err(not_in_front(window_id, "it did not stay key and frontmost"));
     }
     Ok(())
@@ -755,15 +748,16 @@ impl BackgroundMenu<'_> {
             let opened_menus = disabled();
             if !opened_menus {
                 self.check_shortcut(&target)?;
-                self.press(&target)?;
+                self.press(&target, &[])?;
             } else {
                 if primed != Some(true) {
                     return Err(self.disabled(is_save));
                 }
                 // Never fix a mismatch by silently switching documents.
                 self.require_context()?;
-                menus_before = Some(crate::windows::menu_window_ids(pid).unwrap_or_default());
-                if !self.press_in_opened_menus()? {
+                let before =
+                    menus_before.insert(crate::windows::menu_window_ids(pid).unwrap_or_default());
+                if !self.press_in_opened_menus(before)? {
                     return Err(self.disabled(is_save));
                 }
             }
@@ -773,10 +767,13 @@ impl BackgroundMenu<'_> {
             })
         })();
         if let Some(before) = menus_before {
-            // The press closes the menu; a disabled item or a failure leaves it
-            // open on the user's screen.
-            *menu_left_open =
-                close_opened_menu(&self.app, pid, &self.path[0], &before, self.last) != Some(true);
+            // A successful press already waited for dismissal. Never send
+            // AXCancel after it, even if the application is slow to close.
+            *menu_left_open = if result.is_ok() {
+                crate::windows::new_menu_windows(pid, &before) != Some(0)
+            } else {
+                close_opened_menu(&self.app, pid, &self.path[0], &before, self.last) != Some(true)
+            };
         }
         if primed.is_some() {
             // The app still believes it is active. It must have handled the press before it is told
@@ -828,21 +825,24 @@ impl BackgroundMenu<'_> {
     }
 
     /// Press the final item. The window context is read again right before it.
-    unsafe fn press(&self, item: &Ax) -> Result<(), BackgroundPressError> {
+    unsafe fn press(&self, item: &Ax, before: &[u32]) -> Result<(), BackgroundPressError> {
         let action = choose_action(&copy_action_names(**item), true)
             .ok_or_else(|| refusal("the menu item takes no menu action"))?;
+        let command = AfterPress::command(item, before);
         self.require_context()?;
         admit()?;
-        let error = perform_action(**item, action);
-        if error != kAXErrorSuccess {
-            return Err(press_failed(error).into());
-        }
+        command
+            .press(self.pid, item, action)
+            .map_err(press_failed)?;
         Ok(())
     }
 
     /// Open each level above the item, wait until it is enabled, and press it. `Ok(false)` when it,
     /// or a level above it, stays disabled; the caller closes what is left open.
-    unsafe fn press_in_opened_menus(&mut self) -> Result<bool, BackgroundPressError> {
+    unsafe fn press_in_opened_menus(
+        &mut self,
+        before: &[u32],
+    ) -> Result<bool, BackgroundPressError> {
         for depth in 0..self.path.len().saturating_sub(1) {
             let level = resolve_prefix(&self.app, &self.path[..=depth], None)?;
             let is_menu = opens_menu(*level);
@@ -862,8 +862,11 @@ impl BackgroundMenu<'_> {
                 self.require_context()?;
                 self.last = MenuPress::MayOpen;
                 admit()?;
-                opened =
-                    action.is_some_and(|action| perform_action(*level, action) == kAXErrorSuccess);
+                opened = action.is_some_and(|action| {
+                    AfterPress::Immediate
+                        .press(self.pid, &level, action)
+                        .is_ok()
+                });
             }
             if !opened {
                 if disabled() {
@@ -888,15 +891,15 @@ impl BackgroundMenu<'_> {
         }
         self.check_shortcut(&item)?;
         self.last = MenuPress::Closing;
-        self.press(&item)?;
+        self.press(&item, before)?;
         Ok(true)
     }
 }
 
 unsafe fn wait_until_enabled(item: AXUIElementRef) {
     // An item that enables sends no notice of its own. The menu and window
-    // events that come with it wake the read; ENABLE_POLL covers the rest.
-    desktop().poll(Instant::now() + ENABLE_WAIT, ENABLE_POLL, || {
+    // events that come with it wake the read.
+    wait_for_ax(Instant::now() + ENABLE_WAIT, || {
         (copy_bool_attr(item, "AXEnabled") != Some(false)).then_some(())
     });
 }
@@ -938,6 +941,7 @@ fn press_in_background(
     make_key: bool,
     menu_left_open: &mut bool,
 ) -> Result<PressedItem, BackgroundPressError> {
+    watch_window(pid, window_id);
     let _key_focus = crate::key_focus_guard::KEY_FOCUS.protect(pid, None);
     let scope = if make_key {
         make_menu_window_key(pid, window_id)?

@@ -14,7 +14,7 @@ use crate::{
         bindings::{kAXErrorSuccess, set_bool_attr_true, AXUIElementRef},
         snapshot::RetainedElement,
     },
-    events::{AxSignal, AxWait},
+    input::ax_actions::{wait_for_ax, watch_window},
     key_focus_guard::KEY_FOCUS,
 };
 use cua_driver_core::{
@@ -36,8 +36,7 @@ pub(crate) async fn focus_by_pixel(
     let pid = click.pid as i32;
     let window_id = click.window_id.map(|id| id as u32);
     let point = click.point;
-    let focused = |wait| check_focus(pid, window_id, point, target, foreground, wait);
-    let arm = || AxWait::arm(pid, &[AxSignal::FocusedElement, AxSignal::KeyWindow]);
+    let focused = |after| check_focus(pid, window_id, point, target, foreground, after);
     let background = window_id.filter(|_| !foreground);
     if let (Some(wid), Some(element)) = (background, target) {
         admit_background(
@@ -50,7 +49,7 @@ pub(crate) async fn focus_by_pixel(
     }
     // A focus click on a field that has the focus would drop its selection (Chromium's omnibox,
     // #4125).
-    if focused(None).await {
+    if focused(false).await {
         // The focus click below proves its own target.
         if let (Some(wid), None) = (background, target) {
             admit_background(pid, wid, None, BackgroundAction::WindowPointer).await?;
@@ -71,7 +70,6 @@ pub(crate) async fn focus_by_pixel(
             }
             Ok(err == kAXErrorSuccess)
         };
-        let wait = arm();
         let ax_written = run_input(move || {
             hold_focus(
                 Some(pid),
@@ -83,21 +81,19 @@ pub(crate) async fn focus_by_pixel(
         })
         .await
         .unwrap_or(false);
-        if (ax_written && focused(Some(wait)).await) || !foreground {
+        if (ax_written && focused(true).await) || !foreground {
             return Ok(true);
         }
     } else if !foreground || !DesktopMode::foreground() {
         // A successful AX write alone cannot confirm renderer focus.
-        let wait = arm();
         match click.send(os, false).await {
-            Ok(()) if focused(Some(wait)).await || !foreground => return Ok(true),
+            Ok(()) if focused(true).await || !foreground => return Ok(true),
             Err(refusal) if !foreground => return Err(refusal),
             _ => {}
         }
     }
-    let wait = arm();
     click.send(os, true).await?;
-    focused(Some(wait)).await;
+    focused(true).await;
     Ok(true)
 }
 
@@ -114,9 +110,9 @@ async fn check_focus(
     point: (f64, f64),
     target: Option<&RetainedElement>,
     foreground: bool,
-    wait: Option<AxWait<'static>>,
+    after: bool,
 ) -> bool {
-    let require_window = wait.is_none();
+    let require_window = !after;
     let target = target.cloned();
     let read = move || match &target {
         Some(target) => unsafe {
@@ -130,25 +126,29 @@ async fn check_focus(
         },
         None => focused_element_holds_point(pid, window_id, point, require_window),
     };
-    let Some(wait) = wait else {
-        return spawn_blocking(read).await.unwrap_or(false);
-    };
+    if !after {
+        return spawn_blocking(move || {
+            let focused = read();
+            if !focused {
+                watch_window(pid, window_id.unwrap_or_default());
+            }
+            focused
+        })
+        .await
+        .unwrap_or(false);
+    }
     let until = Dispatch::current().limit(Instant::now() + PX_FOCUS_SETTLE);
-    await_focus(wait, until, read).await
+    await_focus(until, read).await
 }
 
-async fn await_focus(
-    wait: AxWait<'static>,
-    until: Instant,
-    mut read: impl FnMut() -> bool + Send + 'static,
-) -> bool {
+async fn await_focus(until: Instant, mut read: impl FnMut() -> bool + Send + 'static) -> bool {
     if Instant::now() >= until {
         return false;
     }
     // A stuck AX reply cannot hold up the caller. The worker only reads
     // and cannot start another probe once the deadline passes.
     let task = spawn_blocking(move || {
-        wait.until(until.saturating_duration_since(Instant::now()), |_| {
+        wait_for_ax(until, || {
             (Instant::now() < until && read() && Instant::now() < until).then_some(())
         })
         .is_some()
@@ -316,15 +316,14 @@ mod tests {
 
     #[tokio::test]
     async fn focus_is_checked_even_without_a_notice_but_never_after_expiry() {
-        let arm = || AxWait::arm(0, &[AxSignal::FocusedElement]);
         let mut answers = [true].into_iter();
         assert!(
-            await_focus(arm(), Instant::now() + Duration::from_secs(1), move || {
+            await_focus(Instant::now() + Duration::from_secs(1), move || {
                 answers.next().unwrap()
             })
             .await
         );
-        assert!(!await_focus(arm(), Instant::now(), || panic!("late focus read")).await);
+        assert!(!await_focus(Instant::now(), || panic!("late focus read")).await);
     }
 
     #[test]

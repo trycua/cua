@@ -22,51 +22,90 @@ pub struct Finding {
     pub line: usize,
 }
 
+/// What each kind of secret looks like. None of them matches a newline.
+const SECRETS: [(&str, &str); 8] = [
+    (
+        "private key",
+        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----",
+    ),
+    ("AWS access key", r"(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    (
+        "GitHub token",
+        r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b",
+    ),
+    ("Anthropic API key", r"sk-ant-[A-Za-z0-9_\-]{20,}"),
+    (
+        "OpenAI API key",
+        r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{32,}",
+    ),
+    ("Slack token", r"xox[abposr]-[A-Za-z0-9\-]{10,}"),
+    ("Stripe secret key", r"(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
+    ("Google API key", r"AIza[0-9A-Za-z_\-]{35}\b"),
+];
+
+/// One pattern per kind, which decides whether a line holds that secret.
 fn patterns() -> &'static [(&'static str, Regex)] {
     static P: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     P.get_or_init(|| {
-        [
-            ("private key", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----"),
-            ("AWS access key", r"(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-            ("GitHub token", r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b"),
-            ("Anthropic API key", r"sk-ant-[A-Za-z0-9_\-]{20,}"),
-            ("OpenAI API key", r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{32,}"),
-            ("Slack token", r"xox[abposr]-[A-Za-z0-9\-]{10,}"),
-            ("Stripe secret key", r"(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
-            ("Google API key", r"AIza[0-9A-Za-z_\-]{35}\b"),
-        ]
-        .into_iter()
-        .map(|(k, re)| {
-            // A token starts a word, or follows a JSON escape: the `n` of
-            // `\n` is a letter, but not one of the word after it.
-            let start = if k == "private key" {
-                ""
-            } else {
-                r"(?:\b|\\[bfnrt]|\\u[0-9A-Fa-f]{4})"
-            };
-            let re = format!("{start}(?P<secret>{re})");
-            (k, Regex::new(&re).expect("valid pattern"))
-        })
-        .collect()
+        SECRETS
+            .into_iter()
+            .map(|(k, re)| {
+                // A token starts a word, or follows a JSON escape: the `n` of
+                // `\n` is a letter, but not one of the word after it.
+                let start = if k == "private key" {
+                    ""
+                } else {
+                    r"(?:\b|\\[bfnrt]|\\u[0-9A-Fa-f]{4})"
+                };
+                let re = format!("{start}(?P<secret>{re})");
+                (k, Regex::new(&re).expect("valid pattern"))
+            })
+            .collect()
     })
+}
+
+/// Finds anything shaped like a secret, wherever it stands. It matches in
+/// every line one of [`patterns`] does and in few others, and searches a whole
+/// file many times faster than they can: it leaves out the word boundaries,
+/// so every match starts with one of a few fixed prefixes.
+fn candidates() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    C.get_or_init(|| {
+        let shapes = SECRETS.map(|(_, re)| re.strip_suffix(r"\b").unwrap_or(re));
+        Regex::new(&shapes.join("|")).expect("valid pattern")
+    })
+}
+
+fn newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|b| **b == b'\n').count()
 }
 
 /// Scans `bytes` (any encoding; binary is scanned as bytes). Each line
 /// reports at most one finding.
 pub fn scan(bytes: &[u8]) -> Vec<Finding> {
     let mut out = vec![];
-    for (i, line) in bytes.split(|b| *b == b'\n').enumerate() {
-        for (kind, re) in patterns() {
-            if re.is_match(line) {
-                // `sk-ant-` also matches the generic `sk-` shape; the
-                // specific kind comes first and wins.
-                out.push(Finding { kind, line: i + 1 });
-                break;
-            }
+    let mut rest = bytes;
+    let mut line = 1;
+    // Only the lines with a candidate are worth a look at every pattern.
+    while let Some(hit) = candidates().find(rest) {
+        let start = rest[..hit.start()]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
+        line += newlines(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.iter().position(|b| *b == b'\n');
+        let text = &rest[..end.unwrap_or(rest.len())];
+        // `sk-ant-` also matches the generic `sk-` shape; the specific kind
+        // comes first and wins.
+        if let Some((kind, _)) = patterns().iter().find(|(_, re)| re.is_match(text)) {
+            out.push(Finding { kind, line });
         }
-        if out.len() >= 32 {
+        let Some(end) = end.filter(|_| out.len() < 32) else {
             break;
-        }
+        };
+        rest = &rest[end + 1..];
+        line += 1;
     }
     out
 }
@@ -92,6 +131,9 @@ fn string_end(rest: &[u8]) -> usize {
 /// string it is in. Returns the kinds found, in order.
 pub fn redact_line(line: &mut [u8]) -> Vec<&'static str> {
     let mut kinds = vec![];
+    if !candidates().is_match(line) {
+        return kinds;
+    }
     for (kind, re) in patterns() {
         let spans: Vec<(usize, usize)> = re
             .captures_iter(line)
@@ -174,7 +216,7 @@ pub fn scan_reader(mut r: impl std::io::Read) -> std::io::Result<Option<Finding>
                 ..f
             }));
         }
-        line += buf.iter().filter(|b| **b == b'\n').count();
+        line += newlines(&buf);
         buf = rest;
     }
     Ok(None)
@@ -281,6 +323,82 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(got.line, 200_001);
         assert!(scan_reader(&b"nothing here\n"[..]).unwrap().is_none());
+    }
+
+    /// Searching a whole text for candidates finds what trying every pattern
+    /// on every line does.
+    #[test]
+    fn candidates_hide_nothing_the_patterns_find() {
+        let tokens = [
+            format!("-----BEGIN {} KEY-----", "RSA PRIVATE"),
+            format!("AK{}{}", "IA", "ABCDEFGHIJKLMNOP"),
+            format!("gh{}_{}", "s", "A1".repeat(18)),
+            format!("github_{}_{}", "pat", "a_".repeat(30)),
+            format!("sk-{}-{}", "ant", "api03-ABCDEFGHIJKLMN"),
+            format!("sk-{}-{}", "proj", "Ab_-".repeat(8)),
+            format!("xo{}-{}", "xb", "1234567890"),
+            format!("rk_{}_{}", "live", "a1".repeat(8)),
+            format!("AI{}{}", "za", "b".repeat(35)),
+        ];
+        let around: [&[u8]; 14] = [
+            b"\n",
+            b"\n",
+            b" ",
+            b"\"",
+            b"\\n",
+            b"\\u0001",
+            b"\\",
+            b"x",
+            b"_",
+            b"-",
+            b"\r\n",
+            "é".as_bytes(),
+            "—".as_bytes(),
+            b"\xff",
+        ];
+        let mut state = 0x9e37_79b9_u32;
+        let mut pick = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % n
+        };
+        let (mut found, mut clean) = (0, 0);
+        for _ in 0..4000 {
+            let mut text = vec![];
+            for _ in 0..pick(12) {
+                if pick(3) == 0 {
+                    // Whole, or cut short at either end.
+                    let token = tokens[pick(tokens.len())].as_bytes();
+                    let from = pick(2) * pick(token.len());
+                    let to = token.len() - pick(2) * pick(token.len() - from);
+                    text.extend_from_slice(&token[from..to]);
+                } else {
+                    text.extend_from_slice(around[pick(around.len())]);
+                }
+            }
+            let shown = String::from_utf8_lossy(&text);
+            let mut want = vec![];
+            for (i, line) in text.split(|b| *b == b'\n').enumerate() {
+                let kind = patterns().iter().find(|(_, re)| re.is_match(line));
+                let redacted = redact_line(&mut line.to_vec());
+                assert_eq!(redacted.first(), kind.map(|(kind, _)| kind), "{shown:?}");
+                match kind {
+                    Some((kind, _)) => want.push(Finding { kind, line: i + 1 }),
+                    None => clean += 1,
+                }
+            }
+            assert_eq!(scan(&text), want, "{shown:?}");
+            found += want.len();
+        }
+        assert!(found > 1000 && clean > 1000, "{found} {clean}");
+    }
+
+    #[test]
+    fn a_scan_stops_after_32_findings() {
+        let text = format!("notes\nAK{}{}\n", "IA", "ABCDEFGHIJKLMNOP").repeat(40);
+        let lines: Vec<usize> = scan(text.as_bytes()).iter().map(|f| f.line).collect();
+        assert_eq!(lines, (1..=32).map(|i| i * 2).collect::<Vec<_>>());
     }
 
     #[test]

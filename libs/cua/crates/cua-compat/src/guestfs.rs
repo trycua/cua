@@ -8,6 +8,7 @@ use cua_spacesd_client::pb;
 use cua_spacesd_client::transport::Transport;
 use futures_util::{Stream, StreamExt};
 use http::StatusCode;
+use memchr::memmem;
 use sha2::Digest;
 
 /// A guest file error: the HTTP status it maps to and the message.
@@ -502,8 +503,8 @@ pub struct Part {
 pub struct Multipart<S> {
     body: S,
     buf: BytesMut,
-    /// `\r\n--boundary`
-    delim: Vec<u8>,
+    /// `\r\n--boundary`, searched for in every byte of the body.
+    delim: memmem::Finder<'static>,
     state: MpState,
     eof: bool,
 }
@@ -528,7 +529,7 @@ where
         Self {
             body,
             buf: BytesMut::new(),
-            delim: format!("\r\n--{boundary}").into_bytes(),
+            delim: memmem::Finder::new(&format!("\r\n--{boundary}")).into_owned(),
             state: MpState::Preamble,
             eof: false,
         }
@@ -551,10 +552,6 @@ where
         }
     }
 
-    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-        hay.windows(needle.len()).position(|w| w == needle)
-    }
-
     /// Advances to the next part; `None` after the last one.
     pub async fn next_part(&mut self) -> Result<Option<Part>, String> {
         loop {
@@ -566,8 +563,8 @@ where
                 }
                 MpState::Preamble => {
                     // The first delimiter may lack the leading CRLF.
-                    let first = &self.delim[2..];
-                    if let Some(i) = Self::find(&self.buf, first) {
+                    let first = &self.delim.needle()[2..];
+                    if let Some(i) = memmem::find(&self.buf, first) {
                         let _ = self.buf.split_to(i + first.len());
                         self.state = MpState::Headers;
                     } else {
@@ -592,7 +589,7 @@ where
                         return Ok(None);
                     }
                     let end = loop {
-                        if let Some(i) = Self::find(&self.buf, b"\r\n\r\n") {
+                        if let Some(i) = memmem::find(&self.buf, b"\r\n\r\n") {
                             break i;
                         }
                         if self.buf.len() > MAX_PART_HEADERS {
@@ -635,16 +632,16 @@ where
             return Ok(None);
         }
         loop {
-            if let Some(i) = Self::find(&self.buf, &self.delim) {
+            if let Some(i) = self.delim.find(&self.buf) {
                 if i > 0 {
                     return Ok(Some(self.buf.split_to(i).freeze()));
                 }
-                let _ = self.buf.split_to(self.delim.len());
+                let _ = self.buf.split_to(self.delim.needle().len());
                 self.state = MpState::Headers;
                 return Ok(None);
             }
             // Keep a tail that could be the start of the delimiter.
-            let keep = self.delim.len() - 1;
+            let keep = self.delim.needle().len() - 1;
             if self.buf.len() > keep {
                 let n = self.buf.len() - keep;
                 return Ok(Some(self.buf.split_to(n).freeze()));

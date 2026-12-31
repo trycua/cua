@@ -64,6 +64,16 @@ fn background_focus_next(foreground: bool, result: Result<(), &Refusal>) -> Focu
     }
 }
 
+/// Match the window pixels used by the click. Without a screenshot, let the
+/// click report its own refusal instead of checking focus at an unscaled point.
+fn native_focus_point(os: &Native, click: &FocusClick<'_>, foreground: bool) -> Option<(f64, f64)> {
+    let pid = click.pid as i32;
+    let window_id = click.window_id.map(|id| id as u32);
+    os.screenshot_scale(&click.call(foreground), pid, window_id)
+        .ok()
+        .map(|ratio| (click.point.0 * ratio, click.point.1 * ratio))
+}
+
 /// Focus the widget at a point, preserving the selection of an already focused field.
 pub(super) async fn focus_by_pixel(
     os: &Native,
@@ -73,7 +83,11 @@ pub(super) async fn focus_by_pixel(
 ) -> Result<FocusOutcome, Refusal> {
     let pid = click.pid as i32;
     let window_id = click.window_id.map(|id| id as u32);
-    let point = click.point;
+    let point = if target.is_none() {
+        native_focus_point(os, &click, foreground)
+    } else {
+        None
+    };
     let focused = |wait| check_focus(pid, window_id, point, target, foreground, wait);
     let arm = || AxWait::arm(pid, &[AxSignal::FocusedElement, AxSignal::KeyWindow]);
     let background = window_id.filter(|_| !foreground);
@@ -155,7 +169,7 @@ const PX_FOCUS_SETTLE: Duration = Duration::from_millis(120);
 async fn check_focus(
     pid: i32,
     window_id: Option<u32>,
-    point: (f64, f64),
+    point: Option<(f64, f64)>,
     target: Option<&RetainedElement>,
     foreground: bool,
     wait: Option<AxWait<'static>>,
@@ -172,7 +186,9 @@ async fn check_focus(
                 foreground,
             )
         },
-        None => focused_element_holds_point(pid, window_id, point, require_window),
+        None => point.is_some_and(|point| {
+            focused_element_holds_point(pid, window_id, point, require_window)
+        }),
     };
     let Some(wait) = wait else {
         return spawn_blocking(read).await.unwrap_or(false);
@@ -344,6 +360,37 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn focus_preflight_checks_the_same_native_window_point_as_the_click() {
+        let os = Native {
+            state: Arc::new(State::new(false, true, None)),
+        };
+        let parent = Call::parse(&json!({"session": "focus-scale"}));
+        let check = |native, foreground| {
+            let click = FocusClick {
+                pid: 1,
+                window_id: Some(2),
+                point: (200.0, 300.0),
+                parent: &parent,
+                native,
+            };
+            native_focus_point(&os, &click, foreground)
+        };
+        assert_eq!(check(false, false), None);
+        assert_eq!(check(true, false), Some((200.0, 300.0)));
+        os.state.snapshots.publish_for_session(
+            1,
+            2,
+            AxSnapshot::from_nodes(&[]),
+            parent.session(),
+            Some(2.0),
+        );
+        for foreground in [false, true] {
+            assert_eq!(check(false, foreground), Some((400.0, 600.0)));
+            assert_eq!(check(true, foreground), Some((200.0, 300.0)));
+        }
+    }
 
     #[test]
     fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {

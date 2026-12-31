@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.30](https://github.com/trycua/cua/compare/cua-sdk-v0.36.29...cua-sdk-v0.36.30) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua:** copy Python SDK payloads to Rust in bulk ([#11573](https://github.com/trycua/cua/issues/11573)) ([76a950f](https://github.com/trycua/cua/commit/76a950fc5e1e630af8f3624bd53353cd9b8cdef3))
+
 ## [0.36.29](https://github.com/trycua/cua/compare/cua-sdk-v0.36.28...cua-sdk-v0.36.29) (2026-12-30)
 
 

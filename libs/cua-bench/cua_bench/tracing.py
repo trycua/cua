@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from datasets import Dataset, Features
 from datasets import Image as HFImage
 from datasets import Sequence, Value
-from PIL import Image
+from PIL import ExifTags, Image
 
 
 def _jsonable(value: Any) -> Any:
@@ -39,6 +39,27 @@ def _dump(payload: Dict[str, Any]) -> str:
             except (TypeError, ValueError):
                 entries[str(key)] = repr(value)
         return json.dumps(entries)
+
+
+def _png(data: bytes | bytearray) -> bytes:
+    """The image file ``data`` as PNG: a PNG screenshot unchanged, else converted.
+
+    Compressing a screenshot again takes many times longer than decoding it.
+    Raises for a file that does not decode, which would make the trace unreadable.
+    """
+    with Image.open(BytesIO(data)) as image:
+        image.load()
+        if (
+            image.format == "PNG"
+            and image.mode in ("RGB", "RGBA")
+            and "transparency" not in image.info
+            # ``datasets`` turns an image with an orientation when it reads it.
+            and image.getexif().get(ExifTags.Base.Orientation) is None
+        ):
+            return bytes(data)
+        out = BytesIO()
+        image.convert("RGBA").save(out, format="PNG")
+        return out.getvalue()
 
 
 class Tracing:
@@ -120,7 +141,7 @@ class Tracing:
                 }
             )
 
-            # Convert inputs to a format compatible with HF Image feature (prefer PIL Images)
+            # Convert inputs to a format compatible with HF Image feature
             def _row_adapter(r: Dict[str, Any]) -> Dict[str, Any]:
                 imgs = r.get("data_images") or []
                 adapted = []
@@ -128,8 +149,7 @@ class Tracing:
                     if isinstance(img, Image.Image):
                         adapted.append(img)
                     elif isinstance(img, (bytes, bytearray)):
-                        pil = Image.open(BytesIO(img)).convert("RGBA")
-                        adapted.append(pil)
+                        adapted.append({"bytes": _png(img), "path": None})
                     else:
                         raise ValueError(f"Unsupported image type: {type(img)}")
                 out = dict(r)
@@ -199,7 +219,6 @@ class Tracing:
                     # Generate hash-based filename
                     img_bytes = BytesIO()
                     img.save(img_bytes, format="PNG")
-                    img_bytes.seek(0)
                     img_data = img_bytes.getvalue()
 
                     # Create hash from image data
@@ -208,21 +227,18 @@ class Tracing:
                     img_path = imgs_dir / img_filename
 
                     # Save PNG file
-                    img.save(str(img_path), format="PNG")
+                    img_path.write_bytes(img_data)
 
                     # Store relative path
                     image_paths.append(f"{imgs_reference}/{img_filename}")
                 elif isinstance(img, (bytes, bytearray)):
-                    # Convert bytes to PIL first
-                    pil_img = Image.open(BytesIO(img)).convert("RGBA")
-
                     # Generate hash-based filename
                     img_hash = hashlib.sha256(img).hexdigest()[:16]
                     img_filename = f"{img_hash}.png"
                     img_path = imgs_dir / img_filename
 
                     # Save PNG file
-                    pil_img.save(str(img_path), format="PNG")
+                    img_path.write_bytes(_png(img))
 
                     # Store relative path
                     image_paths.append(f"{imgs_reference}/{img_filename}")
@@ -250,7 +266,7 @@ class Tracing:
     def _filter_dataset_by_events(self, dataset: Dataset, filter_events: List[str]) -> Dataset:
         """Filter dataset to only include rows with specified event_name values."""
         filtered_indices = [
-            i for i, row in enumerate(dataset) if row["event_name"] in filter_events
+            i for i, name in enumerate(dataset["event_name"]) if name in filter_events
         ]
         filtered_dataset = dataset.select(filtered_indices)
         print(f"  Filtered to {len(filtered_dataset)} rows with events: {', '.join(filter_events)}")

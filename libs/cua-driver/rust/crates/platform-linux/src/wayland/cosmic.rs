@@ -30,34 +30,60 @@ use super::{is_inject_mode, is_wayland};
 use crate::input::Request;
 use crate::routes::Outcome;
 
-use self::protocol::ext_foreign_toplevel_handle_v1::{
-    self as ext_handle, ExtForeignToplevelHandleV1,
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+    ext_foreign_toplevel_handle_v1::{self as ext_handle, ExtForeignToplevelHandleV1},
+    ext_foreign_toplevel_list_v1::{
+        self as ext_list, ExtForeignToplevelListV1, EVT_TOPLEVEL_OPCODE,
+    },
 };
-use self::protocol::ext_foreign_toplevel_list_v1::{
-    self as ext_list, ExtForeignToplevelListV1, EVT_TOPLEVEL_OPCODE,
+
+use self::protocol::info::{
+    zcosmic_toplevel_handle_v1::{self as cosmic_handle, ZcosmicToplevelHandleV1},
+    zcosmic_toplevel_info_v1::{self as cosmic_info, ZcosmicToplevelInfoV1},
 };
-use self::protocol::zcosmic_toplevel_handle_v1::{self as cosmic_handle, ZcosmicToplevelHandleV1};
-use self::protocol::zcosmic_toplevel_info_v1::{self as cosmic_info, ZcosmicToplevelInfoV1};
-use self::protocol::zcosmic_toplevel_manager_v1::{
+use self::protocol::management::zcosmic_toplevel_manager_v1::{
     self as cosmic_manager, ZcosmicToplevelManagerV1,
 };
 
-pub(super) mod protocol {
-    use wayland_client;
-    use wayland_client::protocol::*;
+// XML from pop-os/cosmic-protocols at 7410f60f26c711ee4b69e42453cb913fbfeb1922.
+mod protocol {
+    use wayland_protocols::ext::foreign_toplevel_list::v1::client as ext_list;
+    use wayland_protocols::ext::workspace::v1::client as ext_workspace;
 
-    pub mod __interfaces {
-        use wayland_client::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("protocol/cosmic-toplevels.xml");
+    macro_rules! client_protocol {
+        ($name:ident, $xml:literal, [$($dependency:ident),*]) => {
+            pub(super) mod $name {
+                use wayland_client;
+                use wayland_client::protocol::*;
+                $(use super::$dependency::*;)*
+
+                pub(super) mod __interfaces {
+                    use wayland_client::protocol::__interfaces::*;
+                    $(use super::super::$dependency::__interfaces::*;)*
+                    wayland_scanner::generate_interfaces!($xml);
+                }
+                use self::__interfaces::*;
+                wayland_scanner::generate_client_code!($xml);
+            }
+        };
     }
-    use self::__interfaces::*;
-    wayland_scanner::generate_client_code!("protocol/cosmic-toplevels.xml");
+
+    client_protocol!(workspace, "protocol/cosmic-workspace-unstable-v1.xml", []);
+    client_protocol!(
+        info,
+        "protocol/cosmic-toplevel-info-unstable-v1.xml",
+        [ext_list, ext_workspace, workspace]
+    );
+    client_protocol!(
+        management,
+        "protocol/cosmic-toplevel-management-unstable-v1.xml",
+        [ext_workspace, workspace, info]
+    );
 }
 
-/// `zcosmic_toplevel_handle_v1.state` value that means the toplevel is active.
-const STATE_ACTIVATED: u32 = 2;
-/// `zcosmic_toplevel_manager_v1.capabilities` value for the activate request.
-const CAPABILITY_ACTIVATE: u32 = 2;
+const STATE_ACTIVATED: u32 = cosmic_handle::State::Activated as u32;
+const CAPABILITY_ACTIVATE: u32 =
+    cosmic_manager::ZcosmicToplelevelManagementCapabilitiesV1::Activate as u32;
 
 /// Whether this session is a COSMIC desktop we can address through its own
 /// toplevel protocols. Other Wayland compositors (and the nested
@@ -101,8 +127,11 @@ struct State {
 impl Globals for State {
     fn global(&mut self, global: Global<'_, Self>) {
         global.bind_to(&mut self.ext_manager, 1);
-        global.bind_to(&mut self.info, 2);
-        global.bind_to(&mut self.manager, 4);
+        // Version 1 creates its own handles instead of extending the ext list.
+        if global.version() >= 2 {
+            global.bind_to(&mut self.info, 2);
+        }
+        global.bind_to(&mut self.manager, 1);
         if let Some(seat) = global.bind(7) {
             self.seats.add(seat);
         }
@@ -168,6 +197,7 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
                     state.cosmic_states.remove(&cosmic_id);
                 }
             }
+            _ => {}
         }
     }
 }
@@ -181,20 +211,14 @@ impl Dispatch<ZcosmicToplevelHandleV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            cosmic_handle::Event::State { state: raw } => {
-                let values: Vec<u32> = raw
-                    .chunks_exact(4)
-                    .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                state
-                    .cosmic_states
-                    .insert(handle.id().protocol_id(), values);
-            }
-            // State, geometry, titles and app ids of the extension handle are
-            // read from the ext handle this one belongs to; `Closed` on the
-            // extension is paired with the ext handle's own `Closed`.
-            _ => {}
+        if let cosmic_handle::Event::State { state: raw } = event {
+            let values = raw
+                .chunks_exact(4)
+                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            state
+                .cosmic_states
+                .insert(handle.id().protocol_id(), values);
         }
     }
 }
@@ -255,7 +279,7 @@ impl State {
     fn activate_allowed(&self) -> bool {
         self.capabilities
             .as_ref()
-            .is_none_or(|caps| caps.contains(&CAPABILITY_ACTIVATE))
+            .is_some_and(|caps| caps.contains(&CAPABILITY_ACTIVATE))
     }
 }
 

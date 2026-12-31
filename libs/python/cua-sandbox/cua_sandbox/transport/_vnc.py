@@ -11,8 +11,7 @@ from __future__ import annotations
 
 import queue
 import socket
-import tempfile
-from pathlib import Path
+from io import BytesIO
 from typing import Any, Optional
 
 #: Seconds to wait for the VNC server in each call. vncdotool's default is forever.
@@ -37,11 +36,23 @@ def _dial(addresses: list[str], port: int, password: Optional[str]) -> Any:
     from twisted.internet.defer import maybeDeferred
     from twisted.python.failure import Failure
     from vncdotool import api
-    from vncdotool.client import VNCDoToolFactory
+    from vncdotool.client import VNCDoToolClient, VNCDoToolFactory
 
     left = iter(addresses)
 
+    class Client(VNCDoToolClient):
+        def copyScreen(self) -> Any:
+            """A copy of the next full update. vncdotool's captureScreen encodes the
+            image on the reactor thread, which every other connection waits for."""
+
+            def copy(_: Any) -> Any:
+                assert self.screen is not None
+                return self.screen.copy()  # later updates are painted into the original
+
+            return self.refreshScreen().addCallback(copy)
+
     class Factory(VNCDoToolFactory):
+        protocol = Client
         connector: Any = None
         closing = False
 
@@ -132,12 +143,17 @@ def connect(host: str, port: int, password: Optional[str]) -> Any:
     return client
 
 
-def capture(client: Any) -> bytes:
-    """The screen as PNG."""
-    with tempfile.TemporaryDirectory(prefix="cua-vnc-") as directory:
-        path = Path(directory) / "screen.png"
-        client.captureScreen(str(path))
-        return path.read_bytes()
+def capture(client: Any, format: str, quality: int) -> bytes:
+    """The screen as JPEG of that quality, or as PNG for any other format."""
+    image = client.copyScreen()
+    data = BytesIO()
+    if format.lower() in ("jpeg", "jpg"):
+        if image.mode != "RGB":  # JPEG has no alpha channel
+            image = image.convert("RGB")
+        image.save(data, format="JPEG", quality=quality)
+    else:
+        image.save(data, format="PNG")
+    return data.getvalue()
 
 
 def screen_size(client: Any) -> dict[str, int]:

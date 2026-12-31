@@ -638,7 +638,7 @@ mod tests {
             let _ = tx.send(frame.msg);
             let answer = answer.clone();
             Box::pin(async move {
-                link.reply(frame.id, answer, &[]);
+                link.reply(frame.id, answer, &[]).await;
             })
         });
         let quiet: Handler = Arc::new(|_, _, _| Box::pin(async {}));

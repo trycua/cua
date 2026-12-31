@@ -5,7 +5,7 @@ use cua_sdk::{
     FrameSink, HttpHeader, McpConfig, MediaBridge, MediaEvent, MediaSession, PairingCode,
     SpaceStreamTicket, SpacesdHttpHeader, VideoFrame,
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -149,6 +149,67 @@ async fn frames_waiting_for_a_stuck_sink_are_bounded_in_bytes() {
     .await;
     let stats = session.stats();
     assert_eq!(stats.frames + stats.frames_dropped, FRAMES);
+}
+
+/// The network task waits for a stuck sink and takes no control message. The
+/// host is told once the queue is full, everything it took still goes out in
+/// order, and so does the close behind it.
+#[tokio::test]
+async fn control_messages_behind_a_stuck_sink_are_bounded_and_the_close_is_kept() {
+    // More than the 1024 that wait for the sink.
+    const EVENTS: usize = 1100;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/media", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for _ in 0..EVENTS {
+            ws.send(Message::Text(r#"{"type":"stats"}"#.into()))
+                .await
+                .unwrap();
+        }
+        let mut texts = Vec::new();
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => texts.push(text.to_string()),
+                Some(Ok(Message::Close(_))) => return texts,
+                other => panic!("the socket ended without a close: {other:?}"),
+            }
+        }
+    });
+    let sink = Arc::new(Gate::default());
+    let _end = OpenAtEnd(sink.open.clone());
+    let session = attach(&url, sink.clone()).await;
+    let outgoing = session.outgoing();
+
+    let mut taken = Vec::new();
+    let refused = loop {
+        let text = taken.len().to_string();
+        match session.send_control(text.clone()) {
+            Ok(()) => taken.push(text),
+            Err(e) => break e,
+        }
+        assert!(taken.len() < 1_000_000, "the queue has no bound");
+        // The network task takes some until it is stuck itself.
+        if taken.len() % 256 == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    assert!(
+        matches!(&refused, cua_sdk::CuaError::Transport(m) if m.contains("1024")),
+        "{refused:?}"
+    );
+    assert!(!outgoing.is_closed());
+
+    drop(session);
+    sink.open.store(true, Ordering::SeqCst);
+    let got = tokio::time::timeout(Duration::from_secs(20), server)
+        .await
+        .expect("the close arrives")
+        .unwrap();
+    assert!(got == taken, "{} of {}", got.len(), taken.len());
+    until("the socket is closed", || outgoing.is_closed()).await;
+    assert!(!outgoing.send_text("late".into()));
 }
 
 #[test]

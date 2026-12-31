@@ -761,7 +761,7 @@ mod tests {
                 Msg::Snapshot { at: pos } if trimmed => assert_eq!(*pos, at(1)),
                 other => panic!("sent {other:?}"),
             }
-            laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+            laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]).await;
             assert_quiet(&mut requests).await;
             assert_eq!(standing(&node).await, (at(1), at(1), 0));
         }
@@ -789,7 +789,7 @@ mod tests {
                 base: at(1),
                 at_ms: 0,
             }];
-            laptop.reply(f.id, Msg::Fenced { eras }, &[]);
+            laptop.reply(f.id, Msg::Fenced { eras }, &[]).await;
             assert_quiet(&mut requests).await;
             assert_eq!(node.inner.st.lock().await.eras.owner(), owner);
         }
@@ -843,7 +843,7 @@ mod tests {
                     },
                     _ => unreachable!(),
                 };
-                laptop.reply(f.id, reply, &[]);
+                laptop.reply(f.id, reply, &[]).await;
                 tokio::time::timeout(Duration::from_secs(1), ship)
                     .await
                     .unwrap()
@@ -914,7 +914,7 @@ mod tests {
             matches!(&f.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].pos == at(1)),
             "sent {f:?}"
         );
-        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), finish)
             .await
             .unwrap()
@@ -943,7 +943,7 @@ mod tests {
             matches!(&f2.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].pos == at(2)),
             "sent {f2:?}"
         );
-        laptop.reply(f2.id, Msg::Ack { applied: at(2) }, &[]);
+        laptop.reply(f2.id, Msg::Ack { applied: at(2) }, &[]).await;
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(node.inner.shipping.lock().unwrap().is_empty());
 
@@ -974,7 +974,7 @@ mod tests {
             matches!(&f3.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].pos == at(3)),
             "sent {f3:?}"
         );
-        laptop.reply(f3.id, Msg::Ack { applied: at(3) }, &[]);
+        laptop.reply(f3.id, Msg::Ack { applied: at(3) }, &[]).await;
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(node.inner.shipping.lock().unwrap().is_empty());
     }
@@ -998,7 +998,7 @@ mod tests {
         let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
         let f = requests.recv().await.unwrap();
         tokio::time::sleep(Duration::from_millis(4)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1014,7 +1014,7 @@ mod tests {
         let f = requests.recv().await.unwrap();
         assert!(matches!(&f.msg, Msg::Append { records, .. } if records.len() == 2));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(3) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(3) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1029,7 +1029,7 @@ mod tests {
         let f = requests.recv().await.unwrap();
         assert!(matches!(&f.msg, Msg::Snapshot { at: p } if *p == at(4)));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1044,7 +1044,7 @@ mod tests {
         let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
         let f = requests.recv().await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(5) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(5) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1062,7 +1062,7 @@ mod tests {
         let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
         let f = requests.recv().await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(7) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(7) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1112,7 +1112,7 @@ mod tests {
         // SimNet's `sleep_until` may still step by a 1 ms timer-wheel tick, so
         // check that the 0.5 ms fractional component is preserved.
         tokio::time::advance(Duration::from_micros(500)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1163,7 +1163,7 @@ mod tests {
             "sent {f:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1190,7 +1190,7 @@ mod tests {
             "sent {f:?}"
         );
         tokio::time::sleep(Duration::from_millis(4)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(2) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(2) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1221,7 +1221,7 @@ mod tests {
             "sent {f:?}"
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(3) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(3) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1235,7 +1235,7 @@ mod tests {
         let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
         let f = requests.recv().await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1265,7 +1265,7 @@ mod tests {
             "sent {f:?}"
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
-        laptop.reply(f.id, Msg::Ack { applied: at(5) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(5) }, &[]).await;
         tokio::time::timeout(Duration::from_secs(1), ship)
             .await
             .unwrap()
@@ -1317,7 +1317,7 @@ mod tests {
         let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
         let f = requests.recv().await.unwrap();
         assert_eq!(f.msg, Msg::Snapshot { at: at(1) });
-        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]).await;
         ship.await.unwrap();
         assert!(requests.try_recv().is_err(), "sent once");
         // Its answer is not yet its word that nothing waits there.

@@ -106,7 +106,7 @@ childProcess.spawnSync = (command, args, options) => {
   } else if (args.includes("--out-dir")) {
     const output = args[args.indexOf("--out-dir") + 1];
     mkdirSync(output, { recursive: true });
-    writeFileSync(join(output, "cua_driver_sdk.py"), 'def _uniffi_future_dropped_callback(handle):\r\n    eventloop.call_soon(_uniffi_cancel_task, task)  \r\n');
+    writeFileSync(join(output, "cua_driver_sdk.py"), 'def _uniffi_future_dropped_callback(handle):\r\n    eventloop.call_soon(_uniffi_cancel_task, task)  \r\n' + (process.env.CUA_TEST_PYTHON_EXTRA ?? ""));
     writeFileSync(join(output, "cua_driver_contract.py"),
       Array(5).fill("effect:typing.Optional[CursorEffectSetting]\r\n").join("") +
       Array(2).fill("        if value == CursorEffectSetting.ON:\r\n").join(""));
@@ -191,6 +191,48 @@ def test_windows_generator_preserves_paths_and_canonical_normalization(tmp_path:
     assert 'crateName: "cua_driver_sdk"' in (native / "cua_driver_contract-ffi.ts").read_text()
     python = driver / "python" / "src" / "cua_driver" / "_native.py"
     assert "eventloop.call_soon_threadsafe(_uniffi_cancel_task, task)" in python.read_text()
+
+
+# The writer emitted by the pinned UniFFI 0.31 Python template.
+UNIFFI_BUFFER_WRITER = """\
+class _UniffiRustBufferBuilder:
+    @contextlib.contextmanager
+    def _reserve(self, num_bytes):
+        if self.rbuf.len + num_bytes > self.rbuf.capacity:
+            self.rbuf = _UniffiRustBuffer.reserve(self.rbuf, num_bytes)
+        yield None
+        self.rbuf.len += num_bytes
+
+    def _pack_into(self, size, format, value):
+        with self._reserve(size):
+            # XXX TODO: I feel like I should be able to use `struct.pack_into` here but can't figure it out.
+            for i, byte in enumerate(struct.pack(format, value)):
+                self.rbuf.data[self.rbuf.len + i] = byte
+
+    def write(self, value):
+        with self._reserve(len(value)):
+            for i, byte in enumerate(value):
+                self.rbuf.data[self.rbuf.len + i] = byte
+"""
+
+
+def test_python_buffer_writes_are_bulk_copies(tmp_path: Path) -> None:
+    script, _, environment, _ = _prepare_generator(tmp_path)
+    environment["CUA_TEST_PYTHON_EXTRA"] = UNIFFI_BUFFER_WRITER
+    result = _run_generator(script, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    python = script.parent.parent / "python" / "src" / "cua_driver" / "_native.py"
+    source = python.read_text()
+    assert "ctypes.memmove(" in source
+    assert "for i, byte in enumerate(" not in source
+
+
+def test_changed_python_buffer_template_is_rejected(tmp_path: Path) -> None:
+    script, _, environment, _ = _prepare_generator(tmp_path)
+    environment["CUA_TEST_PYTHON_EXTRA"] = UNIFFI_BUFFER_WRITER.replace("yield None", "yield")
+    result = _run_generator(script, environment)
+    assert result.returncode != 0
+    assert "unexpected UniFFI template" in result.stderr
 
 
 @pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])

@@ -95,8 +95,49 @@ function replaceExact(text, before, after, count = 1) {
   return text.replaceAll(before, after)
 }
 
+// UniFFI 0.31 writes strings and byte arrays into a RustBuffer one byte at a time
+// in interpreted Python, which takes over 100 ms for a full-size screenshot.
+function normalizePythonBufferWrites(source) {
+  if (!source.includes("class _UniffiRustBufferBuilder:")) return source
+  return replaceExact(source,
+    `    @contextlib.contextmanager
+    def _reserve(self, num_bytes):
+        if self.rbuf.len + num_bytes > self.rbuf.capacity:
+            self.rbuf = _UniffiRustBuffer.reserve(self.rbuf, num_bytes)
+        yield None
+        self.rbuf.len += num_bytes
+
+    def _pack_into(self, size, format, value):
+        with self._reserve(size):
+            # XXX TODO: I feel like I should be able to use \`struct.pack_into\` here but can't figure it out.
+            for i, byte in enumerate(struct.pack(format, value)):
+                self.rbuf.data[self.rbuf.len + i] = byte
+
+    def write(self, value):
+        with self._reserve(len(value)):
+            for i, byte in enumerate(value):
+                self.rbuf.data[self.rbuf.len + i] = byte
+`,
+    `    def _pack_into(self, size, format, value):
+        self.write(struct.pack(format, value))
+
+    def write(self, value):
+        size = len(value)
+        data = value if isinstance(value, bytes) else bytes(value)
+        if len(data) != size:
+            # A view with multi-byte items: callers prefix the item count, so write one byte per item.
+            data = bytes(iter(value))
+        rbuf = self.rbuf
+        if rbuf.len + size > rbuf.capacity:
+            rbuf = self.rbuf = _UniffiRustBuffer.reserve(rbuf, size)
+        # One bulk copy. Assigning through \`rbuf.data[i]\` runs the interpreter once per byte.
+        ctypes.memmove(ctypes.addressof(rbuf.data.contents) + rbuf.len, data, size)
+        rbuf.len += size
+`)
+}
+
 function normalizePython(source) {
-  const output = normalizeWhitespace(source)
+  const output = normalizePythonBufferWrites(normalizeWhitespace(source))
   const unsafe = "eventloop.call_soon(_uniffi_cancel_task, task)"
   const safe = "eventloop.call_soon_threadsafe(_uniffi_cancel_task, task)"
   if (!output.includes("def _uniffi_future_dropped_callback(handle):")) return output

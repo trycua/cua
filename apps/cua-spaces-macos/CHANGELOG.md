@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.67](https://github.com/trycua/cua/compare/cua-spaces-v0.46.66...cua-spaces-v0.46.67) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua:** keep quotes and words with spaces in commands for Windows guests ([#11604](https://github.com/trycua/cua/issues/11604)) ([9d0cf69](https://github.com/trycua/cua/commit/9d0cf6987d98ddb5c54bfba37e906d2df6ecb5e9)), closes [#11557](https://github.com/trycua/cua/issues/11557) [#11560](https://github.com/trycua/cua/issues/11560)
+* **deps:** bump glob to 15.0.14 and minimatch to 11.0.31 ([#11605](https://github.com/trycua/cua/issues/11605)) ([3cdc180](https://github.com/trycua/cua/commit/3cdc18044b7ab68931269dc47e2dac3e618e9f64))
+* **spaces-macos:** bundle cua 0.36.31 in Cua Spaces ([#11599](https://github.com/trycua/cua/issues/11599)) ([511602b](https://github.com/trycua/cua/commit/511602b025d27a9909ae9bea6502dcc994b9f77e))
+
 ## [0.46.66](https://github.com/trycua/cua/compare/cua-spaces-v0.46.65...cua-spaces-v0.46.66) (2026-12-31)
 
 

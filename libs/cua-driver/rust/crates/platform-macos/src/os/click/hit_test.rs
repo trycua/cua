@@ -8,14 +8,13 @@ use super::element::{in_web_area, watches_page_after_press, Clicked};
 use super::press::PressProbe;
 use crate::{
     ax::{
-        bindings::{
-            copy_string_attr, element_at_screen_position, kAXErrorSuccess, perform_action, Ax,
-        },
+        bindings::{copy_string_attr, element_at_screen_position, Ax},
         exact_target::{sheet_target, SheetTarget},
         web_effect::PageProbe,
     },
     element_effect::supports_press,
     events::AxWait,
+    input::ax_actions::{watch_window, AfterPress},
     os::{
         guarded::{act_guarded, changes_since},
         menu,
@@ -217,14 +216,33 @@ pub(super) fn dispatch_hit_test_target(
         .is_none_or(supports_press)
         .then(|| PressProbe::before(&element, wid, popup.as_ref().map(|_| pid)))
         .flatten();
+    let after = if popup.is_some() {
+        AfterPress::Immediate // Web popup, not a native NSMenu.
+    } else {
+        let fallback;
+        let role = match &probe {
+            Some(probe) => probe.role(),
+            None => {
+                fallback = unsafe { copy_string_attr(*element, "AXRole") };
+                fallback.as_deref().unwrap_or_default()
+            }
+        };
+        AfterPress::for_click(&element, "AXPress", role, false, watch_page)
+    };
+    let probe = if after.waits_for_menu() {
+        watch_window(pid, wid);
+        None
+    } else {
+        probe
+    };
     // The page or control read may have outlived the request.
     Dispatch::current().admit()?;
     let wait = AxWait::for_element(pid);
     let pressed_at = Instant::now();
-    if unsafe { perform_action(*element, "AXPress") } != kAXErrorSuccess {
+    let Ok(commit) = after.press(pid, &element, "AXPress") else {
         return Ok(None);
-    }
-    let sent = hit_test_press(false, popup.as_deref());
+    };
+    let sent = commit.confirm(hit_test_press(false, popup.as_deref()));
     Ok(Some(
         Clicked::from(sent)
             .observe(probe, page, &wait, pressed_at, watch_page)

@@ -25,6 +25,8 @@
 //                    post-activation re-read
 //   context_menu   — NSButton + NSMenu (Cut/Copy/Paste → menu_action=)
 //   popup_select   — NSPopUpButton (Design/Research/Finance → popup_value=)
+//                    CUA_APPKIT_POPUP_APPLY=1 uses priority choices and a
+//                    button that records the selection at the instant of Apply.
 //   scroll_target  — NSScrollView with a tall body and offset label
 //   ns_menubar     — main menu item with known title (Mac-specific)
 //   exit           — NSButton terminates the app
@@ -255,6 +257,8 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     var rowCustomActions = 0
     let menuActionLabel = NSTextField(labelWithString: "menu_action=none")
     let saveSheetLabel = NSTextField(labelWithString: "save_sheet=none")
+    let teamPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    var applications = 0
     let popupValueLabel = NSTextField(labelWithString: "popup_value=Choose a team")
     let scrollOffsetLabel = NSTextField(labelWithString: "scroll_offset=0")
     let accelCountLabel = NSTextField(labelWithString: "accel_fired=0")
@@ -518,18 +522,26 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         // Background tests check the user's front window keeps key status
         // while the menu is open.
         content.addArrangedSubview(sectionLabel("popup_select"))
-        let teamPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        teamPopup.addItems(withTitles: ["Choose a team", "Design", "Research", "Finance"])
+        let withApply = ProcessInfo.processInfo.environment["CUA_APPKIT_POPUP_APPLY"] == "1"
+        teamPopup.addItems(withTitles: withApply
+            ? ["Low", "Medium", "High"]
+            : ["Choose a team", "Design", "Research", "Finance"])
         teamPopup.target = self
         teamPopup.action = #selector(onTeamPopup(_:))
         teamPopup.setAccessibilityIdentifier(kPopupAID)
-        teamPopup.setAccessibilityLabel("Team")
+        teamPopup.setAccessibilityLabel(withApply ? "Priority" : "Team")
         popupValueLabel.setAccessibilityIdentifier(kPopupValueAID)
         popupValueLabel.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
         let popupRow = NSStackView()
         popupRow.orientation = .horizontal
         popupRow.spacing = 12
         popupRow.addArrangedSubview(teamPopup)
+        if withApply {
+            popupValueLabel.stringValue = "popup_value=Low"
+            let apply = NSButton(title: "Apply", target: self, action: #selector(onApplyPopup))
+            apply.setAccessibilityIdentifier("btn-apply-popup")
+            popupRow.addArrangedSubview(apply)
+        }
         popupRow.addArrangedSubview(popupValueLabel)
         content.addArrangedSubview(popupRow)
 
@@ -998,6 +1010,13 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
 
     @objc private func onTeamPopup(_ sender: NSPopUpButton) {
         popupValueLabel.stringValue = "popup_value=\(sender.titleOfSelectedItem ?? "")"
+    }
+
+    @objc private func onApplyPopup() {
+        applications += 1
+        popupValueLabel.stringValue = "applied_\(applications)=\(teamPopup.titleOfSelectedItem ?? "")"
+        // Each trial starts at Low. Programmatic selection sends no button action.
+        teamPopup.selectItem(at: 0)
     }
 
     @objc func onArrangeLeft(_ sender: NSMenuItem) {

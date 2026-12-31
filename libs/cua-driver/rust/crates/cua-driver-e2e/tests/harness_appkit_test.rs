@@ -3310,14 +3310,17 @@ fn harness_appkit_popup_click_background_never_raises_the_window() {
 #[test]
 #[ignore]
 fn harness_appkit_popup_set_value_after_bring_to_front() {
-    run_case(
+    run_case_with(
         native_foreground_case(
             "appkit",
-            "popup_set_value",
+            "popup_set_value_after_bring_to_front",
             Targeting::Ax,
             DriverRoute::MacosAxAction,
         ),
+        || Harness::spawn(None, None, false, None, &[("CUA_APPKIT_POPUP_APPLY", "1")]).presented(),
         |pid, wid, driver| {
+            use serde_json::json;
+
             let fronted = driver.call(
                 "bring_to_front",
                 serde_json::json!({ "pid": pid as i64, "window_id": wid }),
@@ -3327,24 +3330,76 @@ fn harness_appkit_popup_set_value_after_bring_to_front() {
                 "bring_to_front failed: {}",
                 fronted.text()
             );
-            let pre = snapshot_elements(driver, pid, wid);
-            let set = driver.call(
-                "set_value",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": element_token_by_id(&pre, "pop-team"),
-                    "value": "Finance"
-                }),
-            );
-            assert!(!set.is_error(), "popup set_value failed: {}", set.text());
-            std::thread::sleep(Duration::from_millis(250));
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("popup_value=Finance"),
-                "popup set_value did not land"
-            );
+            let snapshot = |driver: &mut McpDriver| {
+                driver.call(
+                    "get_window_state",
+                    json!({
+                        "pid": pid, "window_id": wid, "include_screenshot": false
+                    }),
+                )
+            };
+            let popup = |state: &ToolResponse| json!({"pid": pid, "window_id": wid, "element_token": element_token_by_id(state, "pop-team")});
+            let open = |driver: &mut McpDriver, state: &ToolResponse| {
+                let click = driver.call("click", popup(state));
+                assert!(!click.is_error(), "open popup: {}", click.text());
+                snapshot(driver)
+            };
+
+            // IR-02. No wait between the clicks. Apply records the choice and
+            // resets the control to Low, so every trial needs a fresh commit.
+            let mut state = snapshot(driver);
+            for trial in 1..=10 {
+                let menu = open(driver, &state);
+                let medium = element_token_by_role_text(&menu, "AXMenuItem", "Medium")
+                    .expect("the open popup lists Medium");
+                let apply = element_token_by_id(&menu, "btn-apply-popup");
+                let started = Instant::now();
+                let batch = driver.call(
+                    "run_steps",
+                    json!({
+                        "pid": pid, "window_id": wid,
+                        "steps": [
+                            {"tool": "click", "args": {"element_token": medium}},
+                            {"tool": "click", "args": {"element_token": apply}}
+                        ]
+                    }),
+                );
+                eprintln!("IR-02 trial {trial} took {:?}", started.elapsed());
+                assert!(!batch.is_error(), "{}", batch.text());
+                state = snapshot(driver);
+                assert!(
+                    state
+                        .tree_text()
+                        .contains(&format!("applied_{trial}=Medium")),
+                    "Apply overtook the selection on trial {trial}: {}",
+                    state.tree_text()
+                );
+                assert!(
+                    batch.structured()["steps"][0]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with('✅')),
+                    "unverified popup selection: {}",
+                    batch.text()
+                );
+            }
+
+            // A closed button and a button left open by a click share the
+            // same guarantee when set_value returns.
+            for (value, already_open) in [("High", false), ("Low", true)] {
+                if already_open {
+                    state = open(driver, &state);
+                }
+                let mut args = popup(&state);
+                args["value"] = json!(value);
+                let set = driver.call("set_value", args);
+                assert!(!set.is_error(), "popup set_value failed: {}", set.text());
+                state = snapshot(driver);
+                assert!(
+                    state.tree_text().contains(&format!("popup_value={value}")),
+                    "popup did not commit {value}: {}",
+                    set.text()
+                );
+            }
             Observation::delivered_with_fixture_state(Vec::new())
         },
     );

@@ -1381,29 +1381,22 @@ fn menu_window_ids_in(windows: &[WindowDescription], pid: i32) -> Option<Vec<u32
 /// How many menu windows of `pid` are on screen that were not in `before`;
 /// `None` when unknown.
 pub(crate) fn new_menu_windows(pid: i32, before: &[u32]) -> Option<usize> {
-    menu_window_ids(pid).map(|ids| ids.iter().filter(|id| !before.contains(id)).count())
+    new_menu_windows_within(pid, before, None)
 }
 
-/// `Some(true)` once no menu window of `pid` outside `before` is on screen
-/// (within 400 ms), `Some(false)` when one still is, `None` when
-/// that could not be read.
-pub(crate) fn wait_for_new_menus_closed(pid: i32, before: &[u32]) -> Option<bool> {
-    poll_until_no_menu(|| new_menu_windows(pid, before), Duration::from_millis(400))
-}
-
-fn poll_until_no_menu(
-    mut open_menus: impl FnMut() -> Option<usize>,
-    timeout: Duration,
-) -> Option<bool> {
-    let poll = Duration::from_millis(40);
-    let deadline = Instant::now() + timeout;
-    desktop()
-        .poll(deadline, poll, || match open_menus() {
-            Some(0) => Some(Some(true)),
-            Some(_) => None,
-            None => Some(None),
-        })
-        .unwrap_or(Some(false))
+/// Don't wait past the action's deadline for another reader's window scan.
+pub(crate) fn new_menu_windows_within(
+    pid: i32,
+    before: &[u32],
+    deadline: Option<Instant>,
+) -> Option<usize> {
+    let crate::event_cache::Bounded::Ready(scan) =
+        on_screen_descriptions_shared_inner_within(deadline)
+    else {
+        return None;
+    };
+    let menus = menu_window_ids_in(&scan.descriptions, pid)?;
+    Some(menus.iter().filter(|id| !before.contains(id)).count())
 }
 
 #[cfg(test)]
@@ -1591,19 +1584,6 @@ mod tests {
         assert_eq!(
             windows.iter().map(|w| w.window_id).collect::<Vec<_>>(),
             [194]
-        );
-    }
-
-    #[test]
-    fn menu_close_polling_keeps_an_unreadable_window_list_unknown() {
-        let timeout = Duration::from_millis(100);
-        assert_eq!(poll_until_no_menu(|| Some(0), timeout), Some(true));
-        assert_eq!(poll_until_no_menu(|| None, timeout), None);
-        assert_eq!(poll_until_no_menu(|| Some(1), timeout), Some(false));
-        let mut reads = [Some(1), Some(0)].into_iter();
-        assert_eq!(
-            poll_until_no_menu(|| reads.next().flatten(), timeout),
-            Some(true)
         );
     }
 

@@ -19,7 +19,7 @@ use super::{
         raise,
     },
     pixel_focus::focus_by_pixel,
-    popup::{is_page_drawn_dropdown_within, popup_menu_is_open_within},
+    popup::is_page_drawn_dropdown_within,
     refuse::needs_window,
     text::{
         classify_target_web_area, is_browser_pid, is_chromium_embedder, web_readback_is_untrusted,
@@ -343,7 +343,7 @@ impl PopupCheckOps for LivePopupCheckOps<'_> {
     }
 
     fn popup_menu_is_open(&mut self, element: &Self::Element) -> Result<bool, AxIpcStop> {
-        popup_menu_is_open_within(**element, Some(self.deadline), Some(self.cancel))
+        ax_actions::popup_menu_is_open_within(**element, Some(self.deadline), Some(self.cancel))
     }
 
     fn menu_would_raise(&mut self) -> bool {

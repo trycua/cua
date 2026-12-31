@@ -4,8 +4,541 @@
 //! AX action dispatch — the preferred click/interaction path for indexed elements.
 
 use crate::ax::bindings::*;
-use crate::events::{AxSignal, AxWait};
-use cua_driver_core::os::{Refusal, RefusalCode};
+use crate::windows::{new_menu_windows, new_menu_windows_within};
+use cua_driver_core::{
+    action_record::EvidenceKind,
+    desktop_state::{desktop, DesktopState, Dispatch, Window},
+    os::{DeliveryOutcome, Refusal, RefusalCode},
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// The AXObserver is passive. A menu may disappear before AXPress returns,
+/// so subscribe while the target is still live.
+pub(crate) fn watch_window(pid: i32, id: u32) {
+    if pid > 0 {
+        crate::events::watch(Window {
+            pid: pid as u32,
+            id: id.into(),
+        });
+    }
+}
+
+/// A notice only asks for another native read. Sample the epoch first so a
+/// menu or focus change racing that read cannot be missed. Paint and cursor
+/// traffic must not turn a silent application's AX reads into a busy loop.
+pub(crate) fn wait_for_ax<T>(deadline: Instant, read: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Dispatch::current().limit(deadline);
+    read_on_change(desktop(), read, |epoch, gap| {
+        let now = Instant::now();
+        (now < deadline).then(|| changed(desktop(), epoch, deadline.min(now + gap)))
+    })
+}
+
+fn changed(state: &DesktopState, epoch: u64, until: Instant) -> bool {
+    state
+        .until(until, |view| (view.epoch != epoch).then_some(()))
+        .is_some()
+}
+
+fn read_on_change<T>(
+    state: &DesktopState,
+    mut read: impl FnMut() -> Option<T>,
+    mut park: impl FnMut(u64, Duration) -> Option<bool>,
+) -> Option<T> {
+    // AppKit can move the first responder or change a popup's value without
+    // another structural notification. Back off between such silent reads.
+    const FIRST: Duration = Duration::from_millis(5);
+    let mut gap = FIRST;
+    loop {
+        let view = state.snapshot();
+        if let Some(answer) = read() {
+            return Some(answer);
+        }
+        // A close can precede the value change by one run-loop turn. After
+        // a notice, start the short backoff again. With no feed, cap it at
+        // about one frame.
+        let notified = park(view.epoch, gap)?;
+        let cap = Duration::from_millis(if view.connected { 40 } else { 16 });
+        gap = if notified { FIRST } else { (gap * 2).min(cap) };
+    }
+}
+
+/// AppKit can replace the first responder immediately after the first
+/// successful read. A notice from this app permits two matching AX reads.
+/// Otherwise require the focus to hold, including across unrelated events.
+pub(crate) fn wait_for_focus(
+    cap: Duration,
+    hold: Duration,
+    notice: Option<&crate::events::AxWait<'_>>,
+    mut focused: impl FnMut() -> bool,
+) -> bool {
+    let mut since = None;
+    wait_for_ax(Instant::now() + cap, || {
+        if !focused() {
+            since = None;
+            return None;
+        }
+        if since.get_or_insert_with(Instant::now).elapsed() >= hold {
+            return Some(());
+        }
+        if notice.is_some_and(|wait| wait.arrived(Duration::ZERO)) {
+            if focused() {
+                return Some(());
+            }
+            since = None;
+        }
+        None
+    })
+    .is_some()
+}
+
+const MENU_COMMIT: Duration = Duration::from_millis(600);
+
+/// A leaf command dismisses its menu. A popup additionally commits the
+/// choice to its button, sometimes *after* AXMenuClosed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuCommit {
+    Unconfirmed,
+    Opened,
+    Closed,
+    Selected,
+}
+
+impl MenuCommit {
+    pub(crate) fn confirm(self, sent: DeliveryOutcome) -> DeliveryOutcome {
+        match self {
+            Self::Opened => sent.verified(EvidenceKind::AccessibilityReadback, ""),
+            Self::Selected => sent.verified(
+                EvidenceKind::AccessibilityReadback,
+                "the popup shows the chosen item",
+            ),
+            Self::Closed | Self::Unconfirmed => sent,
+        }
+    }
+}
+
+/// WindowServer can remove the menu before its AX child disappears. A
+/// highlighted item is not evidence that the popup committed the selection.
+fn menu_commit(
+    open_windows: Option<usize>,
+    wanted: Option<&str>,
+    menu_open: impl FnOnce() -> Option<bool>,
+    shown: impl FnOnce() -> Option<String>,
+) -> Option<MenuCommit> {
+    if open_windows? != 0 || menu_open()? {
+        return None;
+    }
+    let Some(title) = wanted.filter(|name| !name.trim().is_empty()) else {
+        return Some(MenuCommit::Closed);
+    };
+    shows_item(&shown()?, title).then_some(MenuCommit::Selected)
+}
+
+fn native_menu<T>(
+    web: bool,
+    parent: impl FnOnce() -> Option<T>,
+    role: impl FnOnce(&T) -> Option<String>,
+) -> Option<T> {
+    if web {
+        return None;
+    }
+    parent().filter(|el| role(el).as_deref() == Some("AXMenu"))
+}
+
+fn menu_parent(item: &Ax, web: bool) -> Option<Ax> {
+    native_menu(
+        web,
+        || unsafe { copy_element_attr(**item, "AXParent") },
+        |el| unsafe { copy_string_attr(**el, "AXRole") },
+    )
+}
+
+/// Whether `ax_action` on `role` opens a menu that belongs to the element. A menu bar item keeps
+/// its menu in the tree while closed, and a context menu belongs to no element.
+pub(crate) fn opens_menu(ax_action: &str, role: &str) -> bool {
+    matches!(ax_action, "AXPress" | "AXShowMenu")
+        && matches!(role, "AXMenuButton" | "AXPopUpButton")
+}
+
+/// What must finish after an accessibility action. Keep the owner and title across
+/// dispatch: AppKit destroys the AXMenuItem when it dismisses the menu.
+pub(crate) enum AfterPress<'a> {
+    /// An ordinary action, a web control or a press that opens another level.
+    Immediate,
+    /// The button must expose its menu before the next snapshot.
+    Opening,
+    /// Menus that were already present before this path are unrelated.
+    Command { menu: Option<Ax>, before: &'a [u32] },
+    Popup {
+        owner: Ax,
+        title: String,
+        before: &'a [u32],
+        opening: Option<OpeningPress>,
+    },
+}
+
+impl<'a> AfterPress<'a> {
+    /// Commands can be invoked directly, even from a closed menu bar.
+    pub(crate) fn command(item: &Ax, before: &'a [u32]) -> Self {
+        Self::Command {
+            menu: menu_parent(item, false),
+            before,
+        }
+    }
+
+    /// A page's ARIA menu item has no native dismissal to await. A native
+    /// submenu trigger opens another level and does not dismiss its parent.
+    pub(crate) fn for_click(
+        item: &Ax,
+        action: &str,
+        role: &str,
+        web: bool,
+        watch_open: bool,
+    ) -> Self {
+        if watch_open && opens_menu(action, role) {
+            let deadline = Dispatch::current().limit(Instant::now() + MENU_OPEN_TIMEOUT);
+            // Pressing an already open control can close it.
+            return if unsafe { menu_beside(**item, deadline) } {
+                Self::Immediate
+            } else {
+                Self::Opening
+            };
+        }
+        if role != "AXMenuItem" || !matches!(action, "AXPress" | "AXPick" | "AXConfirm") {
+            return Self::Immediate;
+        }
+        let parent = |el| unsafe { copy_element_attr(el, "AXParent") };
+        let role = |el| unsafe { copy_string_attr(el, "AXRole") };
+        let Some(menu) = menu_parent(item, web) else {
+            return Self::Immediate;
+        };
+        if unsafe { copy_children(**item) }
+            .iter()
+            .any(|child| role(**child).as_deref() == Some("AXMenu"))
+        {
+            return Self::Immediate;
+        }
+        if let Some(owner) =
+            parent(*menu).filter(|el| role(**el).as_deref() == Some("AXPopUpButton"))
+        {
+            let title = unsafe { copy_string_attr(**item, "AXTitle") }
+                .filter(|title| !title.is_empty())
+                .or_else(|| unsafe { copy_string_attr(**item, "AXValue") })
+                .unwrap_or_default();
+            return Self::Popup {
+                owner,
+                title,
+                before: &[],
+                opening: None,
+            };
+        }
+        Self::Command {
+            menu: Some(menu),
+            before: &[],
+        }
+    }
+
+    pub(crate) fn waits_for_menu(&self) -> bool {
+        !matches!(self, Self::Immediate)
+    }
+
+    pub(crate) fn press(self, pid: i32, item: &Ax, action: &str) -> Result<MenuCommit, AXError> {
+        let error = unsafe { perform_action(**item, action) };
+        if error != kAXErrorSuccess {
+            return Err(error);
+        }
+        let deadline = Dispatch::current().limit(Instant::now() + MENU_COMMIT);
+        let windows = |before: &[u32]| new_menu_windows_within(pid, before, Some(deadline));
+        let result = match self {
+            Self::Immediate => return Ok(MenuCommit::Unconfirmed),
+            Self::Opening => wait_for_menu_open(**item).then_some(MenuCommit::Opened),
+            Self::Command { menu, before } => wait_for_ax(deadline, || {
+                // Some native menus have no separate layer-101 window. A
+                // closed menu can still have items. Never enumerate them to
+                // see whether it is visible (#9253).
+                let visible = || match &menu {
+                    None => Some(false),
+                    Some(menu) => menu_visible(menu, deadline),
+                };
+                menu_commit(windows(before), None, visible, || None)
+            }),
+            Self::Popup {
+                owner,
+                title,
+                before,
+                opening,
+            } => {
+                // Join the opening press before it can reset the button's
+                // messaging timeout during a bounded read.
+                drop(opening);
+                wait_for_ax(deadline, || {
+                    menu_commit(
+                        windows(before),
+                        Some(&title),
+                        || popup_menu_is_open_within(*owner, Some(deadline), None).ok(),
+                        || popup_shown_value_within(*owner, Some(deadline)),
+                    )
+                })
+            }
+        };
+        Ok(result.unwrap_or(MenuCommit::Unconfirmed))
+    }
+}
+
+/// Use a menu already exposed by the control without pressing its button
+/// again. Both routes run the same choice and commit check. Only a failed
+/// choice in a menu we opened needs cancellation.
+pub(crate) fn choose_popup_item<P>(
+    already_open: bool,
+    listed: bool,
+    open: impl FnOnce() -> (Vec<u32>, P),
+    choose: impl FnOnce(&[u32], Option<P>) -> Result<MenuCommit, Refusal>,
+    dismiss: impl FnOnce(&[u32]),
+) -> Result<MenuCommit, Refusal> {
+    let (before, opening) = if listed || already_open {
+        (Vec::new(), None)
+    } else {
+        let (before, press) = open();
+        (before, Some(press))
+    };
+    let opened = opening.is_some();
+    let result = choose(&before, opening);
+    if opened && result.is_err() {
+        dismiss(&before);
+    }
+    result
+}
+
+/// How long a dismissed menu may take to close before Escape is sent.
+const POPUP_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
+/// The app tracks its menu inside the AXPress, which would block for the whole default timeout.
+const POPUP_PRESS_TIMEOUT_SECONDS: f32 = 0.5;
+/// The `AXPress` that opens a popup's menu, on its own thread. Dropping it
+/// waits for the press, so no AX call outlives the tool call.
+pub(crate) struct OpeningPress(Option<std::thread::JoinHandle<()>>);
+
+impl OpeningPress {
+    pub(crate) fn start(popup: Ax) -> Self {
+        Self(Some(std::thread::spawn(move || {
+            popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
+            let _ = unsafe { perform_action(*popup, "AXPress") };
+            popup.set_timeout(0.0);
+        })))
+    }
+}
+
+impl Drop for OpeningPress {
+    fn drop(&mut self) {
+        if let Some(press) = self.0.take() {
+            let _ = press.join();
+        }
+    }
+}
+
+/// How long a menu-opening press waits for its menu to reach the AX tree.
+const MENU_OPEN_TIMEOUT: Duration = Duration::from_millis(1000);
+/// The longest one AX read of the menu wait may block an unresponsive app.
+const MENU_READ_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// A menu can remain in the AX tree when closed. Check its frame before
+/// looking inside it, since enumerating a closed NSMenu invokes its delegate.
+/// Allow for both the position and size round trips within the budget.
+fn menu_visible(menu: &Ax, deadline: Instant) -> Option<bool> {
+    let now = Instant::now();
+    let budget = (deadline.checked_duration_since(now)? / 2).min(MENU_READ_TIMEOUT);
+    menu.read_until(now + budget, |el| {
+        Some(unsafe { element_screen_rect(el) }.is_some())
+    })
+}
+
+/// Whether a menu with items is among `element`'s children or siblings (SwiftUI publishes it in
+/// both). Each read is capped, and none starts after `deadline`.
+unsafe fn menu_beside(element: AXUIElementRef, deadline: Instant) -> bool {
+    use crate::ax::bindings::AXUIElementSetMessagingTimeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    // Caps `node`'s next read at what is left of the budget; false, and no
+    // read, once none is.
+    let bound = |node: AXUIElementRef| {
+        let budget = left();
+        !budget.is_zero()
+            && unsafe {
+                AXUIElementSetMessagingTimeout(node, budget.min(MENU_READ_TIMEOUT).as_secs_f32())
+            } == kAXErrorSuccess
+            && !left().is_zero()
+    };
+    let mut nodes = Vec::new();
+    if bound(element) {
+        nodes = copy_children(element);
+        if bound(element) {
+            if let Some(parent) =
+                copy_element_attr(element, "AXParent").filter(|parent| bound(**parent))
+            {
+                nodes.extend(copy_children(*parent));
+            }
+        }
+    }
+    // The element is the snapshot's; give it the walker's bound back.
+    let _ = AXUIElementSetMessagingTimeout(element, crate::ax::tree::AX_MESSAGING_TIMEOUT_SECONDS);
+    nodes.iter().any(|node| {
+        bound(**node)
+            && copy_string_attr(**node, "AXRole").as_deref() == Some("AXMenu")
+            && menu_visible(node, deadline) == Some(true)
+            && bound(**node)
+            && !copy_children(**node).is_empty()
+    })
+}
+
+/// Do not let the next snapshot overtake a popup or SwiftUI menu opening.
+pub(crate) fn wait_for_menu_open(element: AXUIElementRef) -> bool {
+    let deadline = Dispatch::current().limit(Instant::now() + MENU_OPEN_TIMEOUT);
+    wait_for_ax(deadline, || {
+        unsafe { menu_beside(element, deadline) }.then_some(())
+    })
+    .is_some()
+}
+
+/// Longest a pressed menu item may take to open or close its menu.
+pub(crate) const MENU_SETTLE: Duration = Duration::from_millis(80);
+
+/// Wait until a hop's menu is on screen and its next item is `ready`: AppKit validates the items
+/// before it shows them. `before` holds the menu windows from before the press.
+pub(crate) fn settle_opened_menu(pid: i32, before: &[u32], mut ready: impl FnMut() -> bool) {
+    wait_for_ax(Instant::now() + MENU_SETTLE, || {
+        let opened = new_menu_windows(pid, before).is_some_and(|open| open > 0);
+        (opened && ready()).then_some(())
+    });
+}
+
+/// The popup's `AXMenu` children.
+fn popup_menus(popup: AXUIElementRef) -> impl Iterator<Item = Ax> {
+    unsafe { copy_children(popup) }
+        .into_iter()
+        .filter(|child| unsafe { copy_string_attr(**child, "AXRole") }.as_deref() == Some("AXMenu"))
+}
+
+/// Whether the popup's menu is open: an `AXMenu` child that lists items.
+pub(crate) fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
+    popup_menu_is_open_within(popup, None, None).unwrap_or(false)
+}
+
+/// Like [`popup_menu_is_open`], clamping every AX IPC to `deadline` and
+/// respecting `cancel`, propagating [`crate::ax::responsiveness::AxIpcStop`]
+/// instead of swallowing timeouts.
+pub(crate) fn popup_menu_is_open_within(
+    popup: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, crate::ax::responsiveness::AxIpcStop> {
+    use crate::ax::exact_target::read_role_within;
+    use crate::ax::responsiveness::{
+        apply_messaging_timeout, classify_ipc_error, AxIpcStop, RawTimeoutReset,
+        AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+
+    let copy_clamped_children = |element: AXUIElementRef| -> Result<Vec<Ax>, AxIpcStop> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(AxIpcStop::Timeout);
+        }
+        let _reset = deadline.map(|_| unsafe { RawTimeoutReset::new(element) });
+        let applied =
+            unsafe { apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS) }
+                .ok_or(AxIpcStop::Timeout)?;
+        let started = Instant::now();
+        match unsafe { copy_children_checked(element) } {
+            Ok(children) => Ok(children),
+            Err(error) => {
+                if let Some(stop) =
+                    classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+                {
+                    Err(stop)
+                } else if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                    || deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    Err(AxIpcStop::Timeout)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+    };
+
+    for child in copy_clamped_children(popup)? {
+        if unsafe { read_role_within(*child, deadline, cancel)? }.as_deref() == Some("AXMenu")
+            && !copy_clamped_children(*child)?.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What a popup shows: its `AXValue` (the selected item's title), or its
+/// `AXTitle` when it reports no value.
+pub(crate) fn popup_shown_value(popup: AXUIElementRef) -> String {
+    popup_shown_value_within(popup, None).unwrap_or_default()
+}
+
+fn popup_shown_value_within(popup: AXUIElementRef, deadline: Option<Instant>) -> Option<String> {
+    let ([value, title], stopped) = unsafe {
+        crate::ax::batch::copy_string_attrs_within(popup, ["AXValue", "AXTitle"], deadline)
+    };
+    if stopped.is_some() || deadline.is_some_and(|end| Instant::now() >= end) {
+        return None;
+    }
+    value.filter(|value| !value.is_empty()).or(title)
+}
+
+/// Whether a popup showing `shown` shows the item `wanted` (case and
+/// surrounding whitespace ignored, as `matching_option` compares).
+pub(crate) fn shows_item(shown: &str, wanted: &str) -> bool {
+    shown == wanted || shown.trim().to_lowercase() == wanted.trim().to_lowercase()
+}
+
+/// Close only a menu we opened. Chromium may ignore AXCancel and need Escape.
+pub(crate) fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32, before: &[u32]) {
+    for menu in popup_menus(popup) {
+        let _ = unsafe { perform_action(*menu, "AXCancel") };
+    }
+    let closed = || {
+        let deadline = Instant::now() + POPUP_CLOSE_TIMEOUT;
+        wait_for_ax(deadline, || {
+            (new_menu_windows_within(pid, before, Some(deadline)) == Some(0)
+                && !popup_menu_is_open_within(popup, Some(deadline), None).ok()?)
+            .then_some(())
+        })
+        .is_some()
+    };
+    if !closed() {
+        // An unreadable window list or a late WindowServer update must
+        // never send Escape to a document whose popup has already closed.
+        let deadline = Dispatch::current().limit(Instant::now() + POPUP_CLOSE_TIMEOUT);
+        if popup_menu_is_open_within(popup, Some(deadline), None) == Ok(true) {
+            let _ = crate::input::keyboard::press_key(pid, "escape", &[]);
+            closed();
+        }
+    }
+}
+
+/// `Some(true)` once no menu window of `pid` outside `before` is on screen
+/// (within 400 ms), `Some(false)` when one still is, `None` when
+/// that could not be read.
+pub(crate) fn wait_for_new_menus_closed(pid: i32, before: &[u32]) -> Option<bool> {
+    wait_until_no_menu(|| new_menu_windows(pid, before), Duration::from_millis(400))
+}
+
+fn wait_until_no_menu(
+    mut open_menus: impl FnMut() -> Option<usize>,
+    timeout: Duration,
+) -> Option<bool> {
+    let deadline = Instant::now() + timeout;
+    wait_for_ax(deadline, || match open_menus() {
+        Some(0) => Some(Some(true)),
+        Some(_) => None,
+        None => Some(None),
+    })
+    .unwrap_or(Some(false))
+}
 
 const MAX_SELECTION_ANCESTORS: usize = 8;
 
@@ -225,14 +758,12 @@ pub fn ensure_ax_action_enabled(element_ptr: usize, action: &str) -> anyhow::Res
 
 /// How long a read made right after a foreground activation waits for a
 /// control that reports disabled to become enabled.
-const ACTIVATION_ENABLE_SETTLE: std::time::Duration = std::time::Duration::from_millis(750);
+const ACTIVATION_ENABLE_SETTLE: Duration = Duration::from_millis(750);
 
 /// Like [`ensure_ax_action_enabled`], for a read made right after a foreground
 /// activation of `pid`. The window reports focus before the app has handled its
 /// activation, so a control that is enabled only while the app is active can
-/// still read `AXEnabled=false` for a moment. Re-read on the app's activation
-/// and focus notices, and now and then without one, until it reports enabled or the settle window ends, then refuse. A control that stays disabled costs
-/// one settle window before the refusal.
+/// still read `AXEnabled=false` for a moment. A notice alone never enables it.
 pub fn ensure_ax_action_enabled_after_activation(
     pid: i32,
     element_ptr: usize,
@@ -242,19 +773,13 @@ pub fn ensure_ax_action_enabled_after_activation(
     let mut role_checked = false;
     let mut is_link = false;
     let mut in_web_content: Option<bool> = None;
-    let wait = AxWait::arm(
-        pid,
-        &[
-            AxSignal::Activated,
-            AxSignal::KeyWindow,
-            AxSignal::FocusedElement,
-        ],
-    );
-    wait.until(ACTIVATION_ENABLE_SETTLE, |_| {
+    let deadline = Instant::now() + ACTIVATION_ENABLE_SETTLE;
+    wait_for_ax(deadline, || {
         if unsafe { copy_bool_attr(element, "AXEnabled") } != Some(false) {
             return Some(());
         }
         if !role_checked {
+            watch_window(pid, 0);
             role_checked = true;
             is_link = unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXLink");
         }
@@ -352,17 +877,21 @@ pub fn with_confirmed_key_focus<T>(
     dispatch: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(target) = target {
-        AxWait::arm(pid, &[AxSignal::FocusedElement])
-            .until(std::time::Duration::from_millis(200), |_| {
-                match focus(target) {
-                    Ok(()) => is_focused(target).then_some(Ok(())),
-                    Err(error) => Some(Err(error)),
-                }
-            })
-            .unwrap_or_else(|| Err(focus_unconfirmed().into()))?;
+        watch_window(pid, 0);
+        wait_for_ax(
+            Instant::now() + Duration::from_millis(200),
+            || match focus(target) {
+                Ok(()) => is_focused(target).then_some(Ok(())),
+                Err(error) => Some(Err(error)),
+            },
+        )
+        .unwrap_or_else(|| Err(focus_unconfirmed().into()))?;
     }
     dispatch()
 }
+
+#[cfg(test)]
+mod wait_tests;
 
 #[cfg(test)]
 mod tests {

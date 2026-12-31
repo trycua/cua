@@ -7,7 +7,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use cua_driver_core::desktop_state::desktop;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
     os::{notes, DeliveryOutcome, Refusal, RefusalCode},
@@ -20,25 +19,20 @@ use super::{
     value::Field,
 };
 use crate::ax::bindings::{
-    copy_bool_attr, copy_children, copy_children_checked, copy_string_attr, kAXErrorSuccess,
-    perform_action, AXUIElementRef, Ax,
+    copy_bool_attr, copy_children_checked, copy_string_attr, AXUIElementRef, Ax,
 };
 use crate::events::{AxSignal, AxWait};
+use crate::input::ax_actions::{
+    choose_popup_item, dismiss_popup_menu, popup_menu_is_open, popup_shown_value, shows_item,
+    wait_for_ax, watch_window, AfterPress, MenuCommit, OpeningPress,
+};
 use crate::key_focus_guard::menu_would_raise;
-use crate::windows::{menu_window_ids, new_menu_windows, OnScreenWindows};
+use crate::windows::{menu_window_ids, OnScreenWindows};
 
 /// How long to wait for a popup's menu to publish its items after AXPress.
 const POPUP_OPEN_TIMEOUT: Duration = Duration::from_millis(2500);
 /// How long the menu's list must stay the same to count as filled in.
 const POPUP_STABLE: Duration = Duration::from_millis(150);
-/// How long a dismissed menu may take to close before Escape is sent.
-const POPUP_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
-/// How long a menu may take to close after its item took the press. `NSPopUpButton` acts only then.
-const POPUP_SELECT_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Longest gap between two looks at a menu when no menu event arrives.
-const POPUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// The app tracks its menu inside the AXPress, which would block for the whole default timeout.
-const POPUP_PRESS_TIMEOUT_SECONDS: f32 = 0.5;
 /// AX messaging timeout of each read in `popup_has_menu_children`.
 const POPUP_CHILD_READ_TIMEOUT_SECONDS: f32 = 0.25;
 /// Time budget for all reads in `popup_has_menu_children`.
@@ -91,95 +85,6 @@ fn option_pairs(options: &[PopupOption]) -> Vec<(String, String)> {
         .iter()
         .map(|option| (option.title.clone(), option.value.clone()))
         .collect()
-}
-
-/// The popup's `AXMenu` children.
-fn popup_menus(popup: AXUIElementRef) -> impl Iterator<Item = Ax> {
-    unsafe { copy_children(popup) }
-        .into_iter()
-        .filter(|child| unsafe { copy_string_attr(**child, "AXRole") }.as_deref() == Some("AXMenu"))
-}
-
-/// Whether the popup's menu is open: an `AXMenu` child that lists items.
-pub(super) fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
-    popup_menus(popup).any(|menu| unsafe { !copy_children(*menu).is_empty() })
-}
-
-/// Like [`popup_menu_is_open`], clamping every AX IPC to `deadline` and
-/// respecting `cancel`, propagating [`crate::ax::responsiveness::AxIpcStop`]
-/// instead of swallowing timeouts.
-pub(super) fn popup_menu_is_open_within(
-    popup: AXUIElementRef,
-    deadline: Option<Instant>,
-    cancel: Option<&AtomicBool>,
-) -> Result<bool, crate::ax::responsiveness::AxIpcStop> {
-    use crate::ax::exact_target::read_role_within;
-    use crate::ax::responsiveness::{
-        apply_messaging_timeout, classify_ipc_error, AxIpcStop, RawTimeoutReset,
-        AX_MESSAGING_TIMEOUT_SECONDS,
-    };
-
-    let copy_clamped_children = |element: AXUIElementRef| -> Result<Vec<Ax>, AxIpcStop> {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(AxIpcStop::Timeout);
-        }
-        let _reset = deadline.map(|_| unsafe { RawTimeoutReset::new(element) });
-        let applied =
-            unsafe { apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS) }
-                .ok_or(AxIpcStop::Timeout)?;
-        let started = Instant::now();
-        match unsafe { copy_children_checked(element) } {
-            Ok(children) => Ok(children),
-            Err(error) => {
-                if let Some(stop) =
-                    classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
-                {
-                    Err(stop)
-                } else if cancel.is_some_and(|c| c.load(Ordering::Acquire))
-                    || deadline.is_some_and(|d| Instant::now() >= d)
-                {
-                    Err(AxIpcStop::Timeout)
-                } else {
-                    Ok(Vec::new())
-                }
-            }
-        }
-    };
-
-    for child in copy_clamped_children(popup)? {
-        if unsafe { read_role_within(*child, deadline, cancel)? }.as_deref() == Some("AXMenu")
-            && !copy_clamped_children(*child)?.is_empty()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Close a menu this call opened without choosing. Chromium ignores `AXCancel` and takes Escape.
-/// Menus in `before` do not count.
-fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32, before: &[u32]) {
-    for menu in popup_menus(popup) {
-        let _ = unsafe { perform_action(*menu, "AXCancel") };
-    }
-    let deadline = Instant::now() + POPUP_CLOSE_TIMEOUT;
-    let closed = desktop().poll(deadline, POPUP_POLL_INTERVAL, || {
-        (!popup_menu_is_open(popup)).then_some(())
-    });
-    if closed.is_none() {
-        let _ = crate::input::keyboard::press_key(pid, "escape", &[]);
-        popup_menu_closed(popup, pid, before, Instant::now() + POPUP_CLOSE_TIMEOUT);
-    }
-}
-
-/// Wait for a popup's menu to close, first its window, then its AX child, whose read goes through
-/// the app's main thread. Never cancels it, which could cancel the choice.
-fn popup_menu_closed(popup: AXUIElementRef, pid: i32, before: &[u32], deadline: Instant) -> bool {
-    desktop()
-        .poll(deadline, POPUP_POLL_INTERVAL, || {
-            (new_menu_windows(pid, before) == Some(0) && !popup_menu_is_open(popup)).then_some(())
-        })
-        .is_some()
 }
 
 /// A `<select>` has its options as AX children, open or closed; a page-drawn dropdown has none and
@@ -318,21 +223,6 @@ pub(super) fn background_popup_open_refusal(
     Some(raise::popup_refusal((pid, window_id), &doing, &current))
 }
 
-/// What a popup shows: its `AXValue` (the selected item's title), or its
-/// `AXTitle` when it reports no value.
-fn popup_shown_value(popup: AXUIElementRef) -> String {
-    match unsafe { copy_string_attr(popup, "AXValue") } {
-        Some(value) if !value.is_empty() => value,
-        _ => unsafe { copy_string_attr(popup, "AXTitle") }.unwrap_or_default(),
-    }
-}
-
-/// Whether a popup showing `shown` shows the item `wanted` (case and
-/// surrounding whitespace ignored, as `matching_option` compares).
-fn shows_item(shown: &str, wanted: &str) -> bool {
-    shown.trim().to_lowercase() == wanted.trim().to_lowercase()
-}
-
 const ALREADY_SHOWN: &str = "it already showed that item, so nothing was sent";
 
 /// AppKit applies a type-select once typing pauses for its type-select
@@ -412,7 +302,6 @@ fn ensure_counts_itself_active<G>(
     mut is_active: impl FnMut() -> bool,
     activate: impl FnOnce() -> Option<G>,
     mut on_screen: impl FnMut() -> Vec<u32>,
-    wait: &AxWait,
     settle: Duration,
 ) -> Result<Option<G>, TypeSelectMiss> {
     if is_active() {
@@ -420,7 +309,7 @@ fn ensure_counts_itself_active<G>(
     }
     let before = on_screen();
     let guard = activate().ok_or(TypeSelectMiss::AppNotActive)?;
-    wait.until(settle, |_| is_active().then_some(()))
+    wait_for_ax(Instant::now() + settle, || is_active().then_some(()))
         .ok_or(TypeSelectMiss::AppNotActive)?;
     if on_screen().iter().any(|id| !before.contains(id)) {
         return Err(TypeSelectMiss::ActivationShowedWindows);
@@ -473,7 +362,6 @@ fn select_appkit_popup_by_type_select(
         || app_counts_itself_active(pid),
         || crate::input::skylight::InAppActivation::enter(pid, window_id),
         on_screen,
-        &AxWait::arm(pid, &[AxSignal::Activated]),
         ACTIVATION_SETTLE,
     )?;
     let popup_address = popup as usize;
@@ -492,8 +380,7 @@ fn select_appkit_popup_by_type_select(
     if activation.is_none() && !scope.as_ref().is_some_and(|scope| scope.posted_records()) {
         crate::input::skylight::post_window_key_records(pid, None, window_id);
     }
-    let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
-    let focused = wait.until(Duration::from_millis(200), |_| {
+    let focused = wait_for_ax(Instant::now() + Duration::from_millis(200), || {
         let _ = crate::input::ax_actions::focus_element(popup_address);
         crate::input::ax_actions::element_has_keyboard_focus(pid, popup_address).then_some(())
     });
@@ -543,9 +430,8 @@ fn select_chromium_popup_by_typeahead(
         return Some(typed_ahead(selected()));
     }
     // Focus moves inside the page only: no activation, no window order change.
-    let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
     unsafe { crate::ax::bindings::set_bool_attr_true(popup, "AXFocused") };
-    wait.until(TYPEAHEAD_FOCUS, |_| {
+    wait_for_ax(Instant::now() + TYPEAHEAD_FOCUS, || {
         (unsafe { copy_bool_attr(popup, "AXFocused") } == Some(true)).then_some(())
     })?;
     // Keys go to the window's focused element, so the window must be the
@@ -566,30 +452,6 @@ fn select_chromium_popup_by_typeahead(
     current.map(typed_ahead)
 }
 
-/// The `AXPress` that opens a popup's menu, on its own thread. Dropping it
-/// waits for the press, so no AX call outlives the tool call.
-struct OpeningPress(Option<std::thread::JoinHandle<()>>);
-
-impl OpeningPress {
-    fn start(popup: AXUIElementRef) -> Self {
-        Self(unsafe { Ax::retain(popup) }.map(|popup| {
-            std::thread::spawn(move || {
-                popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
-                let _ = unsafe { perform_action(*popup, "AXPress") };
-                popup.set_timeout(0.0);
-            })
-        }))
-    }
-}
-
-impl Drop for OpeningPress {
-    fn drop(&mut self) {
-        if let Some(press) = self.0.take() {
-            let _ = press.join();
-        }
-    }
-}
-
 fn chosen_by(route: &str) -> DeliveryOutcome {
     DeliveryOutcome::sent(ActionTransport::MacosAxValue, ActualDelivery::Background).by(route)
 }
@@ -605,6 +467,7 @@ fn no_such_option(value: &str, titles: &[&str]) -> Refusal {
 
 pub(super) fn select_popup_option(field: &Field, value: &str) -> Result<DeliveryOutcome, Refusal> {
     let (element, pid, window_id) = (field.ax(), field.pid, field.window);
+    watch_window(pid, window_id);
     if let Some(chosen) = select_chromium_popup_by_typeahead(element, pid, window_id, value) {
         return Ok(chosen);
     }
@@ -633,45 +496,43 @@ pub(super) fn select_popup_option(field: &Field, value: &str) -> Result<Delivery
         return Err(raise::popup_refusal((pid, window_id), &doing, &shown));
     }
 
-    // Pressing again would close a menu left open. The press returns only after the menu tracking,
-    // so it runs on its own thread and the items are read as soon as they appear.
-    let menus_before = if already_open {
-        Vec::new()
-    } else {
-        menu_window_ids(pid).unwrap_or_default()
-    };
-    let opening = (!listed && !already_open).then(|| OpeningPress::start(element));
-    let opened_menu = opening.is_some();
-    let dismiss = || {
-        if opened_menu {
-            dismiss_popup_menu(element, pid, &menus_before);
-        }
-    };
-    if !listed {
-        await_popup_options(element, value, already_open, &mut options);
-        if options.is_empty() {
-            dismiss();
-            return Err(not_found(&[]));
-        }
-    }
-    let Some(index) = matching_option(&option_pairs(&options), value) else {
-        dismiss();
-        return Err(not_found(&options));
-    };
-    let option = &options[index];
-    let err = unsafe { perform_action(*option.element, "AXPress") };
-    if err != kAXErrorSuccess {
-        dismiss();
-        let detail = format!("pressing the menu item failed with AX error {err}");
-        return Err(Refusal::uncertain(detail));
-    }
-    let deadline = Instant::now() + POPUP_SELECT_CLOSE_TIMEOUT;
-    // Wait for the opening AXPress (and its timeout reset) before probing the
-    // popup for dismissal.
-    drop(opening);
-    let closed = popup_menu_closed(element, pid, &menus_before, deadline);
-    let left_open = (opened_menu && !closed).then_some("The popup's menu may still be open.");
-    Ok(chosen_by("AXPress on its menu item").noted(left_open))
+    let button = unsafe { Ax::retain(element) }
+        .ok_or_else(|| super::value::no_route("the popup is no longer available"))?;
+    let commit = choose_popup_item(
+        already_open,
+        listed,
+        || {
+            (
+                menu_window_ids(pid).unwrap_or_default(),
+                OpeningPress::start(button.clone()),
+            )
+        },
+        |before, opening| {
+            if !listed {
+                await_popup_options(element, value, opening.is_some(), &mut options);
+            }
+            let index = matching_option(&option_pairs(&options), value)
+                .ok_or_else(|| not_found(&options))?;
+            let option = &options[index];
+            AfterPress::Popup {
+                owner: button.clone(),
+                title: option.label().to_owned(),
+                before,
+                opening,
+            }
+            .press(pid, &option.element, "AXPress")
+            .map_err(|err| {
+                Refusal::uncertain(format!("pressing the menu item failed with AX error {err}"))
+            })
+        },
+        |before| dismiss_popup_menu(element, pid, before),
+    )?;
+    let sent = chosen_by("AXPress on its menu item");
+    Ok(match commit {
+        MenuCommit::Selected => field.shown(sent, "the popup shows the chosen item"),
+        MenuCommit::Unconfirmed => sent.note("The popup's selection could not be confirmed."),
+        MenuCommit::Opened | MenuCommit::Closed => sent,
+    })
 }
 
 /// Read an opening menu into `options` until it lists `value` or stops changing. A closed Chromium
@@ -679,10 +540,10 @@ pub(super) fn select_popup_option(field: &Field, value: &str) -> Result<Delivery
 fn await_popup_options(
     popup: AXUIElementRef,
     value: &str,
-    already_open: bool,
+    opened_menu: bool,
     options: &mut Vec<PopupOption>,
 ) {
-    let closed = if already_open {
+    let closed = if !opened_menu {
         Vec::new()
     } else {
         option_pairs(options)
@@ -690,7 +551,7 @@ fn await_popup_options(
     let mut last = Vec::new();
     let mut unchanged_since = Instant::now();
     let deadline = unchanged_since + POPUP_OPEN_TIMEOUT;
-    desktop().poll(deadline, POPUP_POLL_INTERVAL, || {
+    wait_for_ax(deadline, || {
         *options = popup_options(popup);
         let seen = option_pairs(options);
         if matching_option(&seen, value).is_some() {
@@ -789,7 +650,6 @@ mod tests {
                     follows.map(|_| Undo(&undone))
                 },
                 || vec![1, if panel && now() { 7 } else { 1 }],
-                &silent(),
                 Duration::ZERO,
             );
             let held = guard.map(|guard| (guard.is_some(), undone.get()));

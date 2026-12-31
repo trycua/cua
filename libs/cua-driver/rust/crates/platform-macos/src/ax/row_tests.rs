@@ -8,7 +8,7 @@ use cua_driver_core::accessibility::Projection;
 use serde_json::json;
 
 fn project(nodes: &[AXNode], snapshot: Option<u32>) -> Projection<'static> {
-    Projection::new(nodes.iter().map(AXNode::row), snapshot, None, "", false)
+    Projection::new(nodes.iter().map(AXNode::row), snapshot, None, None, false)
 }
 
 fn node(

@@ -218,7 +218,7 @@ class Environment:
 
         # Reset step counter and telemetry tracking
         self.step_count = 0
-        self._execution_start_time = time.time()
+        self._execution_start_time = time.monotonic()
         self._run_id = run_id
 
         # Get tasks
@@ -451,7 +451,11 @@ class Environment:
 
         # Track task evaluation completed
         if _telemetry_available:
-            duration = time.time() - self._execution_start_time if self._execution_start_time else 0
+            duration = (
+                time.monotonic() - self._execution_start_time
+                if self._execution_start_time is not None
+                else 0
+            )
             if isinstance(result, dict) and "success" in result:
                 success = result["success"]
             else:

@@ -258,6 +258,8 @@ struct SwayOutput {
     name: String,
     #[serde(default)]
     active: bool,
+    #[serde(default = "default_visible")]
+    dpms: bool,
     #[serde(default)]
     focused: bool,
     #[serde(default)]
@@ -270,17 +272,25 @@ fn parse_preferred_output(bytes: &[u8]) -> Option<String> {
         .iter()
         .filter(|output| output.active && !output.name.trim().is_empty())
         .collect();
-    active
+    let candidates: Vec<&SwayOutput> = if active.iter().any(|output| output.dpms) {
+        active.into_iter().filter(|output| output.dpms).collect()
+    } else {
+        active
+    };
+    candidates
         .iter()
         .find(|output| output.focused)
-        .or_else(|| active.iter().find(|output| output.primary))
-        .or_else(|| active.first())
+        .or_else(|| candidates.iter().find(|output| output.primary))
+        .or_else(|| candidates.first())
         .map(|output| output.name.clone())
 }
 
 /// Best active output name for single-output video recording: focused, else
-/// primary, else the first active output reported by Sway IPC.
+/// primary, else the first awake active output reported by Sway IPC.
 pub fn preferred_output_name() -> Option<String> {
+    if Sway.known() == Some(false) {
+        return None;
+    }
     if std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty()) {
         return None;
     }
@@ -519,5 +529,20 @@ mod tests {
             parse_preferred_output(first_active),
             Some("HEADLESS-1".to_owned())
         );
+
+        let dpms_standby = br#"[
+            {"name": "DP-1", "active": true, "dpms": false, "focused": true},
+            {"name": "DP-2", "active": true, "dpms": true, "focused": false}
+        ]"#;
+        assert_eq!(
+            parse_preferred_output(dpms_standby),
+            Some("DP-2".to_owned())
+        );
+
+        let all_standby = br#"[
+            {"name": "DP-1", "active": true, "dpms": false, "focused": false},
+            {"name": "DP-2", "active": true, "dpms": false, "focused": true}
+        ]"#;
+        assert_eq!(parse_preferred_output(all_standby), Some("DP-2".to_owned()));
     }
 }

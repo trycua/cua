@@ -588,12 +588,6 @@ fn desktop_snapshot_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<Deskt
     })
 }
 
-/// Current desktop frame spanning every powered output. A single output's
-/// frame is its mode divided by its scale, rounded as Hyprland rounds its
-/// logical monitor size. Desktop capture, desktop action admission, and the
-/// virtual-pointer extent all use this frame, matching the logical window
-/// geometry and window captures. Never substitute a screenshot, XWayland root,
-/// or guessed primary monitor here.
 /// Best enabled output name for single-output video recording: the focused
 /// powered monitor, or the first powered monitor in the layout.
 pub fn preferred_output_name() -> Option<String> {
@@ -618,6 +612,12 @@ fn preferred_output_from_monitors(monitors: &[DisplayMonitor]) -> Option<String>
         .map(|m| m.name.clone())
 }
 
+/// Current desktop frame spanning every powered output. A single output's
+/// frame is its mode divided by its scale, rounded as Hyprland rounds its
+/// logical monitor size. Desktop capture, desktop action admission, and the
+/// virtual-pointer extent all use this frame, matching the logical window
+/// geometry and window captures. Never substitute a screenshot, XWayland root,
+/// or guessed primary monitor here.
 pub fn desktop_frame() -> Result<DesktopFrame> {
     desktop_frame_from_monitors(&query::<Vec<_>>("j/monitors")?)
 }

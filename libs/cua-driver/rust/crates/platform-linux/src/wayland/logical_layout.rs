@@ -1210,4 +1210,28 @@ mod tests {
             Some("HEADLESS-1".to_owned())
         );
     }
+
+    #[test]
+    fn preferred_output_on_reads_wl_output_names_with_or_without_xdg_output() {
+        let with_xdg = Script {
+            globals: vec!["wl_output", "wl_output", "zxdg_output_manager_v1"],
+            modes: vec![("DP-1", 1920, 1080), ("DP-2", 2560, 1440)],
+            logical: vec![(0, 0, 1920, 1080), (1920, 0, 2560, 1440)],
+            ..Script::default()
+        };
+        assert_eq!(
+            with_compositor(with_xdg, |conn| preferred_output_on(conn, None)),
+            Some("DP-1".to_owned())
+        );
+
+        let wl_only = Script {
+            globals: vec!["wl_output"],
+            modes: vec![("HEADLESS-1", 1280, 720)],
+            ..Script::default()
+        };
+        assert_eq!(
+            with_compositor(wl_only, |conn| preferred_output_on(conn, None)),
+            Some("HEADLESS-1".to_owned())
+        );
+    }
 }

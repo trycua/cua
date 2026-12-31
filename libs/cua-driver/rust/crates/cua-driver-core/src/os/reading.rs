@@ -16,6 +16,7 @@ use crate::{
 use cua_driver_contract::{AgentOverlayCapture, WindowObservation};
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -80,7 +81,12 @@ impl TreeWalk {
 }
 
 pub(crate) type FocusProbe = Box<dyn Fn() -> Option<String> + Send>;
-type Project = dyn for<'q> FnOnce(Option<u32>, Option<&'q str>, &str, bool) -> (Projection<'q>, FocusProbe)
+type Project = dyn for<'q> FnOnce(
+        Option<u32>,
+        Option<&'q str>,
+        Option<&HashSet<usize>>,
+        bool,
+    ) -> (Projection<'q>, FocusProbe)
     + Send;
 
 /// Own the native rows until projection. Borrow labels directly and defer
@@ -100,9 +106,9 @@ impl TreeRows {
         Self {
             empty: nodes.is_empty(),
             actionable: nodes.iter().any(|n| row(n).index.is_some()),
-            project: Box::new(move |snapshot, query, text, text_only| {
+            project: Box::new(move |snapshot, query, visible, text_only| {
                 let rows = nodes.iter().map(&row);
-                let projection = Projection::new(rows, snapshot, query, text, text_only);
+                let projection = Projection::new(rows, snapshot, query, visible, text_only);
                 let focus = move || {
                     let index = focused(&nodes)?;
                     let node = nodes.iter().map(&row).find(|n| n.index == Some(index))?;

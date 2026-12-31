@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{
-    element_query::{filter_rows, Query, MAX_OBSERVATIONS},
+    element_query::{filter_rows_with_indices, Query, MAX_OBSERVATIONS},
     walk_budget::WalkStop,
     window_state_view,
 };
@@ -61,7 +61,10 @@ fn read(
         .map(|row| (1, row.node().text(platform)))
         .collect();
     let text = match query {
-        Some(query) => TreeText::filtered(filter_rows(&lines, &Query::parse(query), 5000).0),
+        Some(query) => {
+            let result = filter_rows_with_indices(&lines, &Query::parse(query), 5000);
+            TreeText::filtered_with_indices(result.text, result.visible)
+        }
         None => TreeText::of(&lines),
     };
     WindowObservation {
@@ -219,7 +222,7 @@ fn a_text_only_projection_builds_only_rows_whose_text_may_be_cut() {
     let rows = tree(40, &[(true, "label", long.clone()), (false, "label", long)]);
     let project = |text_only| {
         let nodes = TreeRows::new(rows.clone(), Row::node, |_| None);
-        let (projection, _) = (nodes.project)(None, None, "", text_only);
+        let (projection, _) = (nodes.project)(None, None, None, text_only);
         let observations = projection.observations.unwrap().len();
         (projection.total, projection.elements.len(), observations)
     };

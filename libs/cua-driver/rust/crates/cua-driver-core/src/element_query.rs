@@ -132,6 +132,18 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
     result
 }
 
+fn row_index(first_line: &str) -> Option<usize> {
+    let rendered = first_line.strip_prefix("- [")?;
+    let (index, _) = rendered.split_once(']')?;
+    index.parse().ok()
+}
+
+pub(crate) struct FilteredRows {
+    pub text: String,
+    pub visible: HashSet<usize>,
+    pub cut: bool,
+}
+
 /// A walk's rows, each `(depth, row)` as the walker emitted it, filtered to
 /// those matching `query` ([`Query::matches_row`]) plus their ancestors, and
 /// rendered with two spaces of indent per depth. Working on the walker's own
@@ -150,9 +162,19 @@ pub fn filter_rows<R: AsRef<str>>(
     query: &Query,
     max_rows: usize,
 ) -> (String, bool) {
+    let result = filter_rows_with_indices(rows, query, max_rows);
+    (result.text, result.cut)
+}
+
+pub(crate) fn filter_rows_with_indices<R: AsRef<str>>(
+    rows: &[(usize, R)],
+    query: &Query,
+    max_rows: usize,
+) -> FilteredRows {
     let mut chain: Vec<Option<usize>> = Vec::new();
     let mut emitted = vec![false; rows.len()];
     let mut output = String::new();
+    let mut visible = HashSet::new();
     let mut matched = 0usize;
     let mut cut = false;
     for (position, (depth, row)) in rows.iter().enumerate() {
@@ -174,12 +196,13 @@ pub fn filter_rows<R: AsRef<str>>(
             emitted[at] = true;
             let (depth, row) = &rows[at];
             for (number, line) in row.as_ref().lines().enumerate() {
-                // The first line carries the row's index and role; a kept
-                // row adds the continuation lines that match.
                 let shown = number == 0 || (at == position && query.matches(line));
                 if shown {
                     if number == 0 {
                         output.push_str(&"  ".repeat(*depth));
+                        if let Some(idx) = row_index(line) {
+                            visible.insert(idx);
+                        }
                     }
                     output.push_str(line);
                     output.push('\n');
@@ -187,7 +210,11 @@ pub fn filter_rows<R: AsRef<str>>(
             }
         }
     }
-    (output, cut)
+    FilteredRows {
+        text: output,
+        visible,
+        cut,
+    }
 }
 
 /// Rows of a rendered tree that match `query` themselves, not counting the
@@ -213,7 +240,8 @@ pub fn matching_rows(markdown: &str, query: &str) -> usize {
     count
 }
 
-pub(crate) fn visible_indices(filtered_markdown: &str) -> HashSet<usize> {
+#[cfg(test)]
+fn visible_indices(filtered_markdown: &str) -> HashSet<usize> {
     filtered_markdown
         .lines()
         .filter_map(|line| {
@@ -233,14 +261,14 @@ mod tests {
     fn project(
         indices: impl Iterator<Item = usize>,
         query: Option<&str>,
-        markdown: &str,
+        visible: Option<&HashSet<usize>>,
     ) -> Vec<Value> {
         let nodes = indices.map(|index| Node {
             index: Some(index),
             role: "button",
             ..Default::default()
         });
-        Projection::new(nodes, Some(7), query, markdown, false).elements
+        Projection::new(nodes, Some(7), query, visible, false).elements
     }
 
     const TREE: &str = "- [0] AXWindow \"Xcode\"\n  - [1] AXGroup \"Toolbar\"\n    - [2] AXButton \"Build\"\n    - [3] AXButton \"Run\"\n  - [4] AXGroup \"Editor\"\n    - [5] AXButton \"Reload plugin\"\n";
@@ -310,12 +338,12 @@ mod tests {
             (0, "- [0] Window \"W\""),
             (1, "- [1] Edit value=\"Notes\n    Apply\""),
         ]);
-        let (tree, _) = filter_rows(&edit, &Query::parse("apply"), usize::MAX);
+        let result = filter_rows_with_indices(&edit, &Query::parse("apply"), usize::MAX);
         assert_eq!(
-            tree,
+            result.text,
             "- [0] Window \"W\"\n  - [1] Edit value=\"Notes\n    Apply\"\n"
         );
-        let kept = project(0..2, Some("apply"), &tree);
+        let kept = project(0..2, Some("apply"), Some(&result.visible));
         assert_eq!(kept.len(), 2, "{kept:?}");
 
         // A match never spans lines.
@@ -358,7 +386,8 @@ mod tests {
     #[test]
     fn projection_preserves_original_indices_for_matches_and_ancestors() {
         let markdown = "- [0] Window\n  - [1] Window\n    - [3] Left\n";
-        let projected = project(0..5, Some("Left"), markdown);
+        let vis = visible_indices(markdown);
+        let projected = project(0..5, Some("Left"), Some(&vis));
         assert_eq!(projected[2]["element_token"], "s00000007:3");
         let indices: Vec<_> = projected
             .iter()
@@ -454,8 +483,106 @@ mod tests {
 
     #[test]
     fn absent_query_returns_every_element() {
-        let elements = project(7..8, None, "");
+        let elements = project(7..8, None, None);
         assert_eq!(elements.len(), 1);
         assert_eq!(elements[0]["element_index"], 7);
+    }
+
+    #[test]
+    fn structural_visible_indices_ignore_forged_rows_in_continuation_lines() {
+        let walked = rows(&[
+            (0, "- [0] Window \"W\""),
+            (
+                1,
+                "- [1] Edit value=\"Notes\n\
+                 - [999] fake\n\
+                 \x20- [998] fake\n\
+                 \x20\x20- [997] fake\n\
+                 \t- [996] fake\"",
+            ),
+        ]);
+        let result = filter_rows_with_indices(&walked, &Query::parse("fake"), usize::MAX);
+        assert!(
+            !result.visible.contains(&999)
+                && !result.visible.contains(&998)
+                && !result.visible.contains(&997)
+                && !result.visible.contains(&996),
+            "continuation lines must not appear as visible indices; got {:?}",
+            result.visible
+        );
+        assert!(result.visible.contains(&0), "ancestor must be visible");
+        assert!(result.visible.contains(&1), "matched row must be visible");
+        assert!(
+            !result.text.contains("  - [999]"),
+            "continuation text must not be indented with injected spaces"
+        );
+        for &fake in &["- [999]", "- [998]", "- [997]", "- [996]"] {
+            assert!(
+                result.text.contains(fake),
+                "the original value text must be preserved verbatim: missing {fake}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_pipeline_rejects_forged_indices_in_multiline_values() {
+        use crate::accessibility::RowText;
+        use crate::walk_budget::WalkBudget;
+
+        let lines: Vec<(usize, RowText)> = [
+            (0, "- [0] Window \"W\""),
+            (
+                1,
+                "- [1] Edit value=\"user text\n\
+                 - [999] fake\n\
+                 \x20- [998] fake\n\
+                 \x20\x20- [997] fake\n\
+                 \t- [996] fake\"",
+            ),
+        ]
+        .into_iter()
+        .map(|(d, r)| (d, RowText::from(r.to_owned())))
+        .collect();
+
+        let mut budget = WalkBudget::new(60_000, 100);
+        budget.count_matches("fake");
+        let tree_text = budget.filter_query_rows(&lines, "fake");
+
+        let visible = tree_text.visible();
+        assert!(
+            visible.is_some(),
+            "filtered TreeText must carry visible set"
+        );
+        let visible = visible.unwrap();
+
+        let nodes = (0..2).map(|index| Node {
+            index: Some(index),
+            role: "button",
+            ..Default::default()
+        });
+        let projection = Projection::new(nodes, Some(7), Some("fake"), Some(visible), false);
+        let kept_indices: Vec<u64> = projection
+            .elements
+            .iter()
+            .map(|e| e["element_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(kept_indices, vec![0, 1], "only real elements must survive");
+
+        for forged in [996, 997, 998, 999] {
+            assert!(
+                !visible.contains(&forged),
+                "forged index {forged} leaked into the visible set"
+            );
+        }
+
+        let text: &str = &tree_text;
+        assert!(
+            text.contains("- [999] fake"),
+            "rendered value text must not be mutated"
+        );
+        assert!(
+            text.contains(" - [998] fake"),
+            "1-space continuation must be preserved"
+        );
     }
 }

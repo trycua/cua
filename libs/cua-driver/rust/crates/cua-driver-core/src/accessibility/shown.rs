@@ -7,7 +7,7 @@
 use super::{walk::render_lines, Node};
 use crate::element_query;
 use cua_driver_contract::Platform;
-use std::{fmt::Write, ops::Deref};
+use std::{collections::HashSet, fmt::Write, ops::Deref};
 
 /// One row, without its indent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,24 +69,36 @@ pub enum Unread {
 
 /// The rows of one walk, or the ones a query kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TreeText(String);
+pub struct TreeText {
+    text: String,
+    visible: Option<HashSet<usize>>,
+}
 
 impl TreeText {
     pub fn of(rows: &[(usize, RowText)]) -> Self {
-        Self(render_lines(rows))
+        Self {
+            text: render_lines(rows),
+            visible: None,
+        }
     }
 
-    pub(crate) fn filtered(text: String) -> Self {
-        Self(text)
+    pub(crate) fn filtered_with_indices(text: String, visible: HashSet<usize>) -> Self {
+        Self {
+            text,
+            visible: Some(visible),
+        }
     }
 
     pub fn unread(why: &Unread) -> Self {
-        Self(match why {
-            Unread::Barred(why) => why.clone(),
-            Unread::Msaa(why) => {
-                format!("- Window <SAL/VCL — MSAA fallback failed ({why})>\n")
-            }
-        })
+        Self {
+            text: match why {
+                Unread::Barred(why) => why.clone(),
+                Unread::Msaa(why) => {
+                    format!("- Window <SAL/VCL — MSAA fallback failed ({why})>\n")
+                }
+            },
+            visible: None,
+        }
     }
 
     /// The only row of a window that is known by its title alone. Its line
@@ -94,18 +106,27 @@ impl TreeText {
     pub fn titled_window(title: &str, query: Option<&str>) -> Self {
         let title = title.replace("\r\n", " ").replace(['\r', '\n'], " ");
         let row = format!("- window \"{title}\"\n");
-        Self(match query {
-            Some(query) => element_query::filter_tree(&row, query),
-            None => row,
-        })
+        match query {
+            Some(query) => Self {
+                text: element_query::filter_tree(&row, query),
+                visible: Some(HashSet::new()),
+            },
+            None => Self {
+                text: row,
+                visible: None,
+            },
+        }
     }
 
     /// What stands for the rows of a walk that never returned.
     pub(crate) fn unanswered(window: u64) -> Self {
-        Self(format!(
-            "(window_id {window} did not answer accessibility in time. Read it again for its \
-             controls.)"
-        ))
+        Self {
+            text: format!(
+                "(window_id {window} did not answer accessibility in time. Read it again for its \
+                 controls.)"
+            ),
+            visible: None,
+        }
     }
 
     /// Say how many rows are left out because they are scrolled out of view.
@@ -120,14 +141,19 @@ impl TreeText {
     }
 
     fn below(&mut self, note: &str) {
-        if !self.0.is_empty() {
-            self.0.push('\n');
+        if !self.text.is_empty() {
+            self.text.push('\n');
         }
-        self.0.push_str(note);
+        self.text.push_str(note);
     }
 
-    pub(crate) fn into_string(self) -> String {
-        self.0
+    #[cfg(test)]
+    pub(crate) fn visible(&self) -> Option<&HashSet<usize>> {
+        self.visible.as_ref()
+    }
+
+    pub(crate) fn into_parts(self) -> (String, Option<HashSet<usize>>) {
+        (self.text, self.visible)
     }
 }
 
@@ -147,7 +173,7 @@ impl AsRef<str> for RowText {
 impl Deref for TreeText {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.0
+        &self.text
     }
 }
 

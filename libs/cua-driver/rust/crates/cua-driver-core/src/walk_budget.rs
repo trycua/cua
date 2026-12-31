@@ -280,14 +280,20 @@ impl WalkBudget {
     /// A walker counts a row it cannot yet render exactly as not matching,
     /// so this cap is what keeps such rows within `max_elements`.
     pub fn filter_query_rows(&mut self, rows: &[(usize, RowText)], query: &str) -> TreeText {
-        let (tree, cut) = match self.rows.query.as_ref() {
-            Some(parsed) => crate::element_query::filter_rows(rows, parsed, self.rows.limit),
-            None => crate::element_query::filter_rows(rows, &Query::parse(query), usize::MAX),
+        let result = match self.rows.query.as_ref() {
+            Some(parsed) => {
+                crate::element_query::filter_rows_with_indices(rows, parsed, self.rows.limit)
+            }
+            None => crate::element_query::filter_rows_with_indices(
+                rows,
+                &Query::parse(query),
+                usize::MAX,
+            ),
         };
-        if cut {
+        if result.cut {
             self.stop.get_or_insert(WalkStop::NodeBudget);
         }
-        TreeText::filtered(tree)
+        TreeText::filtered_with_indices(result.text, result.visible)
     }
 
     fn node_budget_spent(&self) -> bool {

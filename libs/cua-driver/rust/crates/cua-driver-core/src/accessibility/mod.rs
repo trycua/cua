@@ -20,6 +20,7 @@ use cua_driver_contract::{
     CheckedState, ElementCustomAction, ElementFrame, Platform, WindowObservation,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Frame {
@@ -213,10 +214,9 @@ impl<'q> Projection<'q> {
         nodes: impl IntoIterator<Item = Node<'a>>,
         snapshot: Option<u32>,
         query: Option<&'q str>,
-        text: &str,
+        visible: Option<&HashSet<usize>>,
         text_only: bool,
     ) -> Self {
-        let visible = query.map(|_| element_query::visible_indices(text));
         let matcher = query.filter(|_| text_only).map(Query::parse);
         let (mut total, mut unlisted, mut observed) = (0, 0, 0);
         let mut elements = Vec::new();
@@ -225,10 +225,7 @@ impl<'q> Projection<'q> {
             let build = !text_only || node.may_be_cut();
             if let Some(index) = node.index {
                 total += 1;
-                if visible
-                    .as_ref()
-                    .is_none_or(|indices| indices.contains(&index))
-                {
+                if visible.is_none_or(|indices| indices.contains(&index)) {
                     if build {
                         elements.extend(node.element(snapshot));
                     } else {

@@ -125,9 +125,9 @@ impl ResponseParts<'_> {
         };
         walk(&walked, facts, self.structured);
         let mut tree = walked.tree;
-        let mut markdown = std::mem::take(&mut tree.text).into_string();
+        let (mut markdown, visible) = std::mem::take(&mut tree.text).into_parts();
         let text_only = text_only && !matches!(tree.source, TreeSource::Process(_));
-        let (mut rows, focus) = (tree.nodes.project)(snapshot, query, &markdown, text_only);
+        let (mut rows, focus) = (tree.nodes.project)(snapshot, query, visible.as_ref(), text_only);
         if !walked.bound {
             // The rows may be of another window of the app.
             rows.observations = None;

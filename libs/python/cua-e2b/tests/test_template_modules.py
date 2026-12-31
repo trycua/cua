@@ -198,6 +198,43 @@ def test_get_all_files_in_path_selects_what_e2b_selects(tmp_path):
         assert rel == case["files"], case
 
 
+@pytest.mark.parametrize(
+    ("ignore", "walked"),
+    [
+        # Nothing below node_modules can come back: it is not even listed.
+        (["node_modules", "!README.md"], False),
+        (["node_modules", "!*.md"], False),
+        (["node_modules", "!src/pkg/keep.txt"], False),
+        (["!node_modules/pkg/keep.txt", "node_modules"], False),  # the last match wins
+        # These can reach a file below it.
+        (["node_modules", "!node_modules/pkg/keep.txt"], True),
+        (["node_modules", "!*/pkg/keep.txt"], True),
+        (["node_modules", "!**/keep.txt"], True),
+        (["node_modules", "!node_module[s]/pkg/keep.txt"], True),
+        (["node_modules", "!node\\_modules/pkg/keep.txt"], True),
+    ],
+)
+def test_an_ignored_directory_is_walked_only_for_what_can_be_reincluded(
+    tmp_path, monkeypatch, ignore, walked
+):
+    kept = tmp_path / "node_modules" / "pkg" / "keep.txt"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("k")
+    (kept.parent / "drop.txt").write_text("d")
+    (tmp_path / "README.md").write_text("r")
+    listed = []
+    scandir = os.scandir
+
+    def recording(path):
+        listed.append(os.path.relpath(path, tmp_path))
+        return scandir(path)
+
+    monkeypatch.setattr(utils.os, "scandir", recording)
+    got = utils.get_all_files_in_path(".", str(tmp_path), ignore, False)
+    assert got == sorted([str(tmp_path / "README.md"), *([str(kept)] if walked else [])])
+    assert ("node_modules" in listed) is walked
+
+
 def test_an_invalid_ignore_pattern_is_a_template_exception(tmp_path):
     (tmp_path / "a").write_text("x")
     with pytest.raises(TemplateException, match="pattern"):

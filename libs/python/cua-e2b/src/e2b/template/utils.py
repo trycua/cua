@@ -141,14 +141,32 @@ def _pattern_regex(pattern: str) -> "re.Pattern[str]":
         raise ValueError(f"syntax error in pattern: {pattern!r} ({e})") from None
 
 
+def _segment_regexes(pattern: str) -> Tuple[List["re.Pattern[str]"], bool]:
+    """The leading segments of a cleaned pattern that each match exactly one
+    path segment, and whether the rest of it (a `**`, a class or an escape)
+    can match any number of them."""
+    regexes = []
+    for segment in pattern.split("/"):
+        if "**" in segment or "[" in segment or "\\" in segment:
+            return regexes, True
+        regexes.append(_pattern_regex(segment))
+    return regexes, False
+
+
 class _IgnoreMatcher:
     """`.dockerignore` semantics: patterns are relative to the context root, a
     leading `/` is ignored, a pattern that matches a directory matches
     everything under it, and a `!` pattern re-includes (the last pattern that
-    matches decides)."""
+    matches decides).
+
+    A path is described by the index of that last pattern (-1: none). It is at
+    least its directory's, so a walk that hands it down matches each path
+    once, not once more for every parent."""
 
     def __init__(self, patterns: List[str]):
         self._rules: List[Tuple["re.Pattern[str]", bool]] = []
+        # The re-including rules: index, leading segments, open-ended.
+        self._negated: List[Tuple[int, List["re.Pattern[str]"], bool]] = []
         for raw in patterns:
             pattern = raw.strip()
             if not pattern or pattern.startswith("#"):
@@ -159,25 +177,40 @@ class _IgnoreMatcher:
             pattern = posixpath.normpath(pattern.lstrip("/")) if pattern.strip("/") else ""
             if pattern in ("", "."):
                 continue
+            if negated:
+                self._negated.append((len(self._rules), *_segment_regexes(pattern)))
             self._rules.append((_pattern_regex(pattern), negated))
 
-    def matches(self, rel: str) -> bool:
-        parents = []
-        head = rel
-        while "/" in head:
-            head = head.rsplit("/", 1)[0]
-            parents.append(head)
-        matched = False
-        for regex, negated in self._rules:
-            hit = regex.match(rel) is not None or any(regex.match(p) for p in parents)
-            if hit:
-                matched = not negated
-        return matched
+    def last_rule(self, rel: str, parent_rule: int = -1) -> int:
+        """The last rule that matches `rel` or, as `parent_rule`, its directory."""
+        for index in range(len(self._rules) - 1, parent_rule, -1):
+            if self._rules[index][0].match(rel):
+                return index
+        return parent_rule
 
-    def may_match_under(self, rel: str) -> bool:
-        """Whether a re-including pattern could rescue something below `rel`
-        (so an ignored directory still has to be walked)."""
-        return any(negated for _, negated in self._rules)
+    def ignores(self, rule: int) -> bool:
+        """Whether a path whose last rule is `rule` is left out."""
+        return rule >= 0 and not self._rules[rule][1]
+
+    def last_rule_from_root(self, rel: str) -> int:
+        """`last_rule` of a path whose directories were not walked."""
+        rule, end = -1, rel.find("/")
+        while end >= 0:
+            rule = self.last_rule(rel[:end], rule)
+            end = rel.find("/", end + 1)
+        return self.last_rule(rel, rule)
+
+    def may_reinclude_under(self, rel: str, rule: int) -> bool:
+        """Whether a `!` pattern can rescue something below `rel`, an ignored
+        directory whose last rule is `rule` (so it still has to be walked).
+        Only a later pattern that reaches deeper than `rel` can."""
+        path = rel.split("/")
+        for index, segments, open_ended in self._negated:
+            if index < rule or not (open_ended or len(segments) > len(path)):
+                continue
+            if all(regex.match(name) for regex, name in zip(segments, path)):
+                return True
+        return False
 
 
 def _normalize_ignore_pattern(pattern: str, context_path: str) -> str:
@@ -294,17 +327,18 @@ def get_all_files_in_path(
     except ValueError as e:
         raise TemplateException(str(e)) from e
 
-    def walk(dir_path: str, dir_rel: str) -> None:
+    def walk(dir_path: str, dir_rel: str, dir_rule: int) -> None:
         with os.scandir(dir_path) as entries:
             for entry in entries:
                 rel = entry.name if dir_rel == "." else f"{dir_rel}/{entry.name}"
-                ignored = matcher.matches(rel)
+                rule = matcher.last_rule(rel, dir_rule)
+                ignored = matcher.ignores(rule)
                 if not ignored:
                     files.add(entry.path)
                 if entry.is_dir(follow_symlinks=False) and (
-                    not ignored or matcher.may_match_under(rel)
+                    not ignored or matcher.may_reinclude_under(rel, rule)
                 ):
-                    walk(entry.path, rel)
+                    walk(entry.path, rel, rule)
 
     matches = []
     for hit in _glob(src, abs_context):
@@ -330,12 +364,13 @@ def get_all_files_in_path(
     for file_path, rel in matches:
         if under_walked(rel):
             continue
-        if rel != "." and matcher.matches(rel):
+        rule = -1 if rel == "." else matcher.last_rule_from_root(rel)
+        if matcher.ignores(rule):
             continue
         if os.path.isdir(file_path) and not os.path.islink(file_path):
             if include_directories:
                 files.add(file_path)
-            walk(file_path, rel)
+            walk(file_path, rel, rule)
             walked.add(rel)
         else:
             files.add(file_path)

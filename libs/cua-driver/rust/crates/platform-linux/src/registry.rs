@@ -112,7 +112,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         crate::wayland::agent_seat::end_session(id);
     });
     let prefix = r.runtime_session_key("");
-    r.retain_runtime_cleanup(move || crate::wayland::agent_seat::end_runtime(&prefix));
+    r.retain_runtime_cleanup(move || {
+        crate::wayland::agent_seat::end_runtime(&prefix);
+        crate::input::release_all_master_pairs();
+    });
     r.register_health(Arc::new(crate::health_report::LinuxHealthProvider));
     cua_driver_core::config_tools::register(
         &mut r,

@@ -29,6 +29,7 @@ use crate::observations::{Observations, ReadLog, SnapshotPayload};
 use crate::protocol::{Content, ToolResult};
 use crate::walk_defaults::{WalkDefaults, WalkLimits};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
 /// Default accessibility-node budget for a model-facing read. The platform
@@ -897,24 +898,45 @@ fn resolve_since(
 
 // ── markdown row diff ────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Row {
+/// A row of a rendered tree. It borrows from the tree, because a diff reports
+/// few of the rows it compares; only a multi-line row is copied.
+struct Row<'a> {
     indent: usize,
     index: Option<u64>,
-    /// Row text without indentation and without the `[N]` index.
-    key: String,
+    /// The row's first line without indentation and without the `[N]` index.
+    first_line: &'a str,
+    /// Row text without indentation, the `[N]` index and row bounds.
+    key: Cow<'a, str>,
+    /// Row text as rendered, index included, without indentation.
+    text: Cow<'a, str>,
+}
+
+impl Row<'_> {
     /// Role plus identifier or label; pairs a removed row with its changed
     /// replacement.
-    identity: String,
-    /// Row text as rendered, index included, without indentation.
+    fn identity(&self) -> String {
+        identity_of(self.indent, self.first_line)
+    }
+
+    fn report(&self) -> ReportedRow {
+        ReportedRow {
+            index: self.index,
+            text: self.text.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReportedRow {
+    index: Option<u64>,
     text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct DiffReport {
-    added: Vec<Row>,
-    changed: Vec<Row>,
-    removed: Vec<Row>,
+    added: Vec<ReportedRow>,
+    changed: Vec<ReportedRow>,
+    removed: Vec<ReportedRow>,
     reindexed: Vec<(u64, u64, i64)>,
 }
 
@@ -936,7 +958,7 @@ fn row_indices(md: &str) -> impl Iterator<Item = u64> + '_ {
         .map(|(index, _)| index)
 }
 
-fn parse_rows(md: &str) -> Vec<Row> {
+fn parse_rows(md: &str) -> Vec<Row<'_>> {
     let mut rows: Vec<Row> = Vec::new();
     for line in md.lines() {
         let trimmed = line.trim_start();
@@ -949,18 +971,19 @@ fn parse_rows(md: &str) -> Vec<Row> {
             rows.push(Row {
                 indent,
                 index,
-                identity: identity_of(indent, after),
-                key: strip_bounds(after).to_owned(),
-                text: rest.to_owned(),
+                first_line: after,
+                key: strip_bounds(after).into(),
+                text: rest.into(),
             });
         } else if let Some(last) = rows.last_mut() {
             if !line.trim().is_empty() {
                 // Continuation of a multi-line row (an action name with a
                 // newline in it).
-                last.key.push('\n');
-                last.key.push_str(strip_bounds(line));
-                last.text.push('\n');
-                last.text.push_str(line);
+                let (key, text) = (last.key.to_mut(), last.text.to_mut());
+                key.push('\n');
+                key.push_str(strip_bounds(line));
+                text.push('\n');
+                text.push_str(line);
             }
         }
     }
@@ -972,23 +995,20 @@ fn parse_rows(md: &str) -> Vec<Row> {
 /// or a relayout without the row's content changing, so the diff compares
 /// rows without it; the rendered row text keeps it.
 fn strip_bounds(s: &str) -> &str {
-    let Some(at) = s.rfind(" @(") else { return s };
-    let tail = &s[at + 3..];
-    let ok = (|| {
-        let (cx, rest) = tail.split_once(',')?;
+    let without = || {
+        // The suffix has a single `(`, so an earlier one cannot start it.
+        let (row, bounds) = s.rsplit_once('(')?;
+        let row = row.strip_suffix(" @")?;
+        let (cx, rest) = bounds.split_once(',')?;
         let (cy, rest) = rest.split_once(") ")?;
         let (w, h) = rest.split_once('x')?;
         let num = |t: &str| {
             let t = t.strip_prefix('-').unwrap_or(t);
             !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
         };
-        Some(num(cx) && num(cy) && num(w) && num(h))
-    })();
-    if ok == Some(true) {
-        &s[..at]
-    } else {
-        s
-    }
+        [cx, cy, w, h].into_iter().all(num).then_some(row)
+    };
+    without().unwrap_or(s)
 }
 
 fn identity_of(indent: usize, after_index: &str) -> String {
@@ -1011,6 +1031,9 @@ fn identity_of(indent: usize, after_index: &str) -> String {
 }
 
 fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
+    if old_md == new_md {
+        return Ok(DiffReport::default());
+    }
     let old = parse_rows(old_md);
     let new = parse_rows(new_md);
     let ops = diff_ops(&old, &new)?;
@@ -1031,30 +1054,33 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
         let mut ends_run = false;
         let mut used = vec![false; dels.len()];
         // The removed rows of each identity, first one first.
-        let mut unpaired: HashMap<&str, VecDeque<usize>> = HashMap::new();
+        let mut unpaired: HashMap<String, VecDeque<usize>> = HashMap::new();
         if !inss.is_empty() {
             for (d, &o) in dels.iter().enumerate() {
-                unpaired.entry(&old[o].identity).or_default().push_back(d);
+                unpaired.entry(old[o].identity()).or_default().push_back(d);
             }
         }
         for &i in inss.iter() {
-            let pair = unpaired
-                .get_mut(new[i].identity.as_str())
-                .and_then(VecDeque::pop_front);
+            let pair = if dels.is_empty() {
+                None
+            } else {
+                let removed = unpaired.get_mut(&new[i].identity());
+                removed.and_then(VecDeque::pop_front)
+            };
             match pair {
                 Some(d) => {
                     let o = dels[d];
                     used[d] = true;
                     ends_run |= old[o].index.is_some() && shift(o, i) != delta;
-                    report.changed.push(new[i].clone());
+                    report.changed.push(new[i].report());
                 }
-                None => report.added.push(new[i].clone()),
+                None => report.added.push(new[i].report()),
             }
         }
         for (d, &o) in dels.iter().enumerate() {
             if !used[d] {
                 ends_run |= old[o].index.is_some();
-                report.removed.push(old[o].clone());
+                report.removed.push(old[o].report());
             }
         }
         if ends_run {
@@ -1497,6 +1523,17 @@ mod tests {
         // Only a whole trailing suffix is dropped.
         assert_eq!(strip_bounds("a \"x @(1,2) 3x4\" y"), "a \"x @(1,2) 3x4\" y");
         assert_eq!(strip_bounds("a @(-1,2) 3x4"), "a");
+        assert_eq!(strip_bounds("a @(1,2) 3x4 @(5,6) 7x8"), "a @(1,2) 3x4");
+        for whole in [
+            "a (1,2) 3x4",
+            "a@(1,2) 3x4",
+            "a @(1,(2) 3x4",
+            "a @(1,2) 3x",
+            "a @(1,2) 3x4 ",
+            "a @(1,2)",
+        ] {
+            assert_eq!(strip_bounds(whole), whole);
+        }
     }
 
     #[test]
@@ -1504,6 +1541,23 @@ mod tests {
         let md = "- [0] AXWindow\n  - [1] AXButton \"x\" [actions=[press,name:move\ntarget:0x0\nselector:(null)]]\n  - [2] AXButton \"y\"";
         assert_eq!(parse_rows(md).len(), 3);
         assert!(diff_markdown(md, md).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_multiline_row_is_compared_and_reported_whole() {
+        let old = "- [0] Edit \"Notes\" = \"one\ntwo @(1,2) 3x4\n\nthree\"\n- [1] Button \"OK\"";
+        // Neither the bounds nor the blank line is part of the row's content.
+        let moved = old.replace("@(1,2)", "@(5,6)").replace("\n\n", "\n");
+        assert!(diff_markdown(old, &moved).unwrap().is_empty());
+
+        // Its first line names it, and a change below that is a change of it.
+        let report = diff_markdown(old, &moved.replace("three", "four")).unwrap();
+        assert!(report.added.is_empty() && report.removed.is_empty());
+        let changed = ReportedRow {
+            index: Some(0),
+            text: "[0] Edit \"Notes\" = \"one\ntwo @(5,6) 3x4\nfour\"".into(),
+        };
+        assert_eq!(report.changed, [changed]);
     }
 
     #[test]
@@ -2497,7 +2551,8 @@ mod tests {
         let old = "- [0] AXTextField \"A\" = \"1\"\n- [1] AXTextField \"B\" = \"1\"\n- [2] AXTextField \"A\" = \"2\"\n- [3] AXTextField \"A\" = \"3\"";
         let new = "- [0] AXTextField \"A\" = \"4\"\n- [1] AXTextField \"A\" = \"5\"\n- [2] AXTextField \"C\" = \"1\"";
         let report = diff_markdown(old, new).unwrap();
-        let indices = |rows: &[Row]| rows.iter().filter_map(|row| row.index).collect::<Vec<_>>();
+        let indices =
+            |rows: &[ReportedRow]| rows.iter().filter_map(|row| row.index).collect::<Vec<_>>();
         assert_eq!(indices(&report.changed), [0, 1]);
         assert_eq!(indices(&report.added), [2]);
         assert_eq!(indices(&report.removed), [1, 3]);

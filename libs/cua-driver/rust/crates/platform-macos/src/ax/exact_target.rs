@@ -104,6 +104,10 @@ const MAX_SHEET_NESTING: usize = 8;
 /// visit (see [`in_menu_listed_by_window_within`]).
 const MAX_MENU_SEARCH_NODES: usize = 4096;
 
+/// How long the sheet check may look for the element that lists a menu (see
+/// [`menu_lister`]).
+const MENU_LISTER_BUDGET: Duration = Duration::from_millis(500);
+
 unsafe fn check_and_clamp_element(
     element: AXUIElementRef,
     deadline: Option<Instant>,
@@ -535,17 +539,18 @@ pub unsafe fn in_parentless_menu(element: AXUIElementRef) -> bool {
     Ax::retain(element).is_some_and(|item| parentless_menu(item, role_of, parent_of).is_some())
 }
 
-/// [`parentless_menu`], kept only when the menu answers both `AXParent` and
-/// `AXWindow` as absent. A failed read of either is not proof the menu names
-/// no window.
+/// [`parentless_menu`], kept unless the menu itself names a window that is not
+/// the requested one. A failed read names nothing: Chrome's native menu of a
+/// `<select>` gives no `AXParent`, yet does not answer it as absent. That proves
+/// no owner either, so the caller must still find the menu listed by the
+/// requested window.
 fn detached_menu<E>(
     item: E,
     role: impl Fn(&E) -> Option<String>,
     parent: impl Fn(&E) -> Option<E>,
-    absent: impl Fn(&E, &str) -> bool,
+    names_other_window: impl Fn(&E) -> bool,
 ) -> Option<E> {
-    parentless_menu(item, role, parent)
-        .filter(|menu| absent(menu, "AXParent") && absent(menu, "AXWindow"))
+    parentless_menu(item, role, parent).filter(|menu| !names_other_window(menu))
 }
 
 fn is_absent(element: &Ax, attr: &str) -> bool {
@@ -555,7 +560,8 @@ fn is_absent(element: &Ax, attr: &str) -> bool {
 /// Whether `element` is an item of a menu that names no window (see
 /// [`detached_menu`]) and that window `window_id`'s own AX subtree lists.
 /// A Mac Catalyst pop-up's menu is reachable only downward: the window's root
-/// group lists it among its children (issue #4619). The search is breadth
+/// group lists it among its children (issue #4619). So is the native menu
+/// Chrome opens for a `<select>`. The search is breadth
 /// first and reads at most [`MAX_MENU_SEARCH_NODES`] elements; a menu not
 /// found within that budget stays unproven. The window is looked up among
 /// the same windows as the target itself (see [`copy_ax_window_union_from_listed_within`]).
@@ -609,20 +615,25 @@ unsafe fn in_menu_listed_by_window_within(
             }
             res
         },
-        |el, attr| {
+        |el| {
             if stopped.get() {
-                return false;
+                return true;
             }
             let _reset = deadline.map(|_| ElementTimeoutReset::new(el));
             if check_and_clamp_element(**el, deadline, cancel).is_err() {
                 stopped.set(true);
+                return true;
+            }
+            let Some(named) = copy_element_attr(**el, "AXWindow") else {
                 return false;
+            };
+            match owning_window_id_within(*named, deadline, cancel) {
+                Ok(id) => id.is_none_or(|id| !id.is(window_id)),
+                Err(_) => {
+                    stopped.set(true);
+                    true
+                }
             }
-            let res = is_absent(el, attr);
-            if !res && cancelled_or_expired(cancel, deadline, Instant::now()) {
-                stopped.set(true);
-            }
-            res
         },
     );
     if stopped.get() || cancelled_or_expired(cancel, deadline, Instant::now()) {
@@ -658,8 +669,8 @@ unsafe fn in_menu_listed_by_window_within(
     let Some(window) = target_window else {
         return Ok(false);
     };
-    let found = subtree_contains(
-        window,
+    let found = find_lister(
+        [window],
         &menu,
         |el, max| {
             if stopped.get() {
@@ -677,39 +688,67 @@ unsafe fn in_menu_listed_by_window_within(
             children
         },
         MAX_MENU_SEARCH_NODES,
-    );
+    )
+    .is_some();
     if !found && (stopped.get() || cancelled_or_expired(cancel, deadline, Instant::now())) {
         return Err(AxIpcStop::Timeout);
     }
     Ok(found)
 }
 
-/// Whether `target` is `root` or one of its descendants, searched breadth
-/// first. At most `max_nodes` elements are taken in, and `children` is asked
-/// for no more than the room left; past that the answer is `false`, never a
-/// guess.
-fn subtree_contains<E: PartialEq>(
-    root: E,
+/// The element under `roots` that lists `target` among its children, searched
+/// breadth first across all of them. At most `max_nodes` elements are taken in,
+/// and `children` is asked for no more than the room left; past that the answer
+/// is `None`, never a guess.
+fn find_lister<E: PartialEq>(
+    roots: impl IntoIterator<Item = E>,
     target: &E,
     children: impl Fn(&E, usize) -> Vec<E>,
     max_nodes: usize,
-) -> bool {
-    let mut queue = std::collections::VecDeque::from([root]);
-    let mut taken = 1;
+) -> Option<E> {
+    let mut queue: std::collections::VecDeque<E> = roots.into_iter().take(max_nodes).collect();
+    let mut taken = queue.len();
     while let Some(node) = queue.pop_front() {
-        if &node == target {
-            return true;
-        }
         let room = max_nodes.saturating_sub(taken);
         if room == 0 {
-            continue;
+            break;
         }
-        let next = children(&node, room).into_iter().take(room);
-        let before = queue.len();
-        queue.extend(next);
-        taken += queue.len() - before;
+        for child in children(&node, room).into_iter().take(room) {
+            if &child == target {
+                return Some(node);
+            }
+            queue.push_back(child);
+            taken += 1;
+        }
     }
-    false
+    None
+}
+
+/// The element of `menu`'s app that lists it, looked for from every window of
+/// the app at once and for at most [`MENU_LISTER_BUDGET`]. For a menu that
+/// cannot say what it hangs off.
+fn menu_lister(menu: &Ax) -> Option<Ax> {
+    let deadline = Some(Instant::now() + MENU_LISTER_BUDGET);
+    let pid = menu.pid()?;
+    let app = Ax::app(pid)?;
+    let union = unsafe {
+        apply_messaging_timeout(*app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)?;
+        let listed = copy_ax_windows_or_error(*app)
+            .map(|windows| windows.into_iter().map(|window| (window, None)).collect());
+        copy_ax_window_union_from_listed_within(pid, listed, None, deadline)
+    };
+    find_lister(
+        union.windows.into_iter().map(|(window, _)| window),
+        menu,
+        |element, max| unsafe {
+            let _reset = ElementTimeoutReset::new(element);
+            match check_and_clamp_element(**element, deadline, None) {
+                Ok(_) => copy_children_limited(**element, max),
+                Err(_) => Vec::new(),
+            }
+        },
+        MAX_MENU_SEARCH_NODES,
+    )
 }
 
 /// Pure sheet-to-parent resolution behind [`owning_window_id`].
@@ -821,14 +860,20 @@ impl Host<Ax> {
 /// still passes the ownership checks while the sheet is modal over it (issue
 /// #4697). This walks `AXParent` from the element and reports a block when a
 /// window or sheet on the way has an `AXSheet` child the element is not
-/// inside. An `AXMenu` that answers `AXParent` as absent ends the walk clear;
-/// a failed read of it does not. Which window the element belongs to is the
+/// inside. An `AXMenu` that answers `AXParent` as absent ends the walk clear.
+/// One whose `AXParent` read fails (Chrome's native `<select>` menu) is walked
+/// on from the element that lists it. Which window the element belongs to is the
 /// exact-target gate's question, not this one. `None` means a role, parent or
 /// child list could not be read; callers refuse.
 pub(crate) fn sheet_target(element: &Ax) -> Option<SheetTarget<Ax>> {
-    inspect_ancestry(element.clone(), role_of, parent_of, is_absent, |element| {
-        unsafe { copy_children_checked(**element) }.ok()
-    })
+    inspect_ancestry(
+        element.clone(),
+        role_of,
+        parent_of,
+        is_absent,
+        menu_lister,
+        |element| unsafe { copy_children_checked(**element) }.ok(),
+    )
 }
 
 /// The ancestry walk behind [`sheet_target`], over any element
@@ -838,6 +883,7 @@ fn inspect_ancestry<E: PartialEq + Clone>(
     role: impl Fn(&E) -> Option<String>,
     parent: impl Fn(&E) -> Option<E>,
     absent: impl Fn(&E, &str) -> bool,
+    lister: impl Fn(&E) -> Option<E>,
     children: impl Fn(&E) -> Option<Vec<E>>,
 ) -> Option<SheetTarget<E>> {
     let mut web = false;
@@ -861,12 +907,16 @@ fn inspect_ancestry<E: PartialEq + Clone>(
         if current_role == "AXSheet" {
             sheet.get_or_insert_with(|| current.clone());
         }
-        let Some(next) = parent(current) else {
+        let next = match parent(current) {
+            Some(next) => next,
+            None if current_role != "AXMenu" => return None,
             // A context or Catalyst menu has no parent and draws above every
             // window, so no sheet can cover it.
-            let web_window = None;
-            return (current_role == "AXMenu" && absent(current, "AXParent"))
-                .then_some(SheetTarget::Clear(Host { web_window, sheet }));
+            None if absent(current, "AXParent") => {
+                let web_window = None;
+                return Some(SheetTarget::Clear(Host { web_window, sheet }));
+            }
+            None => lister(current)?,
         };
         if ancestry.contains(&next) {
             return None;
@@ -2516,9 +2566,9 @@ pub(crate) fn locked_on_screen_siblings(
 mod tests {
     use super::{
         ax_target_window, competing_destinations_or_unproven,
-        count_competing_keyboard_destinations, detached_menu, parentless_menu,
-        resolve_ax_window_records_with, resolve_owning_window, subtree_contains, AxWindowId,
-        AxWindowRecord, WindowServerRow,
+        count_competing_keyboard_destinations, detached_menu, find_lister, parentless_menu,
+        resolve_ax_window_records_with, resolve_owning_window, AxWindowId, AxWindowRecord,
+        WindowServerRow,
     };
 
     #[test]
@@ -2852,8 +2902,8 @@ mod tests {
     /// A fake AX tree for the subtree search: each node's children. Panics if
     /// the search asks for children with no room left for them.
     fn listed(tree: &[&[usize]], target: usize, max_nodes: usize) -> bool {
-        subtree_contains(
-            0,
+        find_lister(
+            [0],
             &target,
             |&i, max| {
                 assert!(max > 0, "children read after the budget is full");
@@ -2861,6 +2911,7 @@ mod tests {
             },
             max_nodes,
         )
+        .is_some()
     }
 
     #[test]
@@ -2879,8 +2930,8 @@ mod tests {
         assert!(!listed(cycle, 2, 16), "a cycle ends at the budget");
         let wide: &[&[usize]] = &[&[1, 2, 3, 4, 5]];
         let asked = std::cell::Cell::new(0);
-        let found = subtree_contains(
-            0,
+        let found = find_lister(
+            [0],
             &5,
             |&i: &usize, max| {
                 asked.set(asked.get().max(max));
@@ -2889,36 +2940,54 @@ mod tests {
             },
             3,
         );
-        assert!(!found, "a child past the budget is never read");
+        assert_eq!(found, None, "a child past the budget is never read");
         assert_eq!(asked.get(), 2, "children are read only up to the room left");
     }
 
+    /// Windows 0 and 1 of one app: the search names the element that lists the
+    /// menu, and takes in both windows level by level.
     #[test]
-    fn a_menu_is_detached_only_when_it_answers_no_parent_and_no_window() {
-        // (role, AXParent, AXParent absent, AXWindow absent)
+    fn the_lister_of_a_menu_is_found_across_windows() {
+        let tree: &[&[usize]] = &[&[2, 3], &[4], &[5, 6], &[], &[7], &[], &[], &[]];
+        let lister = |target, max| {
+            let children = |&i: &usize, max| tree[i].iter().copied().take(max).collect();
+            find_lister([0, 1], &target, children, max)
+        };
+        assert_eq!(lister(4, 4096), Some(1));
+        assert_eq!(lister(7, 4096), Some(4));
+        assert_eq!(lister(9, 4096), None);
+        assert_eq!(lister(4, 5), Some(1), "a shallow menu precedes deep pages");
+        assert_eq!(lister(4, 4), None);
+    }
+
+    #[test]
+    fn a_menu_that_names_another_window_is_not_detached() {
+        // (role, AXParent, the window the menu's own AXWindow names)
         let nodes = [
-            ("AXMenuItem", Some(1), false, false),
-            ("AXMenu", None, true, true),
-            ("AXMenuItem", Some(3), false, false),
-            ("AXMenu", None, true, false),
-            ("AXMenuItem", Some(5), false, false),
-            ("AXMenu", None, false, true),
+            ("AXMenuItem", Some(1), None),
+            // Absent or unreadable: names nothing.
+            ("AXMenu", None, None),
+            ("AXMenuItem", Some(3), None),
+            ("AXMenu", None, Some(7)),
+            ("AXMenuItem", Some(5), None),
+            ("AXMenu", None, Some(8)),
+            // An AppKit pop-up or menu bar menu hangs off a parent.
+            ("AXMenuItem", Some(7), None),
+            ("AXMenu", Some(8), None),
+            ("AXMenuBarItem", None, None),
         ];
         let detached = |item: usize| {
             detached_menu(
                 item,
                 |&i| Some(nodes[i].0.to_owned()),
                 |&i| nodes[i].1,
-                |&i, attr| match attr {
-                    "AXParent" => nodes[i].2,
-                    "AXWindow" => nodes[i].3,
-                    _ => false,
-                },
+                |&i| nodes[i].2.is_some_and(|window| window != 7),
             )
         };
         assert_eq!(detached(0), Some(1));
-        assert_eq!(detached(2), None, "a menu whose AXWindow read failed");
-        assert_eq!(detached(4), None, "a menu whose AXParent read failed");
+        assert_eq!(detached(2), Some(3), "a menu that names the target");
+        assert_eq!(detached(4), None, "a menu that names a sibling window");
+        assert_eq!(detached(6), None, "a menu under a menu bar item");
     }
 
     #[test]
@@ -2996,11 +3065,21 @@ mod tests {
         start: usize,
         parent_absent: impl Fn(&usize) -> bool,
     ) -> Option<super::SheetTarget<usize>> {
+        inspect_listed(tree, start, parent_absent, |_| None)
+    }
+
+    fn inspect_listed(
+        tree: &[SheetNode],
+        start: usize,
+        parent_absent: impl Fn(&usize) -> bool,
+        lister: impl Fn(&usize) -> Option<usize>,
+    ) -> Option<super::SheetTarget<usize>> {
         super::inspect_ancestry(
             start,
             |&i| (tree[i].0 != "?").then(|| tree[i].0.to_owned()),
             |&i| tree[i].1,
             |i, attr| attr == "AXParent" && parent_absent(i),
+            lister,
             |&i| Some((0..tree.len()).filter(|&c| tree[c].1 == Some(i)).collect()),
         )
     }
@@ -3103,9 +3182,36 @@ mod tests {
         assert_eq!(blocked(&orphan, 0), None);
         let cycle = [("AXGroup", Some(1)), ("AXGroup", Some(0))];
         assert_eq!(blocked(&cycle, 0), None);
-        // A menu whose AXParent read failed may belong to the blocked window.
+        // A menu whose AXParent read failed and that no window lists may
+        // belong to the blocked window.
         let menu = [("AXMenu", None), ("AXMenuItem", Some(0))];
         assert_eq!(blocked_with_absent_parent(&menu, 1, |_| false), None);
+    }
+
+    /// Chrome's native `<select>` menu: its `AXParent` read fails, and the
+    /// window lists it.
+    #[test]
+    fn a_menu_with_an_unreadable_parent_is_judged_where_it_is_listed() {
+        let tree = [
+            ("AXWindow", None),
+            ("AXMenu", None),
+            ("AXMenuItem", Some(1)),
+            ("AXSheet", Some(0)),
+        ];
+        let at = |nodes: &[SheetNode], lister: usize| {
+            inspect_listed(nodes, 2, |_| false, |&menu| (menu == 1).then_some(lister))
+        };
+        let clear = |sheet| {
+            let web_window = None;
+            Some(super::SheetTarget::Clear(super::Host { web_window, sheet }))
+        };
+        assert_eq!(at(&tree[..3], 0), clear(None));
+        // A sheet over the listing window covers it, but not a sheet's own menu.
+        assert_eq!(at(&tree, 0), Some(super::SheetTarget::Blocked));
+        assert_eq!(at(&tree, 3), clear(Some(3)));
+        // Only a menu is looked up by what lists it.
+        let button = [("AXWindow", None), ("AXGroup", None), ("AXButton", Some(1))];
+        assert_eq!(at(&button, 0), None);
     }
 
     #[test]

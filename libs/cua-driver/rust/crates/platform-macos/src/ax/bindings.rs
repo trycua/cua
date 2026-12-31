@@ -75,6 +75,13 @@ impl Ax {
         Some(app)
     }
 
+    /// The process that owns this element.
+    pub fn pid(&self) -> Option<i32> {
+        let mut pid = 0;
+        let error = unsafe { AXUIElementGetPid(self.0, &mut pid) };
+        (error == kAXErrorSuccess && pid > 0).then_some(pid)
+    }
+
     /// The deepest element this application reports at a screen point.
     pub fn at(&self, x: f64, y: f64) -> Option<Self> {
         let mut element = std::ptr::null_mut();
@@ -168,6 +175,7 @@ pub const kAXValueCFRangeType: AXValueType = 4;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,

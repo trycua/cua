@@ -1394,6 +1394,34 @@ mod tests {
         );
     }
 
+    /// An item of a menu the target window lists takes its own press and no
+    /// other input, and only in a window of the addressed app.
+    #[test]
+    fn a_menu_listed_by_the_window_takes_only_an_accessibility_action() {
+        let listed = facts(ElementAncestry::ProvenSemanticOnly, false);
+        let judge = |facts: &BackgroundTargetFacts, action| {
+            asked(action).judge(facts, &Probe::default(), || false)
+        };
+        assert!(judge(&listed, BackgroundAction::AxSemantic).is_execute());
+        for action in [
+            BackgroundAction::WindowPointer,
+            BackgroundAction::GenericKey,
+            BackgroundAction::InsertText,
+        ] {
+            let code = refused(judge(&listed, action)).code;
+            assert_eq!(code, refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW);
+        }
+        let foreign = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::ForeignPid { owner_pid: 9 },
+            ..listed
+        };
+        let code = refused(judge(&foreign, BackgroundAction::AxSemantic)).code;
+        assert_eq!(code, refusal_codes::OWNER_PID_MISMATCH);
+        let sibling = facts(ElementAncestry::OutsideTargetWindow, false);
+        let code = refused(judge(&sibling, BackgroundAction::AxSemantic)).code;
+        assert_eq!(code, refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW);
+    }
+
     /// Facts that ran out of time never blame the window, never advise the
     /// foreground, and start no further read. A known lock stays the reason.
     #[test]

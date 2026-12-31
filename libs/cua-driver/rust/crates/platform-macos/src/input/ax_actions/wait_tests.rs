@@ -231,6 +231,60 @@ fn only_a_menu_opened_for_a_failed_choice_is_cancelled() {
     }
 }
 
+/// A `<select>` in Chrome shows the choice while its native menu is open.
+#[test]
+fn only_an_open_menu_over_a_shown_choice_counts_as_left_open() {
+    let left = |windows, open, shown: Option<&str>, wanted| {
+        choice_left_open(windows, wanted, || open, || shown.map(str::to_owned))
+    };
+    assert!(left(Some(1), Some(true), Some(" plus "), "Plus"));
+    // AppKit has not acted on the item yet.
+    assert!(!left(Some(1), Some(true), Some("basic"), "plus"));
+    assert!(!left(Some(1), Some(true), None, "plus"));
+    assert!(!left(Some(1), Some(true), Some(""), ""));
+    // Escape would reach the document without a menu to take it.
+    let unread = || -> Option<bool> { panic!("read a popup with no menu window") };
+    for windows in [Some(0), None] {
+        assert!(!choice_left_open(windows, "plus", unread, || None));
+    }
+    for open in [Some(false), None] {
+        assert!(!left(Some(1), open, Some("plus"), "plus"));
+    }
+}
+
+#[test]
+fn a_menu_left_open_is_dismissed_once_and_the_choice_checked_again() {
+    // What the first wait found, whether the menu is left open before and
+    // after the dismissal, and what the second check found.
+    let finish = |committed, open: [bool; 2], rechecked| {
+        let dismissed = Cell::new(0);
+        let result = finish_popup_choice(
+            committed,
+            || open[dismissed.get()],
+            || dismissed.set(dismissed.get() + 1),
+            || rechecked,
+        );
+        (result, dismissed.get())
+    };
+    let selected = Some(MenuCommit::Selected);
+    assert_eq!(finish(None, [true, false], selected), (selected, 1));
+    let stuck = Some(MenuCommit::LeftOpen);
+    assert_eq!(finish(None, [true, true], None), (stuck, 1));
+    // Closed, but the popup no longer shows the choice.
+    assert_eq!(finish(None, [true, false], None), (None, 1));
+    // AppKit committed, or its menu may still act: nothing is dismissed.
+    assert_eq!(finish(selected, [true, true], None), (selected, 0));
+    assert_eq!(finish(None, [false, false], selected), (None, 0));
+}
+
+#[test]
+fn a_menu_left_open_is_noted_and_never_verified() {
+    let sent = DeliveryOutcome::sent(ActionTransport::MacosAxAction, ActualDelivery::Background);
+    let result = MenuCommit::LeftOpen.confirm(sent);
+    assert_ne!(result.record.effect, ActionEffect::Confirmed);
+    assert!(result.record.evidence.is_empty());
+}
+
 #[test]
 fn focus_wakes_the_read_but_only_the_responder_can_confirm_it() {
     let state = DesktopState::default();

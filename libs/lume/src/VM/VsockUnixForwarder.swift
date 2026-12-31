@@ -110,24 +110,55 @@ enum VsockUnixForwardError: Error, Equatable, CustomStringConvertible {
 /// that. Each connection copies bytes both ways on one thread, passing an
 /// end-of-stream on as a half-close (`shutdown(SHUT_WR)`), and closes both
 /// ends when both directions have ended, on an error, after `idleTimeout`
-/// with no traffic (when set), or on `stop`.
+/// with no traffic (when set), after `halfCloseTimeout` with no traffic once
+/// one direction has ended (when set), or on `stop`.
+///
+/// A guest that reboots in place never ends its old connections, and its
+/// ephemeral vsock ports start over, so a new connection can carry the source
+/// port of one still open here. The new one replaces the old: the old copy is
+/// woken and closed, and the new one starts only after that. The guest's
+/// connection is always closed asynchronously on `vmQueue`; the copying uses
+/// a duplicate of its descriptor.
 final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
     static let defaultMaxConnections = 8
+    static let defaultHalfCloseTimeout: TimeInterval = 5
 
     let forward: VsockUnixForward
     let maxConnections: Int
     let idleTimeout: TimeInterval?
+    let halfCloseTimeout: TimeInterval?
 
+    /// The serial queue every guest connection is closed on.
+    private let vmQueue: DispatchQueue
     private let lock = NSLock()
+    /// Connections whose guest end is not closed yet, replaced ones included.
     private var active = 0
+    /// How many of `active` a newer connection has replaced.
+    private var replaced = 0
+    /// The newest connection from each guest source port.
+    private var bySourcePort: [UInt32: GuestConnection] = [:]
     private var stopped = false
     /// Becomes readable on `stop`, which wakes every connection's poll.
     private let stopPipe: (read: Int32, write: Int32)
 
+    /// `vmQueue` is the VM's serial queue. Without one, connections are
+    /// closed on a serial queue of the forwarder's own.
     init(
         forward: VsockUnixForward, maxConnections: Int = defaultMaxConnections,
-        idleTimeout: TimeInterval? = nil
+        idleTimeout: TimeInterval? = nil,
+        halfCloseTimeout: TimeInterval? = defaultHalfCloseTimeout,
+        vmQueue: DispatchQueue? = nil
     ) throws {
+        self.stopPipe = try Self.wakePipe()
+        self.forward = forward
+        self.maxConnections = max(1, maxConnections)
+        self.idleTimeout = idleTimeout
+        self.halfCloseTimeout = halfCloseTimeout
+        self.vmQueue = vmQueue ?? DispatchQueue(label: "ai.cua.lume.vsock-unix.close")
+    }
+
+    /// A close-on-exec, non-blocking pipe whose read end wakes a poll.
+    private static func wakePipe() throws -> (read: Int32, write: Int32) {
         var fds: [Int32] = [-1, -1]
         guard pipe(&fds) == 0 else { throw VsockForwarderError.socket(errno) }
         for fd in fds {
@@ -135,10 +166,51 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
             let flags = fcntl(fd, F_GETFL)
             if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         }
-        self.stopPipe = (fds[0], fds[1])
-        self.forward = forward
-        self.maxConnections = max(1, maxConnections)
-        self.idleTimeout = idleTimeout
+        return (fds[0], fds[1])
+    }
+
+    private static func wake(_ writeEnd: Int32) {
+        var b: UInt8 = 1
+        _ = Darwin.write(writeEnd, &b, 1)
+    }
+
+    /// One accepted guest connection, from `accept` until its guest end is
+    /// closed on `vmQueue`.
+    private final class GuestConnection: @unchecked Sendable {
+        let sourcePort: UInt32?
+        /// This connection's own duplicate of the guest descriptor.
+        let guestFD: Int32
+        /// Becomes readable when a newer connection replaces this one.
+        let wakePipe: (read: Int32, write: Int32)
+        /// Signalled once the guest end is closed.
+        let closed = DispatchSemaphore(value: 0)
+        /// Guarded by the forwarder's lock.
+        var isReplaced = false
+        /// Used on `vmQueue` only.
+        private var close: (@Sendable () -> Void)?
+
+        init(guestFD: Int32, sourcePort: UInt32?, close: @escaping @Sendable () -> Void) throws {
+            let own = fcntl(guestFD, F_DUPFD_CLOEXEC, 0)
+            guard own >= 0 else { throw VsockForwarderError.socket(errno) }
+            do {
+                self.wakePipe = try VsockUnixForwarder.wakePipe()
+            } catch {
+                Darwin.close(own)
+                throw error
+            }
+            self.guestFD = own
+            self.sourcePort = sourcePort
+            self.close = close
+        }
+
+        /// Closes the guest end, the first time only. Letting go of `close`
+        /// here also releases what it holds on `vmQueue`.
+        func closeGuest() {
+            guard let close else { return }
+            self.close = nil
+            Darwin.close(guestFD)
+            close()
+        }
     }
 
     deinit {
@@ -147,7 +219,7 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
         Darwin.close(stopPipe.write)
     }
 
-    /// Connections open now.
+    /// Connections open now, until their guest end is closed.
     var activeConnections: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -160,10 +232,7 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
         let first = !stopped
         stopped = true
         lock.unlock()
-        if first {
-            var b: UInt8 = 1
-            _ = Darwin.write(stopPipe.write, &b, 1)
-        }
+        if first { Self.wake(stopPipe.write) }
     }
 
     func listener(
@@ -172,14 +241,23 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
         from socketDevice: VZVirtioSocketDevice
     ) -> Bool {
         let box = VsockConnectionBox(connection)
-        return accept(guestFD: connection.fileDescriptor, close: { box.connection.close() })
+        return accept(
+            guestFD: connection.fileDescriptor, sourcePort: connection.sourcePort,
+            close: { box.connection.close() })
     }
 
     /// Takes one guest connection (`guestFD`, closed by `close`), or
-    /// returns `false` without touching it when stopped or full. Never
-    /// blocks: the host connect and the copying run on a thread of their
-    /// own.
-    func accept(guestFD: Int32, close: @escaping @Sendable () -> Void) -> Bool {
+    /// returns `false` without touching it when stopped or full. When its
+    /// descriptor cannot be duplicated, returns `false` and closes it.
+    /// `close` runs once, on `vmQueue`, never before this returns when called
+    /// there. Never blocks: the host connect and the copying run on a thread
+    /// of their own.
+    ///
+    /// An open connection from the same `sourcePort` is replaced, and does
+    /// not count toward `maxConnections`.
+    func accept(
+        guestFD: Int32, sourcePort: UInt32? = nil, close: @escaping @Sendable () -> Void
+    ) -> Bool {
         guard guestFD >= 0 else {
             Logger.info(
                 "Refusing a vsock-unix connection: the guest descriptor is invalid",
@@ -187,7 +265,12 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
             return false
         }
         lock.lock()
-        guard !stopped, active < maxConnections else {
+        let previous = sourcePort.flatMap { bySourcePort[$0] }
+        // Replaced connections end promptly, but each holds a thread until
+        // then, so `active` has a bound of its own.
+        guard !stopped, active < 2 * maxConnections,
+            previous != nil || active - replaced < maxConnections
+        else {
             let wasStopped = stopped
             lock.unlock()
             Logger.info(
@@ -197,40 +280,86 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
                 metadata: ["port": "\(forward.port)", "limit": "\(maxConnections)"])
             return false
         }
+        let connection: GuestConnection
+        do {
+            connection = try GuestConnection(guestFD: guestFD, sourcePort: sourcePort, close: close)
+        } catch {
+            lock.unlock()
+            Logger.info(
+                "Refusing a vsock-unix connection: no descriptor for it",
+                metadata: ["port": "\(forward.port)", "error": "\(error)"])
+            vmQueue.async { close() }
+            return false
+        }
         active += 1
+        if let previous {
+            previous.isReplaced = true
+            replaced += 1
+            // Under the lock: `remove` closes the pipe.
+            Self.wake(previous.wakePipe.write)
+        }
+        if let sourcePort { bySourcePort[sourcePort] = connection }
         lock.unlock()
+        if previous != nil {
+            Logger.info(
+                "Replacing a vsock-unix connection: the guest reused its source port",
+                metadata: ["port": "\(forward.port)", "sourcePort": "\(sourcePort ?? 0)"])
+        }
 
         let t = Thread { [self] in
-            defer {
-                close()
-                lock.lock()
-                active -= 1
-                lock.unlock()
+            // One connection per source port at a time.
+            previous?.closed.wait()
+            serve(connection)
+            vmQueue.async { [self] in
+                connection.closeGuest()
+                remove(connection)
+                connection.closed.signal()
             }
-            // `stop` may have run since `accept`; skip the host connect then.
-            lock.lock()
-            let alreadyStopped = stopped
-            lock.unlock()
-            if alreadyStopped { return }
-            let host: Int32
-            switch Self.connectUnix(path: forward.path) {
-            case .success(let fd):
-                host = fd
-            case .failure(let error):
-                Logger.info(
-                    "Closing a vsock-unix connection: the host socket is unavailable",
-                    metadata: [
-                        "port": "\(forward.port)", "path": forward.path,
-                        "error": error.description,
-                    ])
-                return
-            }
-            defer { Darwin.close(host) }
-            Self.pump(guestFD, host, stopFD: stopPipe.read, idleTimeout: idleTimeout)
         }
         t.name = "vsock-unix \(forward.port)"
         t.start()
         return true
+    }
+
+    /// Connects to the host socket and copies until the connection ends.
+    private func serve(_ connection: GuestConnection) {
+        // `stop` or a replacement may have come since `accept`; skip the
+        // host connect then.
+        lock.lock()
+        let ended = stopped || connection.isReplaced
+        lock.unlock()
+        if ended { return }
+        let host: Int32
+        switch Self.connectUnix(path: forward.path) {
+        case .success(let fd):
+            host = fd
+        case .failure(let error):
+            Logger.info(
+                "Closing a vsock-unix connection: the host socket is unavailable",
+                metadata: [
+                    "port": "\(forward.port)", "path": forward.path,
+                    "error": error.description,
+                ])
+            return
+        }
+        defer { Darwin.close(host) }
+        Self.pump(
+            connection.guestFD, host, stopFD: stopPipe.read, cancelFD: connection.wakePipe.read,
+            idleTimeout: idleTimeout, halfCloseTimeout: halfCloseTimeout)
+    }
+
+    /// Frees the slot of a connection whose guest end is closed.
+    private func remove(_ connection: GuestConnection) {
+        lock.lock()
+        defer { lock.unlock() }
+        active -= 1
+        if connection.isReplaced {
+            replaced -= 1
+        } else if let sourcePort = connection.sourcePort {
+            bySourcePort[sourcePort] = nil
+        }
+        Darwin.close(connection.wakePipe.read)
+        Darwin.close(connection.wakePipe.write)
     }
 
     // MARK: - Host socket
@@ -301,8 +430,9 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
 
     /// Copies `a` to `b` and `b` to `a` on the calling thread until both
     /// directions have ended (each end-of-stream passed on as a
-    /// half-close), either side fails, `stopFD` becomes readable, or no
-    /// byte moves for `idleTimeout`. Does not close `a` or `b`.
+    /// half-close), either side fails, `stopFD` or `cancelFD` becomes
+    /// readable, no byte moves for `idleTimeout`, or, once one direction has
+    /// ended, no byte moves for `halfCloseTimeout`. Does not close `a` or `b`.
     ///
     /// Both descriptors are made non-blocking. A descriptor is polled only
     /// for what this side still wants from it (input while its buffer is
@@ -310,7 +440,8 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
     /// otherwise, so a hang-up nobody asked about (Darwin reports POLLHUP
     /// whatever the requested events) cannot spin the loop.
     static func pump(
-        _ a: Int32, _ b: Int32, stopFD: Int32? = nil, idleTimeout: TimeInterval? = nil,
+        _ a: Int32, _ b: Int32, stopFD: Int32? = nil, cancelFD: Int32? = nil,
+        idleTimeout: TimeInterval? = nil, halfCloseTimeout: TimeInterval? = nil,
         bufferSize: Int = 64 * 1024
     ) {
         for fd in [a, b] {
@@ -336,6 +467,7 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
             Direction(from: b, to: a, buffer: [UInt8](repeating: 0, count: bufferSize)),
         ]
         // Monotonic: a wall-clock change must not end or extend a connection.
+        // A byte moved, or a direction ended.
         var lastActivity = ProcessInfo.processInfo.systemUptime
 
         while !(directions[0].done && directions[1].done) {
@@ -351,12 +483,15 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
             var fds = [
                 pollfd(fd: interest[a]! != 0 ? a : -1, events: interest[a]!, revents: 0),
                 pollfd(fd: interest[b]! != 0 ? b : -1, events: interest[b]!, revents: 0),
+                pollfd(fd: stopFD ?? -1, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: cancelFD ?? -1, events: Int16(POLLIN), revents: 0),
             ]
-            if let stopFD { fds.append(pollfd(fd: stopFD, events: Int16(POLLIN), revents: 0)) }
 
+            let halfClosed = directions[0].done || directions[1].done
+            let limit = [idleTimeout, halfClosed ? halfCloseTimeout : nil].compactMap { $0 }.min()
             var timeout: Int32 = -1
-            if let idleTimeout {
-                let left = idleTimeout - (ProcessInfo.processInfo.systemUptime - lastActivity)
+            if let limit {
+                let left = limit - (ProcessInfo.processInfo.systemUptime - lastActivity)
                 if left <= 0 { return }
                 timeout = Int32(min(left * 1000, Double(Int32.max)).rounded(.up))
             }
@@ -365,8 +500,8 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
                 if errno == EINTR { continue }
                 return
             }
-            if fds.count > 2, fds[2].revents != 0 { return }
-            if ready == 0 { continue }  // The idle check above ends it.
+            if fds[2].revents != 0 || fds[3].revents != 0 { return }
+            if ready == 0 { continue }  // The time check above ends it.
 
             func revents(_ fd: Int32) -> Int16 { fd == a ? fds[0].revents : fds[1].revents }
             // POLLNVAL means a descriptor this loop does not own was closed.
@@ -413,6 +548,7 @@ final class VsockUnixForwarder: NSObject, VZVirtioSocketListenerDelegate, @unche
                     // other way.
                     shutdown(d.to, SHUT_WR)
                     d.done = true
+                    lastActivity = ProcessInfo.processInfo.systemUptime
                 }
                 directions[i] = d
             }

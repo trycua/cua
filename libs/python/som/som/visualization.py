@@ -10,6 +10,14 @@ from PIL import Image, ImageDraw, ImageFont
 logger = logging.getLogger(__name__)
 
 
+def _load_default_font(font_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load Pillow's default font at the requested size when supported."""
+    try:
+        return ImageFont.load_default(size=font_size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
 class BoxAnnotator:
     """Class for drawing bounding boxes and labels on images."""
 
@@ -95,20 +103,23 @@ class BoxAnnotator:
         self, image: Image.Image, detections: List[Dict[str, Any]], draw_config: Dict[str, Any]
     ) -> Image.Image:
         """Draw bounding boxes and labels on the image."""
+        self.color_index = 0
         draw = ImageDraw.Draw(image)
 
-        # Create smaller font while keeping contrast
+        font_size = max(int(draw_config.get("font_size") or 12), 8)
+        padding = max(int(draw_config.get("text_padding") or 2), 1)
+        box_line_width = max(int(draw_config.get("box_thickness") or 2), 1)
+
+        font: ImageFont.FreeTypeFont | ImageFont.ImageFont
         try:
             if self.default_font:
-                font = ImageFont.truetype(self.default_font, size=12)  # Reduced from 16 to 12
+                font = ImageFont.truetype(self.default_font, size=font_size)
             else:
-                # If no TrueType font available, use default
-                font = ImageFont.load_default()
+                font = _load_default_font(font_size)
         except Exception:
-            font = ImageFont.load_default()
+            font = _load_default_font(font_size)
 
-        padding = 2  # Reduced padding for smaller overall box
-        spacing = 1  # Reduced spacing between elements
+        spacing = max(padding // 2, 1)
 
         # Keep track of used label areas to check for collisions
         used_areas = []
@@ -136,8 +147,7 @@ class BoxAnnotator:
             color = self._get_next_color()
             rgb_color = self._hex_to_rgb(color)
 
-            # Draw bounding box with original width
-            draw.rectangle(((x1, y1), (x2, y2)), outline=rgb_color, width=2)
+            draw.rectangle(((x1, y1), (x2, y2)), outline=rgb_color, width=box_line_width)
 
             # Use detection number as label
             label = str(idx)

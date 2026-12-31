@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.65](https://github.com/trycua/cua/compare/cua-spaces-v0.46.64...cua-spaces-v0.46.65) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua:** convert video frames between BGRA and I420 by row ([#11586](https://github.com/trycua/cua/issues/11586)) ([23d3095](https://github.com/trycua/cua/commit/23d309531e5d9c25e812854497e5ce876f173fd2))
+
 ## [0.46.64](https://github.com/trycua/cua/compare/cua-spaces-v0.46.63...cua-spaces-v0.46.64) (2026-12-31)
 
 

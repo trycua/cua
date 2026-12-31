@@ -3,38 +3,36 @@
 
 //! COSMIC focus activation over `zcosmic_toplevel_manager_v1`.
 //!
-//! COSMIC exposes no `zwlr_foreign_toplevel_manager_v1`, so the generic
-//! wlroots focus route cannot raise a window for focus-bound input. Its own
-//! taskbar protocol (`zcosmic_toplevel_manager_v1.activate`, paired with a
-//! `zcosmic_toplevel_handle_v1` obtained from `zcosmic_toplevel_info_v1` for
-//! one `ext_foreign_toplevel_handle_v1`) is the target-addressable activation
-//! adapter: activate window `window_id`, confirm its `activated` state through
-//! read-back, and restore the previously active toplevel afterwards.
-//!
-//! Window ids come from the shared identity registry: every native toplevel's
-//! `ext_foreign_toplevel_list_v1.identifier` names it
-//! ([`ext_toplevel::identifier_for`]), so a fresh connection finds the exact
-//! toplevel again without title matching.
+//! The shared registry maps a driver's window id back to the compositor's
+//! stable ext identifier. After verifying its owner, extend that handle
+//! with COSMIC's taskbar protocol and confirm focus from a committed batch.
+//! Foreground transactions keep the same connection for save and restore.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use cua_driver_core::desktop_state::Window;
+use anyhow::{anyhow, bail, Context, Result};
+use cua_driver_core::desktop_state::{foreground, Window};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
-
-use super::compositor::{Focused, WaylandCompositor, FOCUS_CONFIRM_CAP};
-use super::connection::{client_state, Client, Global, Globals};
-use super::ext_toplevel;
-use super::{is_inject_mode, is_wayland};
-use crate::input::Request;
-use crate::routes::Outcome;
 
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self as ext_handle, ExtForeignToplevelHandleV1},
     ext_foreign_toplevel_list_v1::{
         self as ext_list, ExtForeignToplevelListV1, EVT_TOPLEVEL_OPCODE,
     },
+};
+
+use super::compositor::{Focused, WaylandCompositor, FOCUS_CONFIRM_CAP};
+use super::compositor_peer::{declares_desktop, wayland_connection_with_timeout};
+use super::connection::{client_state, Client, Global, Globals, RoundTripTimedOut};
+use super::ext_toplevel;
+use super::{is_inject_mode, is_wayland};
+use crate::input::Request;
+use crate::routes::Outcome;
+use crate::wlr_foreign_toplevel::{
+    active_summary, check_activation, format_resolve_error, plan_restore, plan_save,
+    verify_pid_ownership, ActivationState, LiveToplevel, RestorePlan, SavePlan,
 };
 
 use self::protocol::info::{
@@ -85,26 +83,21 @@ const STATE_ACTIVATED: u32 = cosmic_handle::State::Activated as u32;
 const CAPABILITY_ACTIVATE: u32 =
     cosmic_manager::ZcosmicToplelevelManagementCapabilitiesV1::Activate as u32;
 
-/// Whether this session is a COSMIC desktop we can address through its own
-/// toplevel protocols. Other Wayland compositors (and the nested
-/// cua-compositor) must not take this route even when they advertise the
-/// generic ext protocols.
 fn is_cosmic() -> bool {
-    if !is_wayland() || is_inject_mode() {
-        return false;
-    }
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
-        desktop
-            .split(':')
-            .any(|part| part.eq_ignore_ascii_case("COSMIC"))
-    })
+    is_wayland() && !is_inject_mode() && declares_desktop("COSMIC")
 }
 
 #[derive(Default)]
-struct ForeignRecord {
-    identifier: String,
-    title: String,
-    app_id: String,
+struct PendingExt {
+    identifier: Option<String>,
+    title: Option<String>,
+    app_id: Option<String>,
+}
+
+struct CosmicHandle {
+    proxy: ZcosmicToplevelHandleV1,
+    // None until an info.done has included this handle's state.
+    committed_state: Option<bool>,
 }
 
 #[derive(Default)]
@@ -114,14 +107,15 @@ struct State {
     info: Option<ZcosmicToplevelInfoV1>,
     manager: Option<ZcosmicToplevelManagerV1>,
     capabilities: Option<Vec<u32>>,
+    // ext protocol ids are valid only while their handles are alive.
     ext_handles: HashMap<u32, ExtForeignToplevelHandleV1>,
-    foreign: HashMap<u32, ForeignRecord>,
-    /// ext handle protocol id -> cosmic extension handle
-    cosmic_handles: HashMap<u32, ZcosmicToplevelHandleV1>,
-    /// cosmic handle protocol id -> ext handle protocol id
+    pending_ext: HashMap<u32, PendingExt>,
+    identifiers: HashMap<u32, String>,
+    toplevels: HashMap<u32, LiveToplevel>,
+    cosmic_handles: HashMap<u32, CosmicHandle>,
     cosmic_to_ext: HashMap<u32, u32>,
-    /// cosmic handle protocol id -> last announced state values
-    cosmic_states: HashMap<u32, Vec<u32>>,
+    // COSMIC has one commit boundary for all extension handles.
+    pending_cosmic_states: HashMap<u32, bool>,
 }
 
 impl Globals for State {
@@ -142,13 +136,21 @@ client_state!(State, seats);
 
 impl Dispatch<ExtForeignToplevelListV1, ()> for State {
     fn event(
-        _state: &mut Self,
-        _: &ExtForeignToplevelListV1,
-        _event: ext_list::Event,
+        state: &mut Self,
+        list: &ExtForeignToplevelListV1,
+        event: ext_list::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match event {
+            ext_list::Event::Toplevel { toplevel } => state.track(&toplevel),
+            ext_list::Event::Finished => {
+                state.ext_manager = None;
+                list.destroy();
+            }
+            _ => {}
+        }
     }
 
     event_created_child!(State, ExtForeignToplevelListV1, [
@@ -163,40 +165,22 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
         event: ext_handle::Event,
         _: &(),
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
-        let pid = handle.id().protocol_id();
+        let id = handle.id().protocol_id();
+        state.track(handle);
         match event {
             ext_handle::Event::Title { title } => {
-                state.foreign.entry(pid).or_default().title = title;
+                state.pending_ext.entry(id).or_default().title = Some(title);
             }
             ext_handle::Event::AppId { app_id } => {
-                state.foreign.entry(pid).or_default().app_id = app_id;
+                state.pending_ext.entry(id).or_default().app_id = Some(app_id);
             }
             ext_handle::Event::Identifier { identifier } => {
-                state.ext_handles.insert(pid, handle.clone());
-                state.foreign.entry(pid).or_default().identifier = identifier;
+                state.pending_ext.entry(id).or_default().identifier = Some(identifier);
             }
-            ext_handle::Event::Done => {
-                if !state.cosmic_handles.contains_key(&pid) {
-                    if let (Some(info), Some(ext_handle)) =
-                        (state.info.clone(), state.ext_handles.get(&pid).cloned())
-                    {
-                        let cosmic = info.get_cosmic_toplevel(&ext_handle, qh, ());
-                        state.cosmic_to_ext.insert(cosmic.id().protocol_id(), pid);
-                        state.cosmic_handles.insert(pid, cosmic);
-                    }
-                }
-            }
-            ext_handle::Event::Closed => {
-                state.foreign.remove(&pid);
-                state.ext_handles.remove(&pid);
-                if let Some(cosmic) = state.cosmic_handles.remove(&pid) {
-                    let cosmic_id = cosmic.id().protocol_id();
-                    state.cosmic_to_ext.remove(&cosmic_id);
-                    state.cosmic_states.remove(&cosmic_id);
-                }
-            }
+            ext_handle::Event::Done => state.commit_ext(id),
+            ext_handle::Event::Closed => state.close(id),
             _ => {}
         }
     }
@@ -212,26 +196,27 @@ impl Dispatch<ZcosmicToplevelHandleV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let cosmic_handle::Event::State { state: raw } = event {
-            let values = raw
-                .chunks_exact(4)
-                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
-            state
-                .cosmic_states
-                .insert(handle.id().protocol_id(), values);
+            let id = handle.id().protocol_id();
+            if state.cosmic_to_ext.contains_key(&id) {
+                let activated = words(&raw).any(|value| value == STATE_ACTIVATED);
+                state.pending_cosmic_states.insert(id, activated);
+            }
         }
     }
 }
 
 impl Dispatch<ZcosmicToplevelInfoV1, ()> for State {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _: &ZcosmicToplevelInfoV1,
-        _event: cosmic_info::Event,
+        event: cosmic_info::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let cosmic_info::Event::Done = event {
+            state.commit_cosmic();
+        }
     }
 }
 
@@ -245,35 +230,96 @@ impl Dispatch<ZcosmicToplevelManagerV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         let cosmic_manager::Event::Capabilities { capabilities } = event;
-        state.capabilities = Some(
-            capabilities
-                .chunks_exact(4)
-                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                .collect(),
-        );
+        state.capabilities = Some(words(&capabilities).collect());
     }
 }
 
+fn words(raw: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    raw.chunks_exact(4)
+        .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four-byte word")))
+}
+
 impl State {
-    fn ext_pid_for_identifier(&self, identifier: &str) -> Option<u32> {
-        self.foreign
-            .iter()
-            .find_map(|(pid, record)| (record.identifier == identifier).then_some(*pid))
+    fn track(&mut self, handle: &ExtForeignToplevelHandleV1) {
+        let id = handle.id().protocol_id();
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.ext_handles.entry(id) {
+            // The server may reuse an id after the old handle was destroyed.
+            self.toplevels.remove(&id);
+            self.identifiers.remove(&id);
+            self.pending_ext.insert(id, PendingExt::default());
+            entry.insert(handle.clone());
+        }
     }
 
-    fn is_activated(&self, ext_pid: u32) -> bool {
-        let Some(cosmic) = self.cosmic_handles.get(&ext_pid) else {
-            return false;
+    fn commit_ext(&mut self, id: u32) {
+        let Some(pending) = self.pending_ext.remove(&id) else {
+            return;
         };
-        self.cosmic_states
-            .get(&cosmic.id().protocol_id())
-            .is_some_and(|states| states.contains(&STATE_ACTIVATED))
+        // A peer's first ext.done may follow its first COSMIC batch.
+        let toplevel = self.toplevels.entry(id).or_insert_with(|| LiveToplevel {
+            protocol_id: id,
+            activated: self
+                .cosmic_handles
+                .get(&id)
+                .and_then(|handle| handle.committed_state)
+                .unwrap_or(false),
+            ..LiveToplevel::default()
+        });
+        if let Some(identifier) = pending.identifier {
+            self.identifiers.insert(id, identifier);
+        }
+        if let Some(title) = pending.title {
+            toplevel.title = title;
+        }
+        if let Some(app_id) = pending.app_id {
+            toplevel.app_id = app_id;
+        }
     }
 
-    fn active_identifier(&self) -> Option<String> {
-        self.foreign
+    fn close(&mut self, id: u32) {
+        let toplevel = self.toplevels.entry(id).or_default();
+        toplevel.protocol_id = id;
+        toplevel.closed = true;
+        toplevel.activated = false;
+        self.pending_ext.remove(&id);
+        self.identifiers.remove(&id);
+        if let Some(handle) = self.cosmic_handles.remove(&id) {
+            let cosmic_id = handle.proxy.id().protocol_id();
+            self.cosmic_to_ext.remove(&cosmic_id);
+            self.pending_cosmic_states.remove(&cosmic_id);
+            handle.proxy.destroy();
+        }
+        if let Some(handle) = self.ext_handles.remove(&id) {
+            handle.destroy();
+        }
+    }
+
+    fn commit_cosmic(&mut self) {
+        for (cosmic_id, activated) in self.pending_cosmic_states.drain() {
+            let id = self.cosmic_to_ext[&cosmic_id];
+            if let Some(handle) = self.cosmic_handles.get_mut(&id) {
+                handle.committed_state = Some(activated);
+            }
+            if let Some(toplevel) = self.toplevels.get_mut(&id) {
+                toplevel.activated = activated;
+            }
+        }
+    }
+
+    fn ext_pid_for_identifier(&self, identifier: &str) -> Option<u32> {
+        let mut matches = self
+            .identifiers
             .iter()
-            .find_map(|(pid, record)| self.is_activated(*pid).then(|| record.identifier.clone()))
+            .filter_map(|(&id, name)| (name == identifier).then_some(id));
+        let id = matches.next()?;
+        matches.next().is_none().then_some(id)
+    }
+
+    fn has_globals(&self) -> bool {
+        self.ext_manager.is_some()
+            && self.info.is_some()
+            && self.manager.is_some()
+            && self.seats.selected().is_some()
     }
 
     fn activate_allowed(&self) -> bool {
@@ -281,188 +327,367 @@ impl State {
             .as_ref()
             .is_some_and(|caps| caps.contains(&CAPABILITY_ACTIVATE))
     }
+
+    fn activation_manager(&self, label: &str) -> Result<&ZcosmicToplevelManagerV1> {
+        self.manager
+            .as_ref()
+            .filter(|_| self.activate_allowed())
+            .ok_or_else(|| {
+                anyhow!(
+                    "COSMIC's toplevel manager no longer advertises the activate capability \
+                     for {label}"
+                )
+            })
+    }
+
+    fn awaiting_commit(&self, handle: &CosmicHandle) -> bool {
+        handle.committed_state.is_none()
+            || self
+                .pending_cosmic_states
+                .contains_key(&handle.proxy.id().protocol_id())
+    }
+
+    fn activation(&self, id: u32) -> ActivationState {
+        let (Some(handle), Some(toplevel)) =
+            (self.cosmic_handles.get(&id), self.toplevels.get(&id))
+        else {
+            return ActivationState::Closed;
+        };
+        if self.awaiting_commit(handle) {
+            return ActivationState::Pending;
+        }
+        check_activation(id, std::slice::from_ref(toplevel))
+    }
+
+    fn unsettled_focus(&self, target: u32, prior: u32) -> bool {
+        // Windows mapped since enumeration have no extension, so we cannot rule
+        // out a switch to one of them. This includes recycled protocol ids.
+        self.ext_handles
+            .keys()
+            .any(|id| !self.cosmic_handles.contains_key(id))
+            || self
+                .pending_cosmic_states
+                .iter()
+                .any(|(cosmic_id, &active)| {
+                    let id = self.cosmic_to_ext[cosmic_id];
+                    active && id != target && id != prior
+                })
+    }
+
+    fn snapshot(&self) -> Vec<LiveToplevel> {
+        self.toplevels.values().cloned().collect()
+    }
 }
 
-/// Open a fresh COSMIC toplevel connection and drain the initial
-/// enumeration: globals, ext toplevels with identifiers, the cosmic
-/// extension handles created for each of them, and their initial states.
-fn open_client(deadline: Option<Instant>) -> anyhow::Result<Client<State>> {
-    let connection = Connection::connect_to_env().map_err(|error| {
-        anyhow::anyhow!(
-            "foreground_unavailable: could not connect to the Wayland display to activate a COSMIC window: {error}; no input was sent"
-        )
-    })?;
-    let mut client = Client::open(connection, State::default(), deadline)?;
-    client.roundtrips(4, deadline)?;
-    Ok(client)
-}
-
-fn create_cosmic_handle(
-    client: &mut Client<State>,
-    ext_pid: u32,
-) -> anyhow::Result<ZcosmicToplevelHandleV1> {
-    if let Some(handle) = client.state.cosmic_handles.get(&ext_pid) {
-        return Ok(handle.clone());
-    }
-    let info = client.state.info.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "foreground_unavailable: COSMIC exposes no zcosmic_toplevel_info_v1 to activate a window; no input was sent"
-        )
-    })?;
-    let ext_handle = client.state.ext_handles.get(&ext_pid).cloned().ok_or_else(|| {
-        anyhow::anyhow!(
-            "foreground_unavailable: the COSMIC toplevel closed before it could be activated; no input was sent"
-        )
-    })?;
-    let handle = info.get_cosmic_toplevel(&ext_handle, &client.qh(), ());
-    client
-        .state
-        .cosmic_to_ext
-        .insert(handle.id().protocol_id(), ext_pid);
-    client.state.cosmic_handles.insert(ext_pid, handle.clone());
-    Ok(handle)
-}
-
-/// Ask COSMIC to activate `ext_pid` and wait for read-back to confirm the
-/// `activated` state before `deadline`.
-fn activate_and_confirm(
-    client: &mut Client<State>,
-    seat: &WlSeat,
-    ext_pid: u32,
-    deadline: Instant,
-    label: &str,
-) -> anyhow::Result<()> {
-    if !client.state.activate_allowed() {
-        anyhow::bail!(
-            "foreground_unavailable: COSMIC's toplevel manager advertises no activate capability; refusing input to {label}; no input was sent"
-        );
-    }
-    let manager = client.state.manager.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "foreground_unavailable: COSMIC exposes no zcosmic_toplevel_manager_v1 to activate {label}; no input was sent"
-        )
-    })?;
-    let handle = create_cosmic_handle(client, ext_pid)?;
-    if Instant::now() >= deadline {
-        anyhow::bail!(
-            "foreground_unavailable: action deadline expired before activating {label}; no input was sent"
-        );
-    }
-    manager.activate(&handle, seat);
-    let confirmed = cua_driver_core::desktop_state::foreground::confirm(
-        deadline,
-        |limit| -> anyhow::Result<bool> {
-            client.roundtrip(Some(limit))?;
-            Ok(client.state.is_activated(ext_pid))
-        },
-    )?;
-    if confirmed {
-        Ok(())
+fn unanswered_restore(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<RoundTripTimedOut>() {
+        anyhow!("COSMIC did not answer a Wayland round trip in time")
     } else {
-        let active = client
-            .state
-            .active_identifier()
-            .unwrap_or_else(|| "none".to_owned());
-        anyhow::bail!(
-            "foreground_unavailable: COSMIC did not confirm activation of {label} (active: {active}); no input was sent"
-        )
+        anyhow!("{error:#}")
     }
 }
 
-/// One foreground transaction over a live COSMIC toplevel connection, which
-/// keeps the connection-local protocol ids stable from save through restore.
+fn unanswered_pre_input(error: anyhow::Error) -> anyhow::Error {
+    anyhow!(
+        "foreground_unavailable: {}; no input was sent",
+        unanswered_restore(error)
+    )
+}
+
+/// The probe stops after globals on unsupported desktops, or after the seat
+/// names and capabilities on denied ones. Neither step creates extensions.
+fn open_client(
+    deadline: Instant,
+    connect: impl FnOnce(Duration) -> Result<Connection>,
+) -> Result<Option<Client<State>>> {
+    let connection = connect(deadline.saturating_duration_since(Instant::now()))
+        .context("could not connect to the Wayland display to activate a COSMIC window")
+        .map_err(unanswered_pre_input)?;
+    let mut client =
+        Client::open(connection, State::default(), Some(deadline)).map_err(unanswered_pre_input)?;
+    if !client.state.has_globals() {
+        return Ok(None);
+    }
+    client
+        .roundtrip(Some(deadline))
+        .map_err(unanswered_pre_input)?;
+    Ok((client.state.has_globals() && client.state.activate_allowed()).then_some(client))
+}
+
+fn probe_activation(connect: impl FnOnce(Duration) -> Result<Connection>) -> bool {
+    open_client(foreground::operation_deadline(FOCUS_CONFIRM_CAP), connect)
+        .is_ok_and(|client| client.is_some())
+}
+
+/// COSMIC can defer info.done until a quiet refresh. Syncs keep even an idle
+/// compositor advancing. Once it has answered, avoid starting a final sync
+/// with less than one poll interval left to distinguish a missing commit
+/// from an unresponsive display.
+fn confirm_state(
+    client: &mut Client<State>,
+    deadline: Instant,
+    mut ready: impl FnMut(&State) -> Result<bool>,
+) -> Result<bool> {
+    let mut answered = false;
+    foreground::confirm(deadline, |limit| {
+        if answered && limit.saturating_duration_since(Instant::now()) < foreground::POLL {
+            return Ok(false);
+        }
+        client.roundtrip(Some(limit))?;
+        answered = true;
+        ready(&client.state)
+    })
+}
+
+enum ConfirmOutcome {
+    Confirmed,
+    TimedOut,
+    Closed,
+}
+
+/// All extension handles stay on one connection from enumeration to restore.
 struct Session {
     client: Client<State>,
-    seat: WlSeat,
-    identifier: String,
     ext_pid: u32,
-    window_id: u64,
-    pid: u32,
+    target: Window,
 }
 
 impl Session {
-    fn open(pid: u32, window_id: u64, deadline: Instant) -> anyhow::Result<Option<Self>> {
-        let Some(identifier) = ext_toplevel::identifier_for(window_id) else {
+    fn resolve(
+        target: Window,
+        deadline: Instant,
+        connect: impl FnOnce(Duration) -> Result<Connection>,
+    ) -> Result<Option<Self>> {
+        let Window { pid, id } = target;
+        let Some(identifier) = ext_toplevel::identifier_for(id) else {
             return Ok(None);
         };
-        let client = open_client(Some(deadline))?;
-        if client.state.manager.is_none() || client.state.info.is_none() {
+        let Some(mut client) = open_client(deadline, connect)? else {
             return Ok(None);
-        }
-        if pid != 0 && crate::proc_fs::process_instance_id(pid).is_none() {
-            anyhow::bail!(
-                "foreground_unavailable: pid {pid} is no longer running; no input was sent"
-            );
-        }
-        if pid != 0 {
-            if let crate::wlr_foreign_toplevel::PidOwnership::Mismatch { owner_pid } =
-                super::identity::listed_pid_ownership(pid, window_id)
-            {
-                let owner = owner_pid
-                    .map(|owner| format!("belongs to pid {owner}"))
-                    .unwrap_or_else(|| "is not owned by a live process".to_owned());
-                anyhow::bail!(
-                    "foreground_unavailable: COSMIC window {window_id} {owner}, not pid {pid}; no input was sent"
-                );
+        };
+        verify_pid_ownership(pid, id, super::identity::listed_pid_ownership(pid, id))?;
+        let mut ext_pid = client.state.ext_pid_for_identifier(&identifier);
+        if !client.state.pending_ext.is_empty() || ext_pid.is_none() {
+            client
+                .roundtrip(Some(deadline))
+                .map_err(unanswered_pre_input)?;
+            if !client.state.has_globals() || !client.state.activate_allowed() {
+                return Ok(None);
             }
+            ext_pid = client.state.ext_pid_for_identifier(&identifier);
         }
-        let Some(ext_pid) = client.state.ext_pid_for_identifier(&identifier) else {
-            anyhow::bail!(
-                "foreground_unavailable: COSMIC no longer lists window {window_id} for pid {pid}; no input was sent"
-            );
-        };
-        let Some(seat) = client.state.seats.selected() else {
-            anyhow::bail!(
-                "foreground_unavailable: COSMIC exposes no wl_seat to activate window {window_id} for pid {pid}; no input was sent"
-            );
-        };
+        let ext_pid = ext_pid.ok_or_else(|| {
+            anyhow!(
+                "foreground_unavailable: COSMIC no longer lists window {id} for pid {pid}; \
+                 no input was sent"
+            )
+        })?;
         Ok(Some(Self {
             client,
-            seat,
-            identifier,
             ext_pid,
-            window_id,
-            pid,
+            target,
         }))
     }
 
-    /// Refresh live state and say whether the target must be activated (and
-    /// which prior toplevel identifier to restore afterwards).
-    fn save(&mut self, deadline: Instant) -> anyhow::Result<Option<Option<String>>> {
-        self.client.roundtrip(Some(deadline))?;
-        let Some(ext_pid) = self.client.state.ext_pid_for_identifier(&self.identifier) else {
-            anyhow::bail!(
-                "foreground_unavailable: COSMIC window {} for pid {} closed before activation; no input was sent",
-                self.window_id,
-                self.pid
+    fn request_handles(&mut self, include_peers: bool) {
+        let qh = self.client.qh();
+        let state = &mut self.client.state;
+        let info = state.info.as_ref().expect("checked during the probe");
+        // Request the target last so its first committed state covers the
+        // requests for the peers whose focus we may need to restore.
+        let peers = state
+            .ext_handles
+            .keys()
+            .copied()
+            .filter(|&id| include_peers && id != self.ext_pid);
+        for id in peers.chain(std::iter::once(self.ext_pid)) {
+            let proxy = info.get_cosmic_toplevel(&state.ext_handles[&id], &qh, ());
+            state.cosmic_to_ext.insert(proxy.id().protocol_id(), id);
+            state.cosmic_handles.insert(
+                id,
+                CosmicHandle {
+                    proxy,
+                    committed_state: None,
+                },
             );
-        };
-        self.ext_pid = ext_pid;
-        if self.client.state.is_activated(ext_pid) {
+        }
+    }
+
+    fn open(
+        target: Window,
+        deadline: Instant,
+        connect: impl FnOnce(Duration) -> Result<Connection>,
+    ) -> Result<Option<Self>> {
+        let Some(mut session) = Self::resolve(target, deadline, connect)? else {
             return Ok(None);
-        }
-        Ok(Some(self.client.state.active_identifier()))
+        };
+        session.request_handles(true);
+        session.wait_for_state(deadline, |_, target| target.committed_state.is_some())?;
+        Ok(Some(session))
     }
 
-    fn focus(&mut self, deadline: Instant) -> anyhow::Result<()> {
-        let label = format!("COSMIC window {} for pid {}", self.window_id, self.pid);
-        activate_and_confirm(&mut self.client, &self.seat, self.ext_pid, deadline, &label)
+    fn wait_for_state(
+        &mut self,
+        deadline: Instant,
+        ready: impl Fn(&State, &CosmicHandle) -> bool,
+    ) -> Result<()> {
+        let committed = confirm_state(&mut self.client, deadline, |state| {
+            let handle = state.cosmic_handles.get(&self.ext_pid).ok_or_else(|| {
+                anyhow!("COSMIC window {} closed before activation", self.target.id)
+            })?;
+            Ok(ready(state, handle))
+        })
+        .map_err(unanswered_pre_input)?;
+        if !committed {
+            bail!(
+                "foreground_unavailable: COSMIC did not commit toplevel state before the \
+                 deadline for window {}; no input was sent",
+                self.target.id
+            );
+        }
+        Ok(())
     }
 
-    fn restore(&mut self, prior: Option<String>, deadline: Instant) -> anyhow::Result<()> {
-        let Some(identifier) = prior else {
-            return Ok(());
-        };
-        self.client.roundtrip(Some(deadline))?;
-        let Some(ext_pid) = self.client.state.ext_pid_for_identifier(&identifier) else {
-            return Ok(());
-        };
-        if self.client.state.is_activated(ext_pid) {
+    fn save(&mut self, deadline: Instant) -> Result<Option<Option<u32>>> {
+        self.wait_for_state(deadline, |state, _| {
+            state.pending_cosmic_states.is_empty()
+                && state.cosmic_handles.iter().all(|(id, handle)| {
+                    handle.committed_state.is_some() && state.toplevels.contains_key(id)
+                })
+        })?;
+        let snapshot = self.client.state.snapshot();
+        let plan = plan_save(self.ext_pid, &snapshot).map_err(|error| {
+            anyhow!(format_resolve_error(self.target.pid, self.target.id, error))
+        })?;
+        Ok(match plan {
+            SavePlan::AlreadyFocused => None,
+            SavePlan::NeedsActivation { prior } => Some(prior),
+        })
+    }
+
+    fn focus(&mut self, deadline: Instant) -> Result<()> {
+        let label = format!(
+            "COSMIC window {} for pid {}",
+            self.target.id, self.target.pid
+        );
+        let outcome = self
+            .activate_and_confirm(self.ext_pid, deadline, &label)
+            .map_err(unanswered_pre_input)?;
+        match outcome {
+            ConfirmOutcome::Confirmed => Ok(()),
+            ConfirmOutcome::Closed => bail!(
+                "foreground_unavailable: {label} closed before activation was confirmed; \
+                 no input was sent"
+            ),
+            ConfirmOutcome::TimedOut => {
+                let state = &self.client.state;
+                if state
+                    .cosmic_handles
+                    .get(&self.ext_pid)
+                    .is_some_and(|handle| state.awaiting_commit(handle))
+                {
+                    bail!(
+                        "foreground_unavailable: COSMIC did not commit toplevel state before \
+                         the deadline for {label}; no input was sent"
+                    );
+                }
+                let active = active_summary(&state.snapshot());
+                bail!(
+                    "foreground_unavailable: COSMIC did not confirm activation of {label} \
+                     (active: {active}); no input was sent"
+                );
+            }
+        }
+    }
+
+    fn restore(&mut self, prior: Option<u32>, deadline: Instant) -> Result<()> {
+        if prior.is_none() {
             return Ok(());
         }
-        let label = format!("prior COSMIC toplevel {identifier}");
-        activate_and_confirm(&mut self.client, &self.seat, ext_pid, deadline, &label)
+        self.client
+            .roundtrip(Some(deadline))
+            .map_err(unanswered_restore)?;
+        let state = &self.client.state;
+        let RestorePlan::Activate(id) = plan_restore(self.ext_pid, prior, &state.snapshot()) else {
+            return Ok(());
+        };
+        if state.unsettled_focus(self.ext_pid, id) {
+            return Ok(());
+        }
+        let label = format!("prior COSMIC toplevel {id}");
+        match self
+            .activate_and_confirm(id, deadline, &label)
+            .map_err(unanswered_restore)?
+        {
+            ConfirmOutcome::Confirmed | ConfirmOutcome::Closed => Ok(()),
+            ConfirmOutcome::TimedOut => {
+                let active = active_summary(&self.client.state.snapshot());
+                bail!("COSMIC did not confirm activation of {label} (active: {active})");
+            }
+        }
     }
+
+    // Leave errors stage-neutral until the caller knows whether input has run.
+    fn activate_and_confirm(
+        &mut self,
+        id: u32,
+        deadline: Instant,
+        label: &str,
+    ) -> Result<ConfirmOutcome> {
+        let state = &self.client.state;
+        let Some(handle) = state.cosmic_handles.get(&id) else {
+            return Ok(ConfirmOutcome::Closed);
+        };
+        let manager = state.activation_manager(label)?;
+        let seat = state
+            .seats
+            .selected()
+            .context("COSMIC no longer exposes a primary seat")?;
+        if Instant::now() >= deadline {
+            bail!("action deadline expired before activating {label}");
+        }
+        manager.activate(&handle.proxy, &seat);
+        let mut closed = false;
+        let confirmed = confirm_state(&mut self.client, deadline, |state| {
+            let activation = state.activation(id);
+            if activation == ActivationState::Closed {
+                closed = true;
+                return Ok(true);
+            }
+            state.activation_manager(label)?;
+            Ok(activation == ActivationState::Confirmed)
+        })?;
+        Ok(if closed {
+            ConfirmOutcome::Closed
+        } else if confirmed {
+            ConfirmOutcome::Confirmed
+        } else {
+            ConfirmOutcome::TimedOut
+        })
+    }
+}
+
+/// A one-shot activation has a single deadline. Flush the extension request
+/// and activate together, without waiting for a separate baseline refresh.
+fn activate(
+    req: Request<'_>,
+    id: u64,
+    pid: Option<u32>,
+    connect: impl FnOnce(Duration) -> Result<Connection>,
+) -> Result<bool> {
+    let pid = req
+        .target
+        .filter(|t| t.id == id)
+        .map(|t| t.pid)
+        .or(pid)
+        .unwrap_or(0);
+    let deadline = req.deadline(FOCUS_CONFIRM_CAP);
+    let Some(mut session) = Session::resolve(Window { pid, id }, deadline, connect)? else {
+        return Ok(false);
+    };
+    session.request_handles(false);
+    session.focus(deadline)?;
+    Ok(true)
 }
 
 /// The COSMIC taskbar protocol as a [`WaylandCompositor`]: verified window
@@ -478,7 +703,7 @@ impl WaylandCompositor for Adapter {
         if !is_cosmic() {
             return Outcome::NotApplicable;
         }
-        match activate(req, id, pid) {
+        match activate(req, id, pid, wayland_connection_with_timeout) {
             Ok(true) => Outcome::Done(()),
             Ok(false) => Outcome::NotApplicable,
             Err(error) => Outcome::Refused(error),
@@ -490,7 +715,7 @@ impl WaylandCompositor for Adapter {
             return Outcome::NotApplicable;
         }
         let confirm = || req.deadline(FOCUS_CONFIRM_CAP);
-        let session = match Session::open(target.pid, target.id, confirm()) {
+        let session = match Session::open(target, confirm(), wayland_connection_with_timeout) {
             Ok(Some(session)) => session,
             Ok(None) => return Outcome::NotApplicable,
             Err(error) => return Outcome::Refused(error),
@@ -506,50 +731,6 @@ impl WaylandCompositor for Adapter {
     }
 
     fn activates_by_helper(&self) -> bool {
-        is_cosmic()
+        is_cosmic() && probe_activation(wayland_connection_with_timeout)
     }
-}
-
-/// Ask COSMIC to activate the toplevel `id` names and wait for it to say so.
-/// `false` when the protocol, a seat or the toplevel is missing.
-fn activate(req: Request<'_>, id: u64, pid: Option<u32>) -> anyhow::Result<bool> {
-    let Some(identifier) = ext_toplevel::identifier_for(id) else {
-        return Ok(false);
-    };
-    let deadline = req.deadline(FOCUS_CONFIRM_CAP);
-    if let Some(pid) = pid.filter(|pid| *pid != 0) {
-        if crate::proc_fs::process_instance_id(pid).is_none() {
-            anyhow::bail!(
-                "foreground_unavailable: pid {pid} is no longer running; no input was sent"
-            );
-        }
-        if let crate::wlr_foreign_toplevel::PidOwnership::Mismatch { owner_pid } =
-            super::identity::listed_pid_ownership(pid, id)
-        {
-            let owner = owner_pid
-                .map(|owner| format!("belongs to pid {owner}"))
-                .unwrap_or_else(|| "is not owned by a live process".to_owned());
-            anyhow::bail!(
-                "foreground_unavailable: COSMIC window {id} {owner}, not pid {pid}; no input was sent"
-            );
-        }
-    }
-    let mut client = open_client(Some(deadline))?;
-    if client.state.manager.is_none() || client.state.info.is_none() {
-        return Ok(false);
-    }
-    let Some(seat) = client.state.seats.selected() else {
-        return Ok(false);
-    };
-    if !client.state.activate_allowed() {
-        return Ok(false);
-    }
-    let Some(ext_pid) = client.state.ext_pid_for_identifier(&identifier) else {
-        anyhow::bail!(
-            "foreground_unavailable: COSMIC no longer lists window {id}; no input was sent"
-        );
-    };
-    let label = format!("COSMIC window {id}");
-    activate_and_confirm(&mut client, &seat, ext_pid, deadline, &label)?;
-    Ok(true)
 }

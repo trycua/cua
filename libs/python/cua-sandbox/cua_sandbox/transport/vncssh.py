@@ -14,7 +14,7 @@ from cua_sandbox._teardown import run_all
 from cua_sandbox._threads import acquire
 from cua_sandbox.transport import _vnc
 from cua_sandbox.transport._ssh import connect_ssh, run_command
-from cua_sandbox.transport.base import Transport, convert_screenshot
+from cua_sandbox.transport.base import Transport
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +115,7 @@ class VNCSSHTransport(Transport):
         if not self._vnc_client:
             raise RuntimeError("VNC not connected")
 
-        data = await asyncio.to_thread(_vnc.capture, self._vnc_client)
-        return convert_screenshot(data, format, quality)
+        return await asyncio.to_thread(_vnc.capture, self._vnc_client, format, quality)
 
     async def get_screen_size(self) -> Dict[str, int]:
         if not self._vnc_client:

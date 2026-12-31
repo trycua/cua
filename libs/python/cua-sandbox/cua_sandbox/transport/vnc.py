@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 
 from cua_sandbox._threads import acquire
 from cua_sandbox.transport import _vnc
-from cua_sandbox.transport.base import Transport, convert_screenshot
+from cua_sandbox.transport.base import Transport
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +61,7 @@ class VNCTransport(Transport):
         if not self._client:
             raise RuntimeError("VNC not connected")
 
-        data = await asyncio.to_thread(_vnc.capture, self._client)
-        return convert_screenshot(data, format, quality)
+        return await asyncio.to_thread(_vnc.capture, self._client, format, quality)
 
     async def get_screen_size(self) -> Dict[str, int]:
         if not self._client:

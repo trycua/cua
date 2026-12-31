@@ -11,10 +11,13 @@ import sys
 import tempfile
 import threading
 import time
+from io import BytesIO
 
 import pytest
-from cua_sandbox.transport import vncssh
+from cua_sandbox.transport import _vnc, vncssh
+from cua_sandbox.transport.base import convert_screenshot
 from cua_sandbox.transport.vnc import VNCTransport
+from PIL import Image
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -166,6 +169,76 @@ async def test_a_screenshot_that_never_comes_fails_and_leaves_no_file(
     with pytest.raises(TimeoutError):
         await transport.screenshot()
     assert list(tmp_path.iterdir()) == []
+    await transport.disconnect()
+
+
+@pytest.fixture(params=["vnc", "vncssh"])
+async def painted(request, serve, monkeypatch):
+    """A connected transport of each kind, and the screen its server paints."""
+    server = serve()
+    if request.param == "vnc":
+        transport = VNCTransport(port=server.port)
+    else:
+        ssh = type("Client", (), {"close": lambda self: None})
+        monkeypatch.setattr(vncssh, "connect_ssh", lambda *args: ssh())
+        transport = vncssh.VNCSSHTransport(ssh_host="127.0.0.1", vnc_port=server.port)
+    await transport.connect()
+    yield transport, Image.new("RGB", (WIDTH, HEIGHT), (0x40, 0x40, 0x40))
+    await transport.disconnect()
+
+
+@pytest.mark.parametrize(
+    "format, quality, saved_as",
+    [
+        ("png", 95, {"format": "PNG"}),
+        ("PNG", 1, {"format": "PNG"}),
+        ("jpeg", 95, {"format": "JPEG", "quality": 95}),
+        ("JpG", 37, {"format": "JPEG", "quality": 37}),
+    ],
+)
+async def test_a_screenshot_is_the_screen_in_the_requested_format(
+    painted, format, quality, saved_as
+):
+    transport, screen = painted
+    expected = BytesIO()
+    screen.save(expected, **saved_as)
+    assert await transport.screenshot(format=format, quality=quality) == expected.getvalue()
+
+
+def test_a_screen_with_an_alpha_channel_is_saved_as_jpeg():
+    screen = Image.new("RGBA", (WIDTH, HEIGHT), (200, 100, 50, 128))
+    client = type("Client", (), {"copyScreen": lambda self: screen})()
+    jpeg = _vnc.capture(client, "jpeg", 80)
+    assert jpeg == convert_screenshot(_vnc.capture(client, "png", 80), "jpeg", 80)
+    assert Image.open(BytesIO(jpeg)).mode == "RGB"
+
+
+@pytest.mark.parametrize("format, encoded", [("png", ["PNG"]), ("jpeg", ["JPEG"])])
+async def test_a_screenshot_is_encoded_once_and_off_the_shared_threads(
+    painted, format, encoded, monkeypatch
+):
+    transport, _ = painted
+    save, saves = Image.Image.save, []
+
+    def recorded(self, fp, format=None, **params):
+        saves.append((format, threading.current_thread()))
+        return save(self, fp, format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", recorded)
+    await transport.screenshot(format=format)
+
+    assert [format for format, _ in saves] == encoded
+    # The reactor thread serves every VNC sandbox, this one runs the event loop.
+    assert saves[0][1].name != "Twisted Reactor"
+    assert saves[0][1] is not threading.current_thread()
+
+
+async def test_a_later_update_does_not_change_a_captured_screen(serve):
+    transport = VNCTransport(port=serve().port)
+    await transport.connect()
+    captured = await asyncio.to_thread(transport._client.copyScreen)
+    transport._client.screen.paste((255, 0, 0), (0, 0, WIDTH, HEIGHT))
+    assert captured.getpixel((0, 0)) == (0x40, 0x40, 0x40)
     await transport.disconnect()
 
 

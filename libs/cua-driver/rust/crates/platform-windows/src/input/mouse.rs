@@ -12,7 +12,7 @@ use super::refuse_uipi;
 use crate::focus::{self, foreground_refused, window_label, Fronted};
 use anyhow::{anyhow, bail, Result};
 use cua_driver_core::desktop_state::{desktop, DesktopMode, Dispatch, Worker};
-use cua_driver_core::drag_path::DragPath;
+use cua_driver_core::drag_path::{DragPath, CUT_SETTLE};
 use cua_driver_core::os::{Click, Drag, Refusal, RefusalCode};
 use cua_driver_core::pacing;
 use std::thread::sleep;
@@ -1202,15 +1202,18 @@ fn cursor_clip_excludes_point(clip: Option<RECT>, x: i32, y: i32) -> bool {
 /// Press, move and release through the system input queue, which updates the
 /// `GetKeyState` that WPF's Thumb and others poll while they drag. The
 /// modifiers are held from before the press until after the release (Excel's
-/// Ctrl-drag copy).
+/// Ctrl-drag copy). A drag cut short goes back to its start without them, so
+/// that nothing is dropped on the way.
 fn drag_along(path: &DragPath, drag: &Drag) -> Result<()> {
     let slop = |metric| f64::from(unsafe { GetSystemMetrics(metric) }.max(1));
-    let pause = path.pause(Duration::from_millis(drag.duration_ms));
+    let length = Duration::from_millis(drag.duration_ms);
+    let pause = path.pause(length);
     let (from, to) = (whole(path.at(0.0)), whole(path.at(1.0)));
     let (down, up) = button_flags(&drag.button);
     let dispatch = Dispatch::current();
     let pointer = BorrowedPointer::take();
     let held = HeldKeys::press(&drag.modifiers)?;
+    let dragging = dispatch.drag(length);
     dispatch.admit()?;
     // The pointer is moved by absolute MOUSEEVENTF_MOVE events alone, never by
     // SetCursorPos: that repositions the cursor outside the pointer input
@@ -1234,12 +1237,20 @@ fn drag_along(path: &DragPath, drag: &Drag) -> Result<()> {
         sleep(pause);
     }
     // The button is held at this point, so always attempt the release.
-    let release = [at_point(to, up)];
-    let released = insert(&release) || insert(&release);
-    // A target that samples live key state while it handles the release must
-    // still see the modifiers held.
-    sleep(Duration::from_millis(40));
-    let keys = held.release();
+    let send = |event| insert(&[event]) || insert(&[event]);
+    let (released, keys) = if moved {
+        let released = send(at_point(to, up));
+        // A target that samples live key state while it handles the release
+        // must still see the modifiers held.
+        sleep(Duration::from_millis(40));
+        (released, held.release())
+    } else {
+        let keys = held.release();
+        send(at_point(from, MOUSEEVENTF_MOVE));
+        sleep(CUT_SETTLE);
+        (send(at_point(from, up)), keys)
+    };
+    drop(dragging);
     if !released {
         // Moving while the button might still be down continues the drag.
         return Err(Refusal::uncertain("the mouse button may still be held").into());

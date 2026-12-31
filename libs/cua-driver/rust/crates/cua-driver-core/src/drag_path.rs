@@ -6,6 +6,11 @@
 
 use std::time::Duration;
 
+/// A drag cut short goes back to where it began before the button comes up:
+/// let go on the way, a file would land in whatever folder is under the
+/// pointer. This is the time the target gets to see it back there.
+pub const CUT_SETTLE: Duration = Duration::from_millis(50);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragPath {
     waypoints: Vec<(f64, f64)>,

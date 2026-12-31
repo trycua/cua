@@ -52,7 +52,7 @@ use crate::x11_mpx_pool::{
 };
 use crate::x11_text_plan::{self, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
 use anyhow::{anyhow, bail, Context, Result};
-use cua_driver_core::drag_path::DragPath;
+use cua_driver_core::drag_path::{DragPath, CUT_SETTLE};
 use cua_driver_core::pacing::{
     click_gap, multi_click_gap, DEFAULT_KEY_GAP, DEFAULT_SCROLL_TICK_GAP,
 };
@@ -3164,6 +3164,37 @@ struct Delivered<'a> {
     req: Request<'a>,
     conn: &'a RustConnection,
     presses: Vec<(u8, u8, bool)>,
+    /// Where a drag began, and goes back to if it is cut short.
+    home: Option<(i16, i16)>,
+}
+
+/// Release what is still held, latest first. A drag cut short instead lets go
+/// of its modifiers, which could make the drop a copy, then goes back to its
+/// start and releases the button there. One failure never skips the rest.
+fn release_presses(
+    conn: &RustConnection,
+    presses: &[(u8, u8, bool)],
+    home: Option<(i16, i16)>,
+) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let is_button = |press: &(u8, u8, bool)| press.0 == BUTTON_RELEASE_EVENT;
+    let mut held: Vec<_> = presses.iter().rev().filter(|press| press.2).collect();
+    let home = home.filter(|_| held.iter().any(|press| is_button(press)));
+    if home.is_some() {
+        held.sort_by_key(|press| is_button(press));
+    }
+    let mut result = Ok(());
+    for press in held {
+        if let Some((x, y)) = home.filter(|_| is_button(press)) {
+            let moved = conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, x11rb::NONE, x, y, 0);
+            result = result.and(moved.map(drop).map_err(Into::into));
+            settle_synthetic_events(conn);
+            sleep(CUT_SETTLE);
+        }
+        let sent = conn.xtest_fake_input(press.0, press.1, 0, x11rb::NONE, 0, 0, 0);
+        result = result.and(sent.map(drop).map_err(Into::into));
+    }
+    result
 }
 
 impl<'a> Delivered<'a> {
@@ -3172,6 +3203,7 @@ impl<'a> Delivered<'a> {
             req,
             conn,
             presses: Vec::new(),
+            home: None,
         }
     }
 
@@ -3211,17 +3243,8 @@ impl<'a> Delivered<'a> {
 
     /// Release on `conn` whatever is still held, latest first.
     fn release_held(&mut self) -> Result<()> {
-        use x11rb::protocol::xtest::ConnectionExt as _;
-        let mut result = Ok(());
-        for (release, detail, held) in self.presses.iter_mut().rev().filter(|press| press.2) {
-            *held = false;
-            if let Err(error) =
-                self.conn
-                    .xtest_fake_input(*release, *detail, 0, x11rb::NONE, 0, 0, 0)
-            {
-                result = result.and(Err(error.into()));
-            }
-        }
+        let result = release_presses(self.conn, &self.presses, self.home);
+        self.presses.iter_mut().for_each(|press| press.2 = false);
         result
     }
 
@@ -3243,14 +3266,11 @@ impl Drop for Delivered<'_> {
             settle_synthetic_events(self.conn);
             return;
         };
-        let presses: Vec<_> = self.presses.drain(..).collect();
-        let release = move |conn: &RustConnection| -> Result<()> {
-            use x11rb::protocol::xtest::ConnectionExt as _;
-            for &(kind, detail, _) in presses.iter().rev() {
-                conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
-            }
-            Ok(())
-        };
+        // The shut connection can have lost any release, so all go out again.
+        let resend = |(kind, detail, _)| (kind, detail, true);
+        let presses: Vec<_> = self.presses.drain(..).map(resend).collect();
+        let home = self.home;
+        let release = move |conn: &RustConnection| release_presses(conn, &presses, home);
         if let Err(error) = send_abandoned(action, release) {
             tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
         }
@@ -3368,9 +3388,10 @@ fn send_abandoned(
         let _desktop = action;
         let released = (|| -> Result<()> {
             let (conn, _) = RustConnection::connect(None)?;
-            send(&conn)?;
+            let sent = send(&conn);
+            // Closing without this round trip can lose what was queued.
             conn.get_input_focus()?.reply()?;
-            Ok(())
+            sent
         })();
         let _ = done.send(released);
     });
@@ -4300,6 +4321,8 @@ pub fn send_drag_path_xtest_desktop_with_modifiers(
     let delay = path.pause(Duration::from_millis(duration_ms));
     xtest_gesture(req, modifiers, (from_x, from_y), |delivered, root| {
         let conn = delivered.conn;
+        let _held = req.drag(Duration::from_millis(duration_ms));
+        delivered.home = Some((from_x as i16, from_y as i16));
         delivered.press(BUTTON_PRESS_EVENT, button, || {
             conn.xtest_fake_input(
                 BUTTON_PRESS_EVENT,
@@ -4850,6 +4873,147 @@ mod admission_tests {
         action.abandon();
         dragging.join().unwrap().unwrap_err();
         assert!(!held(), "the abandoned drag left button 1 held");
+        let at = observer.query_pointer(root).unwrap().reply().unwrap();
+        assert_eq!((at.root_x, at.root_y), (10, 10), "dropped on the way");
+    }
+
+    /// Keys and buttons, as `(is_press, detail)`.
+    type Edges = Vec<(bool, u32)>;
+
+    /// What `observer` saw, and where the pointer was at each button release.
+    fn seen_input(observer: &RustConnection) -> (Edges, Vec<(i32, i32)>) {
+        use x11rb::protocol::Event;
+        let mut seen = Vec::new();
+        let mut drops = Vec::new();
+        observer.get_input_focus().unwrap().reply().unwrap();
+        while let Some(event) = observer.poll_for_event().unwrap() {
+            match event {
+                Event::XinputRawKeyPress(e) => seen.push((true, e.detail)),
+                Event::XinputRawKeyRelease(e) => seen.push((false, e.detail)),
+                Event::XinputButtonPress(e) => seen.push((true, e.detail)),
+                Event::XinputButtonRelease(e) => {
+                    seen.push((false, e.detail));
+                    drops.push((e.root_x >> 16, e.root_y >> 16));
+                }
+                _ => {}
+            }
+        }
+        (seen, drops)
+    }
+
+    #[test]
+    fn only_a_drag_cut_short_returns_to_its_start_before_the_button_comes_up() {
+        use x11rb::protocol::xinput::{ConnectionExt as _, EventMask as XiMask, XIEventMask};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (_server, display) = private_display();
+        let _display = crate::test_env::x11_display(&display);
+        let (observer, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = observer.setup().roots[screen].root;
+        let version = observer.xinput_xi_query_version(2, 2).unwrap();
+        version.reply().unwrap();
+        let mask = XIEventMask::RAW_KEY_PRESS
+            | XIEventMask::RAW_KEY_RELEASE
+            | XIEventMask::BUTTON_PRESS
+            | XIEventMask::BUTTON_RELEASE;
+        // 1 is XIAllMasterDevices.
+        let masters = XiMask {
+            deviceid: 1,
+            mask: vec![mask],
+        };
+        let selected = observer.xinput_xi_select_events(root, &[masters]).unwrap();
+        selected.check().unwrap();
+
+        let req = Request::default();
+        send_drag_xtest_desktop_with_modifiers(req, 10, 10, 200, 200, 1, 50, 5, &[]).unwrap();
+        assert_eq!(
+            seen_input(&observer),
+            (vec![(true, 1), (false, 1)], vec![(200, 200)])
+        );
+
+        let key = observer.get_modifier_mapping().unwrap().reply().unwrap();
+        let key = key.keycodes[0];
+        let cut = xtest_gesture(req, &[], (10, 10), |delivered, _| {
+            delivered.home = Some((10, 10));
+            let conn = delivered.conn;
+            for (kind, detail) in [(KEY_PRESS_EVENT, key), (BUTTON_PRESS_EVENT, 1)] {
+                delivered.press(kind, detail, || {
+                    conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)
+                })?;
+            }
+            conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, x11rb::NONE, 90, 90, 0)?;
+            bail!("cut")
+        });
+        assert_eq!(cut.unwrap_err().to_string(), "cut");
+        // The modifier is up before the drop, which could make it a copy.
+        let (seen, drops) = seen_input(&observer);
+        let key = u32::from(key);
+        assert_eq!(seen, [(true, key), (true, 1), (false, key), (false, 1)]);
+        assert_eq!(drops, [(10, 10)]);
+    }
+
+    #[test]
+    fn a_drag_picture_is_passive_and_a_menu_is_not() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        use x11rb::wrapper::ConnectionExt as _;
+        let (_server, display) = private_display();
+        let connect = || RustConnection::connect(Some(&display)).unwrap();
+        let x = focus_guard::X::on(connect()).unwrap();
+        let (source, screen) = connect();
+        let (other, _) = connect();
+        let root = source.setup().roots[screen].root;
+        let popup = |client: &RustConnection| {
+            let window = client.generate_id().unwrap();
+            let look = CreateWindowAux::new().override_redirect(1);
+            let class = WindowClass::INPUT_OUTPUT;
+            client
+                .create_window(0, window, root, 20, 20, 50, 50, 0, class, 0, &look)
+                .unwrap()
+                .check()
+                .unwrap();
+            client.map_window(window).unwrap().check().unwrap();
+            window
+        };
+        let atom = |name: &[u8]| {
+            let atom = source.intern_atom(false, name).unwrap();
+            atom.reply().unwrap().atom
+        };
+        let button = |kind| {
+            let sent = source.xtest_fake_input(kind, 1, 0, x11rb::NONE, 0, 0, 0);
+            sent.unwrap().check().unwrap();
+        };
+        let owner = |window| {
+            source
+                .set_selection_owner(window, atom(b"XdndSelection"), x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        let (picture, ipc, foreign) = (popup(&source), popup(&source), popup(&other));
+
+        button(BUTTON_PRESS_EVENT);
+        assert!(!x.passive_popup(picture), "nothing is being dragged");
+        owner(ipc);
+        assert!(x.passive_popup(picture));
+        assert!(!x.passive_popup(foreign), "another client's popup");
+        button(BUTTON_RELEASE_EVENT);
+        assert!(!x.passive_popup(picture), "the button is up");
+        button(BUTTON_PRESS_EVENT);
+        owner(x11rb::NONE);
+        assert!(!x.passive_popup(picture), "the drop is done");
+        owner(ipc);
+        source
+            .change_property32(
+                PropMode::REPLACE,
+                picture,
+                atom(b"_NET_WM_WINDOW_TYPE"),
+                AtomEnum::ATOM,
+                &[atom(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(!x.passive_popup(picture), "a menu that states its type");
+        button(BUTTON_RELEASE_EVENT);
     }
 
     fn observed_window(display: &str, events: EventMask) -> (RustConnection, Window) {

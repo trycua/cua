@@ -466,6 +466,9 @@ EOF
     run_test installed-app-textedit "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
       --ignored --exact background_type_on_native_cocoa_is_ax_verified \
       --nocapture --test-threads=1
+    run_test installed-app-textedit-undo-redo "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
+      --ignored --exact background_undo_and_redo_follow_the_textedit_menu_item \
+      --nocapture --test-threads=1
     run_test installed-app-textedit-hotkey "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
       --ignored --exact foreground_window_hotkey_selects_all_behind_another_app \
       --nocapture --test-threads=1

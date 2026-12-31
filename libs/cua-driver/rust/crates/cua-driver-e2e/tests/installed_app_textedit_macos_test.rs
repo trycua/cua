@@ -4,7 +4,7 @@
 //! TextEdit delivery integration checks for macOS.
 //!
 //! Covers the accessibility route and confirmed value read-back on a real
-//! Cocoa app, then reads the editor back through a fresh snapshot, and the
+//! Cocoa app, background Undo and Redo as their menu titles change, and the
 //! window-only foreground chord while another app holds the front or while a
 //! sibling document of the same app holds the keyboard focus.
 //!
@@ -51,9 +51,13 @@ fn unique_marker(prefix: &str) -> String {
 /// select the one that actually exposes the editor instead of assuming
 /// `windows[0]` is the document.
 fn launch_textedit_document(driver: &mut McpDriver) -> TextEditDocument {
+    open_textedit(driver, None)
+}
+
+fn open_textedit(driver: &mut McpDriver, file: Option<&std::path::Path>) -> TextEditDocument {
     let launch = driver.call(
         "launch_app",
-        serde_json::json!({ "bundle_id": TEXTEDIT_BUNDLE }),
+        serde_json::json!({ "bundle_id": TEXTEDIT_BUNDLE, "urls": file.as_slice() }),
     );
     assert!(
         !launch.is_error(),
@@ -70,6 +74,13 @@ fn launch_textedit_document(driver: &mut McpDriver) -> TextEditDocument {
         windows.sort_by_key(|window| !window["is_on_screen"].as_bool().unwrap_or(false));
         let editor = windows
             .iter()
+            .filter(|window| {
+                file.is_none_or(|path| {
+                    window["title"].as_str().is_some_and(|title| {
+                        title.contains(path.file_stem().unwrap().to_str().unwrap())
+                    })
+                })
+            })
             .filter_map(|window| window["window_id"].as_u64())
             .find_map(|window_id| {
                 let state = driver.call(
@@ -207,9 +218,14 @@ fn osascript(script: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// Empty while no app is in front, as after the background sentinel exits.
 fn frontmost_bundle_id() -> String {
     osascript(
-        r#"tell application "System Events" to bundle identifier of first application process whose frontmost is true"#,
+        r#"try
+    tell application "System Events" to bundle identifier of first application process whose frontmost is true
+on error number -1719
+    ""
+end try"#,
     )
 }
 
@@ -375,6 +391,81 @@ fn background_type_on_native_cocoa_is_ax_verified() {
             |value| value.contains(&marker),
             &format!("held {marker:?} after a confirmed write"),
         );
+        passed.push(OracleKind::AxState);
+        Observation::delivered(passed, Default::default())
+    });
+}
+
+/// TextEdit validates the Undo and Redo titles when its window becomes key.
+/// A fresh document gives the single key its own undo group.
+#[test]
+#[ignore]
+fn background_undo_and_redo_follow_the_textedit_menu_item() {
+    use cua_driver_testkit::observer::TargetWindow;
+    use cua_driver_testkit::sentinel::run_with_background_oracles;
+
+    let cell_id = "macos-textedit-undo-redo-ax-background";
+    let case = CaseSpec::delivered(
+        cell_id,
+        "textedit",
+        "appkit",
+        "press_key",
+        Targeting::Ax,
+        Delivery::Background,
+        Scope::Window,
+        DriverRoute::MacosAxAction,
+        vec![
+            OracleKind::AxState,
+            OracleKind::Focus,
+            OracleKind::ZOrder,
+            OracleKind::Cursor,
+            OracleKind::NoLeakedInput,
+        ],
+    );
+    execute_case(case, |evidence| {
+        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+            .expect("start installed macOS daemon proxy");
+        *evidence = recording_evidence(driver.recording_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.txt", unique_marker("undo")));
+        std::fs::write(&path, "baseline").unwrap();
+        let document = open_textedit(&mut driver, Some(&path));
+        let (_, mut passed) = run_with_background_oracles(
+            &mut driver,
+            TargetWindow {
+                pid: document.pid as u32,
+                native_id: document.window_id,
+            },
+            |driver| {
+                let mut token = document.element_token.clone();
+                for (key, modifiers, expected) in [
+                    ("7", &[][..], "7baseline"),
+                    ("z", &["cmd"][..], "baseline"),
+                    ("z", &["cmd", "shift"][..], "7baseline"),
+                ] {
+                    let result = driver.call(
+                        "press_key",
+                        serde_json::json!({
+                            "pid": document.pid, "window_id": document.window_id,
+                            "element_token": token, "key": key, "modifiers": modifiers,
+                            "delivery_mode": "background",
+                        }),
+                    );
+                    assert!(!result.is_error(), "{modifiers:?}+{key}: {}", result.text());
+                    assert_eq!(result.action_delivery_mode(), Some("background"));
+                    if !modifiers.is_empty() {
+                        assert_eq!(result.action_route(), Some("accessibility"));
+                    }
+                    token = wait_for_editor_text(
+                        driver,
+                        &document,
+                        |value| value == expected,
+                        &format!("read {expected:?} after {modifiers:?}+{key}"),
+                    );
+                }
+            },
+        )
+        .unwrap_or_else(|error| panic!("background TextEdit contract failed: {error}"));
         passed.push(OracleKind::AxState);
         Observation::delivered(passed, Default::default())
     });

@@ -41,7 +41,7 @@
 // Handlers short-circuit with ready-made responses.
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -377,7 +377,7 @@ struct State {
     teams: HashMap<String, HashSet<String>>,
     dirty: bool,
     /// Usage events waiting to be sent (bounded by [`MAX_EVENTS`]).
-    events: Vec<serde_json::Value>,
+    events: VecDeque<serde_json::Value>,
 }
 
 /// Most usage events held for sending; older ones are dropped.
@@ -1194,7 +1194,7 @@ impl Meter {
                 u.reported = u.secs;
             }
         }
-        std::mem::take(&mut st.events)
+        Vec::from(std::mem::take(&mut st.events))
     }
 
     /// Writes the usage file when something changed (at most every
@@ -1401,9 +1401,9 @@ fn apply(st: &mut State, user: &str, email: Option<&str>, a: Assignment) {
 
 fn push_event(st: &mut State, event: serde_json::Value) {
     if st.events.len() >= MAX_EVENTS {
-        st.events.remove(0);
+        st.events.pop_front();
     }
-    st.events.push(event);
+    st.events.push_back(event);
 }
 
 impl TeamDirectory for crate::teams::Teams {
@@ -2178,6 +2178,23 @@ mod tests {
         );
         assert_eq!(v.reasons, vec!["sessions"]);
         assert!(m.usage(&ada).soft_limit_reached);
+    }
+
+    #[test]
+    fn events_at_capacity_drop_the_oldest_and_keep_the_newest() {
+        let m = meter(fast());
+        let mut st = m.state.lock().unwrap();
+        for i in 0..MAX_EVENTS + 50 {
+            push_event(&mut st, serde_json::json!({"n": i}));
+        }
+        assert_eq!(st.events.len(), MAX_EVENTS);
+        assert_eq!(st.events.front().unwrap()["n"], 50);
+        assert_eq!(st.events.back().unwrap()["n"], MAX_EVENTS + 49);
+        drop(st);
+        let taken = m.take_events(false);
+        assert_eq!(taken.len(), MAX_EVENTS);
+        assert_eq!(taken[0]["n"], 50);
+        assert_eq!(taken[MAX_EVENTS - 1]["n"], MAX_EVENTS + 49);
     }
 
     #[test]

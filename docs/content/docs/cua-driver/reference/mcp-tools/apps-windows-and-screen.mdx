@@ -209,7 +209,7 @@ Returns the launched app's pid, bundle_id, name, and a `windows` array (same sha
 | <span id="launch_app--macos--creates_new_application_instance"></span>`creates_new_application_instance` | `boolean` |  | When true, force a new app instance even if already running (open -n). Use for concurrent multi-agent/multi-session work so each session gets an isolated instance + window instead of sharing one: on single-instance apps (e.g. Calculator) every caller otherwise gets the same window and the sessions clobber each other. |
 | <span id="launch_app--macos--name"></span>`name` | `string` |  | App display name, or absolute path to a .app bundle (e.g. launch_path from list_apps). Used only when bundle_id is absent. |
 | <span id="launch_app--macos--urls"></span>`urls` | `string[]` |  | HTTP(S) URLs alone open in the OS default browser. With an app, pass URLs or file paths (e.g. a folder for Finder). |
-| <span id="launch_app--macos--webkit_inspector_port"></span>`webkit_inspector_port` | `integer` |  | Open a WebKit inspector server on this port (sets WEBKIT_INSPECTOR_SERVER env var). |
+| <span id="launch_app--macos--webkit_inspector_port"></span>`webkit_inspector_port` | `integer` |  | Open a WebKit inspector server on this port (sets WEBKIT_INSPECTOR_SERVER env var). Range: 0 to 65535. |
 
 </Tab>
 <Tab value="Linux">
@@ -252,7 +252,7 @@ Windows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via 
 | <span id="launch_app--windows--path"></span>`path` | `string` |  | Full path to executable. Windows-only; takes precedence over name/bundle_id/aumid (but not over `launch_path`). |
 | <span id="launch_app--windows--start_minimized"></span>`start_minimized` | `boolean` |  | When true, launch the app's window minimized to the taskbar instead of restored-but-not-activated. Use this when the agent wants to drive the app entirely in the background: the user's previously-frontmost window (e.g. terminal) stays visually on top. Desktop launches hold the foreground lock through startup and use SW_SHOWMINNOACTIVE; packaged-app activation remains broker-controlled and receives a best-effort SW_SHOWMINNOACTIVE post-pass. UIA / background dispatch still work on a minimized window; only window screenshots and `delivery_mode:"foreground"` need it restored. |
 | <span id="launch_app--windows--urls"></span>`urls` | `string[]` |  | URLs to open in the default browser via ShellExecuteEx (no activation). |
-| <span id="launch_app--windows--webkit_inspector_port"></span>`webkit_inspector_port` | `integer` |  | Accepted for cross-platform parity; no-op on Windows. |
+| <span id="launch_app--windows--webkit_inspector_port"></span>`webkit_inspector_port` | `integer` |  | Accepted for cross-platform parity; no-op on Windows. Range: 0 to 65535. |
 
 </Tab>
 </Tabs>

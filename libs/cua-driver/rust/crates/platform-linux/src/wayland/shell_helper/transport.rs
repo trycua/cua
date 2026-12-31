@@ -109,6 +109,14 @@ async fn invoke(
         ) => send!((value.as_str(),)),
         ("GetRects" | "GetKeyboard" | "GetVersion" | "Capture" | "HideCursor", []) => send!(()),
         ("Activate", [id]) => send!((parse_u32(id)?,)),
+        ("MoveResize", [id, pid, x, y, width, height]) => send!((
+            parse_u32(id)?,
+            parse_u32(pid)?,
+            parse_i32(x)?,
+            parse_i32(y)?,
+            parse_i32(width)?,
+            parse_i32(height)?,
+        )),
         ("MoveCursor" | "ClickPulse", [x, y]) => {
             send!((parse_i32(x)?, parse_i32(y)?))
         }
@@ -126,7 +134,7 @@ async fn invoke(
     };
     let body = reply.body();
     let decoded = match member {
-        "GetRects" | "GetKeyboard" => body.deserialize::<String>().ok(),
+        "GetRects" | "GetKeyboard" | "MoveResize" => body.deserialize::<String>().ok(),
         "GetNameOwner" | "Capture" | "CaptureWindow" => body
             .deserialize::<String>()
             .ok()
@@ -199,6 +207,28 @@ mod tests {
         }
         fn activate(&self, id: u32) -> bool {
             id == 7
+        }
+        fn move_resize(
+            &self,
+            id: u32,
+            pid: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        ) -> String {
+            if width <= 0 || height <= 0 {
+                return r#"{"ok":false,"error":"invalid_size","message":"invalid"}"#.into();
+            }
+            if id != 7 {
+                return r#"{"ok":false,"error":"window_not_found","message":"missing"}"#.into();
+            }
+            if pid != 0 && pid != 42 {
+                return format!(
+                    r#"{{"ok":false,"error":"owner_mismatch","actual_pid":42,"message":"Window {id} belongs to pid 42, not pid {pid}"}}"#
+                );
+            }
+            format!(r#"{{"ok":true,"id":{id},"x":{x},"y":{y},"w":{width},"h":{height}}}"#)
         }
         fn set_cursor_state(
             &self,
@@ -324,6 +354,88 @@ mod tests {
         assert_eq!(
             call("Activate", vec!["8".into()]).await.as_deref(),
             Ok("(false,)")
+        );
+        assert_eq!(
+            call(
+                "MoveResize",
+                vec![
+                    "7".into(),
+                    "42".into(),
+                    "180".into(),
+                    "90".into(),
+                    "760".into(),
+                    "560".into()
+                ]
+            )
+            .await
+            .as_deref(),
+            Ok(r#"{"ok":true,"id":7,"x":180,"y":90,"w":760,"h":560}"#)
+        );
+        assert_eq!(
+            call(
+                "MoveResize",
+                vec![
+                    "7".into(),
+                    "42".into(),
+                    "-120".into(),
+                    "-40".into(),
+                    "760".into(),
+                    "560".into()
+                ]
+            )
+            .await
+            .as_deref(),
+            Ok(r#"{"ok":true,"id":7,"x":-120,"y":-40,"w":760,"h":560}"#)
+        );
+        assert_eq!(
+            call(
+                "MoveResize",
+                vec![
+                    "7".into(),
+                    "43".into(),
+                    "180".into(),
+                    "90".into(),
+                    "760".into(),
+                    "560".into()
+                ]
+            )
+            .await
+            .as_deref(),
+            Ok(
+                r#"{"ok":false,"error":"owner_mismatch","actual_pid":42,"message":"Window 7 belongs to pid 42, not pid 43"}"#
+            )
+        );
+        assert_eq!(
+            call(
+                "MoveResize",
+                vec![
+                    "8".into(),
+                    "42".into(),
+                    "180".into(),
+                    "90".into(),
+                    "760".into(),
+                    "560".into()
+                ]
+            )
+            .await
+            .as_deref(),
+            Ok(r#"{"ok":false,"error":"window_not_found","message":"missing"}"#)
+        );
+        assert_eq!(
+            call(
+                "MoveResize",
+                vec![
+                    "7".into(),
+                    "42".into(),
+                    "180".into(),
+                    "90".into(),
+                    "0".into(),
+                    "560".into()
+                ]
+            )
+            .await
+            .as_deref(),
+            Ok(r#"{"ok":false,"error":"invalid_size","message":"invalid"}"#)
         );
         assert_eq!(
             call(

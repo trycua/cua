@@ -138,7 +138,9 @@ impl<const OS: char> EvidenceSource for Fake<OS> {
 
 #[async_trait]
 impl<const OS: char> Os for Fake<OS> {
-    const FRAME_ROUTE: ActionTransport = ActionTransport::MacosAxWindowFrame;
+    fn frame_route(&self) -> ActionTransport {
+        ActionTransport::MacosAxWindowFrame
+    }
     fn capabilities(&self) -> OsCapabilities {
         OsCapabilities::of(Self::PLATFORM)
     }

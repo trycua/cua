@@ -281,8 +281,8 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// What the window system says of the window now, or why it no longer is
     /// the one that was read.
     fn window_facts(&self, window: &Self::Window) -> Result<WindowFacts, Refusal>;
-    /// The route [`Self::set_frame`] takes.
-    const FRAME_ROUTE: ActionTransport;
+    /// The route [`Self::set_frame`] takes for the current session.
+    fn frame_route(&self) -> ActionTransport;
     /// Write the window's rectangle, and read it back until it is the one
     /// asked for or the app has had its time.
     fn set_frame(&self, window: &Self::Window, frame: Rect) -> Result<FrameReadback, Refusal>;

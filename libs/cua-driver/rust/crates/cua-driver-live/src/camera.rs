@@ -29,6 +29,9 @@ use tokio::{
 const SAMPLE: Duration = Duration::from_millis(33);
 const RECHECK: Duration = Duration::from_millis(100);
 const CARET_BLINK_WAIT: Duration = Duration::from_millis(1200);
+// A drop's effect can paint well after the release, in several steps.
+const DROP_QUIET: Duration = Duration::from_millis(250);
+const DROP_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 pub(super) const FIRST_FRAME: Duration = Duration::from_millis(450);
 
 /// The SDK sizes the native pixels once and maps the actor's input coordinates.
@@ -316,6 +319,7 @@ pub struct Camera {
     pub backend: &'static str,
     pub media: Media,
     film: watch::Receiver<Film>,
+    paints: watch::Receiver<u64>,
     lease: watch::Sender<Instant>,
     request: watch::Sender<preview::Demand>,
     // The actor keeps its lossless anchor even after it leaves preview history.
@@ -417,6 +421,7 @@ impl Camera {
             mut changes,
             run,
         } = source;
+        let paints = changes.clone();
         let (send, film) = watch::channel(Film::default());
         let (lease, lifetime) = watch::channel(Instant::now());
         let request = publisher.demand.clone();
@@ -485,6 +490,7 @@ impl Camera {
             backend,
             media,
             film,
+            paints,
             lease,
             request,
             anchor: None,
@@ -575,14 +581,79 @@ impl Camera {
         Ok(())
     }
 
+    /// The result of the capture that `reading` asked for.
+    async fn sample<'a>(
+        film: &'a mut watch::Receiver<Film>,
+        reading: &Reading,
+    ) -> Result<watch::Ref<'a, Film>> {
+        let sample = film.wait_for(|f| f.ended || f.request == reading.id);
+        tokio::time::timeout(Duration::from_millis(1500), sample)
+            .await
+            .context("verification frame timed out")?
+            .context("verification stream closed")
+    }
+
+    /// Repaints of the window so far. A sampled source reports none.
+    pub fn paints(&self) -> u64 {
+        *self.paints.borrow()
+    }
+
+    /// Whether the image of a read that began at `paints` can predate what the
+    /// window shows now. A read takes the image while it walks the tree, so an
+    /// app still handling input can repaint before the read returns. A sampled
+    /// source reports no repaint, so there a walk `after_input` counts as one.
+    pub fn outdated(&self, paints: u64, after_input: bool) -> bool {
+        if self.streams() {
+            self.paints() != paints
+        } else {
+            after_input
+        }
+    }
+
+    /// Replace the image of a read with one captured now. This is the capture
+    /// that `verify_pixels` compares it with. On a failed capture or a resized
+    /// window the image stays, and the checks before the next input decide.
+    pub async fn refresh(&mut self, frame: &mut LiveFrame) {
+        let reading = Reading::start(&self.request, Actor::Once);
+        let Ok(film) = Self::sample(&mut self.film, &reading).await else {
+            return;
+        };
+        if film.ended || film.fault.is_some() {
+            return;
+        }
+        if let (Some(hash), Some((_, pixels))) = (film.latest, film.recent.back()) {
+            if (pixels.width, pixels.height) == (frame.pixels.width, frame.pixels.height) {
+                *frame = LiveFrame {
+                    hash,
+                    pixels: pixels.clone(),
+                };
+            }
+        }
+    }
+
+    /// Wait until the window looks the same for `DROP_QUIET`. The app handles a
+    /// drop after the release was delivered, and nothing reports when it is
+    /// done. A window that never rests ends the wait at `DROP_SETTLE_LIMIT`.
+    pub async fn settle(&mut self) {
+        let _reading = Reading::start(&self.request, Actor::Follow);
+        let end = Instant::now() + DROP_SETTLE_LIMIT;
+        while Instant::now() < end {
+            let seen = self.film.borrow().sequence;
+            let changed = self
+                .film
+                .wait_for(|f| f.ended || f.fault.is_some() || f.sequence != seen);
+            let quiet = (Instant::now() + DROP_QUIET).min(end);
+            match tokio::time::timeout_at(quiet, changed).await {
+                Ok(Ok(film)) if !film.ended && film.fault.is_none() => {}
+                _ => return,
+            }
+        }
+    }
+
     pub async fn verify_pixels(&mut self, check: &FrameCheck) -> Result<()> {
         let reading = Reading::start(&self.request, Actor::Once);
-        let sample = self.film.wait_for(|f| f.ended || f.request == reading.id);
         let (mut ended, mut fault, mut latest, image) = {
-            let fresh = tokio::time::timeout(Duration::from_millis(1500), sample)
-                .await
-                .context("verification frame timed out")?
-                .context("verification stream closed")?;
+            let fresh = Self::sample(&mut self.film, &reading).await?;
             (
                 fresh.ended,
                 fresh.fault.clone(),
@@ -837,6 +908,7 @@ mod tests {
     // Simulate a worker whose read starts at the call to send_modify.
     struct TestFeed {
         film: watch::Sender<Film>,
+        paints: watch::Sender<u64>,
         demand: watch::Sender<preview::Demand>,
     }
 
@@ -854,6 +926,7 @@ mod tests {
         let mut film = Film::default();
         film.push(Instant::now(), matching.clone());
         let (sender, receiver) = watch::channel(film);
+        let (paints, painted) = watch::channel(0);
         let mut camera = Camera {
             window: 1,
             max_dim: Capture::default().max_dim,
@@ -864,6 +937,7 @@ mod tests {
             reported: (0, 0),
             view_sequence: 0,
             film: receiver,
+            paints: painted,
             anchor: None,
             worker: tokio::spawn(std::future::pending()),
         };
@@ -871,6 +945,7 @@ mod tests {
         (
             TestFeed {
                 film: sender,
+                paints,
                 demand: camera.request.clone(),
             },
             camera,
@@ -1487,6 +1562,97 @@ mod tests {
         assert!(camera.response_since(start, Instant::now()).await);
         sender.send_modify(|f| f.ended = true);
         assert!(!camera.response_since(start, Instant::now()).await);
+    }
+
+    #[tokio::test]
+    async fn a_view_whose_window_repainted_during_its_read_accepts_the_next_drag() {
+        let drag: crate::program::Action =
+            serde_json::from_value(json!({"drag":[40, 50, 260, 50]})).unwrap();
+        let drag = FrameCheck::Points(drag.check_points().unwrap());
+        // The read's image still shows the file that the drop took away.
+        let before = scene(400, Some([40, 50]));
+        let after = scene(400, None);
+        for refreshed in [false, true] {
+            let (sender, mut camera) = camera(&before);
+            camera.backend = "XDamage";
+            let paints = camera.paints();
+            assert!(!camera.outdated(paints, true));
+            sender.paints.send_modify(|n| *n += 1);
+            assert!(camera.outdated(paints, true));
+
+            let mut view = before.clone();
+            if refreshed {
+                let sample = async {
+                    sender.send_modify(|f| {
+                        f.push(Instant::now(), after.clone());
+                    });
+                };
+                tokio::join!(biased; camera.refresh(&mut view), sample);
+                assert_eq!(view.hash, after.hash);
+            }
+            camera.renew(&view);
+            let next = verify_frame(&mut camera, &sender, &drag, after.clone()).await;
+            assert_eq!(next.is_ok(), refreshed, "{next:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_without_repaints_is_outdated_only_by_a_walk_after_input() {
+        let (_sender, camera) = camera(&pixel_frame(1));
+        assert!(!camera.streams());
+        assert!(camera.outdated(camera.paints(), true));
+        assert!(!camera.outdated(camera.paints(), false));
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_resized_refresh_keeps_the_image_of_the_read() {
+        let original = scene(200, None);
+        let ended = |f: &mut Film| f.ended = true;
+        let failed = |f: &mut Film| f.fail(Instant::now(), "modal".into());
+        let resized = |f: &mut Film| {
+            f.push(Instant::now(), scene(210, None));
+        };
+        for update in [&ended as &dyn Fn(&mut Film), &failed, &resized] {
+            let (sender, mut camera) = camera(&original);
+            let mut view = original.clone();
+            let sample = async { sender.send_modify(|f| update(f)) };
+            tokio::join!(biased; camera.refresh(&mut view), sample);
+            assert_eq!(view.hash, original.hash);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_settles_after_its_last_repaint_and_never_past_the_limit() {
+        // Repaints this far apart, then how long the wait takes.
+        for (gaps, expected) in [
+            (vec![], 250),
+            (vec![20, 180], 450),
+            (vec![20, 300], 270),
+            (vec![100; 20], 1000),
+        ] {
+            let (sender, mut camera) = camera(&pixel_frame(0));
+            let start = Instant::now();
+            let repaints = async {
+                for (n, gap) in gaps.into_iter().enumerate() {
+                    tokio::time::sleep(Duration::from_millis(gap)).await;
+                    sender.send_modify(|f| {
+                        f.push(Instant::now(), pixel_frame(n as u8 + 1));
+                    });
+                }
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                () = camera.settle() => {}
+                () = repaints => {}
+            }
+            assert_eq!(start.elapsed().as_millis(), expected);
+            assert_eq!(camera.request.borrow().actor, None);
+        }
+        let (sender, mut camera) = camera(&pixel_frame(0));
+        sender.send_modify(|f| f.ended = true);
+        let start = Instant::now();
+        camera.settle().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]

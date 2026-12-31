@@ -77,6 +77,14 @@ original crop pixels to return before sending input; any other change or
 timeout fails closed.
 A change in image dimensions always invalidates the comparison.
 
+A view's image must not predate what the window shows when the view is
+returned, or the first check on it refuses a valid plan. A read takes the image
+while it walks the tree, so when the window repaints during the read, the view
+gets a new capture from the watch. A sampled window reports no repaints, so a
+tree read after input always gets one. An app handles a drop after the release
+was delivered. A turn that ends with a drag therefore first waits until the
+window stays the same for 250 ms, for at most 1 s.
+
 Each control configuration drops one rule of the code, and the named
 invariant fails with a counterexample:
 

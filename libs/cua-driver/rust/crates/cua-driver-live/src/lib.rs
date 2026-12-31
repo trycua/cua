@@ -830,6 +830,16 @@ impl Live {
             now = self.wait(camera.as_mut(), until, end, log).await?;
             next = select(&self.windows, &now, current);
         }
+        if log.completed_input()
+            && next == current
+            && matches!(turn.actions.last(), Some(program::Action::Drag(_)))
+        {
+            if let Some(camera) = camera.as_mut() {
+                camera.settle().await;
+                now = self.windows(log).await?;
+                next = select(&self.windows, &now, current);
+            }
+        }
         if let (Some(role), Some(parent), Some(popup)) = (tooltip_role, current, next) {
             if let Some(image) = self.hover_preview(role, parent, popup, &now).await? {
                 log.push("Native tooltip (read only). Use the following window view for input.");
@@ -912,7 +922,16 @@ impl Live {
             if let Some(ms) = walk_timeout {
                 args["timeout_ms"] = json!(ms);
             }
-            let result = frame::read(&self.driver, args).await?;
+            let paints = camera.as_ref().map(Camera::paints);
+            let mut result = frame::read(&self.driver, args).await?;
+            let walked = !turn.image_only && !turn.actions.is_empty();
+            if let (Some(camera), Some(paints), Some(frame)) =
+                (camera.as_mut(), paints, result.frame.as_mut())
+            {
+                if camera.outdated(paints, walked) {
+                    camera.refresh(frame).await;
+                }
+            }
             let after = if started {
                 self.startup_windows(log).await?
             } else {

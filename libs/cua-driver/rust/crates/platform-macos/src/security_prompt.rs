@@ -23,12 +23,16 @@
 //! element, [`prove_press_at`] the one at a window's point, and
 //! [`refuse_point`] the one under a global pointer event.
 
+use core_foundation::dictionary::CFDictionary;
 use cua_driver_core::{
     os::Refusal,
     security_prompt::{self, AlertContent, PromptControl, PromptInput, PromptOwner},
 };
 
-use crate::ax::bindings::{ancestry, AXUIElementRef, Ax};
+use crate::{
+    ax::bindings::{ancestry, AXUIElementRef, Ax},
+    windows::WindowDescription,
+};
 
 /// How long one read of a prompt's accessibility may take.
 const READ_TIMEOUT_SECONDS: f32 = 0.25;
@@ -78,13 +82,26 @@ fn refuse_owner(pid: i32) -> Result<(), Refusal> {
     if let Some(shown) = fixture::shown().filter(|shown| shown.owned_by(pid)) {
         return Err(shown.refusal());
     }
-    let owner = Owner::of(pid);
+    refuse_owner_with(
+        pid,
+        &Owner::of(pid),
+        crate::windows::on_screen_descriptions,
+        is_consent_window,
+    )
+}
+
+fn refuse_owner_with(
+    pid: i32,
+    owner: &Owner,
+    capture: impl FnOnce() -> Vec<WindowDescription>,
+    mut is_consent: impl FnMut(&WindowDescription) -> bool,
+) -> Result<(), Refusal> {
     let protected = match owner.kind {
         PromptOwner::None => false,
         PromptOwner::Always => true,
-        PromptOwner::ConsentAlertsOnly => crate::windows::on_screen_descriptions()
-            .into_iter()
-            .any(|window| window.pid == pid && is_consent_window(pid, window.window_id)),
+        PromptOwner::ConsentAlertsOnly => capture()
+            .iter()
+            .any(|window| window.pid == pid && owner.draws_prompt(window, &mut is_consent)),
     };
     match protected {
         true => Err(owner.refusal()),
@@ -105,7 +122,7 @@ pub fn refuse_point(input: PromptInput, x: f64, y: f64) -> Result<(), Refusal> {
 /// captured earlier in the same call with no intervening sleep, warp,
 /// activation, or input dispatch.
 pub(crate) fn refuse_point_in(
-    windows: &[crate::windows::WindowDescription],
+    windows: &[WindowDescription],
     input: PromptInput,
     x: f64,
     y: f64,
@@ -151,10 +168,10 @@ pub fn refuse_points(input: PromptInput, points: &[(f64, f64)]) -> Result<(), Re
 
 fn refuse_points_with(
     points: &[(f64, f64)],
-    capture: impl FnOnce() -> Vec<crate::windows::WindowDescription>,
+    capture: impl FnOnce() -> Vec<WindowDescription>,
     owner_of: impl FnMut(i32) -> Owner,
-    is_consent: impl FnMut(i32, u32) -> bool,
-    declines: impl FnMut(&crate::windows::WindowDescription, f64, f64) -> bool,
+    is_consent: impl FnMut(&WindowDescription) -> bool,
+    declines: impl FnMut(&WindowDescription, f64, f64) -> bool,
 ) -> Result<(), Refusal> {
     if points.is_empty() {
         return Ok(());
@@ -165,10 +182,10 @@ fn refuse_points_with(
 
 fn refuse_points_in_with(
     points: &[(f64, f64)],
-    windows: &[crate::windows::WindowDescription],
+    windows: &[WindowDescription],
     mut owner_of: impl FnMut(i32) -> Owner,
-    mut is_consent: impl FnMut(i32, u32) -> bool,
-    mut declines: impl FnMut(&crate::windows::WindowDescription, f64, f64) -> bool,
+    mut is_consent: impl FnMut(&WindowDescription) -> bool,
+    mut declines: impl FnMut(&WindowDescription, f64, f64) -> bool,
 ) -> Result<(), Refusal> {
     if points.is_empty() {
         return Ok(());
@@ -183,12 +200,7 @@ fn refuse_points_in_with(
             let owner = owners
                 .entry(window.pid)
                 .or_insert_with(|| owner_of(window.pid));
-            let protected = match owner.kind {
-                PromptOwner::None => false,
-                PromptOwner::Always => true,
-                PromptOwner::ConsentAlertsOnly => is_consent(window.pid, window.window_id),
-            };
-            if protected && !declines(window, x, y) {
+            if owner.draws_prompt(window, &mut is_consent) && !declines(window, x, y) {
                 return Err(owner.refusal());
             }
         }
@@ -282,6 +294,21 @@ impl Owner {
         }
     }
 
+    /// Whether this owner's `window` is a prompt. UserNotificationCenter keeps
+    /// an invisible helper window on screen that has no content to read, so it
+    /// must not count as an alert that could not be read.
+    fn draws_prompt(
+        &self,
+        window: &WindowDescription,
+        is_consent: impl FnOnce(&WindowDescription) -> bool,
+    ) -> bool {
+        match self.kind {
+            PromptOwner::None => false,
+            PromptOwner::Always => true,
+            PromptOwner::ConsentAlertsOnly => !window.is_invisible_helper() && is_consent(window),
+        }
+    }
+
     fn refusal(&self) -> Refusal {
         security_prompt::refusal(&self.name)
     }
@@ -295,36 +322,122 @@ fn process_name(pid: i32) -> Option<String> {
     Some(String::from_utf8_lossy(&buffer[..length]).into_owned())
 }
 
-/// Whether UserNotificationCenter's window `window_id` asks for consent.
-fn is_consent_window(pid: i32, window_id: u32) -> bool {
-    security_prompt::is_consent_alert(alert_content(pid, window_id).as_ref(), consent_labels())
+/// Whether UserNotificationCenter's `window` asks for consent.
+fn is_consent_window(window: &WindowDescription) -> bool {
+    AlertRead::of(window).asks_for_consent()
 }
 
-/// The secure field and button titles of `pid`'s AX window `window_id`, or
-/// `None` when any part of the window cannot be read: a timed-out or failed
-/// read must not make a consent alert look like one without consent buttons.
-fn alert_content(pid: i32, window_id: u32) -> Option<AlertContent> {
-    use crate::ax::bindings::{ax_get_window_id, copy_ax_windows_or_error};
+/// A UserNotificationCenter alert as read through accessibility.
+#[derive(Debug)]
+enum AlertRead {
+    /// The app lists the window.
+    Listed(AlertContent),
+    /// The app leaves the window out of its list, but another accessibility
+    /// route leads to exactly this window.
+    Unlisted(AlertContent),
+    /// Some part of the window can't be read.
+    Unreadable,
+}
 
-    const MAX_ELEMENTS: usize = 200;
-    unsafe {
-        let app = Ax::app_within(pid, READ_TIMEOUT_SECONDS)?;
-        let window = copy_ax_windows_or_error(*app)
-            .ok()?
-            .into_iter()
-            .find(|window| ax_get_window_id(**window) == Some(window_id))?;
-        let mut pending = vec![window];
-        let mut content = AlertContent::default();
-        let mut visited = 0;
-        while let Some(element) = pending.pop() {
-            visited += 1;
-            if visited > MAX_ELEMENTS {
-                return None;
+impl AlertRead {
+    /// A timed-out or failed read is [`AlertRead::Unreadable`]: it must not
+    /// make a consent alert look like one without consent buttons.
+    fn of(window: &WindowDescription) -> Self {
+        use crate::ax::bindings::{
+            ax_get_window_id, copy_ax_windows_or_error, is_absent_value_error,
+        };
+        let Some(app) = Ax::app_within(window.pid, READ_TIMEOUT_SECONDS) else {
+            return Self::Unreadable;
+        };
+        unsafe {
+            let windows = match copy_ax_windows_or_error(*app) {
+                Ok(windows) => windows,
+                Err(error) if is_absent_value_error(error) => Vec::new(),
+                Err(_) => return Self::Unreadable,
+            };
+            let listed = windows
+                .into_iter()
+                .find(|element| ax_get_window_id(**element) == Some(window.window_id));
+            match listed {
+                Some(alert) => read_alert(alert).map(Self::Listed),
+                None => unlisted_window(&app, window)
+                    .and_then(|alert| read_alert(alert))
+                    .map(Self::Unlisted),
             }
-            pending.extend(read_alert_element(*element, &mut content)?);
+            .unwrap_or(Self::Unreadable)
         }
-        Some(content)
     }
+
+    /// An alert the app doesn't list must be recognized as a crash alert: what
+    /// is unusual about it could be more than its missing list entry.
+    fn asks_for_consent(&self) -> bool {
+        match self {
+            Self::Listed(content) => {
+                security_prompt::is_consent_alert(Some(content), consent_labels())
+            }
+            Self::Unlisted(content) => !security_prompt::is_crash_alert(
+                Some(content),
+                consent_labels(),
+                crash_report_labels(),
+                help_labels(),
+            ),
+            Self::Unreadable => true,
+        }
+    }
+}
+
+/// The `AXWindow` of `window` when `app` doesn't list it: the app's focused or
+/// main window or one of its children, else the window around what the app
+/// reports at a point inside `window`. Only an element with exactly this
+/// window id counts, since an alert can cover another one.
+///
+/// # Safety
+///
+/// `app` must be the valid application element of `window.pid`.
+unsafe fn unlisted_window(app: &Ax, window: &WindowDescription) -> Option<Ax> {
+    use crate::ax::bindings::{ax_get_window_id, copy_app_window_by_attribute};
+    const MAX_DEPTH: usize = 12;
+    /// The centre, then towards each corner, where a second alert may not cover it.
+    const POINTS: [(f64, f64); 5] = [(0.5, 0.5), (0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)];
+
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs_f32(READ_TIMEOUT_SECONDS);
+    let (pid, id, b) = (window.pid, window.window_id, &window.bounds);
+    copy_app_window_by_attribute(pid, id, deadline).or_else(|| {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs_f32(READ_TIMEOUT_SECONDS);
+        POINTS
+            .into_iter()
+            .take_while(|_| std::time::Instant::now() < deadline)
+            .find_map(|(across, down)| {
+                let hit = app.at(b.x + b.width * across, b.y + b.height * down)?;
+                ancestry(*hit, MAX_DEPTH).find(|node| {
+                    matches!(read_string(**node, "AXRole"), Some(Some(role)) if role == "AXWindow")
+                        && ax_get_window_id(**node) == Some(id)
+                })
+            })
+    })
+}
+
+/// The secure field and button titles of an alert's window, or `None` when any
+/// part of it can't be read.
+///
+/// # Safety
+///
+/// `window` must be valid.
+unsafe fn read_alert(window: Ax) -> Option<AlertContent> {
+    const MAX_ELEMENTS: usize = 200;
+    let mut pending = vec![window];
+    let mut content = AlertContent::default();
+    let mut visited = 0;
+    while let Some(element) = pending.pop() {
+        visited += 1;
+        if visited > MAX_ELEMENTS {
+            return None;
+        }
+        pending.extend(read_alert_element(*element, &mut content)?);
+    }
+    Some(content)
 }
 
 /// Record `element`'s part of an alert and return its children, or `None`
@@ -426,6 +539,47 @@ fn agreeing_labels() -> Vec<String> {
     labels
 }
 
+/// The buttons of the system's crash alerts (Reopen, Ignore, Report…), in
+/// every language it ships.
+fn crash_report_labels() -> &'static [String] {
+    const KEYS: &[&str] = &[
+        "unexpectedly_quit_reopen_button",
+        "unexpectedly_quit_ignore_button",
+        "unexpectedly_quit_report_button",
+    ];
+    static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LABELS.get_or_init(|| {
+        let languages = std::fs::read_dir(CRASH_REPORTER_RESOURCES)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|kind| kind == "lproj"));
+        let mut labels: Vec<String> = languages
+            .filter_map(|language| read_table(&language.join("Localizable.strings")))
+            .flat_map(|table| labels_in(&table, KEYS))
+            .collect();
+        labels.sort();
+        labels.dedup();
+        labels
+    })
+}
+
+/// How AppKit names an alert's "?" button, in every language it ships.
+fn help_labels() -> &'static [String] {
+    static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LABELS.get_or_init(|| {
+        let mut labels = button_labels(HELP_STRINGS, &["Help"]);
+        labels.sort();
+        labels.dedup();
+        labels
+    })
+}
+
+const CRASH_REPORTER_RESOURCES: &str =
+    "/System/Library/PrivateFrameworks/CrashReporterSupport.framework/Resources";
+const HELP_STRINGS: &str =
+    "/System/Library/Frameworks/AppKit.framework/Resources/HelpManager.loctable";
 const TCC_STRINGS: &str =
     "/System/Library/PrivateFrameworks/TCC.framework/Resources/Localizable.loctable";
 const NETWORK_STRINGS: &str =
@@ -442,54 +596,60 @@ fn merge_label_tables(tables: Vec<Vec<String>>) -> Vec<String> {
     labels
 }
 
-/// Every short value in the localized string table at `path` whose key
-/// starts with one of `key_prefixes`, across all languages.
+/// The labels of every language in the localized string table at `path`; see
+/// [`labels_in`].
 fn button_labels(path: &str, key_prefixes: &[&str]) -> Vec<String> {
+    use core_foundation::base::{CFType, TCFType};
+    let Some(languages) = read_table(path.as_ref()) else {
+        return Vec::new();
+    };
+    let (_, tables) = languages.get_keys_and_values();
+    tables
+        .into_iter()
+        .filter_map(|table| unsafe { CFType::wrap_under_get_rule(table) }.downcast())
+        .flat_map(|table| labels_in(&table, key_prefixes))
+        .collect()
+}
+
+/// The property list dictionary at `path`.
+fn read_table(path: &std::path::Path) -> Option<CFDictionary> {
     use core_foundation::{
         base::{CFType, TCFType},
         data::CFData,
-        dictionary::CFDictionary,
         propertylist::{create_with_data, kCFPropertyListImmutable},
+    };
+    let bytes = std::fs::read(path).ok()?;
+    let (plist, _) =
+        create_with_data(CFData::from_buffer(&bytes), kCFPropertyListImmutable).ok()?;
+    unsafe { CFType::wrap_under_create_rule(plist) }.downcast()
+}
+
+/// Every short value in one language's `table` whose key starts with one of
+/// `key_prefixes`.
+fn labels_in(table: &CFDictionary, key_prefixes: &[&str]) -> Vec<String> {
+    use core_foundation::{
+        base::{CFType, TCFType},
         string::CFString,
     };
     // A label longer than this is a sentence (a prompt body), not a button.
     const MAX_LABEL_CHARS: usize = 40;
 
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let Ok((plist, _)) = create_with_data(CFData::from_buffer(&bytes), kCFPropertyListImmutable)
-    else {
-        return Vec::new();
-    };
-    let plist = unsafe { CFType::wrap_under_create_rule(plist) };
-    let dictionary = |value: &CFType| value.downcast::<CFDictionary>();
-    let Some(languages) = dictionary(&plist) else {
-        return Vec::new();
-    };
     let mut labels = Vec::new();
-    let (_, tables) = languages.get_keys_and_values();
-    for table in tables {
-        let table = unsafe { CFType::wrap_under_get_rule(table) };
-        let Some(table) = dictionary(&table) else {
+    let (keys, values) = table.get_keys_and_values();
+    for (key, value) in keys.into_iter().zip(values) {
+        let key = unsafe { CFType::wrap_under_get_rule(key) }.downcast::<CFString>();
+        let value = unsafe { CFType::wrap_under_get_rule(value) }.downcast::<CFString>();
+        let (Some(key), Some(value)) = (key, value) else {
             continue;
         };
-        let (keys, values) = table.get_keys_and_values();
-        for (key, value) in keys.into_iter().zip(values) {
-            let key = unsafe { CFType::wrap_under_get_rule(key) }.downcast::<CFString>();
-            let value = unsafe { CFType::wrap_under_get_rule(value) }.downcast::<CFString>();
-            let (Some(key), Some(value)) = (key, value) else {
-                continue;
-            };
-            let key = key.to_string();
-            let value = value.to_string();
-            if key_prefixes.iter().any(|prefix| key.starts_with(prefix))
-                && !value.is_empty()
-                && value.chars().count() <= MAX_LABEL_CHARS
-                && !value.contains("%@")
-            {
-                labels.push(value.trim().to_owned());
-            }
+        let key = key.to_string();
+        let value = value.to_string();
+        if key_prefixes.iter().any(|prefix| key.starts_with(prefix))
+            && !value.is_empty()
+            && value.chars().count() <= MAX_LABEL_CHARS
+            && !value.contains("%@")
+        {
+            labels.push(value.trim().to_owned());
         }
     }
     labels
@@ -668,16 +828,13 @@ mod tests {
                 PromptOwner::None => continue,
                 PromptOwner::Always => None,
                 PromptOwner::ConsentAlertsOnly => {
-                    let content = alert_content(window.pid, window.window_id);
-                    assert!(
-                        content.is_some(),
-                        "window {} did not read",
-                        window.window_id
-                    );
-                    Some((
-                        content.map(|content| content.button_titles),
-                        is_consent_window(window.pid, window.window_id),
-                    ))
+                    if window.is_invisible_helper() {
+                        println!("window {} is an invisible helper", window.window_id);
+                        continue;
+                    }
+                    let read = AlertRead::of(&window);
+                    let consent = read.asks_for_consent();
+                    Some((read, consent))
                 }
             };
             let b = &window.bounds;
@@ -703,6 +860,114 @@ mod tests {
         }
     }
 
+    fn alert(buttons: &[&str], has_secure_field: bool) -> AlertContent {
+        AlertContent {
+            has_secure_field,
+            button_titles: buttons.iter().map(|title| (*title).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_system_crash_labels_are_no_consent_labels() {
+        // Read from the OS's own tables.
+        for known in ["Reopen", "Ignore", "Report…", "Ignorieren"] {
+            assert!(
+                crash_report_labels().iter().any(|label| label == known),
+                "{known} in {:?}",
+                crash_report_labels()
+            );
+        }
+        for known in ["Help", "Hilfe"] {
+            assert!(help_labels().iter().any(|label| label == known), "{known}");
+        }
+        for label in [
+            "Allow",
+            "Don’t Allow",
+            "OK",
+            "Continue",
+            "Open System Settings",
+        ] {
+            assert!(!crash_report_labels().iter().any(|known| known == label));
+            assert!(!help_labels().iter().any(|known| known == label));
+        }
+    }
+
+    #[test]
+    fn a_crash_alert_asks_for_no_consent_whether_or_not_the_app_lists_it() {
+        for buttons in [
+            &["Reopen", "Ignore", "Report…", "Help"][..],
+            &["Help", "Ignore", "Report…"],
+            &["Ignore", "Report…"],
+        ] {
+            assert!(!AlertRead::Listed(alert(buttons, false)).asks_for_consent());
+            assert!(!AlertRead::Unlisted(alert(buttons, false)).asks_for_consent());
+        }
+    }
+
+    #[test]
+    fn consent_and_unreadable_alerts_stay_prompts_on_every_route() {
+        assert!(AlertRead::Unreadable.asks_for_consent());
+        for (buttons, secure) in [
+            (&["Don’t Allow", "Allow"][..], false),
+            (&["Ignore", "Allow"], false),
+            (&["Ignore", "Report…"], true),
+            (&["Ignore", ""], false),
+            (&[], false),
+        ] {
+            assert!(AlertRead::Listed(alert(buttons, secure)).asks_for_consent());
+            assert!(AlertRead::Unlisted(alert(buttons, secure)).asks_for_consent());
+        }
+        // An unlisted alert that is not recognized is a prompt.
+        for buttons in [&["OK"][..], &["Ignore", "Open System Settings"], &["Help"]] {
+            assert!(AlertRead::Unlisted(alert(buttons, false)).asks_for_consent());
+        }
+        // No such process: nothing can be read.
+        let gone = crate::windows::fixture(1, i32::MAX, 8, [0.0, 0.0, 420.0, 180.0]);
+        assert!(matches!(AlertRead::of(&gone), AlertRead::Unreadable));
+    }
+
+    #[test]
+    fn the_notification_centers_invisible_helper_is_not_an_unreadable_alert() {
+        use crate::windows::fixture as window;
+        const PID: i32 = 40;
+        const CRASH: u32 = 1;
+        let owner = |kind| Owner {
+            kind,
+            name: "UserNotificationCenter".to_owned(),
+        };
+        // Only the crash alert reads as one; everything else can't be read.
+        let refused = |kind, windows: &[WindowDescription]| {
+            let is_consent = |window: &WindowDescription| window.window_id != CRASH;
+            let by_pid = refuse_owner_with(PID, &owner(kind), || windows.to_vec(), is_consent);
+            let by_point = refuse_points_in_with(
+                &[(2.0, 2.0)],
+                windows,
+                |_| owner(kind),
+                is_consent,
+                |_, _, _| false,
+            );
+            (by_pid.is_err(), by_point.is_err())
+        };
+        let crash = window(CRASH, PID, 8, [0.0, 0.0, 420.0, 180.0]);
+        let mut helper = window(2, PID, 8, [0.0, 0.0, 4.0, 4.0]);
+        helper.alpha = 0.0;
+        let alerts = PromptOwner::ConsentAlertsOnly;
+        assert_eq!(
+            refused(alerts, &[helper.clone(), crash.clone()]),
+            (false, false)
+        );
+        // A second alert that can't be read, even while it fades in, refuses.
+        let mut fading = window(3, PID, 8, [0.0, 0.0, 420.0, 180.0]);
+        assert_eq!(
+            refused(alerts, &[helper.clone(), crash.clone(), fading.clone()]),
+            (true, true)
+        );
+        fading.alpha = 0.0;
+        assert_eq!(refused(alerts, &[crash, fading]), (true, true));
+        // Every window of the other prompt owners counts, helpers too.
+        assert_eq!(refused(PromptOwner::Always, &[helper]), (true, true));
+    }
+
     #[test]
     fn one_unreadable_label_table_rules_out_nothing() {
         let tcc = vec!["Allow".to_owned()];
@@ -717,7 +982,7 @@ mod tests {
 
     #[test]
     fn refuse_points_scans_once_checks_all_layers_and_preserves_order() {
-        use crate::windows::{WindowBounds, WindowDescription};
+        use crate::windows::WindowBounds;
         let win = |id, pid, layer, x, y, width, height, alpha| WindowDescription {
             window_id: id,
             pid,
@@ -761,7 +1026,7 @@ mod tests {
             &[],
             || panic!("empty points must not capture"),
             owner,
-            |_, _| false,
+            |_| false,
             |_, _, _| false,
         )
         .is_ok());
@@ -782,7 +1047,7 @@ mod tests {
                 owner_calls += 1;
                 owner(pid)
             },
-            |_, _| false,
+            |_| false,
             |_, _, _| false,
         );
         assert!(res.is_ok());
@@ -802,7 +1067,7 @@ mod tests {
                 ]
             },
             owner,
-            |_, _| false,
+            |_| false,
             |_, _, _| false,
         )
         .unwrap_err();
@@ -819,7 +1084,7 @@ mod tests {
                 ]
             },
             owner,
-            |_, _| false,
+            |_| false,
             |_, _, _| false,
         )
         .unwrap_err();
@@ -835,7 +1100,7 @@ mod tests {
                 ]
             },
             owner,
-            |pid, wid| pid == 40 && wid == 5,
+            |window| window.pid == 40 && window.window_id == 5,
             |_, _, _| false,
         )
         .unwrap_err();
@@ -844,7 +1109,7 @@ mod tests {
 
     #[test]
     fn refuse_point_in_checks_precaptured_windows_and_respects_allow_and_fixture() {
-        use crate::windows::{WindowBounds, WindowDescription};
+        use crate::windows::WindowBounds;
         let prompt_win = WindowDescription {
             window_id: 7,
             pid: 20,
@@ -874,7 +1139,7 @@ mod tests {
             &[(50.0, 50.0)],
             std::slice::from_ref(&prompt_win),
             owner,
-            |_, _| false,
+            |_| false,
             |_, _, _| false,
         )
         .unwrap_err();
@@ -883,7 +1148,7 @@ mod tests {
             &[(150.0, 50.0)],
             &[prompt_win],
             owner,
-            |_, _| false,
+            |_| false,
             |_, _, _| false
         )
         .is_ok());

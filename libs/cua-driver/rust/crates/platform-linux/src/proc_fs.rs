@@ -278,10 +278,54 @@ pub(crate) fn live_process_name(pid: u32) -> Option<String> {
     )
 }
 
-/// Return all running processes by reading /proc/<pid>/status.
+/// Linux `PF_KTHREAD` (`include/linux/sched.h`) bit in `/proc/<pid>/stat` field 9.
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// Check `/proc/<pid>/status` for `Kthread:` (Linux 6.4+), returning `None`
+/// when absent or unrecognized.
+fn is_kernel_thread_from_status(status: &str) -> Option<bool> {
+    status.lines().find_map(|line| {
+        let value = line.strip_prefix("Kthread:")?.trim();
+        match value {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// Fall back to `PF_KTHREAD` in `/proc/<pid>/stat` field 9 (`flags`) for
+/// kernels older than 6.4 that omit `Kthread:` from `status`.
+fn is_kernel_thread_from_stat(stat: &str) -> Option<bool> {
+    let flags: u64 = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(6)?
+        .parse()
+        .ok()?;
+    Some(flags & PF_KTHREAD != 0)
+}
+
+fn is_kernel_thread(pid_dir: &Path, status: &str) -> bool {
+    if let Some(is_kthread) = is_kernel_thread_from_status(status) {
+        return is_kthread;
+    }
+
+    fs::read_to_string(pid_dir.join("stat"))
+        .ok()
+        .and_then(|stat| is_kernel_thread_from_stat(&stat))
+        .unwrap_or(false)
+}
+
+/// Return all running user-space thread-group leaders by reading
+/// `/proc/<pid>/status`, excluding zombies, dead processes, and kernel threads.
 pub fn list_processes() -> Vec<ProcessInfo> {
+    list_processes_in(Path::new("/proc"))
+}
+
+fn list_processes_in(proc_dir: &Path) -> Vec<ProcessInfo> {
     let mut result = Vec::new();
-    let proc_dir = Path::new("/proc");
     let entries = match fs::read_dir(proc_dir) {
         Ok(e) => e,
         Err(_) => return result,
@@ -295,12 +339,20 @@ pub fn list_processes() -> Vec<ProcessInfo> {
             Err(_) => continue, // Skip non-numeric entries.
         };
 
-        let Some(proc_name) = live_process_name(pid) else {
-            continue;
+        let pid_dir = proc_dir.join(&*pid_str);
+        let status = match fs::read_to_string(pid_dir.join("status")) {
+            Ok(s) => s,
+            Err(_) => continue,
         };
 
-        let cmdline_path = proc_dir.join(&*pid_str).join("cmdline");
-        let cmdline = fs::read(cmdline_path)
+        let Some(proc_name) = live_name(pid, &status) else {
+            continue;
+        };
+        if is_kernel_thread(&pid_dir, &status) {
+            continue;
+        }
+
+        let cmdline = fs::read(pid_dir.join("cmdline"))
             .ok()
             .map(|b| {
                 // cmdline is NUL-separated; first entry is argv[0].
@@ -1034,5 +1086,134 @@ pub(crate) mod tests {
         assert!(!live_while_zombie, "zombie pid was reported live");
         assert_eq!(reaped, child, "failed to reap child");
         assert!(!super::is_process_live(pid), "reaped pid was reported live");
+    }
+
+    #[test]
+    fn kernel_thread_detection_handles_modern_and_legacy_proc_formats() {
+        assert_eq!(
+            super::is_kernel_thread_from_status(
+                "Name:\tkthreadd\nState:\tS (sleeping)\nKthread:\t1\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            super::is_kernel_thread_from_status("Name:\tbash\nState:\tS (sleeping)\nKthread:\t0\n"),
+            Some(false)
+        );
+        assert_eq!(
+            super::is_kernel_thread_from_status("Name:\tbash\nState:\tS (sleeping)\n"),
+            None
+        );
+
+        let kthread_flags = 0x0020_8040u64; // PF_NO_SETAFFINITY | PF_KTHREAD | PF_NOFREEZE
+        let user_flags = 0x0040_0100u64; // PF_FORKNOEXEC | PF_RANDOMIZE
+        assert_eq!(
+            super::is_kernel_thread_from_stat(&format!(
+                "9 (kworker/u8:1 (events)) I 2 0 0 0 -1 {kthread_flags} 0"
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            super::is_kernel_thread_from_stat(&format!(
+                "10 (my ) app) S 2 10 10 0 -1 {user_flags} 0"
+            )),
+            Some(false)
+        );
+        assert_eq!(super::is_kernel_thread_from_stat("malformed"), None);
+    }
+
+    #[test]
+    fn list_processes_in_filters_kernel_threads_and_keeps_userspace_processes() {
+        let dir = tempfile::tempdir().expect("temp proc");
+        let write_proc = |pid: u32, status: &str, stat: Option<&str>, cmdline: &[u8]| {
+            let pdir = dir.path().join(pid.to_string());
+            std::fs::create_dir_all(&pdir).expect("mkdir pid");
+            std::fs::write(pdir.join("status"), status).expect("write status");
+            if let Some(stat) = stat {
+                std::fs::write(pdir.join("stat"), stat).expect("write stat");
+            }
+            std::fs::write(pdir.join("cmdline"), cmdline).expect("write cmdline");
+        };
+
+        // PID 1: normal user-space process on modern kernel (Kthread: 0).
+        write_proc(
+            1,
+            "Name:\tsystemd\nState:\tS (sleeping)\nTgid:\t1\nPid:\t1\nPPid:\t0\nKthread:\t0\n",
+            None,
+            b"/sbin/systemd\0--user\0",
+        );
+        // PID 2: container user-space process with Pid=2, PPid=2, and empty cmdline must NOT be dropped.
+        write_proc(
+            2,
+            "Name:\tworker-daemon\nState:\tS (sleeping)\nTgid:\t2\nPid:\t2\nPPid:\t2\nKthread:\t0\n",
+            None,
+            b"",
+        );
+        // PID 3: modern kernel thread (Kthread: 1).
+        write_proc(
+            3,
+            "Name:\tkthreadd\nState:\tS (sleeping)\nTgid:\t3\nPid:\t3\nPPid:\t0\nKthread:\t1\n",
+            None,
+            b"",
+        );
+        // PID 4: legacy kernel (< 6.4) kernel thread without Kthread: line, PF_KTHREAD set in stat.
+        write_proc(
+            4,
+            "Name:\tkworker/0:1\nState:\tI (idle)\nTgid:\t4\nPid:\t4\nPPid:\t2\n",
+            Some("4 (kworker/0:1) I 2 0 0 0 -1 2129984 0"),
+            b"",
+        );
+        // PID 5: legacy kernel (< 6.4) user-space daemon with cleared argv/cmdline, PF_KTHREAD unset.
+        write_proc(
+            5,
+            "Name:\tlegacy-daemon\nState:\tS (sleeping)\nTgid:\t5\nPid:\t5\nPPid:\t1\n",
+            Some("5 (legacy-daemon) S 1 5 5 0 -1 4194560 0"),
+            b"",
+        );
+        // PID 6: zombie user-space process.
+        write_proc(
+            6,
+            "Name:\tdefunct-app\nState:\tZ (zombie)\nTgid:\t6\nPid:\t6\nPPid:\t1\nKthread:\t0\n",
+            None,
+            b"",
+        );
+
+        let procs = super::list_processes_in(dir.path());
+        let pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![1, 2, 5]);
+        assert_eq!(procs[0].cmdline, "/sbin/systemd");
+        assert_eq!(procs[1].name, "worker-daemon");
+        assert_eq!(procs[2].name, "legacy-daemon");
+    }
+
+    #[test]
+    fn list_processes_includes_self_and_excludes_kernel_threads() {
+        let self_pid = std::process::id();
+        let procs = super::list_processes();
+        assert!(
+            procs.iter().any(|p| p.pid == self_pid),
+            "current test process {self_pid} missing from list_processes()"
+        );
+        for proc_info in &procs {
+            let pid_dir = std::path::PathBuf::from(format!("/proc/{}", proc_info.pid));
+            if let Ok(status) = std::fs::read_to_string(pid_dir.join("status")) {
+                assert_ne!(
+                    super::is_kernel_thread_from_status(&status),
+                    Some(true),
+                    "kernel thread {} ({}) leaked into list_processes()",
+                    proc_info.pid,
+                    proc_info.name
+                );
+            }
+            if let Ok(stat) = std::fs::read_to_string(pid_dir.join("stat")) {
+                assert_ne!(
+                    super::is_kernel_thread_from_stat(&stat),
+                    Some(true),
+                    "PF_KTHREAD process {} ({}) leaked into list_processes()",
+                    proc_info.pid,
+                    proc_info.name
+                );
+            }
+        }
     }
 }

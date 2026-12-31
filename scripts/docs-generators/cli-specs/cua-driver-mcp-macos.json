@@ -295,6 +295,8 @@
      },
      "webkit_inspector_port": {
       "description": "Open a WebKit inspector server on this port (sets WEBKIT_INSPECTOR_SERVER env var).",
+      "maximum": 65535,
+      "minimum": 0,
       "type": "integer"
      }
     },

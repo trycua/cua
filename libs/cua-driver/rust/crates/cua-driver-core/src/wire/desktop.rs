@@ -1137,7 +1137,7 @@ impl Operation {
                     properties["path"] = json!({"type": "string",
                         "description": "Full path to executable. Windows-only; takes precedence over \
                         name/bundle_id/aumid (but not over `launch_path`)."});
-                    properties["webkit_inspector_port"] = json!({"type": "integer", "description": "Accepted for cross-platform parity; no-op on Windows."});
+                    properties["webkit_inspector_port"] = json!({"type": "integer", "minimum": 0, "maximum": 65535, "description": "Accepted for cross-platform parity; no-op on Windows."});
                     properties["creates_new_application_instance"] = json!({"type": "boolean",
                         "description": "When true, force a new activation instead of reusing an already-running \
                         packaged-app instance (packaged apps reuse a running instance by default when no \
@@ -1173,6 +1173,7 @@ impl Operation {
                 }
                 if matches!(self, Launch) {
                     properties["webkit_inspector_port"] = json!({"type": "integer",
+                        "minimum": 0, "maximum": 65535,
                         "description": "Open a WebKit inspector server on this port (sets \
                         WEBKIT_INSPECTOR_SERVER env var)."});
                     properties["creates_new_application_instance"] = json!({"type": "boolean",

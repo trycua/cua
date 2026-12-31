@@ -179,7 +179,7 @@ impl Launch {
             additional_arguments: args.str_array("additional_arguments"),
             start_minimized: args.bool_or("start_minimized", false),
             creates_new_instance: args.bool_or("creates_new_application_instance", false),
-            webkit_inspector_port: args.opt_u64("webkit_inspector_port").map(|v| v as u16),
+            webkit_inspector_port: parse_port(args, "webkit_inspector_port")?,
         };
         launch.validate()
     }
@@ -544,4 +544,107 @@ fn crop(
         region: full.subregion(region, grid)?,
         native: Some(basis.native),
     }))
+}
+
+fn parse_port(args: &Value, name: &str) -> Result<Option<u16>, ToolResult> {
+    let Some(val) = args.get(name).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    val.as_u64()
+        .and_then(|raw| u16::try_from(raw).ok())
+        .map(|port| Ok(Some(port)))
+        .unwrap_or_else(|| {
+            Err(ToolResult::error(format!(
+                "{name} must be an integer between 0 and 65535, got {val}"
+            ))
+            .with_structured(json!({"code": "invalid_arguments", "field": name})))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_accepts_valid_webkit_inspector_ports() {
+        let launch = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": 9222}))
+            .expect("port 9222 is valid");
+        assert_eq!(launch.webkit_inspector_port, Some(9222));
+    }
+
+    #[test]
+    fn launch_accepts_absent_webkit_inspector_port() {
+        let launch = Launch::parse(&json!({"name": "Safari"})).expect("absent port is valid");
+        assert_eq!(launch.webkit_inspector_port, None);
+    }
+
+    #[test]
+    fn launch_accepts_port_zero() {
+        let launch = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": 0}))
+            .expect("port 0 is valid");
+        assert_eq!(launch.webkit_inspector_port, Some(0));
+    }
+
+    #[test]
+    fn launch_accepts_port_65535() {
+        let launch = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": 65535}))
+            .expect("port 65535 is valid");
+        assert_eq!(launch.webkit_inspector_port, Some(65535));
+    }
+
+    #[test]
+    fn launch_rejects_port_above_u16_max() {
+        let result = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": 65536}));
+        let error = match result {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error for port 65536"),
+        };
+        assert_eq!(error.is_error, Some(true));
+        let text = match &error.content[0] {
+            crate::protocol::Content::Text { text, .. } => text.as_str(),
+            _ => "",
+        };
+        assert!(
+            text.contains("65535"),
+            "error should mention the valid range: {text}"
+        );
+        assert!(
+            text.contains("65536"),
+            "error should mention the rejected value: {text}"
+        );
+    }
+
+    #[test]
+    fn launch_rejects_large_port_that_would_silently_truncate() {
+        assert!(
+            Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": 70000})).is_err(),
+            "port 70000 would silently truncate to {} without validation",
+            70000u32 as u16
+        );
+    }
+
+    #[test]
+    fn launch_accepts_null_webkit_inspector_port() {
+        let launch = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": null}))
+            .expect("null port is valid (treated as absent)");
+        assert_eq!(launch.webkit_inspector_port, None);
+    }
+
+    #[test]
+    fn launch_rejects_negative_port() {
+        let result = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": -1}));
+        assert!(result.is_err(), "negative port -1 must be rejected");
+    }
+
+    #[test]
+    fn launch_rejects_string_port() {
+        let result = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": "9222"}));
+        assert!(result.is_err(), "string port \"9222\" must be rejected");
+    }
+
+    #[test]
+    fn launch_rejects_float_port() {
+        let result = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": 9222.5}));
+        assert!(result.is_err(), "float port 9222.5 must be rejected");
+    }
 }

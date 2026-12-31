@@ -10,23 +10,18 @@
 //!
 //! Reference: `libs/cua-driver/swift/Sources/CuaDriverCore/Recording/Render/RecordingRenderer.swift`
 //!
-//! ## Why a sendcmd file instead of one giant filter expression
+//! ## The filter graph
 //!
-//! The naive approach is to fold the entire zoom timeline into one big
-//! `crop=…:if(between(t,t1,t2),...)` expression chain. ffmpeg's
-//! expression parser has practical depth limits (varies by build, ~50-
-//! 100 nests) and debugging a stringified curve is painful.
+//! The zoom is one `zoompan` filter whose `z`, `x` and `y` expressions pick
+//! the zoom region at the frame's time. A recording has a region for every
+//! group of clicks, so nothing here may grow with the recording except the
+//! graph file: ffmpeg refuses an expression nested about 100 levels deep, and
+//! an OS limits the length of an argument (to 32,767 characters for the whole
+//! command line on Windows). The expressions therefore search the regions by
+//! halves, and the graph always reaches ffmpeg as a file.
 //!
-//! The cleaner approach is `sendcmd`: pre-compute per-frame
-//! `(scale, focus_x, focus_y)` in Rust, write timed `crop` + `scale`
-//! parameter changes into a sendcmd file, and let ffmpeg apply them in
-//! sequence. The sendcmd file is human-readable for verification.
-//!
-//! ## What we emit
-//!
-//! Filter chain: `sendcmd=f=<file>,crop=w=W:h=H:x=X:y=Y,scale=outW:outH`
-//! plus the standard `pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p`
-//! tail for codec compatibility.
+//! The graph ends in `pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p` for codec
+//! compatibility.
 //!
 //! ## Fast-forward
 //!
@@ -35,12 +30,6 @@
 //! its settle window play at real speed, and each idle stretch is retimed to
 //! a fixed short length with a `+N s` label giving its real duration. The
 //! cut happens after zoompan, so zoom timing still reads source time.
-//!
-//! `sendcmd` issues commands like `crop w 800` at exact timestamps. We
-//! sample the zoom curve at 30 Hz (matching the recorded framerate)
-//! and write one command set per sample — produces smooth animation
-//! since ffmpeg internally interpolates between consecutive frame
-//! updates.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -110,9 +99,6 @@ pub fn render(
 
     let in_dur = probe_duration_ms(&traj.metadata.video_path).unwrap_or(0.0);
 
-    // Build the filter chain. The two paths diverge:
-    //   - `no_zoom`: just transcode through codec-compatibility pad+pix_fmt
-    //   - normal:    generate sendcmd file, prepend crop+scale chain
     let regions = if opts.no_zoom {
         Vec::new()
     } else {
@@ -172,46 +158,24 @@ pub fn render(
     };
     let skips: Vec<f64> = segments.iter().filter_map(Segment::skipped_ms).collect();
     let draw_labels = !skips.is_empty() && has_filter(&ffmpeg, "drawtext");
-    // Without skips the stream keeps its timeline, so a plain `-vf` chain
-    // does. Fast-forward needs a graph that splits and rejoins it; that graph
-    // grows with every turn, so it goes to ffmpeg as a file rather than one
-    // argument, which a long recording would push past the OS limit.
-    let mut filter_args: Vec<std::ffi::OsString> = Vec::new();
-    let _graph_file = if skips.is_empty() {
-        let tail = "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p";
-        let chain = if zoom_chain.is_empty() {
-            tail.to_string()
-        } else {
-            format!("{zoom_chain},{tail}")
-        };
-        filter_args.extend(["-vf".into(), chain.into()]);
-        None
+    // Without skips the stream keeps its timeline, so one chain does.
+    // Fast-forward needs a graph that splits and rejoins it.
+    let graph = if skips.is_empty() {
+        build_zoom_graph(&zoom_chain)
     } else {
-        let graph = build_fast_forward_graph(
+        build_fast_forward_graph(
             &zoom_chain,
             &segments,
             draw_labels.then_some(traj.metadata.video_height),
-        );
-        let mut file = tempfile::Builder::new()
-            .prefix("cua-render-")
-            .suffix(".filtergraph")
-            .tempfile()
-            .map_err(|e| anyhow::anyhow!("create filter graph file: {e}"))?;
-        std::io::Write::write_all(&mut file, graph.as_bytes())
-            .map_err(|e| anyhow::anyhow!("write filter graph file: {e}"))?;
-        filter_args.extend([
-            filter_script_flag(&ffmpeg).into(),
-            file.path().as_os_str().to_owned(),
-            "-map".into(),
-            "[out]".into(),
-            // Constant 30 fps is set on the output, not by an `fps` filter
-            // after concat: ffmpeg before 4.3 ends that filter at the
-            // unscaled end and repeats the last frame up to the source length.
-            "-r".into(),
-            "30".into(),
-        ]);
-        Some(file)
+        )
     };
+    let mut graph_file = tempfile::Builder::new()
+        .prefix("cua-render-")
+        .suffix(".filtergraph")
+        .tempfile()
+        .map_err(|e| anyhow::anyhow!("create filter graph file: {e}"))?;
+    std::io::Write::write_all(&mut graph_file, graph.as_bytes())
+        .map_err(|e| anyhow::anyhow!("write filter graph file: {e}"))?;
 
     // Build ffmpeg command.
     let mut cmd = Command::new(&ffmpeg);
@@ -220,8 +184,16 @@ pub fn render(
         .arg("error")
         .arg("-i")
         .arg(&traj.metadata.video_path)
-        .args(&filter_args)
-        .arg("-c:v")
+        .arg(filter_script_flag(&ffmpeg))
+        .arg(graph_file.path())
+        .args(["-map", "[out]"]);
+    if !skips.is_empty() {
+        // Constant 30 fps is set on the output, not by an `fps` filter
+        // after concat: ffmpeg before 4.3 ends that filter at the
+        // unscaled end and repeats the last frame up to the source length.
+        cmd.args(["-r", "30"]);
+    }
+    cmd.arg("-c:v")
         .arg("libx264")
         .arg("-preset")
         .arg("medium") // medium is fine for off-line render
@@ -249,6 +221,19 @@ pub fn render(
         skipped_ms: skips.iter().sum(),
         skip_labels_drawn: skips.is_empty() || draw_labels,
     })
+}
+
+/// Makes the frame size even, as the codec needs, and ends every graph.
+const GRAPH_TAIL: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]";
+
+/// Build the filter graph that (optionally) zooms the stream and leaves its
+/// timeline alone.
+fn build_zoom_graph(zoom_chain: &str) -> String {
+    if zoom_chain.is_empty() {
+        format!("[0:v]{GRAPH_TAIL}")
+    } else {
+        format!("[0:v]{zoom_chain},{GRAPH_TAIL}")
+    }
 }
 
 /// Build the filter graph that cuts the (optionally zoomed) stream into
@@ -310,9 +295,7 @@ fn build_fast_forward_graph(
     for i in 0..n {
         graph.push_str(&format!("[v{i}]"));
     }
-    graph.push_str(&format!(
-        "concat=n={n}:v=1:a=0,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
-    ));
+    graph.push_str(&format!("concat=n={n}:v=1:a=0,{GRAPH_TAIL}"));
     graph
 }
 
@@ -386,21 +369,18 @@ fn has_filter(ffmpeg: &Path, name: &str) -> bool {
 /// `x` / `y` are the top-left of the source crop window in INPUT
 /// coords, source crop size is `iw/z`-by-`ih/z`. Output is always
 /// `s=WxH` (set in the filter args).
+///
+/// `regions` are in time order and do not overlap, as
+/// [`generate_zoom_regions`] returns them. Outside all of them the zoom is 1,
+/// anchored at the origin.
 fn build_zoompan_expressions(
     regions: &[ZoomRegion],
     video_w: f64,
     video_h: f64,
     points_to_pixels: f64,
 ) -> (String, String, String) {
-    // Outside-region defaults: no zoom, anchored at origin (since the
-    // crop window IS the full frame at z=1).
-    let mut z_expr = "1".to_string();
-    let mut x_expr = "0".to_string();
-    let mut y_expr = "0".to_string();
-
-    // Iterate in REVERSE — outer `if` covers the FIRST region, nested
-    // `else` branches cover later ones, final fallthrough = no-zoom.
-    for region in regions.iter().rev() {
+    let (mut z, mut x, mut y) = (Vec::new(), Vec::new(), Vec::new());
+    for region in regions {
         let start_s = region.start_ms / 1000.0;
         let end_s = region.end_ms / 1000.0;
         let (zoom_in_ms, zoom_out_ms) = region.effective_durations();
@@ -426,17 +406,39 @@ fn build_zoompan_expressions(
         let region_y =
             format!("max(0,min({video_h}-{video_h}/{region_z},{fy_px}-{video_h}/(2*{region_z})))");
 
-        z_expr = format!("if(between(time,{start_s},{end_s}),{region_z},{z_expr})");
-        x_expr = format!("if(between(time,{start_s},{end_s}),{region_x},{x_expr})");
-        y_expr = format!("if(between(time,{start_s},{end_s}),{region_y},{y_expr})");
+        let within = |value: &str, outside: &str| {
+            let expr = format!("if(between(time,{start_s},{end_s}),{value},{outside})");
+            (start_s, expr)
+        };
+        z.push(within(&region_z, "1"));
+        x.push(within(&region_x, "0"));
+        y.push(within(&region_y, "0"));
     }
 
-    (z_expr, x_expr, y_expr)
+    (
+        select_by_time(&z).unwrap_or_else(|| "1".into()),
+        select_by_time(&x).unwrap_or_else(|| "0".into()),
+        select_by_time(&y).unwrap_or_else(|| "0".into()),
+    )
+}
+
+/// Join `(start_s, expression)` branches, in time order, into one expression
+/// that evaluates the last branch started by `time`, or the first before any
+/// has. Halving the branches at each `if` keeps the nesting logarithmic.
+/// `None` without branches.
+fn select_by_time(branches: &[(f64, String)]) -> Option<String> {
+    if let [(_, only)] = branches {
+        return Some(only.clone());
+    }
+    let (earlier, later) = branches.split_at(branches.len() / 2);
+    let (start_s, _) = later.first()?;
+    let (earlier, later) = (select_by_time(earlier)?, select_by_time(later)?);
+    Some(format!("if(lt(time,{start_s}),{earlier},{later})"))
 }
 
 /// Use ffprobe to get the input video duration in ms. Falls back to 0
 /// when ffprobe isn't available; the renderer still produces output
-/// but the sendcmd tail may stop earlier than the actual frames.
+/// but fast-forward plays whatever follows the last turn at real speed.
 fn probe_duration_ms(video_path: &Path) -> Option<f64> {
     let ffprobe = find_ffprobe()?;
     let out = Command::new(ffprobe)
@@ -461,6 +463,7 @@ fn probe_duration_ms(video_path: &Path) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::zoom::ClickEvent;
     use super::fast_forward::{plan, TurnSpan};
     use super::*;
 
@@ -525,5 +528,103 @@ mod tests {
              [s1]trim=start=4.7,setpts=PTS-STARTPTS[v1];\
              [v0][v1]concat=n=2:v=1:a=0,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
         );
+    }
+
+    /// Clicks far enough apart that each has its own zoom region.
+    fn separate_clicks(count: u32) -> Vec<ClickEvent> {
+        (0..count)
+            .map(|i| ClickEvent {
+                t_ms: 2000.0 + 4000.0 * f64::from(i),
+                x: f64::from(i % 160),
+                y: f64::from(i % 120),
+            })
+            .collect()
+    }
+
+    fn nesting(expression: &str) -> usize {
+        let (mut depth, mut deepest) = (0_usize, 0);
+        for byte in expression.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            deepest = deepest.max(depth);
+        }
+        assert_eq!(depth, 0, "unbalanced: {expression}");
+        deepest
+    }
+
+    #[test]
+    fn zoom_expressions_stay_shallow_however_many_clicks_there_are() {
+        for count in [1, 2, 3, 100, 5000] {
+            let regions = generate_zoom_regions(&separate_clicks(count), 2.0);
+            assert_eq!(regions.len(), count as usize);
+            let (z, x, y) = build_zoompan_expressions(&regions, 160.0, 120.0, 1.0);
+            for expression in [z, x, y] {
+                // ffmpeg stops at 100.
+                let depth = nesting(&expression);
+                assert!(depth < 40, "{count} clicks nest {depth} deep");
+            }
+        }
+    }
+
+    #[test]
+    fn branches_are_searched_by_halves() {
+        let branches: Vec<_> = (0..5).map(|i| (f64::from(i), format!("b{i}"))).collect();
+        assert_eq!(select_by_time(&branches[..0]), None);
+        assert_eq!(select_by_time(&branches[..1]).unwrap(), "b0");
+        assert_eq!(
+            select_by_time(&branches).unwrap(),
+            "if(lt(time,2),if(lt(time,1),b0,b1),if(lt(time,3),b2,if(lt(time,4),b3,b4)))"
+        );
+    }
+
+    /// Runs the real ffmpeg. CI's Linux lane installs it.
+    #[test]
+    fn a_recording_with_hundreds_of_clicks_renders() {
+        let Some(ffmpeg) = find_ffmpeg().filter(|_| find_ffprobe().is_some()) else {
+            eprintln!("skipping: ffmpeg and ffprobe are not installed");
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let made = Command::new(ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc=size=160x120:rate=30:duration=4")
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(root.join("recording.mp4"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::fs::write(
+            root.join("session.json"),
+            r#"{"video":{"width":160,"height":120}}"#,
+        )
+        .unwrap();
+        for (i, click) in separate_clicks(300).iter().enumerate() {
+            let turn = root.join(format!("turn-{:05}", i + 1));
+            std::fs::create_dir(&turn).unwrap();
+            let action = serde_json::json!({
+                "tool": "click",
+                "arguments": {"x": click.x, "y": click.y},
+                "t_ms_from_session_start": click.t_ms,
+            });
+            std::fs::write(turn.join("action.json"), action.to_string()).unwrap();
+        }
+
+        // Fast-forward squeezes the 1.7 s before the first click into 0.6 s.
+        for (fast_forward, length_ms) in [(false, 4000.0), (true, 2900.0)] {
+            let output = root.join(format!("rendered-{fast_forward}.mp4"));
+            let options = RenderOptions {
+                fast_forward,
+                ..RenderOptions::default()
+            };
+            let done = render(root, &output, &options).unwrap();
+            assert_eq!(done.zoom_region_count, 300);
+            assert_eq!(done.skipped_count, usize::from(fast_forward));
+            let rendered_ms = probe_duration_ms(&output).unwrap();
+            assert!((rendered_ms - length_ms).abs() < 150.0, "{rendered_ms} ms");
+        }
     }
 }

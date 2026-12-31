@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.64](https://github.com/trycua/cua/compare/cua-spaces-v0.46.63...cua-spaces-v0.46.64) (2026-12-31)
+
+
+### Performance Improvements
+
+* **cua:** copy Python SDK payloads to Rust in bulk ([#11573](https://github.com/trycua/cua/issues/11573)) ([76a950f](https://github.com/trycua/cua/commit/76a950fc5e1e630af8f3624bd53353cd9b8cdef3))
+
 ## [0.46.63](https://github.com/trycua/cua/compare/cua-spaces-v0.46.62...cua-spaces-v0.46.63) (2026-12-31)
 
 

@@ -1756,15 +1756,15 @@ pub async fn console_log(endpoint: &str, id: &str, tail: u32) -> Result<Option<S
         .tail(&tail.to_string())
         .build();
     let mut stream = docker.logs(id, Some(opts));
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     while let Some(item) = stream.next().await {
         match item {
-            Ok(chunk) => out.push_str(&String::from_utf8_lossy(&chunk.into_bytes())),
+            Ok(chunk) => out.extend_from_slice(&chunk.into_bytes()),
             Err(e) if is_not_found(&e) => return Ok(None),
             Err(e) => return Err(VmmError::Engine(format!("logs of {id}: {e}"))),
         }
     }
-    Ok(Some(out))
+    Ok(Some(String::from_utf8_lossy(&out).into_owned()))
 }
 
 fn connect_uri_once(uri: &str) -> std::result::Result<Docker, bollard::errors::Error> {
@@ -4320,6 +4320,49 @@ mod tests {
             Some("hello\n")
         );
     }
+
+    /// A multi-byte character whose bytes land in separate Docker log frames
+    /// must come through whole, not as replacement characters.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn console_log_keeps_a_multibyte_character_split_across_frames() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = c.read(&mut buf).await;
+                    // Two stdout frames that split "café\n" between the bytes
+                    // of 'é' (U+00E9 = 0xC3 0xA9).
+                    // Frame 1: stdout, 4 bytes: b"caf\xc3"
+                    let mut body = vec![1u8, 0, 0, 0, 0, 0, 0, 4];
+                    body.extend_from_slice(b"caf\xc3");
+                    // Frame 2: stdout, 2 bytes: b"\xa9\n"
+                    body.extend_from_slice(&[1u8, 0, 0, 0, 0, 0, 0, 2]);
+                    body.extend_from_slice(b"\xa9\n");
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         content-type: application/vnd.docker.raw-stream\r\n\
+                         content-length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let mut r = r.into_bytes();
+                    r.extend(body);
+                    let _ = c.write_all(&r).await;
+                });
+            }
+        });
+        let uri = format!("unix://{}", sock.display());
+        let got = console_log(&uri, "split", 10).await.unwrap().unwrap();
+        assert_eq!(got, "caf\u{e9}\n", "split character must not be replaced");
+    }
+
     use super::*;
 
     #[test]

@@ -77,6 +77,8 @@ export interface AgentEvent {
   category: AgentEventCategory;
   /** One line for an `activity` event. */
   summary?: string;
+  /** The `tool_id` of the subagent call it happened inside: a `message` there is the subagent's, not the agent's. */
+  parent_tool_id?: string;
 }
 
 /** `agent_events`: the events after a cursor. */

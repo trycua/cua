@@ -45,6 +45,30 @@ describe("transcript", () => {
     ]);
   });
 
+  it("leaves out what a subagent says, which would split or mix with the agent's own words", () => {
+    seq = 0;
+    const t = new Transcript();
+    t.absorbAll([ev({ kind: "message", category: "message", text: "On " })]);
+    const before = t.items;
+    expect(t.absorbAll([ev({ kind: "message", category: "message", text: "child", parent_tool_id: "toolu_1" })])).toBe(false);
+    expect(t.items).toBe(before);
+    t.absorbAll([ev({ kind: "message", category: "message", text: "it." })]);
+    expect(t.items.map((i) => [i.kind, i.text])).toEqual([["message", "On it."]]);
+  });
+
+  // Claude Code opens a call as `Terminal` and names the command in an update without a status; its end has no title.
+  it("names a finished tool call by the latest title it was given", () => {
+    seq = 0;
+    const t = new Transcript();
+    t.absorbAll([
+      ev({ kind: "tool_call", category: "activity", tool_id: "t1", tool_title: "Terminal", tool_status: "pending", summary: "Tool Terminal" }),
+      ev({ kind: "tool_update", category: "activity", tool_id: "t1", tool_title: "cat proof.txt" }),
+      ev({ kind: "tool_update", category: "activity", tool_id: "t1", tool_title: " " }),
+      ev({ kind: "tool_update", category: "activity", tool_id: "t1", tool_status: "completed", text: "hello", summary: "Tool tool completed: hello" }),
+    ]);
+    expect(t.items.map((i) => i.steps.map((s) => s.text))).toEqual([["Tool cat proof.txt completed: hello"]]);
+  });
+
   it("skips events it already absorbed and replaces only the items it touched", () => {
     seq = 0;
     const t = new Transcript();

@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SDK_WF = ROOT / ".github/workflows/ci-cua-sdk.yml"
 CD_WF = ROOT / ".github/workflows/cd-cua-spaces-build.yml"
 SLICE_ACTION = ROOT / ".github/actions/spaces-rust-slice/action.yml"
-CACHE_RESTORE_PIN = "actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830"
+CACHE_RESTORE_PIN = "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
 
 REPO = "trycua/cua"
 BASE = "1" * 40

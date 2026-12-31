@@ -4,6 +4,8 @@
   branch (`actions/checkout@v4`, `dtolnay/rust-toolchain@1.97.1`) can be moved to
   different code; a 40-character commit SHA cannot. A `docker://` action names
   an image digest.
+* Every pin carries its version as a comment, and one action has one commit
+  everywhere, so an upgrade cannot leave an old copy behind.
 * Nothing downloads a script and runs it in one go (`curl ... | bash`,
   `bash -c "$(curl ...)"`, `irm ... | iex`). Use a pinned action, or download to
   a file and verify it before running it.
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 
 import pytest
 import yaml
@@ -116,6 +119,94 @@ def test_every_external_action_is_pinned_to_a_commit_sha():
                 unpinned.append(f"{path.relative_to(REPO_ROOT)}: {uses!r}")
     assert all(external.values()), f"the scan found no external actions: {external}"
     assert not unpinned, "pin to a full commit SHA, as `owner/repo@<sha> # <tag>`:\n" + "\n".join(unpinned)
+
+
+def test_every_action_has_one_labelled_commit():
+    pins = {}
+    unlabelled = []
+    for path in _yaml_files():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            match = re.match(r"\s*(?:- )?uses:\s*([\w.-]+/[\w.-]+)[\w./-]*@([0-9a-f]{40})\s*(#\s*\S+)?", line)
+            if match:
+                pins.setdefault(match[1].lower(), set()).add((match[2], match[3]))
+                if not match[3]:
+                    unlabelled.append(f"{path.relative_to(REPO_ROOT)}: {line.strip()}")
+    assert len(pins) > 20
+    assert not unlabelled, "name the version, as `owner/repo@<sha> # <tag>`:\n" + "\n".join(unlabelled)
+    assert not {action: found for action, found in pins.items() if len(found) > 1}
+
+
+# download-artifact v5 and later put a pattern's files straight into `path` when
+# one artifact matches, and into `path/<artifact>/` when several do. These jobs
+# need several matches to pass at all, or read the files wherever they are
+# (find, a recursive glob).
+SEVERAL_OR_ANY_DEPTH = {
+    ("cd-cua-perception.yml", "release"),
+    ("cd-cua-sdk.yml", "wheels"),
+    ("cd-cua-sdk.yml", "npm"),
+    ("cd-cua-sdk.yml", "xcframework"),
+    ("cd-cua-sdk.yml", "publish"),
+    ("cd-cua-spaces-build.yml", "build-macos"),
+    ("cd-cua-spaces-build.yml", "assemble"),
+    ("cd-cua-spaces.yml", "build-macos"),
+    ("cd-cua-spaces.yml", "electron-windows"),
+    ("cd-image-linux.yml", "changes"),
+    ("cd-rust-cua-driver.yml", "verify-release-artifacts"),
+    ("cd-rust-cua-driver.yml", "release"),
+    ("ci-cua-sdk.yml", "python"),
+    ("ci-cua-sdk.yml", "node"),
+    ("cua-driver-release-signatures.yml", "windows"),
+    ("e2e-cua-driver-release-gate.yml", "nightly-report"),
+    ("e2e-cua-sdk.yml", "matrix"),
+    ("nightly-hyprland-plugin-requalify.yml", "report"),
+}
+
+
+def _multi_artifact_downloads():
+    for path in sorted(GITHUB.glob("workflows/*.y*ml")):
+        for job, body in _load(path)["jobs"].items():
+            for step in body.get("steps", []):
+                uses, inputs = step.get("uses", ""), step.get("with") or {}
+                if "download-artifact@" in uses or uses.endswith("/download-fresh-artifact"):
+                    if "name" not in inputs and not inputs.get("merge-multiple"):
+                        yield path.name, job, body["steps"], inputs
+
+
+def test_jobs_that_can_match_one_artifact_keep_its_directory():
+    direct = set()
+    for workflow, job, steps, inputs in _multi_artifact_downloads():
+        if inputs["path"] == "${{ steps.layout.outputs.path }}":
+            layout = next(step for step in steps if step.get("id") == "layout")
+            assert layout["env"]["PATTERN"] == inputs["pattern"], (workflow, job)
+        else:
+            direct.add((workflow, job))
+    assert direct == SEVERAL_OR_ANY_DEPTH
+
+
+@pytest.mark.parametrize(
+    ("artifacts", "expected"),
+    [
+        ([], "artifacts"),
+        (["build", "rust-linux-native"], "artifacts/rust-linux-native"),
+        (["rust-linux-native", "rust-linux-native"], "artifacts/rust-linux-native"),  # two attempts
+        (["rust-linux-native", "rust-linux-capture"], "artifacts"),
+    ],
+)
+def test_layout_step_names_the_directory_of_a_single_match(tmp_path, artifacts, expected):
+    scripts = {
+        step["run"]
+        for _, _, steps, _ in _multi_artifact_downloads()
+        for step in steps
+        if step.get("id") == "layout"
+    }
+    assert len(scripts) == 1, "keep the copies identical"
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nprintf '%s' '" + "".join(f"{name}\n" for name in artifacts) + "'\n")
+    gh.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "PATTERN": "rust-linux-*", "ROOT": "artifacts",
+           "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1", "GITHUB_OUTPUT": str(tmp_path / "output")}
+    subprocess.run(["/bin/bash", "-e", "-c", scripts.pop()], env=env, check=True)
+    assert (tmp_path / "output").read_text() == f"path={expected}\n"
 
 
 def test_nothing_downloads_a_script_and_runs_it():

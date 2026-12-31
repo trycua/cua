@@ -2,8 +2,8 @@
 # Source this in a step that sets GH_TOKEN: git then uses that token, and only
 # that token, for this server until the step ends.
 #
-# actions/checkout stores the job's GITHUB_TOKEN in .git/config as an
-# Authorization header, and git sends that header even when the URL carries
+# actions/checkout stores the job's GITHUB_TOKEN in a file .git/config includes,
+# as an Authorization header, and git sends that header even when the URL carries
 # another token. A push then arrives as github-actions[bot] and is refused, or
 # is accepted and starts no CI. The empty value below drops the stored header.
 #

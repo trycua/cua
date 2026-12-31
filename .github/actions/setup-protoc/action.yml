@@ -4,12 +4,13 @@ description: >-
   version, OS and architecture with actions/cache. A cache hit makes no network
   call. A miss downloads with curl retries (and falls back to `gh release
   download` with the workflow token), so a transient GitHub releases HTTP 500 or
-  socket hang up no longer fails the job before any code runs. Works on Linux,
-  macOS and Windows runners and replaces arduino/setup-protoc.
+  socket hang up no longer fails the job before any code runs. The archive must
+  match the SHA-256 pinned below before it is unpacked. Works on Linux, macOS
+  and Windows runners and replaces arduino/setup-protoc.
 
 inputs:
   version:
-    description: "protoc release, without the leading v (a pinned 29.x release)."
+    description: "protoc release, without the leading v (a pinned 29.x release). A new version needs its digests in the asset step."
     default: "29.6"
   token:
     description: "Token for the gh fallback download."
@@ -42,6 +43,16 @@ runs:
           Windows-X86)  asset="win32" ;;
           *) echo "::error::No protoc build for ${RUNNER_OS_NAME}-${RUNNER_ARCH_NAME}"; exit 1 ;;
         esac
+        case "${VERSION}-${asset}" in
+          29.6-linux-x86_64)   sha256=48785a926e73ffa3f68e2f22b14e7b849620c7a1d36809ac9249a5495e280323 ;;
+          29.6-linux-aarch_64) sha256=2594ff4fcae8cb57310d394d0961b236190ad9c5efbfdf1f597ea471d424fe79 ;;
+          29.6-osx-aarch_64)   sha256=b9576b5fa1a1ef3fe13a8c91d9d8204b46545759bea5ae155cd6ba2ea4cdaeed ;;
+          29.6-osx-x86_64)     sha256=312f04713946921cc0187ef34df80241ddca1bab6f564c636885fd2cc90d3f88 ;;
+          29.6-win64)          sha256=1ebd7c87baffb9f1c47169b640872bf5fb1e4408079c691af527be9561d8f6f7 ;;
+          29.6-win32)          sha256=23a0e6e68ca31dc32b89c597dc88e78a7698b2565ba7495775ccc15dc4dd0a88 ;;
+          *) echo "::error::No pinned SHA-256 for protoc ${VERSION} (${asset}); add it to setup-protoc"; exit 1 ;;
+        esac
+        echo "sha256=${sha256}" >> "$GITHUB_OUTPUT"
         dir="${HOME}/.protoc/${VERSION}-${asset}"
         # Native path on Windows so actions/cache and cargo build scripts agree.
         if command -v cygpath >/dev/null 2>&1; then dir="$(cygpath -m "$dir")"; fi
@@ -51,10 +62,12 @@ runs:
         # both use the win64 build but keep their workspace on different
         # drives, and a cache saved on one restores to the wrong drive on the
         # other (protoc then "No such file or directory").
-        echo "key=protoc-${VERSION}-${asset}-${RUNNER_ARCH_NAME}" >> "$GITHUB_OUTPUT"
+        # The digest is in it too, so a protoc cached before it was checked is
+        # never restored.
+        echo "key=protoc-${VERSION}-${asset}-${RUNNER_ARCH_NAME}-${sha256}" >> "$GITHUB_OUTPUT"
     - name: Restore protoc cache
       id: cache
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.asset.outputs.dir }}
         key: ${{ steps.asset.outputs.key }}
@@ -63,6 +76,7 @@ runs:
       env:
         VERSION: ${{ inputs.version }}
         ASSET: ${{ steps.asset.outputs.asset }}
+        SHA256: ${{ steps.asset.outputs.sha256 }}
         DIR: ${{ steps.asset.outputs.dir }}
         GH_TOKEN: ${{ inputs.token }}
         CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
@@ -82,6 +96,17 @@ runs:
           echo "::warning::curl failed for ${url}; falling back to gh release download"
           gh release download "v${VERSION}" --repo protocolbuffers/protobuf \
             --pattern "$ASSET" --dir "$tmp" --clobber
+        fi
+        # macOS runners have shasum, Git Bash on Windows has sha256sum.
+        # Read from stdin: sha256sum escapes a Windows path in its output.
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum < "${tmp}/${ASSET}")"
+        else
+          actual="$(shasum -a 256 < "${tmp}/${ASSET}")"
+        fi
+        if [ "${actual%% *}" != "$SHA256" ]; then
+          echo "::error::${ASSET} has SHA-256 ${actual%% *}, expected ${SHA256}"
+          exit 1
         fi
         mkdir -p "$DIR"
         if command -v cygpath >/dev/null 2>&1; then

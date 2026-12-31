@@ -8,11 +8,15 @@ description: >
   the `quick` job of 19 pull request runs, each of which then needed a rerun.
   The gh fallback reads the same release CDN, which answered 504 for both, so
   the last fallback builds the pinned version from proxy.golang.org with
-  `go install`.
+  `go install`. A downloaded archive must match the pinned SHA-256; the Go
+  build is checked against sum.golang.org by the go command.
 inputs:
   version:
     description: actionlint version, without the leading v
     default: "1.7.12"
+  sha256:
+    description: SHA-256 of actionlint_<version>_linux_amd64.tar.gz. Change it together with the version.
+    default: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
   token:
     description: Token for the gh fallback download.
     default: ${{ github.token }}
@@ -21,14 +25,16 @@ runs:
   steps:
     - name: Restore actionlint
       id: cache
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/actionlint-bin
-        key: actionlint-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
+        # The digest is in the key, so a binary cached before it was checked is never restored.
+        key: actionlint-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.sha256 }}
     - name: Download actionlint (retrying)
       shell: bash
       env:
         VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
         GH_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
@@ -49,6 +55,7 @@ runs:
               fetched=false
           fi
           if [ "$fetched" = true ]; then
+            echo "$SHA256  $RUNNER_TEMP/$asset" | sha256sum --check
             tar xzf "$RUNNER_TEMP/$asset" -C "$dir" actionlint
           else
             echo "::warning::GitHub release downloads failed for actionlint ${VERSION}; building it from proxy.golang.org"

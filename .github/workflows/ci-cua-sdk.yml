@@ -94,7 +94,7 @@ jobs:
       pr_subset: ${{ steps.reuse.outputs.pr_subset }}
       cua_changed: ${{ steps.cua_scope.outputs.cua_changed || 'true' }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/scripts
       # `pr_subset` is true only when every job a pull request runs (the names
@@ -144,7 +144,7 @@ jobs:
         working-directory: libs/cua
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -235,7 +235,7 @@ jobs:
         working-directory: libs/cua
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Its debug test binaries outgrow the default cleanup's 43 GB.
       - uses: ./.github/actions/linux-rust-prep
         with:
@@ -274,7 +274,7 @@ jobs:
           cargo test --locked --no-run -p cua-media-codec
       - name: Size of the archive
         run: ls -lh "$RUNNER_TEMP/rust-tests.tar.zst" && df -h / | tail -1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-tests
           path: ${{ runner.temp }}/rust-tests.tar.zst
@@ -298,7 +298,7 @@ jobs:
         working-directory: libs/cua
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The archive is prebuilt, but shards 1 and 2 still compile their cargo test steps.
       - uses: ./.github/actions/linux-rust-prep
         with:
@@ -319,7 +319,7 @@ jobs:
           save-if: "false"
       - uses: ./.github/actions/nextest
       - name: Download the test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rust-linux-tests
           path: ${{ runner.temp }}
@@ -428,7 +428,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: .github/actions/nightly-issue
@@ -462,7 +462,7 @@ jobs:
         working-directory: libs/cua
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Its debug test binaries outgrow the default cleanup's 43 GB.
       - uses: ./.github/actions/linux-rust-prep
         with:
@@ -567,7 +567,7 @@ jobs:
     needs: [quick, reuse]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -600,7 +600,7 @@ jobs:
         working-directory: libs/cua-spacesd/tests/spaces-e2e
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -637,7 +637,7 @@ jobs:
       matrix:
         os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && (needs.reuse.outputs.pr_subset == 'true' && '["macos-26"]' || '["ubuntu-latest","macos-26"]') || '["ubuntu-latest"]') }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -648,7 +648,7 @@ jobs:
         with:
           workspaces: libs/cua
           key: cua-sdk-bindings
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -685,7 +685,7 @@ jobs:
     timeout-minutes: 20
     container: gradle:8.10.2-jdk17
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Compile the generated Kotlin binding
         run: gradle --no-daemon -p libs/cua/kotlin compileKotlin
 
@@ -704,7 +704,7 @@ jobs:
         shell: bash
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -718,7 +718,7 @@ jobs:
       - name: Build
         run: cargo build --locked --release -p cua-sdk-native
       - run: tar -C target -cf "$RUNNER_TEMP/sdk-linux.tar" release/libcua_sdk.so
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdk-linux
           path: ${{ runner.temp }}/sdk-linux.tar
@@ -736,7 +736,7 @@ jobs:
         shell: bash
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -750,7 +750,7 @@ jobs:
       - name: Build
         run: scripts/build-test-fixtures.sh
       - run: tar -C target -cf "$RUNNER_TEMP/fixtures-linux.tar" debug/cua-test-fixtures
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fixtures-linux
           path: ${{ runner.temp }}/fixtures-linux.tar
@@ -768,7 +768,7 @@ jobs:
         shell: bash
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -782,7 +782,7 @@ jobs:
       - name: Build
         run: cargo build --locked -p cua-cli -p cua-spaces-cli
       - run: tar -C target -cf "$RUNNER_TEMP/cli-linux.tar" debug/cua debug/cua-spaces-cli
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-linux
           path: ${{ runner.temp }}/cli-linux.tar
@@ -806,11 +806,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Fetch the shared Linux builds
         if: runner.os == 'Linux'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*-linux'
           path: ${{ runner.temp }}/sdk
@@ -896,7 +896,7 @@ jobs:
       run:
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       # Linux unpacks shared builds and still compiles cua_node_runtime.node
       # (build-node-runtime.mjs), which needs Rust and rust-cache but not protoc.
@@ -915,14 +915,14 @@ jobs:
           shared-key: ${{ runner.os == 'macOS' && 'cua-sdk-swift' || '' }}
           size: ${{ runner.os == 'macOS' && '8G' || '4G' }}
           save-always: ${{ runner.os == 'macOS' && 'true' || 'false' }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: libs/cua/typescript/package-lock.json
       - name: Fetch the shared Linux builds
         if: runner.os == 'Linux'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*-linux'
           path: ${{ runner.temp }}/sdk
@@ -969,7 +969,7 @@ jobs:
       run:
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
@@ -981,7 +981,7 @@ jobs:
         with:
           workspaces: libs/cua
           key: cua-sdk-browser
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -992,7 +992,7 @@ jobs:
       - name: Build @trycua/cua/browser
         run: node scripts/build-wasm.mjs
       - name: Fetch the shared fixture server
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fixtures-linux
           path: ${{ runner.temp }}/sdk
@@ -1016,7 +1016,7 @@ jobs:
       run:
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

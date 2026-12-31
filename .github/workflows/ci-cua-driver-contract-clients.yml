@@ -110,7 +110,7 @@ jobs:
       legs_discovery: ${{ steps.legs_discovery.outputs.legs || steps.scope.outputs.matrix }}
       legs_parity: ${{ steps.legs_parity.outputs.legs || steps.scope.outputs.matrix }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/scripts
       # CUA-1910: pull requests run only the OS lanes the changed paths can
@@ -171,7 +171,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.legs_discovery) }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
@@ -183,7 +183,7 @@ jobs:
           shared-key: cua-driver-fast
           fast-link: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -241,7 +241,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.legs_parity) }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
@@ -321,7 +321,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The SDK wheel installs ran out of disk after the release build.
       - uses: ./.github/actions/linux-rust-prep
         with:
@@ -339,10 +339,10 @@ jobs:
           packages: >-
             clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev
             libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm

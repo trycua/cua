@@ -132,7 +132,7 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -163,7 +163,7 @@ jobs:
       - name: Compile desktop binaries for this run
         run: python3 scripts/ci/lib/desktop_e2e.py build ${{ matrix.part }}
       - name: Share desktop binaries
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-linux-${{ needs.source.outputs.sha }}-${{ matrix.part }}
           path: ${{ runner.temp }}/desktop-${{ matrix.part }}.tar.zst
@@ -184,7 +184,7 @@ jobs:
       CUA_E2E_VIDEO: always
       CUA_E2E_WARM_FIXTURES: "0"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - name: Test evidence checker and workflow offline
@@ -195,7 +195,7 @@ jobs:
           pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
           path: ${{ runner.temp }}
           merge-multiple: "true"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
@@ -212,7 +212,7 @@ jobs:
         run: .cursor/skills/verify-cua-driver/scripts/verify-linux.sh x11
       - name: Upload verification evidence after cleanup
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-cua-driver-evidence
           path: artifacts/cua-driver/verify/run-*
@@ -237,12 +237,12 @@ jobs:
       CUA_E2E_SHARED_SHARD: ${{ matrix.shard.name }}
       CUA_E2E_HARNESS_FILTER: ${{ inputs.harness_filter || matrix.shard.filter }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       # The workflow can test an older commit that has no session script.
       - name: Check out this workflow's session script
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: workflow-source
@@ -267,7 +267,7 @@ jobs:
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           save-if: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ matrix.shard.name != 'electron' && github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
@@ -294,7 +294,7 @@ jobs:
         run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload shared results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-shared-${{ matrix.shard.name }}
           path: artifacts/cua-driver/linux
@@ -311,12 +311,12 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       # The workflow can test an older commit that has no session script.
       - name: Check out this workflow's session script
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: workflow-source
@@ -329,7 +329,7 @@ jobs:
           pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
           path: ${{ runner.temp }}
           merge-multiple: "true"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
@@ -349,7 +349,7 @@ jobs:
         run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload native results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-native
           path: artifacts/cua-driver/linux
@@ -366,12 +366,12 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       # The workflow can test an older commit that has no session script.
       - name: Check out this workflow's session script
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: workflow-source
@@ -384,7 +384,7 @@ jobs:
           pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
           path: ${{ runner.temp }}
           merge-multiple: "true"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
@@ -404,7 +404,7 @@ jobs:
         run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload capture results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-capture
           path: artifacts/cua-driver/linux
@@ -421,7 +421,7 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - name: Download this run's installer binaries
@@ -464,7 +464,7 @@ jobs:
           grep -Fq "$CUA_DRIVER_SOURCE_SHA" "$RUNNER_TEMP/cua-driver-local-config.json"
       - name: Upload installer evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-install-local
           path: |
@@ -481,15 +481,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # download-artifact v5 and later drop the <artifact>/ directory when a
+      # pattern matches one artifact. The next steps read that directory.
+      - name: Keep one directory per artifact
+        id: layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATTERN: rust-linux-*
+          ROOT: artifacts
+        run: |
+          set -euo pipefail
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name' | sort -u)
+          matched=()
+          while IFS= read -r name; do
+            # shellcheck disable=SC2053 # PATTERN is a glob
+            if [[ -n "$name" && "$name" == $PATTERN ]]; then matched+=("$name"); fi
+          done <<< "$names"
+          if [[ ${#matched[@]} == 1 ]]; then ROOT="$ROOT/${matched[0]}"; fi
+          echo "path=$ROOT" >> "$GITHUB_OUTPUT"
       - name: Download lane results
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Release gates share the caller's run; skip its build artifacts.
           pattern: rust-linux-*
-          path: artifacts
+          path: ${{ steps.layout.outputs.path }}
       - name: Publish matrix summary
         shell: bash
         env:
@@ -563,7 +581,7 @@ jobs:
           cat "$summary_path" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload matrix summary
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-matrix-summary
           path: matrix-summary.md
@@ -640,7 +658,7 @@ jobs:
               certified_at: $certified_at
             }' | tee certification.json
       - name: Upload canonical certification
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-e2e-certification
           path: certification.json

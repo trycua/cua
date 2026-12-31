@@ -59,7 +59,7 @@ jobs:
             kind: container
             secrets: MODAL_TOKEN_ID MODAL_TOKEN_SECRET
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: key
         name: Are the ${{ matrix.provider }} secrets set?
         env:
@@ -89,7 +89,7 @@ jobs:
           cua-features: contrib
       - name: Build cua-modal-helper (Modal's official Go SDK)
         if: steps.key.outputs.run == 'true' && matrix.provider == 'modal'
-        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: libs/cua/crates/cua-contrib/modal-helper/go.mod
       - if: steps.key.outputs.run == 'true' && matrix.provider == 'modal'
@@ -139,7 +139,7 @@ jobs:
               --sha "$GITHUB_SHA" --run-url "$RUN_URL"
           fi
       - if: always() && steps.key.outputs.run == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ledger-${{ matrix.provider }}-${{ matrix.kind }}
           path: libs/cua/crates/cua-contrib/matrix/ledger/${{ matrix.provider }}-${{ matrix.kind }}.json
@@ -154,8 +154,8 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ledger-*
           path: ledger-new

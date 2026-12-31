@@ -189,10 +189,10 @@ jobs:
     if: needs.meta.outputs.spacesd_source == 'local'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build cua-spacesd for linux/amd64
         run: libs/images/linux/build-spacesd-linux.sh amd64
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-spacesd-linux-amd64
           path: libs/images/linux/dist/amd64/cua-spacesd
@@ -202,7 +202,7 @@ jobs:
   cli:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install protoc
         uses: ./.github/actions/apt-install
         with:
@@ -218,7 +218,7 @@ jobs:
       - name: Build the cua CLI
         working-directory: libs/cua
         run: cargo build --release --locked -p cua-cli --features byoc
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-cli-linux-amd64
           path: libs/cua/target/release/cua
@@ -248,13 +248,13 @@ jobs:
       SPACESD_SOURCE: ${{ needs.meta.outputs.spacesd_source }}
       SPACESD_VERSION: ${{ needs.meta.outputs.spacesd_version }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: env.SPACESD_SOURCE == 'local'
         with:
           name: cua-spacesd-linux-amd64
           path: libs/images/linux/dist/amd64
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cua-cli-linux-amd64
           path: ${{ runner.temp }}/bin
@@ -278,7 +278,7 @@ jobs:
         run: echo "week=$(date -u +%G-W%V)" >>"$GITHUB_OUTPUT"
       - name: Restore the Arch package cache
         id: pkgcache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/omarchy-pkgcache
           key: omarchy-pacman-v1-${{ steps.week.outputs.week }}-${{ github.run_id }}
@@ -312,7 +312,7 @@ jobs:
           [ "$after" != "${PKGCACHE_BEFORE:-}" ] && echo "changed=true" >>"$GITHUB_OUTPUT" || true
       - name: Save the Arch package cache
         if: always() && steps.collect.outputs.changed == 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/omarchy-pkgcache
           key: omarchy-pacman-v1-${{ steps.week.outputs.week }}-${{ github.run_id }}
@@ -332,7 +332,7 @@ jobs:
           echo "PUBLISH=$publish" >>"$GITHUB_ENV"
       - name: Log in to ghcr.io
         if: env.PUBLISH == 'true'
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -346,7 +346,7 @@ jobs:
             --resume --publish --promote --steps push,publish,verify,promote \
             --var "spacesd_source=$SPACESD_SOURCE" --var "spacesd_version=$SPACESD_VERSION" \
             --var record_ledger=true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: omarchy-release
@@ -363,7 +363,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

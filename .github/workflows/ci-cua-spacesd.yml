@@ -133,7 +133,7 @@ jobs:
       relay_run: ${{ steps.relay_scope.outputs.run || 'true' }}
       legs_relay: ${{ steps.legs_relay.outputs.legs || '["core","hosted","teleport","tunnel"]' }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The manifests too: ci_graph.py reads every Cargo.toml for the relay e2e scope.
           sparse-checkout: |
@@ -228,7 +228,7 @@ jobs:
         shell: bash
         working-directory: libs/cua-spacesd
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test standalone Windows installer downloads
         if: runner.os == 'Windows'
         shell: pwsh
@@ -363,7 +363,7 @@ jobs:
         shell: bash
         working-directory: libs/cua-spacesd
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
         with:
           install-deps: "false"
@@ -405,7 +405,7 @@ jobs:
         shell: bash
         working-directory: libs/cua-spacesd
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -473,7 +473,7 @@ jobs:
         shell: bash
         working-directory: libs/cua-spacesd
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
         with:
           install-deps: "false"

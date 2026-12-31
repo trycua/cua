@@ -18,7 +18,7 @@ SPACES_NATIVE = ROOT / ".github/actions/spaces-native/action.yml"
 CD_SPACES = ROOT / ".github/workflows/cd-cua-spaces.yml"
 CD_SPACES_BUILD = ROOT / ".github/workflows/cd-cua-spaces-build.yml"
 INSTALL_LOCAL_PS1 = ROOT / "apps/cua-spaces-desktop/scripts/install-local.ps1"
-SETUP_GO_PIN = "actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5"
+SETUP_GO_PIN = "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5"
 
 
 def _load_yaml(path: Path) -> dict:

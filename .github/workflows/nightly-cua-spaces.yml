@@ -115,7 +115,7 @@ jobs:
       previous_sha: ${{ steps.plan.outputs.previous_sha }}
       previous_tree: ${{ steps.plan.outputs.previous_tree }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 100
           filter: blob:none
@@ -216,24 +216,43 @@ jobs:
     environment: cua-driver-release-signing
     permissions:
       contents: write
+      actions: read # list this run's artifacts
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       ELECTRON_VERSION: ${{ needs.plan.outputs.electron_version }}
       BASE_URL: https://github.com/${{ github.repository }}/releases/download/cua-spaces-nightly
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           filter: blob:none
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+      # download-artifact v5 and later drop the <artifact>/ directory when a
+      # pattern matches one artifact. The next steps read that directory.
+      - name: Keep one directory per artifact
+        id: layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATTERN: part-*
+          ROOT: ${{ runner.temp }}/parts
+        run: |
+          set -euo pipefail
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name' | sort -u)
+          matched=()
+          while IFS= read -r name; do
+            # shellcheck disable=SC2053 # PATTERN is a glob
+            if [[ -n "$name" && "$name" == $PATTERN ]]; then matched+=("$name"); fi
+          done <<< "$names"
+          if [[ ${#matched[@]} == 1 ]]; then ROOT="$ROOT/${matched[0]}"; fi
+          echo "path=$ROOT" >> "$GITHUB_OUTPUT"
       - name: Download what built
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           pattern: part-*
-          path: ${{ runner.temp }}/parts
+          path: ${{ steps.layout.outputs.path }}
       - name: What built
         id: built
         run: |
@@ -465,7 +484,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cost summary
         env:
           GH_TOKEN: ${{ github.token }}
@@ -488,7 +507,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: |
             .github/scripts

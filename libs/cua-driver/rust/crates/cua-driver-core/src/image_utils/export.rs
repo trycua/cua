@@ -7,6 +7,7 @@ use super::{ensure_rgba_len, png_bands, PixelFormat, RgbaFrame};
 use anyhow::{anyhow, bail, Result};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageBuffer, ImageEncoder};
+mod jpeg_bands;
 
 // ── Screenshot encoding ───────────────────────────────────────────────────
 
@@ -89,14 +90,40 @@ impl ScreenshotEncoding {
 
 // The JPEG encoder reads 8x8 tiles. Expose RGB directly without staging a
 // second full-frame buffer or converting alpha.
-struct JpegView<'a>(&'a RgbaFrame);
+struct JpegView<'a> {
+    frame: &'a RgbaFrame,
+    origin: (u32, u32),
+    size: (u32, u32),
+}
+
+impl<'a> JpegView<'a> {
+    /// At most `count` rows of a validated frame, starting at row `y`.
+    fn rows(frame: &'a RgbaFrame, y: u32, count: u32) -> Self {
+        Self {
+            frame,
+            origin: (0, y),
+            size: (frame.width, count.min(frame.height - y)),
+        }
+    }
+
+    /// The 8x8 tile the encoder reads last, or what the frame has of it.
+    fn last_tile(&self) -> Self {
+        let (x, y) = ((self.size.0 - 1) / 8 * 8, (self.size.1 - 1) / 8 * 8);
+        Self {
+            frame: self.frame,
+            origin: (self.origin.0 + x, self.origin.1 + y),
+            size: (self.size.0 - x, self.size.1 - y),
+        }
+    }
+}
+
 impl image::GenericImageView for JpegView<'_> {
     type Pixel = image::Rgb<u8>;
     fn dimensions(&self) -> (u32, u32) {
-        (self.0.width, self.0.height)
+        self.size
     }
     fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
-        let [r, g, b, _] = self.0.rgba_at(x, y);
+        let [r, g, b, _] = self.frame.rgba_at(self.origin.0 + x, self.origin.1 + y);
         image::Rgb([r, g, b])
     }
 }
@@ -144,8 +171,10 @@ impl RgbaFrame {
                 writer.finish()?;
             }
             ScreenshotEncoding::Jpeg { quality } => {
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
-                    .encode_image(&JpegView(self))?;
+                bytes = match jpeg_bands::encode_large(self, quality)? {
+                    Some(jpeg) => jpeg,
+                    None => jpeg_bands::plain_codec(&JpegView::rows(self, 0, height), quality)?,
+                };
             }
         }
         Ok(EncodedScreenshot {

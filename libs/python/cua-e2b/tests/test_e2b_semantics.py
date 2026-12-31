@@ -828,6 +828,11 @@ def test_git_status_parsing():
     fresh = parse_status("## No commits yet on main\0?? a.txt\0")
     assert fresh.current_branch == "main" and fresh.has_untracked
     assert parse_status("## HEAD (no branch)\0").detached
+    # what a clone of an empty repository reports: its upstream has no commit either
+    cloned = parse_status("## No commits yet on main...origin/main [gone]\0?? a.txt\0")
+    assert (cloned.current_branch, cloned.upstream) == ("main", "origin/main")
+    assert (cloned.ahead, cloned.behind, cloned.detached) == (0, 0, False)
+    assert [f.name for f in cloned.file_status] == ["a.txt"]
 
 
 async def test_git_runs_git_commands(backend):

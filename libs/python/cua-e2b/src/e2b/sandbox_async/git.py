@@ -104,12 +104,10 @@ def parse_status(porcelain: str) -> GitStatus:
     entries = iter(porcelain.split("\0"))
     for entry in entries:
         if entry.startswith("## "):
-            head = entry[3:]
+            # A branch without commits can have an upstream too (a cloned empty repository).
+            head = entry[3:].removeprefix("No commits yet on ")
             if head.startswith("HEAD (no branch)"):
                 st.detached = True
-                continue
-            if head.startswith("No commits yet on "):
-                st.current_branch = head[len("No commits yet on ") :].strip()
                 continue
             track = ""
             if " [" in head:

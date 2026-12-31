@@ -1585,6 +1585,20 @@ fn not_started(why: impl std::fmt::Display) -> BrowserRefusal {
     refuse(Code::BrowserRouteUnavailable, message)
 }
 
+// Parent launcher env vars (e.g. CHROME_DESKTOP) override Chromium's own
+// Wayland app_id and X11 desktop association if inherited.
+#[cfg(target_os = "linux")]
+const INHERITED_LAUNCHER_ENV_VARS: [&str; 8] = [
+    "CHROME_DESKTOP",
+    "CHROME_WRAPPER",
+    "DESKTOP_STARTUP_ID",
+    "XDG_ACTIVATION_TOKEN",
+    "GIO_LAUNCHED_DESKTOP_FILE",
+    "GIO_LAUNCHED_DESKTOP_FILE_PID",
+    "BAMF_DESKTOP_FILE_HINT",
+    "ELECTRON_RUN_AS_NODE",
+];
+
 fn command(executable: &Path, profile: &Path) -> Command {
     let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let on = |name| std::env::var_os(name).is_some_and(|value| value == "1");
@@ -1604,6 +1618,10 @@ fn command(executable: &Path, profile: &Path) -> Command {
     } else if cfg!(windows) {
         command.args(["--window-position=40,40", "--window-size=900,640"]);
     } else {
+        #[cfg(target_os = "linux")]
+        for var in INHERITED_LAUNCHER_ENV_VARS {
+            command.env_remove(var);
+        }
         command.arg("--password-store=basic");
         if set("WAYLAND_DISPLAY") && !set("DISPLAY") {
             command.arg("--ozone-platform=wayland");
@@ -2160,5 +2178,25 @@ mod tests {
             profile(&["chrome", "https://example.test/?--user-data-dir=/p"]),
             None
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn isolated_launch_scrubs_inherited_desktop_identity_env_vars() {
+        let cmd = command(
+            Path::new("/usr/lib/chromium/chromium"),
+            Path::new("profile-under-test"),
+        );
+        let envs = cmd
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
+            .collect::<std::collections::HashMap<_, _>>();
+        for var in INHERITED_LAUNCHER_ENV_VARS {
+            assert_eq!(
+                envs.get(var),
+                Some(&false),
+                "{var} must be removed so isolated Chromium does not inherit parent app_id"
+            );
+        }
     }
 }

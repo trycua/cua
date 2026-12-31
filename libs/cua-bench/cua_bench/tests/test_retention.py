@@ -27,6 +27,44 @@ def test_parse_and_format_sizes():
     assert retention.format_size(3 * 1024**3 / 2) == "1.5 GiB"
 
 
+def test_format_size_never_shows_1024_of_a_unit():
+    """Values near a unit boundary must not round to '1024 B' or '1024.0 <unit>'."""
+    assert retention.format_size(0) == "0 B"
+    assert retention.format_size(1023) == "1023 B"
+    assert retention.format_size(1023.4) == "1023 B"
+    assert retention.format_size(1023.5) == "1.0 KiB"
+    assert retention.format_size(1024) == "1.0 KiB"
+
+    assert retention.format_size(1048524) == "1023.9 KiB"
+    assert retention.format_size(1048525) == "1.0 MiB"
+    assert retention.format_size(1048575) == "1.0 MiB"
+    assert retention.format_size(1048576) == "1.0 MiB"
+
+    mib_threshold = int(1023.95 * 1024**2)
+    assert retention.format_size(mib_threshold) == "1023.9 MiB"
+    assert retention.format_size(mib_threshold + 1) == "1.0 GiB"
+    assert retention.format_size(1023.95 * 1024**2) == "1.0 GiB"
+    assert retention.format_size(1024**3 - 1) == "1.0 GiB"
+    assert retention.format_size(1024**3) == "1.0 GiB"
+
+    gib_threshold = int(1023.95 * 1024**3)
+    assert retention.format_size(gib_threshold) == "1023.9 GiB"
+    assert retention.format_size(gib_threshold + 1) == "1.0 TiB"
+    assert retention.format_size(1023.95 * 1024**3) == "1.0 TiB"
+    assert retention.format_size(1024**4 - 1) == "1.0 TiB"
+    assert retention.format_size(1024**4) == "1.0 TiB"
+
+    forbidden = {"1024 B", "1024.0 KiB", "1024.0 MiB", "1024.0 GiB"}
+    samples = [0, 1023, 1023.4, 1023.49, 1023.5, 1023.95, 1024]
+    for scale in (1024, 1024**2, 1024**3):
+        threshold = int(1023.95 * scale)
+        samples.extend(range(threshold - 8, threshold + 9))
+        samples.extend([1023.94 * scale, 1023.949999 * scale, 1023.95 * scale])
+        samples.extend(range(1024 * scale - 8, 1024 * scale + 9))
+    for n in samples:
+        assert retention.format_size(n) not in forbidden
+
+
 def test_nothing_is_deleted_without_explicit_retention(tmp_path):
     now = time.time()
     for i in range(5):

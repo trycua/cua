@@ -8,12 +8,16 @@ Usage::
     with sandbox(local=True) as sb:
         sb.mouse.click(100, 200)
         img = sb.screenshot()
+        # What is an ``async with`` in the async API is a ``with`` here.
+        with sb.tunnel.forward(8000) as t:
+            print(t.url)
 """
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import inspect
 import os
 import threading
@@ -21,6 +25,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional
 
 from cua_sandbox.image import Image
+from cua_sandbox.interfaces.tunnel import Tunnel
 from cua_sandbox.sandbox import Sandbox as _AsyncSandbox
 from cua_sandbox.sandbox_pool import SandboxPool as _AsyncSandboxPool
 
@@ -144,6 +149,74 @@ def _lasting_run() -> Callable[[Any], Any]:
     return _run if _in_event_loop() else _background.run
 
 
+@functools.cache
+def _is_async(cls: type) -> bool:
+    """Whether instances need a proxy. All that a ``Tunnel`` has is a plain
+    method that returns an async context manager."""
+    return cls is Tunnel or any(
+        inspect.iscoroutinefunction(inspect.getattr_static(cls, name, None))
+        for name in dir(cls)
+        if not name.startswith("_")
+    )
+
+
+def _blocking(value: Any, run: Callable[[Any], Any]) -> Any:
+    """``value`` with its coroutine methods made blocking; plain data as it is."""
+    if type(value) is dict:  # several tunnels, by port
+        return {key: _blocking(item, run) for key, item in value.items()}
+    return _SyncProxy(value, run) if _is_async(type(value)) else value
+
+
+def _unwrap(value: Any) -> Any:
+    return value._async_obj if isinstance(value, _SyncProxy) else value
+
+
+class _SyncContext:
+    """An async context manager as a blocking one.
+
+    One task enters and exits it, as in an ``async with``: the task groups and
+    cancel scopes in it (MCP clients have some) refuse to be left by another
+    task, and every blocking call is a task of its own.
+    """
+
+    def __init__(self, context: Any, run: Callable[[Any], Any]) -> None:
+        self._context = context
+        self._run = run
+
+    async def _hold(self, entered: asyncio.Future, leave: asyncio.Future) -> Any:
+        value = await self._context.__aenter__()
+        try:
+            entered.set_result(value)
+            reason = await leave
+        except BaseException as cancelled:
+            await self._context.__aexit__(type(cancelled), cancelled, cancelled.__traceback__)
+            raise
+        return await self._context.__aexit__(*reason)
+
+    async def _enter(self) -> Any:
+        loop = asyncio.get_running_loop()
+        entered, self._leave = loop.create_future(), loop.create_future()
+        self._task = loop.create_task(self._hold(entered, self._leave))
+        try:
+            await asyncio.wait({self._task, entered}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # Ctrl-C: the ``with`` body will not run, so nothing else would exit it.
+            self._task.cancel()
+            await asyncio.wait({self._task})
+            raise
+        return entered.result() if entered.done() else await self._task
+
+    async def _exit(self, *reason: Any) -> Any:
+        self._leave.set_result(reason)
+        return await self._task
+
+    def __enter__(self) -> Any:
+        return _blocking(_call_run(self._run, self._enter()), self._run)
+
+    def __exit__(self, *reason: Any) -> bool:
+        return bool(_call_run(self._run, self._exit(*reason)))
+
+
 class _SyncProxy:
     """Wraps an async object and makes attribute access synchronous."""
 
@@ -159,13 +232,24 @@ class _SyncProxy:
                 return _call_run(self._run, attr(*args, **kwargs))
 
             return sync_wrapper
-        # If the attribute is an interface object, wrap it too
-        if hasattr(attr, "_t"):  # Interface objects have _t (transport)
-            return _SyncProxy(attr, self._run)
-        if name == "service" and callable(attr):
-            # sb.service("mcp").request(...) / .url() / .public_url()
-            return lambda *args, **kwargs: _SyncProxy(attr(*args, **kwargs), self._run)
-        return attr
+        if name.startswith("_"):
+            return attr
+        if inspect.ismethod(attr):
+
+            async def on_loop(args: Any, kwargs: Any) -> Any:
+                return attr(*args, **kwargs)
+
+            def plain_wrapper(*args: Any, **kwargs: Any) -> Any:
+                # On the loop, which sb.driver.session_name() checks.
+                args = tuple(map(_unwrap, args))
+                kwargs = {key: _unwrap(value) for key, value in kwargs.items()}
+                result = _call_run(self._run, on_loop(args, kwargs))
+                if hasattr(type(result), "__aenter__"):
+                    return _SyncContext(result, self._run)
+                return _blocking(result, self._run)
+
+            return plain_wrapper
+        return _blocking(attr, self._run)
 
     def __repr__(self) -> str:
         return f"Sync({self._async_obj!r})"

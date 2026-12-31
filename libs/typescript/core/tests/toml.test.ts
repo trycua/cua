@@ -66,9 +66,18 @@ it.each([
   'a = 1\n[a]',
   'a = 1\n[[a]]',
   'a = { b = 1 }\n[a]',
+  'a = { b = 1 }\na.c = 2',
+  'a = { b = 1 }\n[a.c]',
+  'a = { b = 1 }\n[[a.c]]',
   '[a]\n[a]',
   '[a',
   '[[a]',
 ])('rejects %j', (text) => {
   expect(() => parseToml(text)).toThrow();
+});
+
+it('inline tables with dotted keys remain sealed', () => {
+  expect(() => parseToml('a = { b.c = 1 }\na.b.d = 2')).toThrow();
+  const root = parseToml('a = { b.c = 1 }\nx = 2');
+  expect(plain(root)).toEqual({ a: { b: { c: 1 } }, x: 2 });
 });

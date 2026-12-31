@@ -17,10 +17,11 @@ import { createDriver } from "./daemon.js"
  * runtime on macOS, where `create()` otherwise prefers the CuaDriver.app
  * daemon so the agent cursor overlay and the app's permissions work.
  */
-export type CreateOptions = DriverOptions & { embedded?: boolean }
+export type CreateOptions = Partial<DriverOptions> & { embedded?: boolean }
 
 const CuaDriver = NativeCuaDriver as typeof NativeCuaDriver & {
   create(options?: CreateOptions): CuaDriverLike
+  connect(socketPath?: string): CuaDriverLike
 }
 type CuaDriver = NativeCuaDriver
 
@@ -28,16 +29,13 @@ type CuaDriver = NativeCuaDriver
 // both the canonical same-process constructor and the temporary daemon
 // compatibility constructor with the importing runtime.
 NativeCuaDriver.create = (options?: CreateOptions) => {
-  const { embedded, ...driverOptions } = options ?? {}
+  const { embedded = false, claudeCodeCompatibility = false } = options ?? {}
   return createDriver(
     () => NativeCuaDriver.connectWithClientKind(undefined, SdkClientKind.Typescript),
     () =>
-      NativeCuaDriver.createWithClientKind(
-        options === undefined ? undefined : (driverOptions as DriverOptions),
-        SdkClientKind.Typescript,
-      ),
-    embedded === true,
-    (driverOptions as Partial<DriverOptions>).claudeCodeCompatibility === true,
+      NativeCuaDriver.createWithClientKind({ claudeCodeCompatibility }, SdkClientKind.Typescript),
+    embedded,
+    claudeCodeCompatibility,
   )
 }
 NativeCuaDriver.createConfigured = (options) =>
@@ -63,7 +61,7 @@ NativeCuaDriver.createConfiguredWithHostIntegrations = (options, host, observer)
   )
 NativeCuaDriver.createPrivateWorker = (options) =>
   NativeCuaDriver.createPrivateWorkerWithClientKind(options, SdkClientKind.Typescript)
-NativeCuaDriver.connect = (socketPath: string | undefined) =>
+NativeCuaDriver.connect = (socketPath?: string) =>
   NativeCuaDriver.connectWithClientKind(socketPath, SdkClientKind.Typescript)
 
 export * from "./native/index.js"

@@ -87,19 +87,37 @@ fn activated_pid(note: &NSNotification) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use NSApplicationActivationPolicy as Policy;
+
+    const FRAME: [f64; 4] = [0., 0., 360., 140.];
 
     #[test]
-    fn handback_requires_a_regular_app_and_a_user_window() {
-        use NSApplicationActivationPolicy as Policy;
-        // BenchSentinel is a regular app with a titled, layer-zero 360x140 window.
-        let frame = [0., 0., 360., 140.];
-        let sentinel = windows::fixture(7, 42, 0, frame);
-        let hud = windows::fixture(8, 43, 3, frame);
-        let rows = [hud, sentinel];
+    fn handback_requires_a_regular_app_even_with_a_normal_window() {
+        let rows = [windows::fixture(7, 42, 0, FRAME)];
         assert!(safe_prior(Policy::Regular, 42, &rows));
         assert!(!safe_prior(Policy::Accessory, 42, &rows));
         assert!(!safe_prior(Policy::Prohibited, 42, &rows));
-        assert!(!safe_prior(Policy::Regular, 43, &rows));
-        assert!(!safe_prior(Policy::Regular, 42, &rows[..1]));
+    }
+
+    #[test]
+    fn finder_can_have_the_front_with_only_the_desktop_or_no_windows() {
+        let desktop = windows::fixture(7, 42, -1, FRAME);
+        assert!(safe_prior(Policy::Regular, 42, &[]));
+        assert!(safe_prior(Policy::Regular, 42, &[desktop]));
+    }
+
+    #[test]
+    fn only_the_prior_apps_on_screen_hud_blocks_handback() {
+        let mut hud = windows::fixture(8, 43, 3, FRAME);
+        assert!(!safe_prior(Policy::Regular, 43, std::slice::from_ref(&hud)));
+        assert!(safe_prior(Policy::Regular, 42, std::slice::from_ref(&hud)));
+        hud.is_on_screen = false;
+        assert!(safe_prior(Policy::Regular, 43, &[hud]));
+    }
+
+    #[test]
+    fn a_listed_modal_panel_can_receive_handback() {
+        let panel = windows::fixture(7, 42, 8, FRAME);
+        assert!(safe_prior(Policy::Regular, 42, &[panel]));
     }
 }

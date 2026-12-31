@@ -532,29 +532,13 @@
       }
     }
   });
-  function maxImgIndex(row) {
-    const sel = 'img.trace-img[data-row="' + row + '"]';
-    const imgs = document.querySelectorAll(sel);
-    return imgs.length - 1;
-  }
   function navigate(dxRow, dxImg) {
     if (current.row === -1) return;
-    let newRow = current.row + dxRow;
-    const rowEls = Array.from(document.querySelectorAll('tbody tr'));
-    const clampRow = (r) => {
-      if (r < 0) return 0;
-      if (r >= rowEls.length) return rowEls.length - 1;
-      return r;
-    };
-    newRow = clampRow(newRow);
-    let newImg = current.img + dxImg;
-    const maxIdx = maxImgIndex(newRow);
-    if (maxIdx < 0) return;
-    if (newImg < 0) newImg = 0;
-    if (newImg > maxIdx) newImg = maxIdx;
-    scrollToRow(newRow);
-    showOverlay(newRow, newImg);
-    updateProgress(newRow);
+    let row = current.row + dxRow;
+    while (dxRow && ROWS[row]?.images.length === 0) row += dxRow;
+    if (!ROWS[row]) return;
+    const maxIdx = ROWS[row].images.length - 1;
+    showOverlay(row, Math.max(0, Math.min(current.img + dxImg, maxIdx)));
   }
   // Event listeners
   document.addEventListener('click', (e) => {

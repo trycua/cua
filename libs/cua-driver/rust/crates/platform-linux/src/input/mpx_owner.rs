@@ -124,6 +124,19 @@ impl Owner {
         })
     }
 
+    pub(super) fn same_domain(&self, other: &Self) -> bool {
+        self.domain == other.domain
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(domain: [u8; 16], pid: u32, start_ticks: u64) -> Self {
+        Self {
+            domain,
+            pid,
+            start_ticks,
+        }
+    }
+
     pub(super) fn stale_in(&self, current: &Self) -> bool {
         self.stale_with(current, process_start, |pid| {
             // hidepid and permission failures can look like absent procfs
@@ -139,7 +152,7 @@ impl Owner {
         read: impl FnOnce(u32) -> io::Result<u64>,
         absent: impl FnOnce(u32) -> bool,
     ) -> bool {
-        if self.domain != current.domain {
+        if !self.same_domain(current) {
             return false;
         }
         match read(self.pid) {

@@ -841,6 +841,14 @@ pub fn forget_master_pointer(cursor_id: &str) {
     mpx().forget(cursor_id);
 }
 
+/// Release every MPX master pair held by this process, ignoring popup waiters.
+/// In `Pool` mode this clears `_CUA_MPX_HOLDER` and parks pointers bottom-right;
+/// in `Remove` mode it retires the master pairs via `MasterMode::Remove`.
+/// Fast no-op without opening an X11 connection when no master pairs are held.
+pub(crate) fn release_all_master_pairs() {
+    mpx().clear_held_state();
+}
+
 fn popups_mapped(windows: &[u64]) -> Option<bool> {
     let (conn, _) = RustConnection::connect(None).ok()?;
     let mut mapped = false;
@@ -944,6 +952,20 @@ impl Mpx {
             parked_keyboard,
             "released MPX master pair"
         );
+    }
+
+    /// Release every held master pair, ignoring popup waiters, and clear all
+    /// remaining idle/popup tracking state. Skips opening X11 when no master
+    /// pairs are held.
+    fn clear_held_state(&mut self) {
+        if !self.masters.is_empty() {
+            let ids: Vec<String> = self.masters.keys().cloned().collect();
+            for id in ids {
+                self.release(&id);
+            }
+        }
+        self.last_use.clear();
+        self.popups.clear();
     }
 }
 
@@ -1265,6 +1287,134 @@ fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
     }
 }
 
+/// Classification of a CUA-named master pair during startup orphan recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrphanPairAction {
+    /// Pair is free and does not need retirement.
+    Free,
+    /// Holder is provably gone (or free pair of a gone creator in `Remove` mode).
+    Reap,
+    /// Pair is held by a live peer in the same ownership domain.
+    SkipLivePeer,
+    /// Pair is held by a recognized owner from another host/boot/PID-namespace/UID.
+    SkipForeignDomain,
+    /// Pair carries [`UNVERIFIABLE_HOLDER`] (`b"?"`), written by a peer whose
+    /// procfs could not prove its identity.
+    SkipUnverifiable,
+    /// CUA-named pair has a legacy/missing or malformed holder mark.
+    SkipUnknownHolder,
+}
+
+fn classify_orphan_pair(
+    mode: MasterMode,
+    mark: Option<&[u8]>,
+    holder: &PairHolder,
+    current: &mpx_owner::Owner,
+    stale: impl Fn(&mpx_owner::Owner) -> bool,
+    creator_gone: impl FnOnce() -> bool,
+) -> OrphanPairAction {
+    if mode.reaps(holder, stale, creator_gone) {
+        return OrphanPairAction::Reap;
+    }
+    match holder {
+        PairHolder::Free => OrphanPairAction::Free,
+        PairHolder::Owner(other) => {
+            if other.same_domain(current) {
+                OrphanPairAction::SkipLivePeer
+            } else {
+                OrphanPairAction::SkipForeignDomain
+            }
+        }
+        PairHolder::Unknown => {
+            if mark == Some(UNVERIFIABLE_HOLDER) {
+                OrphanPairAction::SkipUnverifiable
+            } else {
+                OrphanPairAction::SkipUnknownHolder
+            }
+        }
+    }
+}
+
+enum OrphanLog {
+    Reaped {
+        pointer_id: i32,
+        mode: MasterMode,
+    },
+    RetireFailed {
+        pointer_id: i32,
+        error: String,
+    },
+    Skipped {
+        pointer_id: i32,
+        name: String,
+        action: OrphanPairAction,
+    },
+}
+
+fn emit_orphan_logs(logs: Vec<OrphanLog>) {
+    for entry in logs {
+        match entry {
+            OrphanLog::Reaped {
+                pointer_id,
+                mode: MasterMode::Pool,
+            } => tracing::info!(
+                device_id = pointer_id,
+                "returned orphaned Cua MPX master pair to the pool"
+            ),
+            OrphanLog::Reaped {
+                pointer_id,
+                mode: MasterMode::Remove,
+            } => tracing::info!(
+                device_id = pointer_id,
+                "removed orphaned Cua MPX master pair"
+            ),
+            OrphanLog::RetireFailed { pointer_id, error } => {
+                tracing::warn!(pointer_id, %error, "MPX master pair not removed");
+            }
+            OrphanLog::Skipped {
+                pointer_id,
+                name,
+                action: OrphanPairAction::SkipLivePeer,
+            } => tracing::debug!(
+                pointer_id,
+                name = %name,
+                "skipping CUA MPX master pair held by live peer"
+            ),
+            OrphanLog::Skipped {
+                pointer_id,
+                name,
+                action: OrphanPairAction::SkipForeignDomain,
+            } => tracing::debug!(
+                pointer_id,
+                name = %name,
+                "skipping CUA MPX master pair held by foreign-domain owner"
+            ),
+            OrphanLog::Skipped {
+                pointer_id,
+                name,
+                action: OrphanPairAction::SkipUnverifiable,
+            } => tracing::debug!(
+                pointer_id,
+                name = %name,
+                "skipping CUA MPX master pair with unverifiable live holder mark"
+            ),
+            OrphanLog::Skipped {
+                pointer_id,
+                name,
+                action: OrphanPairAction::SkipUnknownHolder,
+            } => tracing::warn!(
+                pointer_id,
+                name = %name,
+                "skipping CUA MPX master pair with unknown or malformed holder"
+            ),
+            OrphanLog::Skipped {
+                action: OrphanPairAction::Free | OrphanPairAction::Reap,
+                ..
+            } => {}
+        }
+    }
+}
+
 /// Startup recovery: return pairs whose holder is provably gone (a driver
 /// that was killed) to the pool, parking their cursors, or with [`REMOVE_MASTERS_ENV`] remove them.
 /// A PID alone cannot identify a holder on a shared/remote X server or across
@@ -1280,47 +1430,68 @@ pub(crate) fn release_orphaned_master_pairs() {
     let Ok(display) = open_display() else {
         return;
     };
-    let display = display.0;
-    let atom = holder_atom(display);
+    let raw_display = display.0;
+    let atom = holder_atom(raw_display);
+    if atom == 0 {
+        drop(display);
+        drop(pool);
+        tracing::warn!("MPX orphan recovery skipped: could not intern {MPX_HOLDER_PROPERTY:?}");
+        return;
+    }
     let mode = pool.mode;
-    // No network or arbitrary filesystem reads occur under this grab: holder
-    // checks inspect local procfs and kill(pid, 0).
-    let result = with_server_grabbed(display, |grab| {
-        for (pointer_id, _, name) in xi2_master_pointers(display)? {
+    // No network, logging, or arbitrary filesystem reads occur under this grab:
+    // holder checks inspect local procfs and kill(pid, 0), and all diagnostics
+    // are emitted only after ServerGrab drops.
+    let result = with_server_grabbed(raw_display, |grab| {
+        let mut logs = Vec::new();
+        for (pointer_id, _, name) in xi2_master_pointers(raw_display)? {
             if !name.starts_with(MasterEvents::Core.prefix())
                 && !name.starts_with(MasterEvents::XiOnly.prefix())
             {
                 continue;
             }
-            let holder = pair_holder(
-                read_holder_mark(display, pointer_id, atom).as_deref(),
-                &name,
-            );
+            let mark = read_holder_mark(raw_display, pointer_id, atom);
+            let holder = pair_holder(mark.as_deref(), &name);
             let creator_gone = || {
                 mpx_owner::Owner::from_pointer_name(&name)
                     .is_some_and(|creator| creator.stale_in(&owner))
             };
-            if mode.reaps(&holder, |holder| holder.stale_in(&owner), creator_gone) {
-                if let Err(error) = mode.retire(grab, pointer_id, &name) {
-                    tracing::warn!(pointer_id, %error, "MPX master pair not removed");
-                    continue;
-                }
-                match mode {
-                    MasterMode::Pool => tracing::info!(
-                        device_id = pointer_id,
-                        "returned orphaned Cua MPX master pair to the pool"
-                    ),
-                    MasterMode::Remove => tracing::info!(
-                        device_id = pointer_id,
-                        "removed orphaned Cua MPX master pair"
-                    ),
+            let action = classify_orphan_pair(
+                mode,
+                mark.as_deref(),
+                &holder,
+                &owner,
+                |holder| holder.stale_in(&owner),
+                creator_gone,
+            );
+            match action {
+                OrphanPairAction::Reap => match mode.retire(grab, pointer_id, &name) {
+                    Ok(()) => logs.push(OrphanLog::Reaped { pointer_id, mode }),
+                    Err(error) => logs.push(OrphanLog::RetireFailed {
+                        pointer_id,
+                        error: error.to_string(),
+                    }),
+                },
+                OrphanPairAction::Free => {}
+                OrphanPairAction::SkipLivePeer
+                | OrphanPairAction::SkipForeignDomain
+                | OrphanPairAction::SkipUnverifiable
+                | OrphanPairAction::SkipUnknownHolder => {
+                    logs.push(OrphanLog::Skipped {
+                        pointer_id,
+                        name,
+                        action,
+                    });
                 }
             }
         }
-        Ok(())
+        Ok(logs)
     });
-    if let Err(error) = result {
-        tracing::warn!("MPX orphan recovery incomplete: {error}");
+    drop(display);
+    drop(pool);
+    match result {
+        Ok(logs) => emit_orphan_logs(logs),
+        Err(error) => tracing::warn!("MPX orphan recovery incomplete: {error}"),
     }
 }
 
@@ -7075,7 +7246,12 @@ mod type_pacing_tests {
 
 #[cfg(test)]
 mod mpx_pool_tests {
-    use super::{mpx_owner::Owner, pair_claimable, pair_holder, MasterMode, PairHolder};
+    use super::{
+        classify_orphan_pair, mpx_owner::Owner, pair_claimable, pair_holder,
+        release_all_master_pairs, ClickPopups, Master, MasterMode, MasterPointerIds, Mpx,
+        OrphanPairAction, PairHolder, UNVERIFIABLE_HOLDER,
+    };
+    use std::time::{Duration, Instant};
 
     fn this_process() -> Owner {
         Owner::current().expect("procfs identity")
@@ -7156,6 +7332,194 @@ mod mpx_pool_tests {
         assert!(!MasterMode::Pool.reaps(&PairHolder::Free, |_| true, unread));
         assert!(MasterMode::Remove.reaps(&PairHolder::Free, |_| true, || true));
         assert!(!MasterMode::Remove.reaps(&PairHolder::Free, |_| true, || false));
+    }
+
+    #[test]
+    fn orphan_pair_classification_distinguishes_unverifiable_foreign_live_stale_free_and_unknown() {
+        let current = Owner::for_test([1; 16], 100, 1000);
+        let live_peer = Owner::for_test([1; 16], 101, 2000);
+        let stale_peer = Owner::for_test([1; 16], 102, 3000);
+        let foreign = Owner::for_test([2; 16], 101, 2000);
+        let valid_name = format!("{} pointer", current.master_name(1));
+        let unread = || -> bool { panic!("only a free pair under Remove reads its creator") };
+
+        for mode in [MasterMode::Pool, MasterMode::Remove] {
+            // Unverifiable holder (`b"?"`) is a live peer whose procfs failed, not unknown garbage.
+            let unverifiable_holder = pair_holder(Some(UNVERIFIABLE_HOLDER), &valid_name);
+            assert_eq!(unverifiable_holder, PairHolder::Unknown);
+            assert_eq!(
+                classify_orphan_pair(
+                    mode,
+                    Some(UNVERIFIABLE_HOLDER),
+                    &unverifiable_holder,
+                    &current,
+                    |_| true,
+                    unread,
+                ),
+                OrphanPairAction::SkipUnverifiable,
+                "{mode:?}"
+            );
+
+            // Legacy name without mark or malformed non-empty mark -> genuinely unknown.
+            let legacy_holder = pair_holder(None, "CUA cursor mp-12-3 pointer");
+            assert_eq!(
+                classify_orphan_pair(mode, None, &legacy_holder, &current, |_| true, unread),
+                OrphanPairAction::SkipUnknownHolder,
+                "{mode:?}"
+            );
+            let malformed_mark = b"v2.corrupt";
+            let malformed_holder = pair_holder(Some(malformed_mark), &valid_name);
+            assert_eq!(
+                classify_orphan_pair(
+                    mode,
+                    Some(malformed_mark),
+                    &malformed_holder,
+                    &current,
+                    |_| true,
+                    unread,
+                ),
+                OrphanPairAction::SkipUnknownHolder,
+                "{mode:?}"
+            );
+
+            // Foreign-domain owner is recognized and never misclassified as unknown or live same-domain.
+            let foreign_token = foreign.holder_token();
+            let foreign_holder = pair_holder(Some(foreign_token.as_bytes()), &valid_name);
+            assert_eq!(
+                classify_orphan_pair(
+                    mode,
+                    Some(foreign_token.as_bytes()),
+                    &foreign_holder,
+                    &current,
+                    |_| false,
+                    unread,
+                ),
+                OrphanPairAction::SkipForeignDomain,
+                "{mode:?}"
+            );
+
+            // Same-domain live peer -> SkipLivePeer; same-domain stale peer -> Reap.
+            let live_token = live_peer.holder_token();
+            let live_holder = pair_holder(Some(live_token.as_bytes()), &valid_name);
+            assert_eq!(
+                classify_orphan_pair(
+                    mode,
+                    Some(live_token.as_bytes()),
+                    &live_holder,
+                    &current,
+                    |_| false,
+                    unread,
+                ),
+                OrphanPairAction::SkipLivePeer,
+                "{mode:?}"
+            );
+
+            let stale_token = stale_peer.holder_token();
+            let stale_holder = pair_holder(Some(stale_token.as_bytes()), &valid_name);
+            assert_eq!(
+                classify_orphan_pair(
+                    mode,
+                    Some(stale_token.as_bytes()),
+                    &stale_holder,
+                    &current,
+                    |_| true,
+                    unread,
+                ),
+                OrphanPairAction::Reap,
+                "{mode:?}"
+            );
+        }
+
+        // Free pair: Free in Pool mode; in Remove mode, depends on creator_gone.
+        let free_holder = pair_holder(Some(b""), &valid_name);
+        assert_eq!(free_holder, PairHolder::Free);
+        assert_eq!(
+            classify_orphan_pair(
+                MasterMode::Pool,
+                Some(b""),
+                &free_holder,
+                &current,
+                |_| true,
+                unread,
+            ),
+            OrphanPairAction::Free
+        );
+        assert_eq!(
+            classify_orphan_pair(
+                MasterMode::Remove,
+                Some(b""),
+                &free_holder,
+                &current,
+                |_| true,
+                || false,
+            ),
+            OrphanPairAction::Free
+        );
+        assert_eq!(
+            classify_orphan_pair(
+                MasterMode::Remove,
+                Some(b""),
+                &free_holder,
+                &current,
+                |_| true,
+                || true,
+            ),
+            OrphanPairAction::Reap
+        );
+    }
+
+    #[test]
+    fn clear_held_state_and_release_all_handle_empty_pool_and_ignore_popup_waiters() {
+        let _display = crate::test_env::unreachable_x11_display();
+
+        // Empty global pool: idempotent fast no-op without opening X11.
+        release_all_master_pairs();
+        release_all_master_pairs();
+
+        // Empty masters with stray idle/popup state still clears tracking without opening X11.
+        let mut pool = Mpx::default();
+        pool.last_use.insert("stray".into(), Instant::now());
+        pool.popups.insert(
+            "stray".into(),
+            ClickPopups {
+                windows: vec![0x1111],
+                removal_due: Some(Instant::now() + Duration::from_secs(60)),
+            },
+        );
+        pool.clear_held_state();
+        assert!(pool.masters.is_empty());
+        assert!(pool.last_use.is_empty());
+        assert!(pool.popups.is_empty());
+
+        // Held masters with active popup waiters are released immediately on shutdown.
+        let now = Instant::now();
+        for (id, pointer_id) in [("session-a", 10), ("session-a:hover", 12)] {
+            pool.masters.insert(
+                id.into(),
+                Master {
+                    ids: MasterPointerIds {
+                        pointer_id,
+                        keyboard_id: pointer_id + 1,
+                    },
+                    name: format!("CUA test-{pointer_id} pointer"),
+                    pointer: None,
+                    keyboard: None,
+                },
+            );
+            pool.last_use.insert(id.into(), now);
+        }
+        pool.popups.insert(
+            "session-a".into(),
+            ClickPopups {
+                windows: vec![0x2222, 0x3333],
+                removal_due: Some(now + Duration::from_secs(300)),
+            },
+        );
+
+        pool.clear_held_state();
+        assert!(pool.masters.is_empty());
+        assert!(pool.last_use.is_empty());
+        assert!(pool.popups.is_empty());
     }
 
     /// trycua/cua#7325: removing any XI2 master device segfaults every running

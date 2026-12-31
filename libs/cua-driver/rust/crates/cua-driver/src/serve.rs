@@ -138,6 +138,8 @@ pub fn run_serve_cmd(
     });
     rt.shutdown_timeout(Duration::from_secs(30));
     cua_driver_core::session::release_process_state_for_shutdown();
+    #[cfg(target_os = "linux")]
+    platform_linux::shutdown_mpx_devices();
     if let Err(e) = result {
         eprintln!("cua-driver serve error: {e}");
         std::process::exit(1);

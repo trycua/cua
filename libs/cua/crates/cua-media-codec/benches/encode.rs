@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Encode latency per backend at 720p / 1080p (P-frames of moving content),
-//! plus BGRA->I420 conversion and Opus 20 ms frames.
+//! plus BGRA<->I420 conversion, decode to BGRA and Opus 20 ms frames.
 //!
 //! Bounded: 8 pre-rendered frames per resolution (~66 MiB at 1080p), small
 //! sample counts. Run: `cargo bench -p cua-media-codec --bench encode`.
@@ -78,9 +78,52 @@ fn bench_video(c: &mut Criterion) {
                 )
             })
         });
+        let i420 = cua_media_codec::convert::bgra_to_i420(w, h, &input[1], w as usize * 4);
+        group.bench_function(BenchmarkId::new("i420_to_bgra", label), |b| {
+            b.iter(|| cua_media_codec::convert::i420_to_bgra(w, h, &i420.y, &i420.u, &i420.v))
+        });
     }
     group.finish();
 }
+
+/// What a client pays per displayed frame: H.264 decode, then BGRA.
+#[cfg(feature = "openh264")]
+fn bench_decode(c: &mut Criterion) {
+    use cua_media_codec::backends::openh264::{OpenH264Decoder, OpenH264Encoder};
+    use cua_media_codec::{VideoDecoder, VideoEncoder};
+    let mut group = c.benchmark_group("decode_h264_to_bgra");
+    group
+        .sample_size(30)
+        .measurement_time(Duration::from_secs(4))
+        .warm_up_time(Duration::from_secs(1));
+    for (w, h, label) in [(1280u32, 720u32, "720p"), (1920, 1080, "1080p")] {
+        let input = frames(w, h);
+        let cfg = EncoderConfig::new(VideoCodec::H264, w, h, 30);
+        let mut enc = OpenH264Encoder::new(&cfg).expect("encoder");
+        // Starts with an IDR, so the clip can loop through one decoder.
+        let clip: Vec<_> = (0u64..)
+            .zip(&input)
+            .flat_map(|(i, px)| {
+                enc.encode(&VideoFrame::bgra(w, h, i * 33_333, px))
+                    .expect("encode")
+            })
+            .collect();
+        let mut dec = OpenH264Decoder::new().expect("decoder");
+        let mut next = clip.iter().cycle();
+        group.bench_function(BenchmarkId::new("OpenH264", label), |b| {
+            b.iter(|| {
+                let unit = next.next().expect("clip is not empty");
+                dec.decode(&unit.data, unit.pts_us)
+                    .expect("decode")
+                    .map(|picture| picture.to_bgra())
+            })
+        });
+    }
+    group.finish();
+}
+
+#[cfg(not(feature = "openh264"))]
+fn bench_decode(_c: &mut Criterion) {}
 
 #[cfg(feature = "opus")]
 fn bench_opus(c: &mut Criterion) {
@@ -104,5 +147,5 @@ fn bench_opus(c: &mut Criterion) {
 #[cfg(not(feature = "opus"))]
 fn bench_opus(_c: &mut Criterion) {}
 
-criterion_group!(benches, bench_video, bench_opus);
+criterion_group!(benches, bench_video, bench_decode, bench_opus);
 criterion_main!(benches);

@@ -111,24 +111,43 @@ pub fn bgra_to_i420_into(
             *d = luma(i32::from(px[2]), i32::from(px[1]), i32::from(px[0]));
         }
     }
+    // Per-channel sums of two source rows, one pair per chroma sample. Summing
+    // whole rows before averaging the pairs lets both passes vectorize.
+    let mut blue = vec![[0u16; 2]; cw];
+    let mut green = blue.clone();
+    let mut red = blue.clone();
     for crow in 0..h.div_ceil(2) {
         let r0 = crow * 2;
         let r1 = (r0 + 1).min(h - 1);
-        for ccol in 0..cw {
-            let c0 = ccol * 2;
-            let c1 = (c0 + 1).min(w - 1);
-            let mut r = 0i32;
-            let mut g = 0i32;
-            let mut b = 0i32;
-            for (rr, cc) in [(r0, c0), (r0, c1), (r1, c0), (r1, c1)] {
-                let o = rr * stride + cc * 4;
-                b += i32::from(bgra[o]);
-                g += i32::from(bgra[o + 1]);
-                r += i32::from(bgra[o + 2]);
+        let top = bgra[r0 * stride..][..w * 4].as_chunks::<4>().0;
+        let bottom = bgra[r1 * stride..][..w * 4].as_chunks::<4>().0;
+        for ((((t, d), b), g), r) in top
+            .iter()
+            .zip(bottom)
+            .zip(blue.as_flattened_mut())
+            .zip(green.as_flattened_mut())
+            .zip(red.as_flattened_mut())
+        {
+            *b = u16::from(t[0]) + u16::from(d[0]);
+            *g = u16::from(t[1]) + u16::from(d[1]);
+            *r = u16::from(t[2]) + u16::from(d[2]);
+        }
+        if w % 2 == 1 {
+            // The last column of an odd width has no right neighbour.
+            for sums in [&mut blue, &mut green, &mut red] {
+                sums[cw - 1][1] = sums[cw - 1][0];
             }
-            let (u, v) = chroma((r + 2) >> 2, (g + 2) >> 2, (b + 2) >> 2);
-            out.u[crow * cw + ccol] = u;
-            out.v[crow * cw + ccol] = v;
+        }
+        let average = |pair: &[u16; 2]| i32::from((pair[0] + pair[1] + 2) >> 2);
+        let span = crow * cw..(crow + 1) * cw;
+        for ((((u, v), b), g), r) in out.u[span.clone()]
+            .iter_mut()
+            .zip(&mut out.v[span])
+            .zip(&blue)
+            .zip(&green)
+            .zip(&red)
+        {
+            (*u, *v) = chroma(average(r), average(g), average(b));
         }
     }
 }
@@ -197,21 +216,37 @@ pub fn i420_to_nv12(buf: &I420Buffer) -> (Vec<u8>, Vec<u8>) {
     (buf.y.clone(), uv)
 }
 
+#[inline]
+fn bgra_pixel(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let y = (i32::from(y) - 16) * CY;
+    let u = i32::from(u) - 128;
+    let v = i32::from(v) - 128;
+    [
+        clamp_u8((y + CBU * u + HALF) >> SHIFT),
+        clamp_u8((y - CGU * u - CGV * v + HALF) >> SHIFT),
+        clamp_u8((y + CRV * v + HALF) >> SHIFT),
+        255,
+    ]
+}
+
 /// Converts tight I420 planes to packed BGRA (alpha 255).
 pub fn i420_to_bgra(width: u32, height: u32, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let (cw, _) = chroma_dims(width, height);
     let mut out = vec![255u8; w * h * 4];
     for row in 0..h {
-        for col in 0..w {
-            let yy = (i32::from(y[row * w + col]) - 16) * CY;
-            let ci = (row / 2) * cw + col / 2;
-            let uu = i32::from(u[ci]) - 128;
-            let vv = i32::from(v[ci]) - 128;
-            let o = (row * w + col) * 4;
-            out[o] = clamp_u8((yy + CBU * uu + HALF) >> SHIFT);
-            out[o + 1] = clamp_u8((yy - CGU * uu - CGV * vv + HALF) >> SHIFT);
-            out[o + 2] = clamp_u8((yy + CRV * vv + HALF) >> SHIFT);
+        let chroma_start = row / 2 * cw;
+        let u = &u[chroma_start..][..cw];
+        let v = &v[chroma_start..][..cw];
+        // Two pixels share each chroma sample; an odd width leaves one over.
+        let (y_pairs, y_last) = y[row * w..][..w].as_chunks::<2>();
+        let (pairs, last) = out[row * w * 4..][..w * 4].as_chunks_mut::<8>();
+        for (((px, y), &u), &v) in pairs.iter_mut().zip(y_pairs).zip(u).zip(v) {
+            px[..4].copy_from_slice(&bgra_pixel(y[0], u, v));
+            px[4..].copy_from_slice(&bgra_pixel(y[1], u, v));
+        }
+        if let [y] = y_last {
+            last.copy_from_slice(&bgra_pixel(*y, u[cw - 1], v[cw - 1]));
         }
     }
     out
@@ -287,5 +322,71 @@ mod tests {
         assert_eq!(buf.u.len(), 4);
         let bgra = i420_to_bgra(3, 3, &buf.y, &buf.u, &buf.v);
         assert_eq!(bgra.len(), 36);
+    }
+
+    /// Deterministic noise that reaches every byte value.
+    fn noise(len: usize, mut state: u32) -> Vec<u8> {
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 11) as u8
+        })
+        .take(len)
+        .collect()
+    }
+
+    #[test]
+    fn row_conversions_match_the_per_pixel_definition() {
+        // Widths on both sides of the vector lengths, odd edges, padded rows.
+        for (w, h) in (1..=67usize).flat_map(|w| (1..=5usize).map(move |h| (w, h))) {
+            let seed = (w * 8 + h + 1) as u32;
+            let (cw, ch) = chroma_dims(w as u32, h as u32);
+
+            let stride = w * 4 + 12;
+            let bgra = noise(stride * h, seed);
+            let got = bgra_to_i420(w as u32, h as u32, &bgra, stride);
+            let at = |x: usize, y: usize, c: usize| {
+                i32::from(bgra[y.min(h - 1) * stride + x.min(w - 1) * 4 + c])
+            };
+            for (i, &y) in got.y.iter().enumerate() {
+                let (col, row) = (i % w, i / w);
+                let want = luma(at(col, row, 2), at(col, row, 1), at(col, row, 0));
+                assert_eq!(y, want, "{w}x{h} luma {i}");
+            }
+            assert_eq!((got.u.len(), got.v.len()), (cw * ch, cw * ch));
+            for (i, uv) in got.u.iter().copied().zip(got.v).enumerate() {
+                let (x, y) = (i % cw * 2, i / cw * 2);
+                let average = |c| {
+                    (at(x, y, c) + at(x + 1, y, c) + at(x, y + 1, c) + at(x + 1, y + 1, c) + 2) >> 2
+                };
+                let want = chroma(average(2), average(1), average(0));
+                assert_eq!(uv, want, "{w}x{h} chroma {i}");
+            }
+
+            let y = noise(w * h, seed ^ 0x5555);
+            let u = noise(cw * ch, seed ^ 0x3333);
+            let v = noise(cw * ch, seed ^ 0x0f0f);
+            let got = i420_to_bgra(w as u32, h as u32, &y, &u, &v);
+            assert_eq!(got.len(), w * h * 4);
+            for (i, px) in got.as_chunks::<4>().0.iter().enumerate() {
+                let c = i / w / 2 * cw + i % w / 2;
+                let yy = (i32::from(y[i]) - 16) * CY;
+                let (uu, vv) = (i32::from(u[c]) - 128, i32::from(v[c]) - 128);
+                let want = [
+                    clamp_u8((yy + CBU * uu + HALF) >> SHIFT),
+                    clamp_u8((yy - CGU * uu - CGV * vv + HALF) >> SHIFT),
+                    clamp_u8((yy + CRV * vv + HALF) >> SHIFT),
+                    255,
+                ];
+                assert_eq!(*px, want, "{w}x{h} pixel {i}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_short_chroma_plane_is_not_silently_truncated() {
+        i420_to_bgra(4, 2, &[16; 8], &[128; 1], &[128; 2]);
     }
 }

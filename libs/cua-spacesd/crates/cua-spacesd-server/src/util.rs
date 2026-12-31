@@ -16,9 +16,17 @@ pub fn timestamp(time: SystemTime) -> wkt::Timestamp {
         },
         Err(before) => {
             let before = before.duration();
-            wkt::Timestamp {
-                seconds: -(before.as_secs() as i64),
-                nanos: 0,
+            let subsec = before.subsec_nanos();
+            if subsec == 0 {
+                wkt::Timestamp {
+                    seconds: -(before.as_secs() as i64),
+                    nanos: 0,
+                }
+            } else {
+                wkt::Timestamp {
+                    seconds: -(before.as_secs() as i64) - 1,
+                    nanos: (1_000_000_000 - subsec) as i32,
+                }
             }
         }
     }
@@ -125,5 +133,24 @@ mod tests {
             nanos: i32::MAX,
         }));
         assert!(span.unwrap() > Duration::from_secs(i64::MAX as u64));
+    }
+
+    #[test]
+    fn pre_epoch_timestamp_keeps_subsecond_precision() {
+        let half_before = UNIX_EPOCH - Duration::from_millis(1500);
+        let ts = timestamp(half_before);
+        assert_eq!(ts.seconds, -2);
+        assert_eq!(ts.nanos, 500_000_000);
+
+        let exact = UNIX_EPOCH - Duration::from_secs(3);
+        let ts = timestamp(exact);
+        assert_eq!(ts.seconds, -3);
+        assert_eq!(ts.nanos, 0);
+
+        // 100ns is the finest SystemTime tick on Windows (FILETIME).
+        let tiny = UNIX_EPOCH - Duration::from_nanos(100);
+        let ts = timestamp(tiny);
+        assert_eq!(ts.seconds, -1);
+        assert_eq!(ts.nanos, 999_999_900);
     }
 }

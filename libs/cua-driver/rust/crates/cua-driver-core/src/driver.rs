@@ -749,16 +749,15 @@ impl<O: Os> Session<O> {
         let click = turn
             .as_ref()
             .and_then(crate::recording::PendingTurn::dispatch_click);
-        let cue = command
+        let event = command
             .cursor
             .for_session(self.id(), self.life.label.as_deref());
-        let cue = crate::cursor_events::Ending(cue);
         let action = Box::pin(self.dispatch(command, click, process, lanes.window_lease()));
         let result = match &lanes.desktop {
             Some(call) => call.scope(action).await,
             None => action.await,
         };
-        drop(cue);
+        crate::cursor_events::end_tool(event);
         drop(lanes);
         if let Some(turn) = turn {
             crate::blocking::run_blocking_section(|| recording.finish_call(turn, &result))

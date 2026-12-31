@@ -17,7 +17,7 @@ use cursor_overlay::capture_exclusion::{ExclusionStart, OverlayCaptureExcluder};
 use cursor_overlay::{
     Display, Opened, OverlaySurface, SessionKey, SurfaceLost, Tile, OVERLAY, RESTACK_EVERY,
 };
-use windows::core::{w, BOOL, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
@@ -29,13 +29,12 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindow, GetWindowLongPtrW,
     IsWindow, PeekMessageW, PostThreadMessageW, RegisterClassExW, RemovePropW, SetPropW,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow,
-    GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE,
-    SET_WINDOW_POS_FLAGS, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE,
+    GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE, SET_WINDOW_POS_FLAGS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// Window class, by which other processes recognize the overlay.
@@ -168,21 +167,6 @@ impl OverlaySurface for LayeredSurface {
             }
         });
         Ok(displays.collect())
-    }
-
-    /// "Animation effects" in the accessibility settings.
-    fn prefers_reduced_motion(&self) -> bool {
-        let mut animates = BOOL(1);
-        // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the address.
-        let read = unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some(std::ptr::from_mut(&mut animates).cast()),
-                Default::default(),
-            )
-        };
-        read.is_ok() && !animates.as_bool()
     }
 
     fn present(&mut self, tiles: &[Tile]) -> Result<(), SurfaceLost> {

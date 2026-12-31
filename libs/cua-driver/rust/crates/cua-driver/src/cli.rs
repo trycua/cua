@@ -726,10 +726,7 @@ mod tests {
         let config = mcp("mcp --no-overlay --cursor-reduced-motion on --idle-hide-ms 0")
             .cursor
             .config();
-        assert!(!config.enabled);
-        assert_eq!(config.reduced_motion, cursor_overlay::ReducedMotion::On);
-        let off = mcp("mcp --cursor-reduced-motion off").cursor.config();
-        assert_eq!(off.reduced_motion, cursor_overlay::ReducedMotion::Off);
+        assert!(!config.enabled && config.reduced_motion);
         assert_eq!(config.idle_hide_ms, 0.0);
         for ignored in ["-1", "NaN"] {
             let line = format!("mcp --cursor-reduced-motion auto --idle-hide-ms {ignored}");

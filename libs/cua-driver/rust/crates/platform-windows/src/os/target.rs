@@ -519,37 +519,6 @@ fn window_center(hwnd: u64) -> Option<(f64, f64)> {
     })
 }
 
-/// Clamp a screen point into `[left, right - 1] × [top, bottom - 1]`.
-pub(super) fn clamp_point_to_rect(
-    (x, y): (i32, i32),
-    (left, top, right, bottom): (i32, i32, i32, i32),
-) -> (i32, i32) {
-    (x.clamp(left, right - 1), y.clamp(top, bottom - 1))
-}
-
-/// A point for the visual agent cursor that is inside the target window.
-///
-/// When an element reports a center that is scrolled below the window, the
-/// cursor overlay would snap there in zero frames under reduced motion,
-/// never rendering on screen and never calling `stack_above`. This clamps
-/// the visual point into the window's bounds so the overlay always appears.
-///
-/// `has_rect` is false when UIA reported no bounding box and `point` is a
-/// synthetic sentinel; in that case the window center is returned.
-pub(super) fn cursor_point_in_window(hwnd: u64, point: (i32, i32), has_rect: bool) -> (i32, i32) {
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.is_err()
-        || rect.right <= rect.left
-        || rect.bottom <= rect.top
-    {
-        return point;
-    }
-    if !has_rect {
-        return ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
-    }
-    clamp_point_to_rect(point, (rect.left, rect.top, rect.right, rect.bottom))
-}
-
 /// The cursor this call moves.
 pub(crate) fn cursor_key(call: &Call) -> String {
     call.cursor_key(cua_driver_contract::Platform::Windows)
@@ -916,36 +885,5 @@ mod tests {
             let said = serde_json::to_string(&result).unwrap();
             assert!(said.contains(&expected.message()), "{said}");
         }
-    }
-
-    #[test]
-    fn clamp_keeps_inside_points_and_clamps_outside_ones() {
-        let rect = (10, 20, 110, 220);
-        assert_eq!(clamp_point_to_rect((50, 100), rect), (50, 100));
-        assert_eq!(clamp_point_to_rect((10, 20), rect), (10, 20));
-        assert_eq!(clamp_point_to_rect((109, 219), rect), (109, 219));
-        assert_eq!(clamp_point_to_rect((50, 1050), rect), (50, 219));
-        assert_eq!(clamp_point_to_rect((50, -100), rect), (50, 20));
-        assert_eq!(clamp_point_to_rect((-5, 100), rect), (10, 100));
-        assert_eq!(clamp_point_to_rect((200, 100), rect), (109, 100));
-    }
-
-    #[test]
-    fn cursor_point_clamps_into_a_window_and_centers_without_a_rect() {
-        let parent = window(None, WS_POPUP, 100);
-        unsafe { MoveWindow(parent, 50, 60, 200, 300, false).unwrap() };
-        let hwnd = parent.0 as u64;
-        let inside = cursor_point_in_window(hwnd, (100, 150), true);
-        assert_eq!(inside, (100, 150));
-        let below = cursor_point_in_window(hwnd, (100, 2000), true);
-        assert!(below.1 < 2000, "y should be clamped: {below:?}");
-        let no_rect = cursor_point_in_window(hwnd, (0, 0), false);
-        assert!(
-            no_rect.0 > 50 && no_rect.1 > 60,
-            "should be window center: {no_rect:?}"
-        );
-        unsafe { DestroyWindow(parent) }.unwrap();
-        let destroyed = cursor_point_in_window(hwnd, (7, 8), true);
-        assert_eq!(destroyed, (7, 8));
     }
 }

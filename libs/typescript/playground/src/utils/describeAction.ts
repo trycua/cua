@@ -26,7 +26,25 @@ export function describeAction({ type, ...details }: { type: string }): string {
       return words('Move to', point('x', 'y'));
     case 'drag': {
       const end = point('end_x', 'end_y');
-      return end ? `Drag to ${end}` : 'Drag';
+      if (end) return `Drag to ${end}`;
+      const path = fields.path;
+      if (Array.isArray(path) && path.length >= 2) {
+        const first = path[0] as unknown[];
+        const last = path[path.length - 1] as unknown[];
+        if (
+          Array.isArray(first) &&
+          Array.isArray(last) &&
+          first.length >= 2 &&
+          last.length >= 2 &&
+          first[0] != null &&
+          first[1] != null &&
+          last[0] != null &&
+          last[1] != null
+        ) {
+          return `Drag from (${toText(first[0])}, ${toText(first[1])}) to (${toText(last[0])}, ${toText(last[1])})`;
+        }
+      }
+      return 'Drag';
     }
     case 'scroll': {
       if (fields.scroll_direction != null) {

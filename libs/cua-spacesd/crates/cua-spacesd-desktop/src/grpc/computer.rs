@@ -4,9 +4,9 @@
 //! `cua.env.v1.ComputerService`: screenshots, pointer, keyboard, clipboard,
 //! cursor position and displays.
 
-use std::io::Cursor;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use cua_driver_core::image_utils::{RgbaFrame, ScreenshotEncoding};
 use cua_proto::env::v1::{
     computer_service_server::ComputerService, keyboard_request, pointer_request,
     screenshot_request, ClipboardContent, CoordinateSpace, Delivery, DeliveryReport, ErrorReason,
@@ -429,48 +429,32 @@ impl Computer {
     }
 }
 
+/// Encode tightly packed top-down BGRA with the shared driver encoder, which
+/// reads it in place and spreads a large frame over several threads.
 fn encode_image(
-    image: &CapturedImage,
+    bgra: Vec<u8>,
+    (width, height): (u32, u32),
     format: ImageFormat,
     quality: u32,
 ) -> Result<(Vec<u8>, ImageFormat), Status> {
-    let mut rgba = image.bgra.clone();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    let buffer = image::RgbaImage::from_raw(image.width, image.height, rgba).ok_or_else(|| {
-        status::status(
-            Code::Internal,
-            ErrorReason::Internal,
-            "capture buffer size mismatch",
-        )
-    })?;
-    let mut out = Cursor::new(Vec::new());
-    match format {
+    let (encoding, format) = match format {
         ImageFormat::Jpeg => {
-            let rgb = image::DynamicImage::ImageRgba8(buffer).to_rgb8();
             let quality = if quality == 0 {
                 80
             } else {
                 quality.clamp(1, 100)
             } as u8;
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-                .encode_image(&rgb)
-                .map_err(|error| {
-                    status::status(Code::Internal, ErrorReason::Internal, error.to_string())
-                })?;
-            Ok((out.into_inner(), ImageFormat::Jpeg))
+            (ScreenshotEncoding::Jpeg { quality }, ImageFormat::Jpeg)
         }
         // WebP encoding is not bundled; PNG is returned and reported.
-        _ => {
-            buffer
-                .write_to(&mut out, image::ImageFormat::Png)
-                .map_err(|error| {
-                    status::status(Code::Internal, ErrorReason::Internal, error.to_string())
-                })?;
-            Ok((out.into_inner(), ImageFormat::Png))
-        }
-    }
+        _ => (ScreenshotEncoding::Png, ImageFormat::Png),
+    };
+    let encoded = RgbaFrame::from_bgra(bgra, width, height)
+        .and_then(|frame| frame.encode_pixels(encoding))
+        .map_err(|error| {
+            status::status(Code::Internal, ErrorReason::Internal, error.to_string())
+        })?;
+    Ok((encoded.bytes, format))
 }
 
 fn crop(image: &CapturedImage, region: &Rect) -> Result<CapturedImage, Status> {
@@ -567,7 +551,12 @@ impl ComputerService for Computer {
                 captured.width = width;
                 captured.height = height;
             }
-            let (encoded, encoded_format) = encode_image(&captured, format, request.quality)?;
+            let (encoded, encoded_format) = encode_image(
+                std::mem::take(&mut captured.bgra),
+                (captured.width, captured.height),
+                format,
+                request.quality,
+            )?;
             Ok(((source, bounds), captured, native, encoded, encoded_format))
         })
         .await?;
@@ -884,5 +873,63 @@ mod tests {
         state.generation = u64::MAX;
         assert_eq!(state.written(3), 1);
         assert_eq!(state.written(3), 2);
+    }
+
+    /// A frame below and one above the size that is encoded on several threads.
+    const SIZES: [(u32, u32); 2] = [(33, 17), (1203, 451)];
+
+    /// BGRA with every alpha value, and the RGBA it stands for.
+    fn pixels((width, height): (u32, u32)) -> (Vec<u8>, Vec<u8>) {
+        let bgra = (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| [x as u8, (x / 7 + y) as u8, y as u8, (x ^ y) as u8])
+            })
+            .collect::<Vec<_>>();
+        let rgba = bgra.iter().map(|&[b, g, r, a]| [r, g, b, a]);
+        (bgra.concat(), rgba.collect::<Vec<_>>().concat())
+    }
+
+    #[test]
+    fn a_png_screenshot_keeps_every_pixel_and_its_alpha() {
+        for size in SIZES {
+            let (bgra, rgba) = pixels(size);
+            // WebP is not bundled: PNG is returned and reported.
+            for format in [ImageFormat::Png, ImageFormat::Webp] {
+                let (png, reported) = encode_image(bgra.clone(), size, format, 0).unwrap();
+                assert_eq!(reported, ImageFormat::Png);
+                let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png);
+                let decoded = decoded.unwrap().into_rgba8();
+                assert_eq!(decoded.dimensions(), size);
+                assert!(decoded.into_raw() == rgba, "{size:?} {format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jpeg_screenshot_has_the_bytes_of_the_plain_codec() {
+        for size in SIZES {
+            let (bgra, rgba) = pixels(size);
+            let rgba = image::RgbaImage::from_raw(size.0, size.1, rgba).unwrap();
+            let rgb = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
+            // An omitted quality is 80, and one past the scale is 100.
+            for (requested, used) in [(0, 80), (1, 1), (100, 100), (400, 100)] {
+                let (jpeg, reported) =
+                    encode_image(bgra.clone(), size, ImageFormat::Jpeg, requested).unwrap();
+                assert_eq!(reported, ImageFormat::Jpeg);
+                let mut plain = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut plain, used)
+                    .encode_image(&rgb)
+                    .unwrap();
+                assert!(jpeg == plain, "{size:?} at quality {requested}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_capture_of_the_wrong_length_is_an_internal_error() {
+        for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+            let refused = encode_image(vec![0; 4 * 4 * 4 - 1], (4, 4), format, 0).unwrap_err();
+            assert_eq!(refused.code(), Code::Internal);
+        }
     }
 }

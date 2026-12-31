@@ -39,7 +39,6 @@ http = "1"
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util.workspace = true
 getrandom = "0.3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
@@ -109,6 +108,7 @@ windows = { version = "0.58", features = [
 
 [dev-dependencies]
 async-trait = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tonic = { version = "0.14", features = ["transport"] }
 tokio-tungstenite.workspace = true
 # Paused (virtual) time for timing tests.

@@ -237,6 +237,23 @@ describe("scrubbing", () => {
     expect(JSON.stringify(out)).not.toMatch(/jane|Jane|bob|frag|token/);
   });
 
+  it("scrubs home-directory paths in exception type and module", () => {
+    const e = {
+      exception: {
+        values: [
+          { type: "/Users/jane/app/CustomError", value: "oops", module: "/Users/jane/app/auth" },
+          { type: "NetworkError", module: "/home/bob/server/net" },
+        ],
+      },
+    };
+    const out = scrubEvent(e);
+    expect(out.exception!.values![0]!.type).toBe("~/app/CustomError");
+    expect(out.exception!.values![0]!.module).toBe("~/app/auth");
+    expect(out.exception!.values![1]!.type).toBe("NetworkError");
+    expect(out.exception!.values![1]!.module).toBe("~/server/net");
+    expect(JSON.stringify(out)).not.toMatch(/jane|bob/i);
+  });
+
   it("does not change the event it was given", () => {
     const e = event();
     scrubEvent(e);

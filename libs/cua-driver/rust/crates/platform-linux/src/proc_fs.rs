@@ -40,13 +40,21 @@ pub struct ProcessInfo {
     pub cmdline: String,
 }
 
+/// Look up one line-prefixed field in `/proc/<pid>/status` via targeted
+/// substring search instead of iterating every line. `nl_key` starts with `\n`.
+fn status_field<'a>(status: &'a str, nl_key: &str) -> Option<&'a str> {
+    debug_assert!(nl_key.starts_with('\n'));
+    let key = &nl_key[1..];
+    let rest = status.strip_prefix(key).or_else(|| {
+        let pos = status.find(nl_key)?;
+        Some(&status[pos + nl_key.len()..])
+    })?;
+    Some(rest.split('\n').next().unwrap_or(rest).trim())
+}
+
 fn is_process_live_state(status: &str) -> bool {
-    status
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("State:")
-                .and_then(|state| state.trim().chars().next())
-        })
+    status_field(status, "\nState:")
+        .and_then(|state| state.chars().next())
         .is_some_and(|state| !matches!(state, 'Z' | 'X'))
 }
 
@@ -254,18 +262,13 @@ fn is_system_owned(uid: u32, mode: u32) -> bool {
 fn live_name(pid: u32, status: &str) -> Option<String> {
     // /proc/<tid> is readable even for threads omitted by readdir(/proc).
     // A direct lookup must still select only a live thread-group leader.
-    let leader = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Tgid:")?.trim().parse::<u32>().ok())?;
+    let leader = status_field(status, "\nTgid:")?.parse::<u32>().ok()?;
     if leader != pid || !is_process_live_state(status) {
         return None;
     }
     Some(
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix("Name:"))
+        status_field(status, "\nName:")
             .unwrap_or_default()
-            .trim()
             .to_owned(),
     )
 }
@@ -281,23 +284,25 @@ pub(crate) fn live_process_name(pid: u32) -> Option<String> {
 /// Linux `PF_KTHREAD` (`include/linux/sched.h`) bit in `/proc/<pid>/stat` field 9.
 const PF_KTHREAD: u64 = 0x0020_0000;
 
-/// Check `/proc/<pid>/status` for `Kthread:` (Linux 6.4+) or `VmSize:`
+/// Check `/proc/<pid>/status` for `Kthread:` (Linux 6.4+), `VmSize:`
 /// (emitted only for tasks with a user-space `mm_struct`, which kernel
-/// threads lack), returning `None` when neither identifies the task.
+/// threads lack), or `State: I` (idle tasks without an `mm_struct`),
+/// returning `None` when `/proc/<pid>/stat` fallback is still needed.
 fn is_kernel_thread_from_status(status: &str) -> Option<bool> {
-    let mut has_vm_size = false;
-    for line in status.lines() {
-        if let Some(value) = line.strip_prefix("Kthread:") {
-            match value.trim() {
-                "1" => return Some(true),
-                "0" => return Some(false),
-                _ => {}
-            }
-        } else if line.starts_with("VmSize:") {
-            has_vm_size = true;
+    if let Some(value) = status_field(status, "\nKthread:") {
+        match value {
+            "1" => return Some(true),
+            "0" => return Some(false),
+            _ => {}
         }
     }
-    has_vm_size.then_some(false)
+    if status.starts_with("VmSize:") || status.contains("\nVmSize:") {
+        return Some(false);
+    }
+    if status_field(status, "\nState:").and_then(|state| state.chars().next()) == Some('I') {
+        return Some(true);
+    }
+    None
 }
 
 /// Fall back to `PF_KTHREAD` in `/proc/<pid>/stat` field 9 (`flags`) for
@@ -1119,6 +1124,22 @@ pub(crate) mod tests {
             Some(true)
         );
         assert_eq!(
+            super::is_kernel_thread_from_status(
+                "Name:\tidle-user\nState:\tI (idle)\nKthread:\t0\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            super::is_kernel_thread_from_status(
+                "Name:\tidle-vm\nState:\tI (idle)\nVmSize:\t12345 kB\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            super::is_kernel_thread_from_status("Name:\tkworker/0:1\nState:\tI (idle)\n"),
+            Some(true)
+        );
+        assert_eq!(
             super::is_kernel_thread_from_status("Name:\tbash\nState:\tS (sleeping)\n"),
             None
         );
@@ -1174,11 +1195,12 @@ pub(crate) mod tests {
             None,
             b"",
         );
-        // PID 4: legacy kernel (< 6.4) kernel thread without Kthread: line, PF_KTHREAD set in stat.
+        // PID 4: legacy kernel (< 6.4) sleeping kernel thread without Kthread:/VmSize:,
+        // PF_KTHREAD set in stat.
         write_proc(
             4,
-            "Name:\tkworker/0:1\nState:\tI (idle)\nTgid:\t4\nPid:\t4\nPPid:\t2\n",
-            Some("4 (kworker/0:1) I 2 0 0 0 -1 2129984 0"),
+            "Name:\tkthreadd-legacy\nState:\tS (sleeping)\nTgid:\t4\nPid:\t4\nPPid:\t0\n",
+            Some("4 (kthreadd-legacy) S 0 0 0 0 -1 2129984 0"),
             b"",
         );
         // PID 5: legacy kernel (< 6.4) user-space daemon with cleared argv/cmdline, PF_KTHREAD unset.
@@ -1202,6 +1224,14 @@ pub(crate) mod tests {
             "Name:\tlegacy-vm-app\nState:\tS (sleeping)\nTgid:\t7\nPid:\t7\nPPid:\t1\nVmSize:\t12345 kB\n",
             Some("7 (legacy-vm-app) S 1 7 7 0 -1 2129984 0"),
             b"/usr/bin/legacy-vm-app\0",
+        );
+        // PID 8: legacy kernel (< 6.4) idle kernel thread without Kthread:/VmSize:;
+        // must be filtered from status alone without reading stat.
+        write_proc(
+            8,
+            "Name:\tkworker/0:1\nState:\tI (idle)\nTgid:\t8\nPid:\t8\nPPid:\t2\n",
+            None,
+            b"",
         );
 
         let procs = super::list_processes_in(dir.path());

@@ -11,7 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ThreadItem } from "@/bridge";
 import { ToastProvider, toast } from "@/components/ui/toast";
-import { aboveSeq } from "@/components/space-thread/thread-view";
+import { buildRoster } from "@/components/space-thread/roster";
+import { aboveSeq, ThreadView } from "@/components/space-thread/thread-view";
 import { elapsedText, WorkingFor } from "@/components/space-thread/live-row";
 
 afterEach(() => {
@@ -58,6 +59,40 @@ describe("a reply and what it answers", () => {
     const items = [item(1), item(2, "system"), { type: "unread", key: "unread" } as ThreadItem, item(4)];
     expect(aboveSeq(items, 0)).toBeNull();
     expect(aboveSeq(items, 3)).toBe(1);
+  });
+
+  it("quotes a message that tasks several agents only in the replies it is not right above", async () => {
+    const { BridgeProvider, foldThread } = await import("@/bridge");
+    const { threadPageFromTool } = await import("@/bridge/ops/thread");
+    const { createDemoAdapter } = await import("@/bridge/adapters/demo");
+    const { noCore } = await import("@/bridge/__tests__/testCore");
+    const ada = { kind: "person", id: "acct_ada", name: "Ada" };
+    const agent = (name: string) => ({ kind: "agent", id: `agent:${name}`, name });
+    const ask = { author: ada, kind: "message", text: "@claude @codex review" };
+    // As the daemon stores it: codex's task is on a copy, and codex answers first.
+    const { entries } = threadPageFromTool({
+      entries: [
+        { seq: 1, ts_ms: 1, ...ask, task: { to: "claude" } },
+        { seq: 2, ts_ms: 2, ...ask, task: { to: "codex" }, fanout_of: 1 },
+        { seq: 3, ts_ms: 3, author: agent("codex"), kind: "message", text: "Looks good", reply_to: 2 },
+        { seq: 4, ts_ms: 4, author: agent("claude"), kind: "message", text: "One nit", reply_to: 1 },
+      ],
+    });
+    const roster = buildRoster({ members: [], shares: [], entries, me: ada.id, identity: null, role: "owner", harnessName: (h) => h });
+    const { container } = render(
+      <BridgeProvider adapter={createDemoAdapter({ latencyMs: 0 })} core={noCore}>
+        <ThreadView items={foldThread(entries)} roster={roster} empty={null} onAnswer={async () => {}} onOpenAttachment={() => {}} />
+      </BridgeProvider>,
+    );
+    const quoted = [...container.querySelectorAll<HTMLElement>("[data-entry]")].map((m) => [
+      m.dataset.entry,
+      m.querySelector<HTMLElement>("[data-reply-quote]")?.dataset.replyQuote ?? null,
+    ]);
+    expect(quoted).toEqual([
+      ["1", null],
+      ["3", null],
+      ["4", "1"],
+    ]);
   });
 });
 

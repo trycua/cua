@@ -194,29 +194,35 @@ fn textedit_window_titled(driver: &mut McpDriver, pid: i64, title: &str) -> u64 
         })
 }
 
-fn osascript(script: &str) -> String {
+// During activation, System Events can briefly report no frontmost process
+// or focused window. Let the caller retry within its existing deadline.
+fn try_osascript(script: &str) -> Option<String> {
     let output = Command::new("osascript")
         .args(["-e", script])
         .output()
-        .expect("run osascript");
-    assert!(
-        output.status.success(),
-        "osascript failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        .inspect_err(|error| eprintln!("[textedit-focus] osascript spawn failed: {error}"))
+        .ok()?;
+    if !output.status.success() {
+        eprintln!(
+            "[textedit-focus] osascript failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn frontmost_bundle_id() -> String {
-    osascript(
+fn frontmost_bundle_id() -> Option<String> {
+    try_osascript(
         r#"tell application "System Events" to bundle identifier of first application process whose frontmost is true"#,
     )
+    .filter(|id| !id.is_empty())
 }
 
 fn wait_for_frontmost(bundle_id: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if frontmost_bundle_id() == bundle_id {
+        if frontmost_bundle_id().as_deref() == Some(bundle_id) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -235,7 +241,7 @@ fn ensure_frontmost(bundle_id: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stable_since: Option<Instant> = None;
     while Instant::now() < deadline {
-        if frontmost_bundle_id() == bundle_id {
+        if frontmost_bundle_id().as_deref() == Some(bundle_id) {
             let since = *stable_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= FRONT_SETTLE {
                 return;
@@ -243,20 +249,21 @@ fn ensure_frontmost(bundle_id: &str) {
             std::thread::sleep(Duration::from_millis(100));
         } else {
             stable_since = None;
-            osascript(&format!(r#"tell application id "{bundle_id}" to activate"#));
+            let _ = try_osascript(&format!(r#"tell application id "{bundle_id}" to activate"#));
             std::thread::sleep(Duration::from_millis(300));
         }
     }
     panic!(
-        "could not make {bundle_id} stay frontmost for the TextEdit foreground check; frontmost is {}",
+        "could not make {bundle_id} stay frontmost for the TextEdit foreground check; frontmost is {:?}",
         frontmost_bundle_id()
     );
 }
 
-fn focused_textedit_window_title() -> String {
-    osascript(
+fn focused_textedit_window_title() -> Option<String> {
+    try_osascript(
         r#"tell application "System Events" to tell process "TextEdit" to get name of value of attribute "AXFocusedWindow""#,
     )
+    .filter(|title| !title.is_empty())
 }
 
 /// Open a second TextEdit document. TextEdit focuses the new document, so the
@@ -276,7 +283,7 @@ fn open_sibling_document(text: &str) -> String {
     assert!(opened.success(), "could not open sibling document");
     ensure_frontmost(TEXTEDIT_BUNDLE);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while focused_textedit_window_title() != sibling_title {
+    while focused_textedit_window_title().as_deref() != Some(sibling_title.as_str()) {
         assert!(
             Instant::now() < deadline,
             "the sibling document never took the keyboard focus; focused window is {:?}",
@@ -288,8 +295,8 @@ fn open_sibling_document(text: &str) -> String {
     // right before the chord is sent, not just at some earlier sample.
     ensure_frontmost(TEXTEDIT_BUNDLE);
     assert_eq!(
-        focused_textedit_window_title(),
-        sibling_title,
+        focused_textedit_window_title().as_deref(),
+        Some(sibling_title.as_str()),
         "the sibling document lost the keyboard focus while the front settled"
     );
     std::fs::remove_file(path).expect("remove sibling document fixture");
@@ -440,7 +447,7 @@ fn foreground_window_hotkey_selects_all_behind_another_app() {
         );
         assert!(
             wait_for_frontmost(FINDER_BUNDLE),
-            "Finder did not get the front back after the hotkey; frontmost is {}",
+            "Finder did not get the front back after the hotkey; frontmost is {:?}",
             frontmost_bundle_id()
         );
 
@@ -524,7 +531,7 @@ fn foreground_window_hotkey_reaches_an_unfocused_sibling_of_the_frontmost_app() 
         );
         assert!(
             wait_for_frontmost(TEXTEDIT_BUNDLE),
-            "TextEdit lost the front after a chord addressed at its own window; frontmost is {}",
+            "TextEdit lost the front after a chord addressed at its own window; frontmost is {:?}",
             frontmost_bundle_id()
         );
 

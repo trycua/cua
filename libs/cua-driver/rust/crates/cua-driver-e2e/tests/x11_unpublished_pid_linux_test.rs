@@ -3,16 +3,17 @@
 
 //! Linux/X11 toplevels that never publish `_NET_WM_PID` (Tk, many Java/AWT
 //! builds, Wine, legacy Xlib/Xt clients) must still be addressable by
-//! `pid` + `window_id` (#3894).
+//! `pid` + `window_id` (#3894). So must those of a sandboxed app (Qt in a
+//! Flatpak), which publishes the PID it has in its own namespace (#11600).
 //!
 //! The test process is itself the bare Xlib-style client: it maps a titled
-//! toplevel through x11rb without `_NET_WM_PID` or `WM_CLIENT_MACHINE`, so
-//! the only way the driver can attribute it is the X-Resource
-//! `LocalClientPID` of the connection that created it. The oracles are
-//! protocol (`list_windows` reports this process's pid, a pid-filtered list
-//! finds the window, and `get_window_state` accepts the pair) and fixture
-//! state (the window's own connection receives the ButtonPress of a
-//! window-scoped background click).
+//! toplevel through x11rb without `WM_CLIENT_MACHINE`, and without
+//! `_NET_WM_PID` or with one that names init, so the only way the driver can
+//! attribute it is the X-Resource `LocalClientPID` of the connection that
+//! created it. The oracles are protocol (`list_windows` reports this process's
+//! pid, a pid-filtered list finds the window, and `get_window_state` accepts
+//! the pair) and fixture state (the window's own connection receives the
+//! ButtonPress of a window-scoped background click).
 //!
 //! #[ignore] (needs an X11 display with a window manager). Run:
 //!   cargo test -p cua-driver-e2e --test x11_unpublished_pid_linux_test -- --ignored --nocapture --test-threads=1
@@ -41,7 +42,7 @@ struct BareClient {
 }
 
 impl BareClient {
-    fn map() -> Self {
+    fn map(published: Option<u32>) -> Self {
         let (conn, screen_num) =
             RustConnection::connect(None).expect("connect to the X11 display under test");
         let screen = &conn.setup().roots[screen_num];
@@ -79,6 +80,16 @@ impl BareClient {
             b"cua-unpublished-pid\0CuaUnpublishedPid\0",
         )
         .expect("set WM_CLASS");
+        if let Some(pid) = published {
+            let atom = conn
+                .intern_atom(false, b"_NET_WM_PID")
+                .expect("intern _NET_WM_PID")
+                .reply()
+                .expect("intern _NET_WM_PID reply")
+                .atom;
+            conn.change_property32(PropMode::REPLACE, window, atom, AtomEnum::CARDINAL, &[pid])
+                .expect("set _NET_WM_PID");
+        }
         conn.map_window(window).expect("map bare X11 toplevel");
         conn.flush().expect("flush X11 requests");
         Self {
@@ -88,8 +99,8 @@ impl BareClient {
         }
     }
 
-    /// Precondition: the client really publishes no `_NET_WM_PID`.
-    fn publishes_net_wm_pid(&self) -> bool {
+    /// The `_NET_WM_PID` the server has for the window.
+    fn published_pid(&self) -> Option<u32> {
         let atom = self
             .conn
             .intern_atom(false, b"_NET_WM_PID")
@@ -103,7 +114,8 @@ impl BareClient {
             .expect("read _NET_WM_PID")
             .reply()
             .expect("read _NET_WM_PID reply");
-        reply.type_ != x11rb::NONE
+        let pid = reply.value32()?.next();
+        pid
     }
 
     fn drain_button_presses(&self) -> usize {
@@ -132,6 +144,16 @@ fn listed_record(
 #[test]
 #[ignore]
 fn x11_toplevel_without_net_wm_pid_is_attributed_and_addressable() {
+    attributed_and_addressable("linux-xlib-unpublished-pid-left-click-px-background", None);
+}
+
+#[test]
+#[ignore]
+fn x11_toplevel_with_the_pid_of_a_sandbox_is_attributed_and_addressable() {
+    attributed_and_addressable("linux-xlib-sandbox-pid-left-click-px-background", Some(1));
+}
+
+fn attributed_and_addressable(cell_id: &str, published: Option<u32>) {
     if std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
         if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
             panic!("the unpublished-pid X11 case requires a native X11 session");
@@ -139,7 +161,6 @@ fn x11_toplevel_without_net_wm_pid_is_attributed_and_addressable() {
         eprintln!("[x11-unpublished-pid] not a native X11 session; skipping");
         return;
     }
-    let cell_id = "linux-xlib-unpublished-pid-left-click-px-background";
     let case = CaseSpec::delivered(
         cell_id,
         "x11-bare-client",
@@ -154,12 +175,13 @@ fn x11_toplevel_without_net_wm_pid_is_attributed_and_addressable() {
     execute_case(case, |evidence| {
         let mut driver = McpDriver::spawn_named(cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
-        let client = BareClient::map();
+        let client = BareClient::map(published);
         let own_pid = std::process::id();
         let window = u64::from(client.window);
-        assert!(
-            !client.publishes_net_wm_pid(),
-            "fixture precondition: the bare client must not publish _NET_WM_PID"
+        assert_eq!(
+            client.published_pid(),
+            published,
+            "fixture precondition: the _NET_WM_PID of the bare client"
         );
 
         // Unfiltered enumeration must attribute the window to this process.
@@ -180,7 +202,7 @@ fn x11_toplevel_without_net_wm_pid_is_attributed_and_addressable() {
         assert_eq!(
             record["pid"].as_u64(),
             Some(u64::from(own_pid)),
-            "window without _NET_WM_PID was not attributed to its X-Resource owner: {record}"
+            "window with _NET_WM_PID {published:?} was not attributed to its X-Resource owner: {record}"
         );
 
         // A pid-filtered listing finds it.

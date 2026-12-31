@@ -198,9 +198,11 @@ pub(crate) mod test_env {
     use std::{
         ffi::OsString,
         path::Path,
-        process::Command,
+        process::{Child, Command, Stdio},
         sync::{Mutex, MutexGuard},
     };
+
+    const CHILD: &str = "CUA_TEST_CHILD";
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -208,7 +210,6 @@ pub(crate) mod test_env {
     /// without the host's session variables. The child must not start another:
     /// one that misses its own case would run itself again without end.
     pub(crate) fn child(test: &str, runtime: &Path) -> Command {
-        const CHILD: &str = "CUA_TEST_CHILD";
         assert!(std::env::var_os(CHILD).is_none(), "{test} missed its case");
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
@@ -230,6 +231,55 @@ pub(crate) mod test_env {
         let passed = result.status.success() && said.contains("1 passed");
         let errors = String::from_utf8_lossy(&result.stderr);
         assert!(passed, "{child:?}: {said}{errors}");
+    }
+
+    /// A private X server without a window manager, stopped when dropped.
+    pub(crate) struct Xvfb {
+        process: Child,
+        pub(crate) display: String,
+    }
+
+    impl Xvfb {
+        /// One client owns every window it creates, whatever `_NET_WM_PID` it
+        /// sets. A test whose client plays several processes needs a server
+        /// that cannot tell: this passes as `args`.
+        pub(crate) const TRUSTS_NET_WM_PID: &'static [&'static str] = &["-extension", "X-Resource"];
+
+        pub(crate) fn start(args: &[&str]) -> Self {
+            use std::io::{BufRead as _, BufReader};
+            let mut process = Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .args(args)
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run X11 tests");
+            let mut number = String::new();
+            BufReader::new(process.stdout.take().unwrap())
+                .read_line(&mut number)
+                .unwrap();
+            let display = format!(":{}", number.trim());
+            Self { process, display }
+        }
+    }
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    /// Whether this process is the run of the ignored `test` that has an
+    /// [`Xvfb`] of its own. The first process starts that run, waits for it to
+    /// pass and gets `false`.
+    pub(crate) fn has_own_xvfb(test: &str, args: &[&str]) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let (server, home) = (Xvfb::start(args), tempfile::tempdir().unwrap());
+        let mut run = child(test, home.path());
+        assert_passes(run.arg("--ignored").env("DISPLAY", &server.display));
+        false
     }
 
     static X11_FOCUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

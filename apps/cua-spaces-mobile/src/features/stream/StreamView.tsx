@@ -20,6 +20,7 @@ import { Text } from "../../ui/Text";
 import { Thumbnail } from "../../ui/Thumbnail";
 import { LockScreen } from "../auth/LockScreen";
 import { createInputQueue, type InputQueue } from "./inputQueue";
+import { createScrollTravel } from "./scrollTravel";
 
 export interface StreamProps {
   spaceId: string;
@@ -176,6 +177,7 @@ function LiveDesktop({ spaceId, scene, mode, embedded, controlled, onClose, onEx
   const tx = useSharedValue(0);
   const ty = useSharedValue(0);
   const base = useRef({ scale: 1, tx: 0, ty: 0 });
+  const [travel] = useState(createScrollTravel);
 
   useEffect(() => {
     let alive = true;
@@ -279,8 +281,10 @@ function LiveDesktop({ spaceId, scene, mode, embedded, controlled, onClose, onEx
     .minPointers(2)
     .maxPointers(2)
     .enabled(enabled)
+    .onStart(() => travel.begin())
     .onChange((e) => {
-      send({ type: "scroll", ...at({ x: e.x, y: e.y }), dx: Math.round(-e.changeX), dy: Math.round(-e.changeY) });
+      const by = travel.move(e.changeX, e.changeY);
+      if (by) send({ type: "scroll", ...at({ x: e.x, y: e.y }), ...by });
     });
   const move = Gesture.Pan()
     .runOnJS(true)

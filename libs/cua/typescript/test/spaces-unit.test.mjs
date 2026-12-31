@@ -169,6 +169,7 @@ test("hostile agent output is read in linear time", () => {
     "path starts": ["/a-".repeat(50_000)],
     "url punctuation": ["https://x" + ".".repeat(100_000) + "x"],
     "no overlap": ["a".repeat(100_000) + "b", "a".repeat(100_000) + "c"],
+    "near overlaps": [("a".repeat(127) + "b").repeat(800), "a".repeat(100_000) + "c"],
   }
   for (const [name, tails] of Object.entries(inputs)) {
     const adapter = new TranscriptAdapter()
@@ -177,6 +178,32 @@ test("hostile agent output is read in linear time", () => {
     const ms = performance.now() - start
     assert.ok(ms < 1000, `${name} blocked the event loop for ${Math.round(ms)} ms`)
   }
+})
+
+test("a scrolled window keeps its longest overlap, whatever its length", () => {
+  const prose = Array.from({ length: 60 }, (_, i) => `step ${i} of the run\n`).join("")
+  const cases = {
+    "short overlap": [prose, "un\n", "next\n"],
+    "long overlap": [prose, prose.slice(-700), "next\n"],
+    "the whole window": [prose, prose.slice(-300), ""],
+    "one repeated line": [`start\n${"=".repeat(80)}\n`.repeat(40), `${"=".repeat(80)}\n`, "next\n"],
+    "one repeated character": ["x" + "a".repeat(5_000), "a".repeat(5_000), "b"],
+    "a repeated start that is not the overlap": [`${"-".repeat(200)}\n`.repeat(30) + "end\n", `${"-".repeat(200)}\nend\n`, "next\n"],
+  }
+  for (const [name, [before, overlap, added]] of Object.entries(cases)) {
+    const adapter = new TranscriptAdapter()
+    adapter.ingest(before)
+    const events = adapter.ingest(overlap + added)
+    assert.deepEqual(events.map((e) => e.text), added === "" ? [] : [added.trim()], name)
+  }
+})
+
+test("approval detection reads any line ending, up to the first line", () => {
+  assert.deepEqual(detectApproval("1) allow\r\n2) deny\r\nChoose:\r\n\r\n"), { prompt: "Choose:", options: ["allow", "deny"] })
+  assert.deepEqual(detectApproval("\n1) allow\n2) deny\n> "), { prompt: ">", options: ["allow", "deny"] })
+  assert.equal(detectApproval("1) allow\n\n2) deny\nChoose:"), null)
+  assert.equal(detectApproval("\nChoose:"), null)
+  assert.equal(detectApproval(" \r\n\n"), null)
 })
 
 test("a poll without output is not lost output", () => {

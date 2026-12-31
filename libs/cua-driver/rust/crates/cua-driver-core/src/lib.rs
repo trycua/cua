@@ -135,6 +135,7 @@ pub mod perception_tools;
 pub mod pointer_shape;
 pub mod pointer_shape_map;
 pub mod policy;
+pub mod post_action_verify;
 pub mod post_action_wait;
 pub mod process;
 pub mod protocol;

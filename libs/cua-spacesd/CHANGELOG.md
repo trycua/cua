@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.28.17](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.16...cua-spacesd-v0.28.17) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-spacesd-session:** prevent integer overflow in rate controller arithmetic ([#11703](https://github.com/trycua/cua/issues/11703)) ([54e2972](https://github.com/trycua/cua/commit/54e29726f2885d3e84c1f43aa0bdb994699305c4))
+* **cua-spacesd-supervise:** prevent poll timeout overflow on large durations ([#11695](https://github.com/trycua/cua/issues/11695)) ([ffa4a5c](https://github.com/trycua/cua/commit/ffa4a5cc3de66b2756dd8604f49e382ae0e69d84))
+
 ## [0.28.16](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.15...cua-spacesd-v0.28.16) (2026-12-31)
 
 

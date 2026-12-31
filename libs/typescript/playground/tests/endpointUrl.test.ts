@@ -70,6 +70,18 @@ describe('preset URLs', () => {
     expect(buildAgentUrl(preset, host)).toBe(`http://${host}:3211`);
   });
 
+  it('uses HTTP for bare ::1 and produces a valid URL', () => {
+    const url = buildAgentUrl(preset, '::1');
+    expect(url).toBe('http://[::1]:3211');
+    expect(requireSecureAgentUrl(url)).toBe(url);
+  });
+
+  it.each(['::1', ' ::1 '])('recognizes bare %j as loopback', (host) => {
+    const url = buildAgentUrl(preset, host);
+    expect(url).toMatch(/^http:\/\//);
+    expect(() => requireSecureAgentUrl(url)).not.toThrow();
+  });
+
   it.each(['192.168.1.20', 'docker.example.com'])('uses HTTPS for %s', (host) => {
     const url = buildAgentUrl(preset, host);
     expect(url).toBe(`https://${host}:3211`);

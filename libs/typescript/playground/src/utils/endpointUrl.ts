@@ -2,10 +2,16 @@
 
 import type { SandboxPreset } from '../constants/sandboxPresets';
 
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
 function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
+}
+
+function bracketIPv6(host: string): string {
+  const h = host.trim();
+  if (h.includes(':') && !h.startsWith('[')) return `[${h}]`;
+  return h;
 }
 
 /** Parse an absolute http(s) URL. Returns null for anything else, e.g. `javascript:` or `data:`. */
@@ -48,5 +54,5 @@ export function requireSecureAgentUrl(value: string): string {
 /** Agent URL for a preset: HTTP on loopback, HTTPS everywhere else. */
 export function buildAgentUrl(preset: SandboxPreset, host: string): string {
   const scheme = isLoopbackHost(host) ? 'http' : 'https';
-  return `${scheme}://${host.trim()}:${preset.apiPort}`;
+  return `${scheme}://${bracketIPv6(host)}:${preset.apiPort}`;
 }

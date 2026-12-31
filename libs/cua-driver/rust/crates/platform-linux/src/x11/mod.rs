@@ -655,6 +655,44 @@ pub fn window_info(xid: u64) -> Option<WindowInfo> {
     })
 }
 
+/// Probe the owning PID of an X11 window ID while keeping confirmed missing
+/// windows (`BadWindow` / `BadDrawable`) distinct from live unattributed
+/// windows and X11 connection/protocol failures.
+pub(crate) fn window_owner_lookup(xid: u64) -> cua_driver_core::window_target::WindowOwnerLookup {
+    use cua_driver_core::window_target::WindowOwnerLookup;
+    let Ok(window) = u32::try_from(xid) else {
+        return WindowOwnerLookup::NotFound;
+    };
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(conn) => conn,
+        Err(error) => return WindowOwnerLookup::Unavailable(error.to_string()),
+    };
+    let cookie = match conn.get_window_attributes(window) {
+        Ok(cookie) => cookie,
+        Err(error) => return WindowOwnerLookup::Unavailable(error.to_string()),
+    };
+    if let Err(error) = cookie.reply() {
+        return if crate::os::element::is_x11_missing_window_error(&error) {
+            WindowOwnerLookup::NotFound
+        } else {
+            WindowOwnerLookup::Unavailable(error.to_string())
+        };
+    }
+    let owners = OwnerResolver::new(&conn);
+    if let Some(pid) = owners.owner_pid(window).filter(|&pid| pid != 0) {
+        return WindowOwnerLookup::Owned(pid);
+    }
+    // Cross-process or unattributed X11 transient dialogs inherit their
+    // transient parent's owner when `_NET_WM_PID` / XRes was omitted.
+    let root = conn.setup().roots[screen_num].root;
+    if let Some(parent) = transient_for_on(&conn, root, window).and_then(|p| u32::try_from(p).ok()) {
+        if let Some(pid) = owners.owner_pid(parent).filter(|&pid| pid != 0) {
+            return WindowOwnerLookup::Owned(pid);
+        }
+    }
+    WindowOwnerLookup::Unattributed
+}
+
 /// Ask the window manager to close `xid` (EWMH `_NET_CLOSE_WINDOW`, which
 /// the WM turns into `WM_DELETE_WINDOW` for a cooperating client): what
 /// Alt+F4 does through mutter's passive grab, which a virtual keyboard cannot

@@ -135,6 +135,47 @@ fn held_modifiers(
     Ok(held)
 }
 
+fn parse_optional_window_id(tool: Option<&str>, args: &Value) -> Result<Option<u64>, ToolResult> {
+    match args.get("window_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let Some(id) = raw.as_u64().filter(|&id| id != 0) else {
+                let prefix = tool.map_or_else(String::new, |name| format!("{name}: "));
+                return Err(ToolResult::error(format!(
+                    "{prefix}window_id must be a positive integer from list_windows."
+                ))
+                .with_structured(json!({
+                    "code": "invalid_arguments",
+                    "effect": "refused",
+                })));
+            };
+            Ok(Some(id))
+        }
+    }
+}
+
+fn refuse_negative_window_point(
+    tool: Option<&str>,
+    window_id: Option<u64>,
+    (x, y): (f64, f64),
+) -> Result<(), ToolResult> {
+    if x < 0.0 || y < 0.0 {
+        let prefix = tool.map_or_else(String::new, |name| format!("{name}: "));
+        let mut refusal = Refusal::new(
+            RefusalCode::InvalidArguments,
+            format!(
+                "{prefix}window-local point ({x}, {y}) is outside the window (negative coordinates)"
+            ),
+        )
+        .reason("point_outside_window");
+        if let Some(wid) = window_id {
+            refusal = refusal.target(None, wid);
+        }
+        return Err(refusal.into());
+    }
+    Ok(())
+}
+
 impl<B: Os, T> Input<B, T> {
     fn keyboard(
         os: &B,
@@ -191,9 +232,17 @@ impl<B: Os, T> Input<B, T> {
         };
         let window_id = match &element {
             ResolvedElement::Element { window_id, .. } => Some(*window_id),
-            ResolvedElement::None => args.opt_u64("window_id"),
+            ResolvedElement::None => parse_optional_window_id(None, args)?,
         };
-        let point = args["x"].as_f64().zip(args["y"].as_f64());
+        let point = args["x"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .zip(args["y"].as_f64().filter(|v| v.is_finite()));
+        if !desktop && !call.desktop_frame {
+            if let Some(point) = point {
+                refuse_negative_window_point(None, window_id, point)?;
+            }
+        }
         Ok(Self {
             call,
             action,
@@ -375,7 +424,7 @@ impl<B: Os> Input<B, Drag> {
     pub(crate) fn drag(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let desktop =
             call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
-        let window_id = args.opt_u64("window_id");
+        let window_id = parse_optional_window_id(Some("drag"), args)?;
         let steps = drag_steps(args);
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         let path_points = parse_drag_path(args)?;
@@ -419,6 +468,11 @@ impl<B: Os> Input<B, Drag> {
             (pid, waypoints, mouse_button("drag", args)?)
         };
         let from = waypoints[0];
+        if !desktop && !call.desktop_frame {
+            if let Some(&point) = waypoints.iter().find(|&&(x, y)| x < 0.0 || y < 0.0) {
+                refuse_negative_window_point(Some("drag"), window_id, point)?;
+            }
+        }
         let action = Drag {
             path: crate::drag_path::DragPath::through(waypoints, steps),
             button,
@@ -488,7 +542,15 @@ fn scope_required(tool: &str) -> ToolResult {
 /// Refuse half a point, and no point at all when the call names no element
 /// either: `target` says whether it does, or needs neither.
 fn require_point(args: &Value, tool: &str, target: bool) -> Result<(), ToolResult> {
-    match (args["x"].is_number(), args["y"].is_number()) {
+    let finite = |key: &str| args[key].as_f64().is_some_and(f64::is_finite);
+    let present = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+    if (present("x") && !finite("x")) || (present("y") && !finite("y")) {
+        return Err(invalid_pointer_arguments(
+            tool,
+            "x and y must be finite numbers",
+        ));
+    }
+    match (finite("x"), finite("y")) {
         (false, false) if !target => Err(invalid_pointer_arguments(
             tool,
             "no element_token and no x/y were given (a `target_id` is not an element handle)",
@@ -565,6 +627,9 @@ impl<B: Os> Input<B, Hover> {
         if let Some(pid) = pid {
             os.admit_pid(pid, call.prompt)?;
         }
+        if !call.desktop_scope && !call.desktop_frame {
+            refuse_negative_window_point(Some("hover"), window_id, point)?;
+        }
         Ok(Self {
             action: Hover {
                 dwell_ms: args.opt_u64("dwell_ms"),
@@ -584,14 +649,17 @@ type HoverTarget = (Call, (f64, f64), Option<(u32, u64)>);
 fn hover_target(args: &Value, os: &OsCapabilities) -> Result<HoverTarget, ToolResult> {
     let point = crate::tool_args::hover_point(args)?;
     let call = Call::parse(args);
-    let window = if !call.desktop_scope && args.get("window_id").is_some() {
-        let window = (args.require_u32("pid")?, args.require_u64("window_id")?);
-        if !os.addresses(window.0, window.1) {
-            return Err(ToolResult::error(
-                "hover: pid or window_id is out of range.",
-            ));
+    let window = if !call.desktop_scope && args.get("window_id").is_some_and(|v| !v.is_null()) {
+        let window_id = parse_optional_window_id(Some("hover"), args)?
+            .expect("non-null window_id validated above");
+        let pid = args.require_u32("pid")?;
+        if !os.addresses(pid, window_id) {
+            return Err(
+                ToolResult::error("hover: pid or window_id is out of range.")
+                    .with_structured(json!({"code": "window_not_found", "effect": "refused"})),
+            );
         }
-        Some(window)
+        Some((pid, window_id))
     } else {
         None
     };
@@ -776,4 +844,93 @@ fn click_trains_stop_at_the_advertised_triple_click() {
     );
     assert_eq!(click_train(20), 3);
     assert_eq!(click_train(2), 2);
+}
+
+#[cfg(test)]
+mod window_coord_and_id_tests {
+    use super::*;
+    use crate::wire::headless::Headless;
+
+    #[test]
+    fn hover_target_handles_null_and_rejects_zero_or_invalid_window_id() {
+        let os = OsCapabilities::LINUX;
+        for null_target in [
+            json!({"x": 10, "y": 20, "window_id": null}),
+            json!({"x": 10, "y": 20, "pid": null, "window_id": null}),
+        ] {
+            let (_, _, window) = hover_target(&null_target, &os).unwrap();
+            assert_eq!(window, None);
+        }
+
+        // Half-null target (pid set, window_id null) is rejected.
+        assert!(hover_target(&json!({"x": 10, "y": 20, "pid": 1, "window_id": null}), &os).is_err());
+
+        for bad in [json!(0), json!(-3), json!("7")] {
+            let err = hover_target(&json!({"x": 10, "y": 20, "pid": 1, "window_id": bad}), &os)
+                .unwrap_err();
+            assert_eq!(
+                err.structured_content.unwrap()["code"],
+                "invalid_arguments",
+                "hover_target should reject window_id={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_window_local_coords_are_refused_for_click_hover_and_drag() {
+        let os = Headless::default();
+
+        // Click with negative window-local coordinates
+        let args = json!({"pid": 1, "window_id": 2, "x": -1, "y": 10});
+        let err = Input::<Headless, Click>::click(&os, &args, Call::parse(&args))
+            .err()
+            .expect("negative click point must be refused");
+        let structured = err.structured_content.unwrap();
+        assert_eq!(structured["code"], "invalid_arguments");
+        assert_eq!(structured["reason"], "point_outside_window");
+
+        // Hover with negative window-local coordinates
+        let args = json!({"pid": 1, "window_id": 2, "x": 10, "y": -5});
+        let err = Input::<Headless, Hover>::hover(&os, &args, Call::parse(&args))
+            .err()
+            .expect("negative hover point must be refused");
+        let structured = err.structured_content.unwrap();
+        assert_eq!(structured["code"], "invalid_arguments");
+        assert_eq!(structured["reason"], "point_outside_window");
+
+        // Drag with negative window-local endpoint
+        let args = json!({
+            "pid": 1, "window_id": 2,
+            "from_x": 10, "from_y": 10, "to_x": -2, "to_y": 20
+        });
+        let err = Input::<Headless, Drag>::drag(&os, &args, Call::parse(&args))
+            .err()
+            .expect("negative drag point must be refused");
+        let structured = err.structured_content.unwrap();
+        assert_eq!(structured["code"], "invalid_arguments");
+        assert_eq!(structured["reason"], "point_outside_window");
+
+        // Drag with negative path waypoint
+        let args = json!({
+            "pid": 1, "window_id": 2,
+            "path": [[10, 10], [20, -1], [30, 30]]
+        });
+        let err = Input::<Headless, Drag>::drag(&os, &args, Call::parse(&args))
+            .err()
+            .expect("negative drag path waypoint must be refused");
+        assert_eq!(
+            err.structured_content.unwrap()["reason"],
+            "point_outside_window"
+        );
+
+        // Desktop-frame negative coordinates (e.g. secondary monitor left of primary) remain allowed
+        let args = json!({
+            "pid": 1, "window_id": 2,
+            "coordinate_frame": "desktop", "x": -100, "y": 50
+        });
+        assert!(Input::<Headless, Click>::click(&os, &args, Call::parse(&args)).is_ok());
+
+        let args = json!({"scope": "desktop", "x": -100, "y": 50});
+        assert!(Input::<Headless, Hover>::hover(&os, &args, Call::parse(&args)).is_ok());
+    }
 }

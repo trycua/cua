@@ -398,14 +398,24 @@ impl WindowRead {
         let display_only = window_state_view::display_only(args)?;
         let observation_only = display_only;
         let pid = args.require_u32("pid")?;
-        let window_id = match args.opt_u64("window_id") {
-            None if !os.finds_window => Some(args.require_u64("window_id")?),
-            window_id => window_id,
+        let window_id = match args.get("window_id") {
+            None | Some(Value::Null) if !os.finds_window => Some(args.require_u64("window_id")?),
+            None | Some(Value::Null) => None,
+            Some(raw) => {
+                let id = raw.as_u64().filter(|&id| id != 0).ok_or_else(|| {
+                    ToolResult::error(
+                        "get_window_state: window_id must be a positive integer. Use a window_id from list_windows.",
+                    )
+                    .with_structured(json!({"code": "invalid_arguments"}))
+                })?;
+                Some(id)
+            }
         };
         if window_id.is_some_and(|id| !os.addresses(pid, id)) {
             return Err(ToolResult::error(
                 "get_window_state: window_id is out of range. Use a window_id from list_windows.",
-            ));
+            )
+            .with_structured(json!({"code": "window_not_found"})));
         }
         let max_image_dimension = args
             .get("max_image_dimension")
@@ -661,5 +671,40 @@ mod tests {
     fn launch_rejects_float_port() {
         let result = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": 9222.5}));
         assert!(result.is_err(), "float port 9222.5 must be rejected");
+    }
+}
+
+#[cfg(test)]
+mod window_read_tests {
+    use super::*;
+
+    #[test]
+    fn window_read_rejects_zero_negative_and_string_window_id() {
+        let limits = WalkLimits {
+            max_elements: 100,
+            max_depth: Some(10),
+        };
+        for bad in [json!(0), json!(-5), json!("42"), json!(true)] {
+            let err = WindowRead::parse(
+                &json!({"pid": 100, "window_id": bad}),
+                &OsCapabilities::LINUX,
+                limits,
+            )
+            .err()
+            .expect("invalid window_id must be refused");
+            assert_eq!(
+                err.structured_content.unwrap()["code"],
+                "invalid_arguments",
+                "bad window_id {bad} should yield invalid_arguments"
+            );
+        }
+
+        let ok = WindowRead::parse(
+            &json!({"pid": 100, "window_id": 42}),
+            &OsCapabilities::LINUX,
+            limits,
+        )
+        .expect("positive window_id must parse");
+        assert_eq!(ok.window_id, Some(42));
     }
 }

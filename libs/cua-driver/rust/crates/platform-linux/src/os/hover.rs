@@ -6,7 +6,7 @@
 use super::{
     budget::foreground_budget,
     cursor,
-    element::{desktop_input_space, rounded, screen_point, screenshot_scale},
+    element::{checked_x11_screen_point, desktop_input_space, rounded, screenshot_scale},
     refuse::worked,
     Native,
 };
@@ -18,7 +18,7 @@ use crate::{
     },
     wayland::{
         agent_seat::{self, Action, DeliveryRoute::Background},
-        is_wayland, seat_input, window_local_to_output,
+        is_inject_mode, is_wayland, seat_input, window_local_to_output,
     },
 };
 use cua_driver_core::os::Sent;
@@ -80,12 +80,16 @@ impl Native {
         let scale = screenshot_scale(&self.state, &input.call, input.pid, Some(xid))?;
         let local = (x * scale, y * scale);
         let screen = if is_wayland() {
-            let (x, y) = rounded(local);
-            let aimed = spawn_blocking(move || window_local_to_output(xid, x, y)).await;
-            let (x, y) = worked(aimed)?.point;
-            Some((f64::from(x), f64::from(y)))
+            if is_inject_mode() {
+                None
+            } else {
+                let (x, y) = rounded(local);
+                let aimed = spawn_blocking(move || window_local_to_output(xid, x, y)).await;
+                let (x, y) = worked(aimed)?.point;
+                Some((f64::from(x), f64::from(y)))
+            }
         } else {
-            screen_point(xid, local).await
+            Some(checked_x11_screen_point(xid, local).await?)
         };
         Ok(Aim::Window { xid, local, screen })
     }

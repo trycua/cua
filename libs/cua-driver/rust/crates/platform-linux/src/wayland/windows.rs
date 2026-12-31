@@ -26,18 +26,48 @@ use std::collections::HashSet;
 /// compositor that aims itself refuses a window without a place, and its point
 /// carries the rectangle used, so the pointer gate refuses if the window moved
 /// before the input is sent.
+fn checked_window_local_point(
+    window_id: u64,
+    bounds: (i32, i32, u32, u32),
+    x: i32,
+    y: i32,
+) -> anyhow::Result<AimedPoint> {
+    let (window_x, window_y, width, height) = bounds;
+    let screen_x = window_x.saturating_add(x);
+    let screen_y = window_y.saturating_add(y);
+    if x < 0 || y < 0 || i64::from(x) >= i64::from(width) || i64::from(y) >= i64::from(height) {
+        return Err(crate::input::PointOutsideWindow {
+            target_window: window_id,
+            screen_x,
+            screen_y,
+            window_x: x,
+            window_y: y,
+            bounds,
+        }
+        .into());
+    }
+    Ok((screen_x, screen_y).into())
+}
+
 pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
+    use cua_driver_core::os::{Refusal, RefusalCode};
     let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
         owner.aim(window_id, Some((x, y)))
     });
     match aimed {
         Outcome::Done(point) => Ok(point),
         Outcome::Refused(error) => Err(error),
-        Outcome::NotApplicable => Ok(window_geometry(window_id)
-            .map_or((x, y), |(window_x, window_y, _, _)| {
-                (window_x.saturating_add(x), window_y.saturating_add(y))
-            })
-            .into()),
+        Outcome::NotApplicable => {
+            let Some(bounds) = window_geometry(window_id) else {
+                return Err(Refusal::new(
+                    RefusalCode::WindowNotFound,
+                    format!("window_id {window_id} no longer exists"),
+                )
+                .target(None, window_id)
+                .into());
+            };
+            checked_window_local_point(window_id, bounds, x, y)
+        }
     }
 }
 
@@ -606,6 +636,35 @@ pub(super) mod tests {
         assert_eq!(
             identity_for(enriched[0].xid).unwrap().title,
             "CuaTestHarness"
+        );
+    }
+
+    #[test]
+    fn checked_window_local_point_enforces_bounds_without_i32_narrowing() {
+        let bounds = (100, 200, 800, 600);
+        assert_eq!(
+            checked_window_local_point(42, bounds, 0, 0).unwrap().point,
+            (100, 200)
+        );
+        assert_eq!(
+            checked_window_local_point(42, bounds, 799, 599)
+                .unwrap()
+                .point,
+            (899, 799)
+        );
+        for bad in [(-1, 10), (10, -1), (800, 10), (10, 600)] {
+            let err = checked_window_local_point(42, bounds, bad.0, bad.1).unwrap_err();
+            assert!(
+                err.is::<crate::input::PointOutsideWindow>(),
+                "expected PointOutsideWindow for {bad:?}, got {err:?}"
+            );
+        }
+
+        // Width/height exceeding i32::MAX must not wrap negative via `as i32`.
+        let huge = (0, 0, i32::MAX as u32 + 10, i32::MAX as u32 + 10);
+        assert_eq!(
+            checked_window_local_point(42, huge, 50, 60).unwrap().point,
+            (50, 60)
         );
     }
 }

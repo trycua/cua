@@ -158,6 +158,9 @@ export function cuaHome(s: Pick<ConsentSource, "env" | "home">): string {
   return set ? set : path.join(s.env.HOME?.trim() || s.env.USERPROFILE?.trim() || s.home, ".cua");
 }
 
+/** Whether a legacy switch, which only turns usage data off, is set to anything but its harmless value. */
+const setToOtherThan = (value: string | undefined, harmless: boolean): boolean => !!value?.trim() && parseBool(value) !== harmless;
+
 /**
  * Whether crash reports may be sent now: the telemetry decision
  * (`DO_NOT_TRACK`, `CUA_TELEMETRY`, the legacy switches, config.toml, a CI
@@ -169,13 +172,13 @@ export function crashConsent(s: ConsentSource): Consent {
   const no = (reason: Consent["reason"]): Consent => ({ allowed: false, reason });
   const dnt = env.DO_NOT_TRACK?.trim();
   if (dnt && dnt !== "0" && dnt.toLowerCase() !== "false") return no("do_not_track");
-  const forced = env.CUA_TELEMETRY === undefined ? null : parseBool(env.CUA_TELEMETRY);
   let enabled: boolean;
   let reason: Consent["reason"];
-  if (forced !== null) {
-    enabled = forced;
+  if (env.CUA_TELEMETRY?.trim()) {
+    // Somebody set the switch: a word it does not know is not a yes.
+    enabled = parseBool(env.CUA_TELEMETRY) ?? false;
     reason = "env";
-  } else if (parseBool(env.CUA_TELEMETRY_ENABLED ?? "") === false || parseBool(env.CUA_TELEMETRY_DISABLED ?? "") === true) {
+  } else if (setToOtherThan(env.CUA_TELEMETRY_ENABLED, true) || setToOtherThan(env.CUA_TELEMETRY_DISABLED, false)) {
     return no("legacy_env");
   } else {
     const home = cuaHome(s);

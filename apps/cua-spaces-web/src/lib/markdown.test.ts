@@ -55,6 +55,36 @@ describe("parseInline", () => {
     expect(parseInline("[x](javascript:alert(1))")).toEqual([{ type: "text", text: "[x](javascript:alert(1))" }]);
   });
 
+  it.each([
+    "Call mcp__cua__create_space next.",
+    "Renamed _build_index to _make_index.",
+    "Set MY__APP__TOKEN and _private_key",
+    "call _run (_later)",
+    "call __run (__later)",
+    "half _open_ended",
+  ])("leaves the underscores of a name as typed: %s", (text) => {
+    expect(parseInline(text)).toEqual([{ type: "text", text }]);
+  });
+
+  it("reads underscore marks around names that have underscores of their own", () => {
+    const text = (t: string) => ({ type: "text", text: t });
+    expect(parseInline("_build_index_ and __mcp__cua__exec__.")).toEqual([
+      { type: "em", children: [text("build_index")] },
+      text(" and "),
+      { type: "strong", children: [text("mcp__cua__exec")] },
+      text("."),
+    ]);
+    expect(parseInline("__a _b_ c__ (_d_) ___e___")).toEqual([
+      { type: "strong", children: [text("a "), { type: "em", children: [text("b")] }, text(" c")] },
+      text(" ("),
+      { type: "em", children: [text("d")] },
+      text(") "),
+      { type: "strong", children: [text("_e")] },
+      text("_"),
+    ]);
+    expect(parseInline("_foo _bar_")).toEqual([text("_foo "), { type: "em", children: [text("bar")] }]);
+  });
+
   it("links bare URLs without trailing punctuation", () => {
     expect(parseInline("See https://cua.ai/docs.")).toEqual([
       { type: "text", text: "See " },
@@ -86,6 +116,11 @@ describe("hostile and half-typed text", () => {
     ["[[...](https://a...", `${"[".repeat(SIZE / 2)}](https://${"a".repeat(SIZE / 2)}`],
     ["`", fill("`")],
     ["`` then words", "`".repeat(SIZE / 2) + "a".repeat(SIZE / 2)],
+    ["_", fill("_")],
+    ["_a", fill("_a")],
+    [" _a", fill(" _a")],
+    [" __a", fill(" __a")],
+    ["(__a", fill("(__a")],
   ])("reads 32 KiB of %s in linear time, as typed", (_name, text) => {
     expect(bestMs(() => parseInline(text))).toBeLessThan(50);
     if (!/https/.test(text)) expect(parseInline(text)).toEqual([{ type: "text", text }]);

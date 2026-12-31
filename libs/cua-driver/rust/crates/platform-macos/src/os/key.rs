@@ -1110,7 +1110,17 @@ impl KeyAim {
         if focused.is_err() {
             self.release_scope().await;
         }
-        focused.map(drop)
+        if focused?.used_background_pointer() && self.scope.is_some() {
+            self.release_scope().await;
+            self.scope = acquire_key_scope(
+                input.pid as i32,
+                self.window,
+                false,
+                KeyScopeHints::default(),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Show a named session's cursor on the element, at its remembered place,

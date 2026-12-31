@@ -312,8 +312,8 @@ pub(crate) async fn run(item: Equivalent, subject: Subject<'_>) -> Result<Ran, R
     }
     // The menu command acts on the app's key window. Make the addressed window
     // key first, confirmed, or refuse: never act on another window (CUA-1767).
-    let key_scope = acquire_key_scope(pid, Some(wid), false, KeyScopeHints::default()).await?;
-    let focused = focus_subject(&subject).await?;
+    let mut key_scope = acquire_key_scope(pid, Some(wid), false, KeyScopeHints::default()).await?;
+    let focused = focus_subject(&subject, &mut key_scope).await?;
     let ran = run_in_background(pid, wid, item.path, Some(item.combo), false).await;
     // LibreOffice's VCL (#5306) and a focused sheet (#10054) handle shortcuts themselves. The
     // status is read again, so that a sheet that closed meanwhile fails closed.
@@ -341,7 +341,10 @@ pub(crate) async fn run(item: Equivalent, subject: Subject<'_>) -> Result<Ran, R
 /// Give the subject the focus the menu command acts on. In web content AXFocused can be
 /// acknowledged without moving the page's focus, so that takes the focus click (#5355). Returns
 /// what was focused.
-async fn focus_subject(subject: &Subject<'_>) -> Result<Option<String>, Refusal> {
+async fn focus_subject(
+    subject: &Subject<'_>,
+    key_scope: &mut Option<WindowKeyScope>,
+) -> Result<Option<String>, Refusal> {
     let (pid, wid) = (subject.pid, subject.window_id);
     let element = subject.element;
     let at = match subject.point {
@@ -364,10 +367,17 @@ async fn focus_subject(subject: &Subject<'_>) -> Result<Option<String>, Refusal>
             parent: subject.call,
         };
         let element = element.filter(|_| native);
-        let acted = focus_by_pixel(subject.os, click, false, element).await?;
+        let focused = focus_by_pixel(subject.os, click, false, element).await?;
+        if focused.used_background_pointer() {
+            if let Some(scope) = key_scope.take() {
+                scope.release_async().await;
+                *key_scope =
+                    acquire_key_scope(pid, Some(wid), false, KeyScopeHints::default()).await?;
+            }
+        }
         let (x, y) = point;
         let here = || format!("the element at ({x:.0}, {y:.0})");
-        return Ok(acted.then(|| named.unwrap_or_else(here)));
+        return Ok(focused.acted().then(|| named.unwrap_or_else(here)));
     }
     let Some(element) = element.cloned() else {
         return Ok(None);

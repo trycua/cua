@@ -4,7 +4,7 @@
 //! Put the keyboard focus on the widget at a pixel.
 
 use super::{
-    click::link::holds,
+    click::{link::holds, POINT_NOT_FOCUSED},
     gate::admit_background,
     guarded::{hold_focus, run_input},
     px_frame, text, Native,
@@ -24,15 +24,53 @@ use cua_driver_core::{
 };
 use std::time::{Duration, Instant};
 
-/// Focus the widget at a point, keeping its selection when it already has the focus. Only
-/// foreground delivery may fall back to a real click. `false`: it had the focus already, and nothing
-/// was sent.
-pub(crate) async fn focus_by_pixel(
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FocusOutcome {
+    AlreadyFocused,
+    FocusedAx,
+    Pressed(FocusClickMode),
+}
+
+impl FocusOutcome {
+    pub(super) fn acted(self) -> bool {
+        !matches!(self, Self::AlreadyFocused)
+    }
+
+    /// Restoring the user's focus after a routed press can deactivate the target window.
+    pub(super) fn used_background_pointer(self) -> bool {
+        matches!(self, Self::Pressed(FocusClickMode::BackgroundPress))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FocusNext {
+    Settle,
+    Press(FocusClickMode),
+    Refuse,
+}
+
+fn background_focus_next(foreground: bool, result: Result<(), &Refusal>) -> FocusNext {
+    match result {
+        Ok(()) => FocusNext::Settle,
+        Err(_) if foreground => FocusNext::Press(FocusClickMode::ForegroundPress),
+        Err(refusal)
+            if refusal
+                .fault()
+                .is_some_and(|fault| fault.reason == Some(POINT_NOT_FOCUSED)) =>
+        {
+            FocusNext::Press(FocusClickMode::BackgroundPress)
+        }
+        Err(_) => FocusNext::Refuse,
+    }
+}
+
+/// Focus the widget at a point, preserving the selection of an already focused field.
+pub(super) async fn focus_by_pixel(
     os: &Native,
     click: FocusClick<'_>,
     foreground: bool,
     target: Option<&RetainedElement>,
-) -> Result<bool, Refusal> {
+) -> Result<FocusOutcome, Refusal> {
     let pid = click.pid as i32;
     let window_id = click.window_id.map(|id| id as u32);
     let point = click.point;
@@ -55,10 +93,11 @@ pub(crate) async fn focus_by_pixel(
         if let (Some(wid), None) = (background, target) {
             admit_background(pid, wid, None, BackgroundAction::WindowPointer).await?;
         }
-        return Ok(false);
+        return Ok(FocusOutcome::AlreadyFocused);
     }
 
     let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+    let mut press = FocusClickMode::ForegroundPress;
     if let Some(element) = target {
         // A self-activation is undone, so that a later one still records the user's app.
         let prior_front = KEY_FOCUS.prior();
@@ -84,21 +123,26 @@ pub(crate) async fn focus_by_pixel(
         .await
         .unwrap_or(false);
         if (ax_written && focused(Some(wait)).await) || !foreground {
-            return Ok(true);
+            return Ok(FocusOutcome::FocusedAx);
         }
     } else if !foreground || !DesktopMode::foreground() {
         // A successful AX write alone cannot confirm renderer focus.
         let wait = arm();
-        match click.send(os, FocusClickMode::BackgroundFocus).await {
-            Ok(()) if focused(Some(wait)).await || !foreground => return Ok(true),
-            Err(refusal) if !foreground => return Err(refusal),
-            _ => {}
+        let result = click.send(os, FocusClickMode::BackgroundFocus).await;
+        match background_focus_next(foreground, result.as_ref().copied()) {
+            FocusNext::Settle => {
+                if focused(Some(wait)).await || !foreground {
+                    return Ok(FocusOutcome::FocusedAx);
+                }
+            }
+            FocusNext::Press(mode) => press = mode,
+            FocusNext::Refuse => result?,
         }
     }
     let wait = arm();
-    click.send(os, FocusClickMode::ForegroundPress).await?;
+    click.send(os, press).await?;
     focused(Some(wait)).await;
-    Ok(true)
+    Ok(FocusOutcome::Pressed(press))
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
@@ -334,6 +378,50 @@ mod tests {
             .await
         );
         assert!(!await_focus(arm(), Instant::now(), || panic!("late focus read")).await);
+    }
+
+    #[test]
+    fn only_a_refused_point_focus_can_retry_with_a_background_press() {
+        let missed = Refusal::background("nothing takes focus").reason(POINT_NOT_FOCUSED);
+        assert_eq!(
+            background_focus_next(false, Err(&missed)),
+            FocusNext::Press(FocusClickMode::BackgroundPress)
+        );
+        assert_eq!(
+            background_focus_next(true, Err(&missed)),
+            FocusNext::Press(FocusClickMode::ForegroundPress)
+        );
+        for refusal in [
+            Refusal::new(cua_driver_core::os::RefusalCode::WindowNotFound, "gone"),
+            Refusal::background(POINT_NOT_FOCUSED).reason("pointer_reading_toolkit"),
+            Refusal::background(POINT_NOT_FOCUSED),
+        ] {
+            assert_eq!(
+                background_focus_next(false, Err(&refusal)),
+                FocusNext::Refuse
+            );
+            assert_eq!(
+                background_focus_next(true, Err(&refusal)),
+                FocusNext::Press(FocusClickMode::ForegroundPress)
+            );
+        }
+        for foreground in [false, true] {
+            assert_eq!(background_focus_next(foreground, Ok(())), FocusNext::Settle);
+        }
+    }
+
+    #[test]
+    fn only_a_background_press_invalidates_a_held_key_scope() {
+        use FocusOutcome::*;
+        assert!(!AlreadyFocused.acted());
+        assert!(!AlreadyFocused.used_background_pointer());
+        for outcome in [FocusedAx, Pressed(FocusClickMode::ForegroundPress)] {
+            assert!(outcome.acted());
+            assert!(!outcome.used_background_pointer());
+        }
+        let pressed = Pressed(FocusClickMode::BackgroundPress);
+        assert!(pressed.acted());
+        assert!(pressed.used_background_pointer());
     }
 
     #[test]

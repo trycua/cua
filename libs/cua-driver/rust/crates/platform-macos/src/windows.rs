@@ -107,6 +107,17 @@ pub(crate) struct WindowDescription {
     pub(crate) alpha: f64,
 }
 
+impl WindowDescription {
+    /// Whether this is an invisible helper such as the one UserNotificationCenter
+    /// keeps next to its alerts: fully transparent and too small for any alert.
+    /// Either one alone does not count (an alert may be fading in).
+    pub(crate) fn is_invisible_helper(&self) -> bool {
+        self.alpha <= 0.0
+            && self.bounds.width < MIN_MODAL_PANEL_EDGE_PT
+            && self.bounds.height < MIN_MODAL_PANEL_EDGE_PT
+    }
+}
+
 /// An opaque window on screen, for tests.
 #[cfg(test)]
 pub(crate) fn fixture(window_id: u32, pid: i32, layer: i32, frame: [f64; 4]) -> WindowDescription {
@@ -1452,6 +1463,14 @@ mod tests {
         // UserNotificationCenter's invisible helper: layer 8, alpha 0, 4×4, untitled.
         let helper = window(MODAL_PANEL_LAYER, 0.0, 4.0, 4.0, "");
         assert!(!LayerFilter::ZeroAndModalPanels.admits(&helper));
+        assert!(helper.is_invisible_helper());
+        for shown in [
+            window(MODAL_PANEL_LAYER, 0.0, 420.0, 180.0, ""),
+            window(MODAL_PANEL_LAYER, 0.0, 420.0, 4.0, ""),
+            window(MODAL_PANEL_LAYER, 0.01, 4.0, 4.0, ""),
+        ] {
+            assert!(!shown.is_invisible_helper(), "{shown:?}");
+        }
         // Each condition alone excludes a layer-8 window.
         assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
             MODAL_PANEL_LAYER,

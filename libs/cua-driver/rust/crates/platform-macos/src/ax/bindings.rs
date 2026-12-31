@@ -2147,7 +2147,7 @@ pub(crate) fn find_unlisted_window<E>(
 /// on-screen window the app lists there but not in `AXWindows`.
 /// It shares the probe's `deadline`: each read waits at most the time left,
 /// so an app that stops answering cannot hold the lookup past it.
-fn copy_app_window_by_attribute(
+pub(crate) fn copy_app_window_by_attribute(
     pid: i32,
     window_id: u32,
     deadline: std::time::Instant,

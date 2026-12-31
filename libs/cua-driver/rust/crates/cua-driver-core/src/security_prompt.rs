@@ -32,7 +32,8 @@
 //! - macOS: the bundle ids and process names in [`MACOS_PROMPT_OWNERS`].
 //!   UserNotificationCenter also draws daemon alerts that grant nothing
 //!   ("… quit unexpectedly"), so its windows count only when
-//!   [`is_consent_alert`] says so.
+//!   [`is_consent_alert`] says so. An alert the process leaves out of its
+//!   window list counts unless [`is_crash_alert`] recognizes it.
 //! - Windows: UAC (`consent.exe`) runs on the secure desktop, which no input
 //!   from the user's desktop reaches. Windows Security credential prompts
 //!   (`CredentialUIBroker.exe`) are not checked yet.
@@ -401,6 +402,32 @@ pub fn is_consent_alert(content: Option<&AlertContent>, consent_labels: &[String
             .any(|title| consent_labels.iter().any(|label| label == title))
 }
 
+/// Whether an alert is a crash report ("… quit unexpectedly"): not a consent
+/// alert, and every button is one of the crash reporter's own
+/// (`report_labels`: Reopen, Ignore, Report…) or Help. At least one must be
+/// the crash reporter's. Unlike [`is_consent_alert`] this has to recognize the
+/// alert, so an unknown one is not a crash report.
+pub fn is_crash_alert(
+    content: Option<&AlertContent>,
+    consent_labels: &[String],
+    report_labels: &[String],
+    help_labels: &[String],
+) -> bool {
+    let Some(alert) = content else {
+        return false;
+    };
+    let has = |labels: &[String], title: &String| labels.iter().any(|label| label == title.trim());
+    !is_consent_alert(content, consent_labels)
+        && alert
+            .button_titles
+            .iter()
+            .any(|title| has(report_labels, title))
+        && alert
+            .button_titles
+            .iter()
+            .all(|title| has(report_labels, title) || has(help_labels, title))
+}
+
 /// The refusal for input aimed at a prompt of `owner` (its process name), in
 /// the authorization refusal shape.
 pub fn refusal(owner: &str) -> Refusal {
@@ -629,6 +656,51 @@ mod tests {
             is_consent_alert(Some(&alert(&["Ignore"], false)), &[]),
             "without the system's labels nothing can be ruled out"
         );
+    }
+
+    #[test]
+    fn a_crash_alert_is_recognized_only_by_the_crash_reporters_own_buttons() {
+        let owned = |labels: &[&str]| -> Vec<String> {
+            labels.iter().map(|label| (*label).to_owned()).collect()
+        };
+        let consent = owned(&["Allow", "Don’t Allow", "Manage"]);
+        let report = owned(&["Reopen", "Ignore", "Report…", "Ignorieren"]);
+        let help = owned(&["Help", "Hilfe"]);
+        let alert = |buttons: &[&str], secure: bool| AlertContent {
+            has_secure_field: secure,
+            button_titles: owned(buttons),
+        };
+        let crash =
+            |content: Option<&AlertContent>| is_crash_alert(content, &consent, &report, &help);
+        for buttons in [
+            &["Reopen", "Ignore", "Report…", "Help"][..],
+            &["Help", "Ignore", "Report…"],
+            &["Ignore", "Report…"],
+            &[" Ignore "],
+            &["Hilfe", "Ignorieren"],
+        ] {
+            assert!(crash(Some(&alert(buttons, false))), "{buttons:?}");
+        }
+        for buttons in [
+            &["Don’t Allow", "Allow"][..],
+            &["Ignore", "Allow"],
+            &["Ignore", "Report…", "Manage"],
+            // Unknown alerts, and labels that only resemble a crash alert's.
+            &["OK"],
+            &["Ignore", "OK"],
+            &["Ignore", "Open System Settings"],
+            &["Ignore and Allow"],
+            &["Help"],
+            &["Ignore", ""],
+            &[],
+        ] {
+            assert!(!crash(Some(&alert(buttons, false))), "{buttons:?}");
+        }
+        assert!(!crash(Some(&alert(&["Ignore", "Report…"], true))));
+        assert!(!crash(None), "unreadable content is not a crash alert");
+        let ignore = alert(&["Ignore", "Report…"], false);
+        assert!(!is_crash_alert(Some(&ignore), &[], &report, &help));
+        assert!(!is_crash_alert(Some(&ignore), &consent, &[], &help));
     }
 
     #[test]

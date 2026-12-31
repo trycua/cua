@@ -18,6 +18,7 @@ pub mod ffmpeg;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 /// Finalized metadata returned by [`VideoBackend::stop`], as `session.json`
 /// records it.
@@ -34,6 +35,12 @@ pub struct VideoMetadata {
 /// session's lifetime; `stop()` consumes it and finalizes the file.
 pub trait VideoBackend: Send {
     fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata>;
+
+    /// Monotonic instant when video capture actually began (after any
+    /// pre-spawn output discovery). `None` keeps the session's initial anchor.
+    fn started_at(&self) -> Option<Instant> {
+        None
+    }
 }
 
 /// Starts recording the desktop into an mp4 at the given path, whose directory

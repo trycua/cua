@@ -11,6 +11,7 @@
 //! that check, return no data.
 
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -41,11 +42,12 @@ fn frame(kind: u32, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
+fn read_reply_with(
+    kind: u32,
+    mut read_exact: impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
     let mut header = [0u8; 14];
-    stream
-        .read_exact(&mut header)
-        .context("Sway IPC reply unavailable")?;
+    read_exact(&mut header).context("Sway IPC reply unavailable")?;
     if &header[..6] != MAGIC {
         bail!("Sway IPC reply has no i3-ipc header");
     }
@@ -57,10 +59,44 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
         bail!("Sway IPC reply exceeds size limit");
     }
     let mut payload = vec![0u8; length];
-    stream
-        .read_exact(&mut payload)
-        .context("Sway IPC reply truncated")?;
+    read_exact(&mut payload).context("Sway IPC reply truncated")?;
     Ok(payload)
+}
+
+#[cfg(test)]
+fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
+    read_reply_with(kind, |buf| Ok(stream.read_exact(buf)?))
+}
+
+fn read_exact_until(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        stream.set_read_timeout(Some(Sway.remaining(deadline)?))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => bail!("Sway IPC closed the connection"),
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_until(stream: &mut UnixStream, mut data: &[u8], deadline: Instant) -> Result<()> {
+    while !data.is_empty() {
+        stream.set_write_timeout(Some(Sway.remaining(deadline)?))?;
+        match stream.write(data) {
+            Ok(0) => bail!("Sway IPC closed the connection"),
+            Ok(n) => data = &data[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_reply_until(stream: &mut UnixStream, kind: u32, deadline: Instant) -> Result<Vec<u8>> {
+    read_reply_with(kind, |buf| read_exact_until(stream, buf, deadline))
 }
 
 /// Send one `kind` request over a newly attested `SWAYSOCK` connection and
@@ -69,10 +105,8 @@ fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
     let path = std::env::var_os("SWAYSOCK").context("missing SWAYSOCK")?;
     let ipc = Sway.connect(std::path::Path::new(&path), deadline);
     let mut stream = Sway.checked(ipc, declares_desktop("sway"), deadline)?;
-    stream.set_write_timeout(Some(Sway.remaining(deadline)?))?;
-    stream.write_all(&frame(kind, payload))?;
-    stream.set_read_timeout(Some(Sway.remaining(deadline)?))?;
-    read_reply(&mut stream, kind)
+    write_all_until(&mut stream, &frame(kind, payload), deadline)?;
+    read_reply_until(&mut stream, kind, deadline)
 }
 
 #[derive(Deserialize)]
@@ -544,5 +578,29 @@ mod tests {
             {"name": "DP-2", "active": true, "dpms": false, "focused": true}
         ]"#;
         assert_eq!(parse_preferred_output(all_standby), Some("DP-2".to_owned()));
+    }
+
+    #[test]
+    fn partial_sway_reply_respects_total_deadline() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let reply = frame(GET_OUTPUTS, br#"[{"name":"DP-1","active":true}]"#);
+        let peer = std::thread::spawn(move || {
+            let _ = server.write_all(&reply[..6]);
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = server.write_all(&reply[6..14]);
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = server.write_all(&reply[14..]);
+        });
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(250);
+        let result = read_reply_until(&mut client, GET_OUTPUTS, deadline);
+        assert!(result.is_err(), "partial trickled reply should time out");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "read_reply_until exceeded deadline: {:?}",
+            started.elapsed()
+        );
+        let _ = peer.join();
     }
 }

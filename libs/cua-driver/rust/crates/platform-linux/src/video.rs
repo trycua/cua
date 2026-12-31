@@ -205,6 +205,10 @@ impl WfRecorder {
 }
 
 impl VideoBackend for WfRecorder {
+    fn started_at(&self) -> Option<Instant> {
+        Some(self.started_at)
+    }
+
     fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata> {
         let elapsed = self.started_at.elapsed();
         // SAFETY: plain libc call on a child this backend has not reaped.
@@ -512,9 +516,17 @@ mod tests {
             Some(OsString::from("DP-2"))
         })
         .unwrap();
+        let after = after_discovery.unwrap();
+        let reported_start = video
+            .started_at()
+            .expect("WfRecorder must expose its post-discovery start instant");
+        assert!(
+            reported_start >= after,
+            "WfRecorder::started_at must not precede output discovery completion"
+        );
         let metadata = video.stop().unwrap();
         let total_ms = before_discovery.elapsed().as_millis() as u64;
-        let recorder_window_ms = after_discovery.unwrap().elapsed().as_millis() as u64;
+        let recorder_window_ms = after.elapsed().as_millis() as u64;
 
         assert!(
             metadata.duration_ms <= recorder_window_ms + 50,

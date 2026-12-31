@@ -548,6 +548,12 @@ struct OnScreenSnapshot {
     started_at: Instant,
 }
 
+impl OnScreenSnapshot {
+    fn into_descriptions(self) -> Option<Arc<[WindowDescription]>> {
+        (!self.is_null).then_some(self.descriptions)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_on_screen_scan_with(
     cache: &Mutex<OnScreenCache>,
@@ -875,6 +881,12 @@ pub(crate) fn on_screen_descriptions_shared() -> Arc<[WindowDescription]> {
     on_screen_descriptions_shared_inner().descriptions
 }
 
+/// Like [`on_screen_descriptions_shared`], but distinguish a failed read
+/// from a successful scan with no windows.
+pub(crate) fn try_on_screen_descriptions_shared() -> Option<Arc<[WindowDescription]>> {
+    on_screen_descriptions_shared_inner().into_descriptions()
+}
+
 /// Like [`on_screen_descriptions_shared`], from a scan that started at or
 /// after `not_before`, returning [`Bounded::TimedOut`] when `deadline` is
 /// reached before starting a scan or while waiting on an in-flight leader.
@@ -1083,7 +1095,7 @@ fn with_spaces(pid: Option<i32>, layers: LayerFilter, on_screen_only: bool) -> W
         let shared = on_screen_descriptions_shared_inner();
         (
             shared.snap,
-            (!shared.is_null).then(|| shared.descriptions.to_vec()),
+            shared.into_descriptions().map(|rows| rows.to_vec()),
         )
     } else {
         (desktop().snapshot(), read_all_list())
@@ -2648,8 +2660,13 @@ mod tests {
             newer_t,
             None,
         );
-        assert!(null_out.is_null);
         assert!(null_out.descriptions.is_empty());
+        let empty = OnScreenSnapshot {
+            is_null: false,
+            ..null_out.clone()
+        };
+        assert!(empty.into_descriptions().unwrap().is_empty());
+        assert!(null_out.into_descriptions().is_none());
         assert!(local.lock().unwrap().entry.is_none());
         assert_ne!(local.lock().unwrap().clear_seq, seq_before_null);
 

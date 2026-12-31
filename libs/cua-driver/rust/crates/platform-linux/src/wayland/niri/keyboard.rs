@@ -61,12 +61,23 @@ const MAX_KEYMAP: u32 = 1024 * 1024;
 
 // ── Planning ─────────────────────────────────────────────────────────────────
 
-/// One key: its evdev code, and the layout and modifiers it is sent in.
+/// One key: its evdev code, the layout and modifiers it is sent in, and the
+/// modifier keys held around it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     code: u32,
     modifiers: u32,
     group: u32,
+    /// Left-hand evdev modifier keys to hold for this key, in press order
+    /// (right Alt for ISO_Level3_Shift / Mod5).
+    modifier_codes: [u32; 5],
+    modifier_count: u8,
+}
+
+impl Key {
+    fn modifier_codes(&self) -> &[u32] {
+        &self.modifier_codes[..usize::from(self.modifier_count)]
+    }
 }
 
 /// Consecutive keys typed with one keymap: niri's own when `extended` is
@@ -308,11 +319,37 @@ fn find(xkb: &Xkb1, map: &xkb::Keymap, group: u32, sym: xkb::Keysym) -> Option<K
         state.update_mask(modifiers, 0, 0, 0, 0, group);
         (state.key_get_one_sym(code) == sym).then_some((modifiers.count_ones(), modifiers))
     })?;
+    let (modifier_codes, modifier_count) = modifier_keys(map, modifiers);
     Some(Key {
         code,
         modifiers,
         group,
+        modifier_codes,
+        modifier_count,
     })
+}
+
+/// Evdev keys for the xkb modifiers in `mask`. Sending real modifier key
+/// events is reliable across niri's virtual-keyboard keymap swap; the
+/// `modifiers` request alone was not applied to the following key.
+fn modifier_keys(map: &xkb::Keymap, mask: u32) -> ([u32; 5], u8) {
+    const KEYS: [(&str, u32); 5] = [
+        (xkb::MOD_NAME_SHIFT, 42), // KEY_LEFTSHIFT
+        (xkb::MOD_NAME_CTRL, 29),  // KEY_LEFTCTRL
+        (xkb::MOD_NAME_ALT, 56),   // KEY_LEFTALT
+        (xkb::MOD_NAME_LOGO, 125), // KEY_LEFTMETA
+        ("Mod5", 100),             // KEY_RIGHTALT (ISO_Level3_Shift)
+    ];
+    let mut codes = [0_u32; 5];
+    let mut count = 0_u8;
+    for (name, code) in KEYS {
+        let bit = 1_u32.checked_shl(map.mod_get_index(name));
+        if bit.is_some_and(|bit| mask & bit != 0) {
+            codes[usize::from(count)] = code;
+            count += 1;
+        }
+    }
+    (codes, count)
 }
 
 /// The key `name` (an X keysym name, exact or else in any case) with
@@ -339,6 +376,7 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[Modifier], name: &st
             .checked_shl(keymap.mod_get_index(name))
             .ok_or_else(|| refused(format!("niri's keymap has no {name} modifier")))?;
     }
+    (key.modifier_codes, key.modifier_count) = modifier_keys(&keymap, key.modifiers);
     Ok(key)
 }
 
@@ -513,6 +551,56 @@ fn outcome(sent: Sent, total: usize, typed: Result<()>, finished: Result<()>) ->
     }
 }
 
+/// Low-level key and modifier sink: the virtual keyboard, or a recorder in tests.
+trait KeySink {
+    fn key(&mut self, code: u32, state: u32);
+    fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32);
+}
+
+struct DeviceSink<'a> {
+    device: &'a ZwpVirtualKeyboardV1,
+    time_ms: u32,
+}
+
+impl KeySink for DeviceSink<'_> {
+    fn key(&mut self, code: u32, state: u32) {
+        self.device.key(self.time_ms, code, state);
+    }
+
+    fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        self.device.modifiers(depressed, latched, locked, group);
+    }
+}
+
+/// Send `key` and its modifier keys to `sink`, tracking every key pressed in
+/// `pressed` for cleanup on failure.
+fn emit_stroke(sink: &mut impl KeySink, pressed: &mut Vec<u32>, key: Key, group: u32) {
+    let modifiers = key.modifier_codes();
+    pressed.extend_from_slice(modifiers);
+    pressed.push(key.code);
+    // Older niri honors the absolute mask; current niri forwards the real
+    // modifier key events. Press the modifiers first, then apply the mask
+    // before the chord key: applying the mask before the key presses cancels
+    // their state on niri 26.04.
+    for &code in modifiers {
+        sink.key(code, KEY_PRESSED);
+    }
+    sink.modifiers(key.modifiers, 0, 0, key.group);
+    sink.key(key.code, KEY_PRESSED);
+    sink.key(key.code, KEY_RELEASED);
+    for &code in modifiers.iter().rev() {
+        sink.key(code, KEY_RELEASED);
+    }
+    sink.modifiers(0, 0, 0, group);
+}
+
+/// Release any keys left tracked in `pressed` in reverse press order.
+fn release_pressed(sink: &mut impl KeySink, pressed: &mut Vec<u32>) {
+    for code in std::mem::take(pressed).into_iter().rev() {
+        sink.key(code, KEY_RELEASED);
+    }
+}
+
 /// What sends keys: the virtual keyboard, or a recorder in tests.
 trait Strokes {
     fn upload(&mut self, map: &str) -> Result<()>;
@@ -624,15 +712,16 @@ impl<'a> Keyboard<'a> {
     /// the device. Runs on its own short deadline, after the call's.
     fn finish(mut self, group: u32) -> Result<()> {
         let deadline = Instant::now() + CLEANUP_CAP;
-        for code in std::mem::take(&mut self.pressed) {
-            self.device
-                .key(super::super::pointer::event_time_ms(), code, KEY_RELEASED);
-        }
+        let mut sink = DeviceSink {
+            device: &self.device,
+            time_ms: super::super::pointer::event_time_ms(),
+        };
+        release_pressed(&mut sink, &mut self.pressed);
         if self.extended {
             self.device
                 .keymap(1, self.base.file.as_fd(), self.base.size);
         }
-        self.device.modifiers(0, 0, 0, group);
+        sink.modifiers(0, 0, 0, group);
         let restored = self.client.roundtrip(Some(deadline));
         self.device.destroy();
         let flushed = self.client.queue.flush().context("flush to niri");
@@ -657,25 +746,17 @@ impl Strokes for Keyboard<'_> {
     fn stroke(&mut self, key: Key, group: u32, deadline: Instant) -> Result<()> {
         // Nothing goes out once the tool call is over (see
         // `crate::input::action`).
-        let (device, queue) = (&self.device, &self.client.queue);
+        let (device, queue, pressed) = (&self.device, &self.client.queue, &mut self.pressed);
         self.req
             .admit(|| {
-                device.modifiers(key.modifiers, 0, 0, key.group);
-                device.key(
-                    super::super::pointer::event_time_ms(),
-                    key.code,
-                    KEY_PRESSED,
-                );
-                device.key(
-                    super::super::pointer::event_time_ms(),
-                    key.code,
-                    KEY_RELEASED,
-                );
-                device.modifiers(0, 0, 0, group);
+                let mut sink = DeviceSink {
+                    device,
+                    time_ms: super::super::pointer::event_time_ms(),
+                };
+                emit_stroke(&mut sink, pressed, key, group);
                 queue.flush()
             })?
             .context("flush to niri")?;
-        self.pressed.push(key.code);
         self.client.roundtrip(Some(deadline))?;
         self.pressed.clear();
         Ok(())
@@ -904,6 +985,110 @@ mod tests {
         assert_eq!((undo.code, undo.group), (21, 1));
         let enter = plan_key(xkb1().unwrap(), US_DE, 0, &[], "Return").unwrap();
         assert_eq!((enter.code, enter.modifiers), (ENTER, 0));
+    }
+
+    #[test]
+    fn chords_hold_real_modifier_keys_not_only_a_mask() {
+        for (modifier, expected) in [
+            (Modifier::Ctrl, 29),  // KEY_LEFTCTRL
+            (Modifier::Shift, 42), // KEY_LEFTSHIFT
+            (Modifier::Alt, 56),   // KEY_LEFTALT
+            (Modifier::Logo, 125), // KEY_LEFTMETA
+        ] {
+            let key = plan_key(xkb1().unwrap(), US_DE, 0, &[modifier], "c").unwrap();
+            assert_eq!(key.modifier_codes(), [expected], "{modifier:?}");
+        }
+        let multi = plan_key(
+            xkb1().unwrap(),
+            US_DE,
+            0,
+            &[Modifier::Ctrl, Modifier::Shift],
+            "c",
+        )
+        .unwrap();
+        assert_eq!(multi.modifier_codes(), [42, 29]);
+        // German types € with AltGr+E (Mod5 -> KEY_RIGHTALT).
+        let euro = &plan_text(xkb1().unwrap(), US_DE, 1, "€").unwrap()[0].keys[0];
+        assert_eq!(euro.modifier_codes(), [100]);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum WireEvent {
+        Key(u32, u32),
+        Modifiers(u32, u32),
+    }
+
+    #[derive(Default)]
+    struct WireRecorder(Vec<WireEvent>);
+
+    impl KeySink for WireRecorder {
+        fn key(&mut self, code: u32, state: u32) {
+            self.0.push(WireEvent::Key(code, state));
+        }
+
+        fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+            assert_eq!((latched, locked), (0, 0));
+            self.0.push(WireEvent::Modifiers(depressed, group));
+        }
+    }
+
+    #[test]
+    fn stroke_presses_modifiers_before_mask_and_clears_back_to_active_group() {
+        // `grave` is absent from German (group 1), so it goes out in US (group 0)
+        // and must clear the mask back to active group 1 afterward.
+        let key = plan_key(
+            xkb1().unwrap(),
+            US_DE,
+            1,
+            &[Modifier::Ctrl, Modifier::Shift],
+            "grave",
+        )
+        .unwrap();
+        assert_eq!(key.group, 0);
+        let mut sink = WireRecorder::default();
+        let mut pressed = Vec::new();
+        emit_stroke(&mut sink, &mut pressed, key, 1);
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Key(42, KEY_PRESSED),
+                WireEvent::Key(29, KEY_PRESSED),
+                WireEvent::Modifiers(key.modifiers, 0),
+                WireEvent::Key(41, KEY_PRESSED),
+                WireEvent::Key(41, KEY_RELEASED),
+                WireEvent::Key(29, KEY_RELEASED),
+                WireEvent::Key(42, KEY_RELEASED),
+                WireEvent::Modifiers(0, 1),
+            ]
+        );
+        assert_eq!(pressed, [42, 29, 41]);
+    }
+
+    #[test]
+    fn failed_stroke_releases_tracked_modifiers_and_key_in_reverse_order() {
+        let key = plan_key(
+            xkb1().unwrap(),
+            US_DE,
+            0,
+            &[Modifier::Ctrl, Modifier::Shift],
+            "c",
+        )
+        .unwrap();
+        let mut send = WireRecorder::default();
+        let mut pressed = Vec::new();
+        emit_stroke(&mut send, &mut pressed, key, 0);
+        // Simulate flush or roundtrip failing before `pressed.clear()`.
+        let mut cleanup = WireRecorder::default();
+        release_pressed(&mut cleanup, &mut pressed);
+        assert!(pressed.is_empty());
+        assert_eq!(
+            cleanup.0,
+            [
+                WireEvent::Key(46, KEY_RELEASED),
+                WireEvent::Key(29, KEY_RELEASED),
+                WireEvent::Key(42, KEY_RELEASED),
+            ]
+        );
     }
 
     #[test]

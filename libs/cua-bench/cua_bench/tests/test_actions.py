@@ -1,5 +1,11 @@
 import pytest
-from cua_bench.actions import parse_action_string, repr_to_action, snake_case_to_action
+from cua_bench.actions import (
+    action_to_dict,
+    dict_to_action,
+    parse_action_string,
+    repr_to_action,
+    snake_case_to_action,
+)
 from cua_bench.types import (
     ClickAction,
     DoneAction,
@@ -143,6 +149,53 @@ class TestReprRoundTrip:
             # Verify it's the same type and has same attributes
             assert type(parsed_action) is type(original_action)
             assert repr(parsed_action) == repr(original_action)
+
+
+class TestDictRoundTrip:
+    """dict_to_action / action_to_dict round-trip and default-value fidelity."""
+
+    ALL_ACTIONS = [
+        ClickAction(x=10, y=20),
+        RightClickAction(x=30, y=40),
+        DoubleClickAction(x=50, y=60),
+        MiddleClickAction(x=70, y=80),
+        DragAction(from_x=0, from_y=0, to_x=100, to_y=100),
+        DragAction(from_x=0, from_y=0, to_x=100, to_y=100, duration=2.5),
+        MoveToAction(x=200, y=300),
+        MoveToAction(x=200, y=300, duration=1.5),
+        ScrollAction(),
+        ScrollAction(direction="down", amount=5, x=100, y=200),
+        TypeAction(text="hello"),
+        KeyAction(key="enter"),
+        HotkeyAction(keys=["ctrl", "c"]),
+        WaitAction(),
+        WaitAction(seconds=3.0),
+        DoneAction(),
+    ]
+
+    @pytest.mark.parametrize("action", ALL_ACTIONS, ids=repr)
+    def test_round_trip(self, action):
+        recovered = dict_to_action(action_to_dict(action))
+        assert type(recovered) is type(action)
+        assert recovered == action
+
+    def test_moveto_default_duration_matches_dataclass(self):
+        """dict_to_action must use the same default duration as MoveToAction."""
+        from_dict = dict_to_action({"type": "MoveToAction", "x": 1, "y": 2})
+        from_ctor = MoveToAction(x=1, y=2)
+        assert from_dict.duration == from_ctor.duration
+
+    def test_drag_default_duration_matches_dataclass(self):
+        from_dict = dict_to_action(
+            {"type": "DragAction", "from_x": 0, "from_y": 0, "to_x": 1, "to_y": 1}
+        )
+        from_ctor = DragAction(from_x=0, from_y=0, to_x=1, to_y=1)
+        assert from_dict.duration == from_ctor.duration
+
+    def test_wait_default_seconds_matches_dataclass(self):
+        from_dict = dict_to_action({"type": "WaitAction"})
+        from_ctor = WaitAction()
+        assert from_dict.seconds == from_ctor.seconds
 
 
 if __name__ == "__main__":

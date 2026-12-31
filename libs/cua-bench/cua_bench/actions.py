@@ -302,7 +302,7 @@ def dict_to_action(action_dict: Dict[str, Any]) -> Action:
         return MoveToAction(
             x=_parse_coord(str(action_dict.get("x", 0))),
             y=_parse_coord(str(action_dict.get("y", 0))),
-            duration=float(action_dict.get("duration", 0.5)),
+            duration=float(action_dict.get("duration", 0.0)),
         )
     elif action_type_normalized in ("drag", "dragaction"):
         return DragAction(

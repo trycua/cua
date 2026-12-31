@@ -1166,11 +1166,16 @@ pub fn is_active_and_focused(xid: u64) -> bool {
 /// for the target client to finish processing the focus change before
 /// returning. When no EWMH window manager is present, confirms only core input
 /// focus and client readiness so headless displays without a WM still succeed.
+///
+/// When `check_minimized` is true, also checks on the same connection whether
+/// `xid` is still minimized after activation settles (`None` if unchecked or
+/// if the X11 query fails).
 pub fn confirm_persistent_activation(
     xid: u64,
     prior: Option<u64>,
     was_focused: bool,
-) -> Result<()> {
+    check_minimized: bool,
+) -> Result<Option<bool>> {
     let target = Window::try_from(xid)
         .map_err(|_| anyhow!("{CODE_UNAVAILABLE}: invalid X11 window id {xid}"))?;
     let opts = ForegroundOptions::keyboard();
@@ -1178,7 +1183,7 @@ pub fn confirm_persistent_activation(
     let started = Instant::now();
     let settle = req.deadline(opts.settle);
     let phase = req.deadline(opts.settle + Duration::from_millis(1500));
-    run_with_deadline(req, phase, move |req| -> Result<()> {
+    run_with_deadline(req, phase, move |req| -> Result<Option<bool>> {
         let x = X11::connect(req).map_err(|e| {
             anyhow!("{CODE_UNAVAILABLE}: cannot open DISPLAY to verify X11 input focus: {e}")
         })?;
@@ -1216,7 +1221,12 @@ pub fn confirm_persistent_activation(
         {
             return Err(anyhow::Error::msg(message));
         }
-        Ok(())
+        let still_minimized = if check_minimized {
+            x.is_minimized(target)
+        } else {
+            None
+        };
+        Ok(still_minimized)
     })
     .ok_or_else(|| {
         anyhow!(

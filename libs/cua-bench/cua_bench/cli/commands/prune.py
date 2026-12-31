@@ -15,11 +15,14 @@ when a run ends), so ``--docker`` only prints how to find containers an older
 cua-bench left behind.
 """
 
-from ._help import examples
 import os
 import shutil
 from pathlib import Path
 from typing import Tuple
+
+from cua_bench.retention import format_size
+
+from ._help import examples
 
 #: The label cua-bench 0.2.x put on the Docker containers it created.
 LEGACY_OWNER_LABEL = "org.trycua.bench.owner=cua-bench"
@@ -60,15 +63,6 @@ def get_images_base_path() -> Path:
 
 def get_image_registry_path() -> Path:
     return get_state_dir() / "images.json"
-
-
-def format_size(size_bytes: float) -> str:
-    """Format size in human-readable format."""
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if size_bytes < 1024.0:
-            return f"{size_bytes:.1f} {unit}"
-        size_bytes /= 1024.0
-    return f"{size_bytes:.1f} PB"
 
 
 def calculate_dir_size(path: Path) -> int:

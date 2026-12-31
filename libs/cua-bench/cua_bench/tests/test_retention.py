@@ -65,6 +65,32 @@ def test_format_size_never_shows_1024_of_a_unit():
         assert retention.format_size(n) not in forbidden
 
 
+def test_prune_format_size_uses_retention_and_never_shows_1024():
+    """The prune command must use retention.format_size, not a local copy.
+
+    prune.py once carried its own format_size that displayed "1024.0 KB" for
+    sizes in [1023.95*scale, 1024*scale) because it used 1024.0 as the
+    promotion threshold. That copy also used SI-style unit names (KB, MB)
+    while dividing by 1024 (binary).  Verify it now uses the fixed function.
+    """
+    from cua_bench.cli.commands.prune import format_size as prune_fmt
+
+    assert prune_fmt is retention.format_size
+
+    boundary_values = [
+        1023.5,
+        1023.95 * 1024,
+        1023.95 * 1024**2,
+        1023.95 * 1024**3,
+        1024,
+        1024**2,
+        1024**3,
+    ]
+    for n in boundary_values:
+        result = prune_fmt(n)
+        assert "1024" not in result, f"prune format_size({n}) = {result!r}"
+
+
 def test_nothing_is_deleted_without_explicit_retention(tmp_path):
     now = time.time()
     for i in range(5):
@@ -104,9 +130,7 @@ def test_dry_run_deletes_nothing(tmp_path):
 
 
 def test_env_and_flags_merge():
-    env = Retention.from_env(
-        {"CUA_BENCH_KEEP_RUNS": "10", "CUA_BENCH_MAX_RESULTS_SIZE": "5G"}
-    )
+    env = Retention.from_env({"CUA_BENCH_KEEP_RUNS": "10", "CUA_BENCH_MAX_RESULTS_SIZE": "5G"})
     assert env == Retention(keep_runs=10, max_bytes=5 * 1024**3)
     merged = env.merged(Retention(keep_runs=3))
     assert merged == Retention(keep_runs=3, max_bytes=5 * 1024**3)

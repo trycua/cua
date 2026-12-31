@@ -16,6 +16,7 @@ use super::responsiveness::{
     apply_messaging_timeout, clamped_timeout_seconds, classify_ipc_error, AxIpcStop,
     RawTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
 };
+use crate::element_effect::State;
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     base::{CFType, TCFType},
@@ -179,6 +180,10 @@ thread_local! {
         CFString::from_static_string("AXRole"),
         CFString::from_static_string("AXWindow"),
     ]);
+    static EFFECT_ATTRIBUTES: CFArray<CFString> = CFArray::from_CFTypes(
+        &["AXRole", "AXWindow", "AXValue", "AXSelected", "AXTitle", "AXDescription"]
+            .map(CFString::from_static_string),
+    );
 }
 
 fn names(attrs: &[NodeAttr]) -> CFArray<CFString> {
@@ -540,6 +545,44 @@ unsafe fn copy_multiple(element: AXUIElementRef, names: &CFArray<CFString>) -> R
         Reply::Unanswered(error)
     } else {
         Reply::Refused
+    }
+}
+
+impl State<Ax> {
+    /// Read the control and its scope together, without walking children or
+    /// following a linked label. A refused batch shares one deadline across
+    /// all scalar reads. Never retry a timed-out batch.
+    pub(crate) fn read(element: &Ax, until: Instant) -> Option<Self> {
+        EFFECT_ATTRIBUTES.with(|names| unsafe {
+            let reply = element.read_until(until, |el| Some(copy_multiple(el, names)))?;
+            let slot = |i| match &reply {
+                Reply::Values(values) => {
+                    let value = *values.get(i)?;
+                    (!value.is_null()).then(|| CFType::wrap_under_get_rule(value))
+                }
+                Reply::Refused => element.read_until(until, |el| {
+                    let name = names.get(i)?;
+                    read_named_attr(el, &name).ok().flatten()
+                }),
+                Reply::Unanswered(_) => None,
+            };
+            let state = Self::from_effect_attributes(slot)?;
+            (Instant::now() < until).then_some(state)
+        })
+    }
+
+    fn from_effect_attributes(slot: impl Fn(isize) -> Option<CFType>) -> Option<Self> {
+        Some(Self {
+            role: string_of(&slot(0)?)?,
+            window: unsafe { element_of(&slot(1)?) }?,
+            value: slot(2)
+                .as_ref()
+                .and_then(stringish_of)
+                .map(|v| v.state_value),
+            selected: slot(3).as_ref().and_then(bool_of),
+            title: slot(4).as_ref().and_then(string_of),
+            description: slot(5).as_ref().and_then(string_of),
+        })
     }
 }
 
@@ -1082,6 +1125,35 @@ mod tests {
         drop(attrs);
         // The reply outlives the drop with exactly the reference we kept.
         assert_eq!(reply.retain_count(), 1);
+    }
+
+    #[test]
+    fn effect_slots_preserve_window_and_typed_control_state() {
+        use super::*;
+        use core_foundation::{boolean::CFBoolean, number::CFNumber};
+
+        let window = Ax::app(std::process::id() as i32).unwrap();
+        let state = EFFECT_ATTRIBUTES
+            .with(|names| {
+                State::from_effect_attributes(|i| {
+                    Some(match names.get(i)?.to_string().as_str() {
+                        "AXRole" => CFString::new("AXButton").as_CFType(),
+                        "AXWindow" => unsafe { CFType::wrap_under_get_rule((*window).cast()) },
+                        "AXValue" => CFNumber::from(1_i32).as_CFType(),
+                        "AXSelected" => CFBoolean::false_value().as_CFType(),
+                        "AXTitle" => CFString::new("Pause").as_CFType(),
+                        "AXDescription" => CFString::new("Mute").as_CFType(),
+                        name => panic!("unexpected effect attribute {name}"),
+                    })
+                })
+            })
+            .unwrap();
+        assert_eq!(state.window, window);
+        assert_eq!(state.role, "AXButton");
+        assert_eq!(state.value.as_deref(), Some("1"));
+        assert_eq!(state.selected, Some(false));
+        assert_eq!(state.title.as_deref(), Some("Pause"));
+        assert_eq!(state.description.as_deref(), Some("Mute"));
     }
 
     #[test]

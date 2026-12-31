@@ -41,6 +41,10 @@ cua-driver-live/live_capture.tla	live_capture_chase.cfg	DemandOnly
 platform-macos/native_press.tla	native_press.cfg	pass
 platform-macos/native_press.tla	native_press_notice.cfg	Observed
 platform-macos/native_press.tla	native_press_other_window.cfg	Observed
+platform-macos/native_press.tla	native_press_page.cfg	Observed
+platform-macos/native_press.tla	native_press_passive.cfg	Observed
+platform-macos/native_press.tla	native_press_poll.cfg	OnNotice
+platform-macos/native_press.tla	native_press_mask.cfg	TargetWins
 platform-macos/native_settle.tla	native_settle.cfg	pass
 platform-macos/native_settle.tla	native_settle_notice.cfg	Readback
 platform-macos/native_settle.tla	native_settle_single.cfg	Readback

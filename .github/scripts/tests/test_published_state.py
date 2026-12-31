@@ -149,7 +149,7 @@ def test_an_older_cli_release_does_not_replace_the_installer_feed(tmp_path, run)
 ])
 def test_cli_archives_are_repacked_only_when_pypi_says_the_version_is_new(tmp_path, run, status, kept, ok) -> None:
     script = step("cd-cua-sdk.yml", "publish", "Attach artifacts to the release")["run"]
-    probe = script[script.index('if [ "$CANONICAL" = true ]; then\n  pypi='):script.index("python -m pip install --upgrade build")]
+    probe = script[script.index('if [ "$CANONICAL" = true ]; then\n  pypi='):script.index("python libs/cua/python/cli/build_thin_wheel.py")]
     publish(tmp_path, "cua-v1.0.0", {"cua-cli-1.0.0-linux.tar.gz": "published"})
     curl = f"printf {status}; [ {status} != 000 ]"
     result, _ = run({"run": probe + "\necho repack"}, tools={"curl": curl},

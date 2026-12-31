@@ -484,7 +484,7 @@ jobs:
           sed -i.bak "s/^version = .*/version = \"$VERSION\"/" pyproject.toml && rm pyproject.toml.bak
           sed -i.bak "s/^version = .*/version = \"$VERSION\"/" cli/pyproject.toml && rm cli/pyproject.toml.bak
           sed -i.bak "s/^__version__ = .*/__version__ = \"$VERSION\"/" src/cua/__init__.py && rm src/cua/__init__.py.bak
-          python -m pip install --upgrade pip build hatchling
+          python -m pip install pip==26.3.1 build==1.6.1 hatchling==1.33.0
           DIR="../../../native/native-${{ matrix.native }}"
           EXE=cua; NETGW=cua-netgw
           if [ "${{ matrix.platform }}" = windows ]; then EXE=cua.exe; NETGW=cua-netgw.exe; fi
@@ -752,6 +752,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -763,7 +766,7 @@ jobs:
       # archives.
       - name: Check the cua wheels
         run: |
-          python -m pip install --upgrade twine
+          python -m pip install --require-hashes -r .github/scripts/requirements-pypi-publish.txt
           python -m twine check --strict dist/wheel-*/*.whl
           n=$(ls dist/wheel-*/cua-[0-9]*.whl | wc -l); all=$(ls dist/wheel-*/*.whl | wc -l)
           test "$n" = 6 && test "$all" = 6
@@ -853,7 +856,6 @@ jobs:
                 exit 1 ;;
             esac
           fi
-          python -m pip install --upgrade build hatchling
           python libs/cua/python/cli/build_thin_wheel.py --version "$VERSION" --archives release \
             --base-url "$BASE/$TAG/" --out-dir release
           # The thin wheel installs next to the Linux cua wheel, downloads

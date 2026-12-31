@@ -11,3 +11,20 @@ updates:
     ignore:
       - dependency-name: rust
         update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+  # Actions are pinned by commit SHA; Dependabot moves the SHA and its version
+  # comment together. "/" covers .github/workflows, the glob covers the
+  # composite actions. One grouped pull request keeps every copy of an action
+  # on the same commit.
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+    ignore:
+      # Its embedded engine must match the release-please version pinned in the
+      # release scripts and workflows, so upgrades are made by hand together.
+      - dependency-name: googleapis/release-please-action

@@ -2,7 +2,7 @@
   "name": "@trycua/cursor-motion",
   "version": "0.1.0",
   "private": true,
-  "packageManager": "pnpm@10.11.0",
+  "packageManager": "pnpm@10.12.3",
   "description": "Agent cursor motions: paths, Fitts timing, trails, and a canvas player. Used from the trycua/cua repository; not published.",
   "type": "module",
   "license": "MIT",

@@ -1,7 +1,7 @@
 {
   "name": "@trycua/playground",
   "version": "0.3.0",
-  "packageManager": "pnpm@10.11.0",
+  "packageManager": "pnpm@10.12.3",
   "description": "Reusable playground UI for Cua computer-use agents",
   "type": "module",
   "license": "MIT",

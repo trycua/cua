@@ -826,6 +826,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux stays on 22.04 on purpose: these binaries link the runner's
+          # glibc, and 24.04 would raise the floor from 2.35 to 2.39.
           - { name: linux-x64, os: ubuntu-22.04, bundles: "deb,appimage" }
           - { name: linux-arm64, os: ubuntu-22.04-arm, bundles: "deb,appimage" }
           - { name: windows-x64, os: windows-latest, bundles: "nsis,msi" }
@@ -840,7 +842,7 @@ jobs:
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
           cache-dependency-path: apps/cua-spaces/pnpm-lock.yaml
       - name: Install Rust (toolchain from rust-toolchain.toml) and wasm32
@@ -1166,6 +1168,8 @@ jobs:
                   {"label": "win32-x64", "runner": "windows-latest", "target": "x86_64-pc-windows-msvc"},
                   {"label": "win32-arm64", "runner": "windows-11-arm", "target": "aarch64-pc-windows-msvc"},
               ]
+          # Linux stays on 22.04 on purpose: these binaries link the runner's
+          # glibc, and 24.04 would raise the floor from 2.35 to 2.39.
           if lin:
               include += [
                   {"label": "linux-x64", "runner": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu"},
@@ -1207,7 +1211,7 @@ jobs:
   electron-web:
     name: Web UI
     needs: refuse-beta
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
       run:
@@ -1839,7 +1843,7 @@ jobs:
     name: Electron linux (${{ matrix.arch }})
     needs: [electron-plan, electron-native, electron-web]
     if: needs.electron-plan.outputs.desktop == 'true' && needs.electron-plan.outputs.linux == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false

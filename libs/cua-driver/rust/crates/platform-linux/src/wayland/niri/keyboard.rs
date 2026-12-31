@@ -42,8 +42,9 @@ use wayland_client::protocol::{wl_keyboard, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
 use super::super::text_keys::{
-    chromium_receives, evdev_in, find_key, level_mods, modifier_chords, refused, text_sym,
-    typing_modifiers, with_line_feeds, xkb1, Modifier, Xkb1, CHROMIUM_CODES,
+    chromium_receives, evdev_in, find_key, level_mods, modifier_chords, modifier_keys,
+    modifier_order, refused, text_sym, typing_modifiers, with_line_feeds, xkb1, Modifier, Xkb1,
+    CHROMIUM_CODES,
 };
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
@@ -69,14 +70,14 @@ struct Key {
     code: u32,
     modifiers: u32,
     group: u32,
-    /// Evdev modifier keys to hold for this key, in press order.
-    modifier_codes: [u32; 5],
+    /// Evdev keys in press order, one slot per real XKB modifier.
+    modifier_codes: [u32; 8],
     modifier_count: u8,
 }
 
 impl Key {
     fn new(code: u32, modifiers: u32, group: u32, order: &[u32]) -> Self {
-        let mut modifier_codes = [0; 5];
+        let mut modifier_codes = [0; 8];
         modifier_codes[..order.len()].copy_from_slice(order);
         Self {
             code,
@@ -379,27 +380,37 @@ fn chord_key(xkb: &Xkb1, map: &xkb::Keymap, group: u32, sym: xkb::Keysym) -> Opt
     Some(Key::new(code, modifiers, group, &[]))
 }
 
-/// Evdev keys for the xkb modifiers in `mask`. Sending real modifier key
-/// events is reliable across niri's virtual-keyboard keymap swap; the
-/// `modifiers` request alone was not applied to the following key.
-fn modifier_keys(map: &xkb::Keymap, mask: u32) -> ([u32; 5], u8) {
-    const KEYS: [(&str, u32); 5] = [
-        (xkb::MOD_NAME_SHIFT, 42), // KEY_LEFTSHIFT
-        (xkb::MOD_NAME_CTRL, 29),  // KEY_LEFTCTRL
-        (xkb::MOD_NAME_ALT, 56),   // KEY_LEFTALT
-        (xkb::MOD_NAME_LOGO, 125), // KEY_LEFTMETA
-        ("Mod5", 100),             // KEY_RIGHTALT (ISO_Level3_Shift)
-    ];
-    let mut codes = [0_u32; 5];
-    let mut count = 0_u8;
-    for (name, code) in KEYS {
-        let bit = 1_u32.checked_shl(map.mod_get_index(name));
-        if bit.is_some_and(|bit| mask & bit != 0) {
-            codes[usize::from(count)] = code;
+/// Hold the keys that supply the requested bits without adding any others.
+/// The full mask still goes out, including bits with no usable physical key.
+fn chord_modifiers(map: &xkb::Keymap, key: &mut Key) {
+    if key.modifiers == 0 {
+        return;
+    }
+    let mut covered = 0_u32;
+    let mut expected = 0;
+    let mut count = 0;
+    for (code, held) in modifier_keys(map, key.group, 0) {
+        if held & !key.modifiers != 0 || held & !covered == 0 {
+            continue;
+        }
+        // Cover the bits before excluding the final key. Ctrl+Control_L
+        // presses Control_L once and must not substitute Control_R.
+        covered |= held;
+        if code != key.code {
+            key.modifier_codes[count] = code;
             count += 1;
+            expected |= held;
+        }
+        if covered == key.modifiers || count == key.modifier_codes.len() {
+            break;
         }
     }
-    (codes, count)
+    let order = &mut key.modifier_codes[..count];
+    if !order.is_empty()
+        && modifier_order(map, key.group, 0, order, |_, held| held == expected).is_some()
+    {
+        key.modifier_count = count as u8;
+    }
 }
 
 /// The key `name` (an X keysym name, exact or else in any case) with
@@ -426,7 +437,7 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[Modifier], name: &st
             .checked_shl(keymap.mod_get_index(name))
             .ok_or_else(|| refused(format!("niri's keymap has no {name} modifier")))?;
     }
-    (key.modifier_codes, key.modifier_count) = modifier_keys(&keymap, key.modifiers);
+    chord_modifiers(&keymap, &mut key);
     Ok(key)
 }
 
@@ -1030,6 +1041,10 @@ mod tests {
         let key = part.keys[0];
         assert_eq!((key.code, key.modifiers), (2, (1 << 7) | 1));
         assert_eq!(key.modifier_codes(), [100, 42]);
+        assert_eq!(
+            plan_key(xkb1().unwrap(), &map, 1, &[], "exclamdown").unwrap(),
+            key
+        );
     }
 
     #[test]
@@ -1155,10 +1170,119 @@ mod tests {
             "c",
         )
         .unwrap();
-        assert_eq!(multi.modifier_codes(), [42, 29]);
+        assert_eq!(multi.modifier_codes(), [29, 42]);
         // German types € with AltGr+E (Mod5 -> KEY_RIGHTALT).
         let euro = &plan_text(xkb1().unwrap(), US_DE, 1, "€").unwrap()[0].keys[0];
         assert_eq!(euro.modifier_codes(), [100]);
+    }
+
+    #[test]
+    fn a_named_key_keeps_bits_with_no_physical_modifier() {
+        let map = remap(COMPOSE_RALT);
+        let euro = plan_key(xkb1().unwrap(), &map, 1, &[], "EuroSign").unwrap();
+        assert_eq!((euro.code, euro.modifiers), (18, 1 << 7));
+        assert!(euro.modifier_codes().is_empty());
+        let ctrl_euro = plan_key(xkb1().unwrap(), &map, 1, &[Modifier::Ctrl], "EuroSign").unwrap();
+        assert_eq!(ctrl_euro.modifiers, ctrl() | (1 << 7));
+        assert_eq!(ctrl_euro.modifier_codes(), [29]);
+    }
+
+    #[test]
+    fn control_follows_swapped_caps_lock_and_leaves_the_final_key_out() {
+        // ctrl:swapcaps
+        let map = remap(
+            "replace key <LCTL> { [ Caps_Lock ], actions[Group1] = [ LockMods(modifiers = Lock) ] };
+             replace key <CAPS> { [ Control_L ], actions[Group1] = [ SetMods(modifiers = Control) ] };",
+        );
+        let chord = |name| plan_key(xkb1().unwrap(), &map, 0, &[Modifier::Ctrl], name).unwrap();
+        let copy = chord("c");
+        assert_eq!(copy.modifier_codes(), [58]);
+        let caps = chord("Caps_Lock");
+        assert_eq!(caps.modifier_codes(), [58]);
+        assert_eq!(caps.code, 29);
+        let control = chord("Control_L");
+        assert_eq!((control.code, control.modifiers), (58, ctrl()));
+        assert!(control.modifier_codes().is_empty());
+        assert_pressed_once(control);
+    }
+
+    #[test]
+    fn control_uses_the_right_key_when_left_control_is_compose() {
+        let map = remap("replace key <LCTL> { [ Multi_key ], actions[Group1] = [ NoAction() ] };");
+        let copy = plan_key(xkb1().unwrap(), &map, 0, &[Modifier::Ctrl], "c").unwrap();
+        assert_eq!(copy.modifier_codes(), [97]);
+    }
+
+    #[test]
+    fn the_final_key_is_pressed_once_and_still_contributes_to_the_mask() {
+        use Modifier::{Ctrl, Shift};
+        for (modifiers, name, code, mask, order) in [
+            (&[Ctrl][..], "Control_L", 29, ctrl(), &[][..]),
+            (&[Shift][..], "Shift_L", 42, 1, &[][..]),
+            (&[Ctrl, Shift][..], "Control_L", 29, ctrl() | 1, &[42][..]),
+        ] {
+            let key = plan_key(xkb1().unwrap(), US_DE, 0, modifiers, name).unwrap();
+            assert_eq!((key.code, key.modifiers), (code, mask));
+            assert_eq!(key.modifier_codes(), order);
+            assert_pressed_once(key);
+        }
+    }
+
+    #[test]
+    fn a_chord_uses_only_the_mask_when_neither_press_order_works() {
+        let map = remap(
+            r#"replace key <LCTL> { type = "TWO_LEVEL", [ Control_L, Multi_key ],
+                actions[Group1] = [ SetMods(modifiers = Control), NoAction() ] };
+            replace key <LFSH> { type = "PC_CONTROL_LEVEL2", [ Shift_L, Multi_key ],
+                actions[Group1] = [ SetMods(modifiers = Shift), NoAction() ] };"#,
+        );
+        let key = plan_key(
+            xkb1().unwrap(),
+            &map,
+            0,
+            &[Modifier::Ctrl, Modifier::Shift],
+            "c",
+        )
+        .unwrap();
+        assert_eq!(key.modifiers, ctrl() | 1);
+        assert!(key.modifier_codes().is_empty());
+    }
+
+    #[test]
+    fn a_sixth_modifier_is_available_to_shortcuts() {
+        let map = r#"xkb_keymap {
+            xkb_keycodes {
+                <LCTL> = 37; <LFSH> = 50; <LALT> = 64; <CAPS> = 66;
+                <RALT> = 108; <LWIN> = 133; <AB03> = 54;
+            };
+            xkb_types {
+                type "ONE_LEVEL" { modifiers = none; };
+                type "NEO" { modifiers = Shift+Mod3+Mod5; map[Shift+Mod3+Mod5] = Level2; };
+            };
+            xkb_compatibility {
+                interpret Any+AnyOf(all) { action = SetMods(modifiers = modMapMods); };
+            };
+            xkb_symbols {
+                key <AB03> { type = "NEO", [ c, EuroSign ] };
+                key <LCTL> { [ Control_L ] };        modifier_map Control { <LCTL> };
+                key <LFSH> { [ Shift_L ] };          modifier_map Shift { <LFSH> };
+                key <LALT> { [ Alt_L ] };            modifier_map Mod1 { <LALT> };
+                key <CAPS> { [ ISO_Level5_Shift ] }; modifier_map Mod3 { <CAPS> };
+                key <RALT> { [ ISO_Level3_Shift ] }; modifier_map Mod5 { <RALT> };
+                key <LWIN> { [ Super_L ] };          modifier_map Mod4 { <LWIN> };
+            };
+        };"#;
+        let logo = plan_key(xkb1().unwrap(), map, 0, &[Modifier::Logo], "c").unwrap();
+        assert_eq!(logo.modifier_codes(), [125]);
+        let all = plan_key(
+            xkb1().unwrap(),
+            map,
+            0,
+            &[Modifier::Ctrl, Modifier::Alt, Modifier::Logo],
+            "EuroSign",
+        )
+        .unwrap();
+        assert_eq!(all.modifier_codes(), [29, 42, 56, 58, 100, 125]);
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1181,6 +1305,20 @@ mod tests {
         }
     }
 
+    fn assert_pressed_once(key: Key) {
+        let mut sink = WireRecorder::default();
+        emit_stroke(&mut sink, &mut Vec::new(), key, key.group);
+        let transitions: Vec<_> = sink
+            .0
+            .into_iter()
+            .filter_map(|event| match event {
+                WireEvent::Key(code, state) if code == key.code => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(transitions, [KEY_PRESSED, KEY_RELEASED]);
+    }
+
     #[test]
     fn stroke_presses_modifiers_before_mask_and_clears_back_to_active_group() {
         // `grave` is absent from German (group 1), so it goes out in US (group 0)
@@ -1200,17 +1338,17 @@ mod tests {
         assert_eq!(
             sink.0,
             [
-                WireEvent::Key(42, KEY_PRESSED),
                 WireEvent::Key(29, KEY_PRESSED),
+                WireEvent::Key(42, KEY_PRESSED),
                 WireEvent::Modifiers(key.modifiers, 0),
                 WireEvent::Key(41, KEY_PRESSED),
                 WireEvent::Key(41, KEY_RELEASED),
-                WireEvent::Key(29, KEY_RELEASED),
                 WireEvent::Key(42, KEY_RELEASED),
+                WireEvent::Key(29, KEY_RELEASED),
                 WireEvent::Modifiers(0, 1),
             ]
         );
-        assert_eq!(pressed, [42, 29, 41]);
+        assert_eq!(pressed, [29, 42, 41]);
     }
 
     #[test]
@@ -1234,8 +1372,8 @@ mod tests {
             cleanup.0,
             [
                 WireEvent::Key(46, KEY_RELEASED),
-                WireEvent::Key(29, KEY_RELEASED),
                 WireEvent::Key(42, KEY_RELEASED),
+                WireEvent::Key(29, KEY_RELEASED),
             ]
         );
     }

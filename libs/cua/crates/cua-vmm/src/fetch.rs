@@ -171,6 +171,9 @@ fn sha256_of_prefix(path: &Path) -> std::io::Result<Sha256> {
 
 fn client(p: &Policy) -> Result<reqwest::Client, FetchError> {
     reqwest::Client::builder()
+        // Some hosts answer a download that has no User-Agent with an HTML
+        // bot-check page and status 200, which then fails the checksum.
+        .user_agent(BROWSER_UA)
         .connect_timeout(p.connect_timeout)
         .read_timeout(p.read_timeout)
         .build()
@@ -579,6 +582,47 @@ mod tests {
             connect_timeout: Duration::from_secs(5),
             read_timeout: Duration::from_secs(5),
         }
+    }
+
+    #[tokio::test]
+    async fn a_download_sends_the_browser_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/blob", listener.local_addr().unwrap());
+        let agents = Arc::new(Mutex::new(Vec::new()));
+        let seen = agents.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let k = s.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..k]).to_string();
+            let agent = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+                .map(|l| l.split_once(':').unwrap().1.trim().to_string());
+            seen.lock().unwrap().push(agent);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = s.flush().await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("f.bin");
+        fetch(
+            &Fetch {
+                url: &url,
+                bearer: None,
+                size: None,
+                sha256: "",
+            },
+            &to,
+            &fast(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"ok");
+        let got = agents.lock().unwrap().clone();
+        assert_eq!(got, vec![Some(BROWSER_UA.to_string())]);
     }
 
     #[tokio::test]

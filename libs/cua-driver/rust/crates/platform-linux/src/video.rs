@@ -15,6 +15,7 @@
 //! screencopy route leaves the pointer out, and those compositors do not say
 //! where it is, so it could not be drawn back in.
 
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -39,7 +40,12 @@ pub(crate) fn start(output_path: &Path) -> Video {
     if !crate::wayland::is_wayland() {
         return record(output_path, X11_FPS, x11_desktop()?);
     }
-    let routes = video_routes(|| crate::wayland::probe_managers().ok().map(|m| m.screencopy));
+    let output_count = Cell::new(None);
+    let routes = video_routes(|| {
+        let (screencopy, outputs) = crate::wayland::probe_video_registry().ok()?;
+        output_count.set(Some(outputs));
+        Some(screencopy)
+    });
     first_route("video capture", routes, |backend| match backend {
         Backend::Gnome => {
             use crate::wayland::shell_helper::trusted_screenshot_display;
@@ -55,7 +61,7 @@ pub(crate) fn start(output_path: &Path) -> Video {
             })
             .into()
         }
-        Backend::Wlr => WfRecorder::start(output_path).into(),
+        Backend::Wlr => WfRecorder::start(output_path, output_count.get()).into(),
         Backend::Portal => record_portal(output_path).into(),
         _ => Outcome::NotApplicable,
     })
@@ -124,35 +130,24 @@ fn draw_pointer(frame: &mut RgbaFrame, pointer: &GetCursorImageReply) {
     }
 }
 
-fn non_empty_env_output(value: Option<OsString>) -> Option<OsString> {
-    value.filter(|value| {
-        !value.is_empty() && value.to_str().is_none_or(|text| !text.trim().is_empty())
-    })
-}
-
 fn select_wf_recorder_output(
     env_override: Option<OsString>,
+    output_count: Option<usize>,
     compositor_output: impl FnOnce() -> Option<String>,
     wl_output: impl FnOnce() -> Option<String>,
 ) -> Option<OsString> {
-    if let Some(output) = non_empty_env_output(env_override) {
+    if let Some(output) =
+        env_override.filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+    {
         return Some(output);
+    }
+    if output_count == Some(1) {
+        return None;
     }
     compositor_output()
         .filter(|name| !name.trim().is_empty())
         .or_else(|| wl_output().filter(|name| !name.trim().is_empty()))
         .map(OsString::from)
-}
-
-/// Resolve the target output name for `wf-recorder`: explicit
-/// `CUA_WAYLAND_RECORDING_OUTPUT` wins; when unset or empty, auto-select an
-/// enabled output so multi-output compositors do not prompt on stdin and exit.
-fn resolve_recording_output() -> Option<OsString> {
-    select_wf_recorder_output(
-        std::env::var_os("CUA_WAYLAND_RECORDING_OUTPUT"),
-        crate::wayland::compositor::preferred_output,
-        crate::wayland::logical_layout::preferred_output_name,
-    )
 }
 
 fn configure_wf_recorder_command(
@@ -177,12 +172,15 @@ struct WfRecorder {
 }
 
 impl WfRecorder {
-    fn start(output_path: &Path) -> Video {
-        Self::start_with(
-            output_path,
-            OsStr::new("wf-recorder"),
-            resolve_recording_output,
-        )
+    fn start(output_path: &Path, output_count: Option<usize>) -> Video {
+        Self::start_with(output_path, OsStr::new("wf-recorder"), || {
+            select_wf_recorder_output(
+                std::env::var_os("CUA_WAYLAND_RECORDING_OUTPUT"),
+                output_count,
+                crate::wayland::compositor::preferred_output,
+                crate::wayland::logical_layout::preferred_output_name,
+            )
+        })
     }
 
     fn start_with(
@@ -421,12 +419,26 @@ mod tests {
 
     #[test]
     fn explicit_recording_output_override_wins_over_auto_selection() {
+        for count in [None, Some(1), Some(2)] {
+            let selected = select_wf_recorder_output(
+                Some(OsString::from("HDMI-A-1")),
+                count,
+                || panic!("compositor probe must not run when env override is set"),
+                || panic!("wl_output probe must not run when env override is set"),
+            );
+            assert_eq!(selected, Some(OsString::from("HDMI-A-1")));
+        }
+    }
+
+    #[test]
+    fn confirmed_single_output_skips_auto_selection_probes() {
         let selected = select_wf_recorder_output(
-            Some(OsString::from("HDMI-A-1")),
-            || panic!("compositor probe must not run when env override is set"),
-            || panic!("wl_output probe must not run when env override is set"),
+            None,
+            Some(1),
+            || panic!("compositor probe must not run on a confirmed single output"),
+            || panic!("wl_output probe must not run on a confirmed single output"),
         );
-        assert_eq!(selected, Some(OsString::from("HDMI-A-1")));
+        assert_eq!(selected, None);
     }
 
     #[test]
@@ -434,6 +446,7 @@ mod tests {
         for unset_like in [None, Some(OsString::from("")), Some(OsString::from("   "))] {
             let selected = select_wf_recorder_output(
                 unset_like,
+                Some(2),
                 || Some("DP-2".to_owned()),
                 || Some("DP-1".to_owned()),
             );
@@ -445,12 +458,13 @@ mod tests {
     fn auto_selection_falls_back_to_wl_output_when_compositor_ipc_returns_none() {
         let selected = select_wf_recorder_output(
             None,
+            None,
             || Some("   ".to_owned()),
             || Some("HEADLESS-1".to_owned()),
         );
         assert_eq!(selected, Some(OsString::from("HEADLESS-1")));
 
-        let none = select_wf_recorder_output(None, || None, || None);
+        let none = select_wf_recorder_output(None, Some(2), || None, || None);
         assert_eq!(none, None);
     }
 

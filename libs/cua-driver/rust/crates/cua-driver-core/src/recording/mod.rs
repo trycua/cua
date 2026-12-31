@@ -1012,13 +1012,10 @@ fn align_session_start(
     video_start: Option<Instant>,
 ) -> (Instant, u64) {
     match video_start {
-        Some(actual) if actual > monotonic_start => {
-            let shift = actual.duration_since(monotonic_start);
-            (
-                actual,
-                started_at_ms.saturating_add(shift.as_millis() as u64),
-            )
-        }
+        Some(actual) if actual > monotonic_start => (
+            actual,
+            started_at_ms.saturating_add(actual.duration_since(monotonic_start).as_millis() as u64),
+        ),
         _ => (monotonic_start, started_at_ms),
     }
 }

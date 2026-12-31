@@ -82,6 +82,7 @@ pub use crate::desktop::ENABLE_WAYLAND_ENV;
 pub use activation::activate_window;
 pub use capture::is_surface_identity_unproven;
 pub(crate) use capture::{preview_window, WindowMinimized};
+pub(crate) use connection::probe_video_registry;
 pub use connection::{probe_managers, WaylandManagers};
 pub(crate) use cua_compositor::inject_target_for_window;
 pub use cua_compositor::{

@@ -596,20 +596,12 @@ pub fn preferred_output_name() -> Option<String> {
 }
 
 fn preferred_output_from_monitors(monitors: &[DisplayMonitor]) -> Option<String> {
-    let in_layout: Vec<&DisplayMonitor> = monitors
+    monitors
         .iter()
-        .filter(|m| m.in_layout() && !m.name.trim().is_empty())
-        .collect();
-    let powered: Vec<&DisplayMonitor> = if in_layout.iter().any(|m| m.dpms_status) {
-        in_layout.into_iter().filter(|m| m.dpms_status).collect()
-    } else {
-        in_layout
-    };
-    powered
-        .iter()
-        .find(|m| m.focused)
-        .or_else(|| powered.first())
-        .map(|m| m.name.clone())
+        .enumerate()
+        .filter(|(_, m)| m.in_layout() && !m.name.trim().is_empty())
+        .min_by_key(|&(idx, m)| (!m.dpms_status, !m.focused, idx))
+        .map(|(_, m)| m.name.clone())
 }
 
 /// Current desktop frame spanning every powered output. A single output's

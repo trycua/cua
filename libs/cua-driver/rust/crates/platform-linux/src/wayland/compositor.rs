@@ -540,18 +540,14 @@ fn preferred_output_with(
     owner: Option<&dyn WaylandCompositor>,
     sway: Option<&dyn WaylandCompositor>,
 ) -> Option<String> {
-    match owner {
-        Some(owner) => owner.preferred_output(),
-        None => sway?.preferred_output(),
-    }
+    owner.or(sway)?.preferred_output()
 }
 
 /// Preferred enabled output name from the session's compositor IPC, if any.
 pub(crate) fn preferred_output() -> Option<String> {
-    if !super::is_wayland() {
-        return None;
-    }
-    preferred_output_with(owner(), Backend::Sway.compositor())
+    super::is_wayland()
+        .then(|| preferred_output_with(owner(), Backend::Sway.compositor()))
+        .flatten()
 }
 
 /// See [`WaylandCompositor::records_desktop`].

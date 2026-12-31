@@ -554,12 +554,22 @@ pub struct WaylandManagers {
     pub ext_output_image_capture_source: bool,
 }
 
+fn probe_state() -> anyhow::Result<State> {
+    Ok(Client::open(Connection::connect_to_env()?, State::default(), None)?.state)
+}
+
+/// Probe screencopy support and advertised `wl_output` count in one registry roundtrip.
+pub(crate) fn probe_video_registry() -> anyhow::Result<(bool, usize)> {
+    let state = probe_state()?;
+    Ok((state.scrcopy_manager.is_some(), state.outputs.all.len()))
+}
+
 /// Perform a single registry roundtrip and report which of the manager
 /// interfaces the doctor cares about advertise themselves. Returns `Err` only
 /// when we can't even open a Wayland connection — a successful connect with
 /// no managers still resolves to an all-false snapshot.
 pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
-    let state = Client::open(Connection::connect_to_env()?, State::default(), None)?.state;
+    let state = probe_state()?;
     Ok(WaylandManagers {
         foreign_toplevel: state.manager.is_some(),
         screencopy: state.scrcopy_manager.is_some(),

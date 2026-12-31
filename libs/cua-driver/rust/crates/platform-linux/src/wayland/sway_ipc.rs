@@ -68,35 +68,31 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
     read_reply_with(kind, |buf| Ok(stream.read_exact(buf)?))
 }
 
-fn read_exact_until(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> Result<()> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        stream.set_read_timeout(Some(Sway.remaining(deadline)?))?;
-        match stream.read(&mut buf[filled..]) {
+fn io_until(
+    stream: &mut UnixStream,
+    len: usize,
+    deadline: Instant,
+    mut step: impl FnMut(&mut UnixStream, usize, Duration) -> std::io::Result<usize>,
+) -> Result<()> {
+    let mut done = 0;
+    while done < len {
+        match step(stream, done, Sway.remaining(deadline)?) {
             Ok(0) => bail!("Sway IPC closed the connection"),
-            Ok(n) => filled += n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn write_all_until(stream: &mut UnixStream, mut data: &[u8], deadline: Instant) -> Result<()> {
-    while !data.is_empty() {
-        stream.set_write_timeout(Some(Sway.remaining(deadline)?))?;
-        match stream.write(data) {
-            Ok(0) => bail!("Sway IPC closed the connection"),
-            Ok(n) => data = &data[n..],
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
 }
 
 fn read_reply_until(stream: &mut UnixStream, kind: u32, deadline: Instant) -> Result<Vec<u8>> {
-    read_reply_with(kind, |buf| read_exact_until(stream, buf, deadline))
+    read_reply_with(kind, |buf| {
+        io_until(stream, buf.len(), deadline, |s, off, rem| {
+            s.set_read_timeout(Some(rem))?;
+            s.read(&mut buf[off..])
+        })
+    })
 }
 
 /// Send one `kind` request over a newly attested `SWAYSOCK` connection and
@@ -105,7 +101,11 @@ fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
     let path = std::env::var_os("SWAYSOCK").context("missing SWAYSOCK")?;
     let ipc = Sway.connect(std::path::Path::new(&path), deadline);
     let mut stream = Sway.checked(ipc, declares_desktop("sway"), deadline)?;
-    write_all_until(&mut stream, &frame(kind, payload), deadline)?;
+    let bytes = frame(kind, payload);
+    io_until(&mut stream, bytes.len(), deadline, |s, off, rem| {
+        s.set_write_timeout(Some(rem))?;
+        s.write(&bytes[off..])
+    })?;
     read_reply_until(&mut stream, kind, deadline)
 }
 
@@ -302,34 +302,21 @@ struct SwayOutput {
 
 fn parse_preferred_output(bytes: &[u8]) -> Option<String> {
     let outputs: Vec<SwayOutput> = serde_json::from_slice(bytes).ok()?;
-    let active: Vec<&SwayOutput> = outputs
-        .iter()
-        .filter(|output| output.active && !output.name.trim().is_empty())
-        .collect();
-    let candidates: Vec<&SwayOutput> = if active.iter().any(|output| output.dpms) {
-        active.into_iter().filter(|output| output.dpms).collect()
-    } else {
-        active
-    };
-    candidates
-        .iter()
-        .find(|output| output.focused)
-        .or_else(|| candidates.iter().find(|output| output.primary))
-        .or_else(|| candidates.first())
-        .map(|output| output.name.clone())
+    outputs
+        .into_iter()
+        .enumerate()
+        .filter(|(_, output)| output.active && !output.name.trim().is_empty())
+        .min_by_key(|(idx, output)| (!output.dpms, !output.focused, !output.primary, *idx))
+        .map(|(_, output)| output.name)
 }
 
 /// Best active output name for single-output video recording: focused, else
 /// primary, else the first awake active output reported by Sway IPC.
 pub fn preferred_output_name() -> Option<String> {
-    if Sway.known() == Some(false) {
+    if Sway.known() == Some(false) || std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty()) {
         return None;
     }
-    if std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty()) {
-        return None;
-    }
-    let reply = request(GET_OUTPUTS, b"", operation_deadline(QUERY_CAP)).ok()?;
-    parse_preferred_output(&reply)
+    parse_preferred_output(&request(GET_OUTPUTS, b"", operation_deadline(QUERY_CAP)).ok()?)
 }
 
 fn configured() -> bool {
@@ -588,7 +575,7 @@ mod tests {
             let _ = server.write_all(&reply[..6]);
             std::thread::sleep(Duration::from_millis(120));
             let _ = server.write_all(&reply[6..14]);
-            std::thread::sleep(Duration::from_millis(600));
+            std::thread::sleep(Duration::from_millis(180));
             let _ = server.write_all(&reply[14..]);
         });
 

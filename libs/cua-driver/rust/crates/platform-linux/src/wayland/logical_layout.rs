@@ -512,21 +512,18 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
 }
 
 fn preferred_output_from_rects(outputs: &[OutputRect]) -> Option<String> {
-    let valid_name = |output: &OutputRect| {
-        let name = output.name.trim();
-        (!name.is_empty()).then(|| name.to_owned())
-    };
     outputs
         .iter()
-        .filter(|output| output.mode_width > 0 && output.mode_height > 0)
-        .find_map(valid_name)
-        .or_else(|| {
-            outputs
-                .iter()
-                .filter(|output| output.has_mode)
-                .find_map(valid_name)
+        .enumerate()
+        .filter_map(|(idx, o)| {
+            let name = o.name.trim();
+            (!name.is_empty()).then_some((
+                (!(o.mode_width > 0 && o.mode_height > 0), !o.has_mode, idx),
+                name,
+            ))
         })
-        .or_else(|| outputs.iter().find_map(valid_name))
+        .min_by_key(|&(key, _)| key)
+        .map(|(_, name)| name.to_owned())
 }
 
 fn preferred_output_on(
@@ -542,22 +539,21 @@ fn preferred_output_on(
         .outputs
         .all
         .into_iter()
-        .map(|output| output.rect)
+        .map(|o| o.rect)
         .collect();
     preferred_output_from_rects(&outputs)
 }
 
-/// Probe advertised `wl_output`s and return the first enabled output's
-/// `wl_output` v4 or `xdg_output` name, if available.
+/// Probe advertised `wl_output`s and return the first enabled output's name.
 pub(crate) fn preferred_output_name() -> Option<String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let conn = match super::connection::attested() {
-        Some(compositor) => compositor.connect().ok()?,
+        Some(c) => c.connect(),
         None => super::compositor_peer::wayland_connection_with_timeout(
             deadline.saturating_duration_since(std::time::Instant::now()),
-        )
-        .ok()?,
-    };
+        ),
+    }
+    .ok()?;
     preferred_output_on(conn, Some(deadline))
 }
 

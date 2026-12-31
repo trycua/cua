@@ -166,38 +166,29 @@ pub fn preferred_output_name() -> Option<String> {
     preferred_output_from(&workspaces, &outputs)
 }
 
-fn is_enabled_output(outputs: &BTreeMap<String, IpcOutput>, name: &str) -> bool {
-    !name.trim().is_empty()
-        && outputs
-            .get(name)
-            .is_some_and(|output| output.logical.is_some() && !output.name.trim().is_empty())
-}
-
 fn preferred_output_from(
     workspaces: &[IpcWorkspace],
     outputs: &BTreeMap<String, IpcOutput>,
 ) -> Option<String> {
-    if let Some(name) = workspaces
+    let enabled = |o: &IpcOutput| o.logical.is_some() && !o.name.trim().is_empty();
+    workspaces
         .iter()
-        .filter(|ws| ws.is_focused)
-        .filter_map(|ws| ws.output.as_deref())
-        .find(|name| is_enabled_output(outputs, name))
-    {
-        return Some(outputs[name].name.clone());
-    }
-    if let Some(name) = workspaces
-        .iter()
-        .filter(|ws| ws.is_active)
-        .filter_map(|ws| ws.output.as_deref())
-        .find(|name| is_enabled_output(outputs, name))
-    {
-        return Some(outputs[name].name.clone());
-    }
-    outputs
-        .values()
-        .filter(|output| output.logical.is_some() && !output.name.trim().is_empty())
-        .map(|output| output.name.clone())
-        .next()
+        .enumerate()
+        .filter_map(|(i, ws)| {
+            let tier = if ws.is_focused {
+                0
+            } else if ws.is_active {
+                1
+            } else {
+                return None;
+            };
+            let out = outputs.get(ws.output.as_deref()?)?;
+            enabled(out).then_some(((tier, i), &out.name))
+        })
+        .min_by_key(|&(k, _)| k)
+        .map(|(_, name)| name)
+        .or_else(|| outputs.values().find(|o| enabled(o)).map(|o| &o.name))
+        .cloned()
 }
 
 /// Doctor note for a configured or discovered niri session, including

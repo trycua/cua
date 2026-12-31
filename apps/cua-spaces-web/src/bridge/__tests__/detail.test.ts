@@ -16,7 +16,7 @@ import { agentRunLines, desktopCover, PIP_CHANGED_EVENT, SpaceDetailStore, space
 import type { CoreClient } from "../core";
 import { parseDropped, sendFiles, splitDrop } from "../space-files";
 import type { MachineAccessNotice } from "../contracts/devices";
-import type { SpaceRow } from "../contracts/spaces";
+import type { Space, SpaceRow } from "../contracts/spaces";
 import { testCore, wasmBuilt } from "./testCore";
 
 const view = (enabled: boolean, noticeShown = true): TelemetryView => ({
@@ -494,6 +494,46 @@ describe("this machine on the relay (CUA-1527)", () => {
       host: null,
     });
     expect(emitted.find((r) => r.id === "lab-box")?.spaceId).toBeNull();
+  });
+
+  it("places each Space once, however many machines there are", () => {
+    let placed = 0;
+    const listed = (machines: number) => {
+      const rows = [
+        { id: "this-mac", name: "This Mac", via: "local", online: true, os: "macos", current: true, limits: [] },
+        ...Array.from({ length: machines - 1 }, (_, i) => ({ id: `m${i}`, name: `Box ${i}`, via: "relay", online: true, os: "linux", limits: [] })),
+      ];
+      const space = (id: string, provider: string, host?: string) =>
+        ({
+          id,
+          host,
+          get provider() {
+            placed++;
+            return provider;
+          },
+        }) as unknown as Space;
+      const spaces = [
+        space("local:b", "local"),
+        space("relay:m0/b", "relay", "m0"),
+        space("relay:m0", "relay"),
+        space("cloud:a", "cloud"),
+        space("relay:gone/a", "relay", "gone"),
+        space("local:a", "local"),
+        space("relay:m0/a", "relay", "m0"),
+      ];
+      placed = 0;
+      const ids = toMachines(rows, spaces).map((m) => m.spaceIds);
+      return { ids, placed };
+    };
+    const few = listed(2);
+    expect(few.ids).toEqual([
+      ["local:b", "local:a"],
+      ["relay:m0/b", "relay:m0", "relay:m0/a"],
+    ]);
+    const many = listed(40);
+    expect(many.ids.slice(0, 2)).toEqual(few.ids);
+    expect(many.ids.slice(2).every((ids) => ids.length === 0)).toBe(true);
+    expect(many.placed).toBe(few.placed);
   });
 });
 

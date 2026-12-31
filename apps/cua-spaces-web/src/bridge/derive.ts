@@ -629,8 +629,23 @@ export function isHostServiceStopped(host: HostStatus | null | undefined): boole
   return sharesAnything && host.service.installed && !host.service.running;
 }
 
+/** The Spaces on each machine, in roster order, by machine id. Each Space is
+ * placed once, not once per machine: every step of a create lists them again. */
+function spaceIdsByMachine(spaces: readonly Space[], rows: MachineRow[]): Map<string, string[]> {
+  const byMachine = new Map<string, string[]>();
+  for (const s of spaces) {
+    const id = machineIdOf(s, rows, spaces);
+    if (id === undefined) continue;
+    const ids = byMachine.get(id);
+    if (ids) ids.push(s.id);
+    else byMachine.set(id, [s.id]);
+  }
+  return byMachine;
+}
+
 export function toMachines(rows: MachineRow[], spaces: Space[], core?: CoreClient, nowSecs?: number): Machine[] {
   rows = mergeMachineRows(rows, core, nowSecs);
+  const spaceIds = spaceIdsByMachine(spaces, rows);
   return rows.map((m) => {
     const notSharing = notSharingOf(m.limits, m.online);
     const serviceStopped = Boolean(m.current && isHostServiceStopped(m.host));
@@ -650,7 +665,7 @@ export function toMachines(rows: MachineRow[], spaces: Space[], core?: CoreClien
       lastSeen: m.lastSeen ?? undefined,
       arch: m.arch,
       limits: realLimits(m.limits),
-      spaceIds: spaces.filter((s) => machineIdOf(s, rows, spaces) === m.id).map((s) => s.id),
+      spaceIds: spaceIds.get(m.id) ?? [],
       panel: m.current && m.host && core ? hostPanel(core, m.host) : undefined,
       ...(m.current && m.host?.progress ? { hostProgress: m.host.progress } : {}),
       ...(notSharing ? { notSharing } : {}),

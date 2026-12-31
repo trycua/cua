@@ -120,6 +120,7 @@ function load(): PickedAgent | null {
         ? {
             harness: v.harness,
             ...(typeof v.model === "string" ? { model: v.model } : {}),
+            ...(typeof v.effort === "string" ? { effort: v.effort } : {}),
             ...(typeof v.env === "string" ? { env: v.env } : {}),
             ...(typeof v.slot === "string" ? { slot: v.slot } : {}),
           }

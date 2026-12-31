@@ -27,6 +27,7 @@
 //! Chromium cuts a keysym's character to 16 bits, so it types a wrong
 //! character there whatever the input route.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
@@ -41,8 +42,8 @@ use wayland_client::protocol::{wl_keyboard, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
 use super::super::text_keys::{
-    chromium_receives, evdev_in, find_key, level_mods, refused, text_sym, with_line_feeds, xkb1,
-    Modifier, Xkb1, CHROMIUM_CODES,
+    chromium_receives, evdev_in, find_key, level_mods, modifier_chords, refused, text_sym,
+    typing_modifiers, with_line_feeds, xkb1, Modifier, Xkb1, CHROMIUM_CODES,
 };
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
@@ -68,13 +69,24 @@ struct Key {
     code: u32,
     modifiers: u32,
     group: u32,
-    /// Left-hand evdev modifier keys to hold for this key, in press order
-    /// (right Alt for ISO_Level3_Shift / Mod5).
+    /// Evdev modifier keys to hold for this key, in press order.
     modifier_codes: [u32; 5],
     modifier_count: u8,
 }
 
 impl Key {
+    fn new(code: u32, modifiers: u32, group: u32, order: &[u32]) -> Self {
+        let mut modifier_codes = [0; 5];
+        modifier_codes[..order.len()].copy_from_slice(order);
+        Self {
+            code,
+            modifiers,
+            group,
+            modifier_codes,
+            modifier_count: order.len() as u8,
+        }
+    }
+
     fn modifier_codes(&self) -> &[u32] {
         &self.modifier_codes[..usize::from(self.modifier_count)]
     }
@@ -108,28 +120,73 @@ fn plan_text(xkb: &Xkb1, map: &str, group: u32, text: &str) -> Result<Vec<Part>>
         )));
     }
     let spare = spare_keys(&keymap).len();
-    split(xkb, &keymap, group, text, spare)?
+    let mut base = TextKeys::new(xkb, &keymap, group);
+    split(&mut base, text, spare)?
         .into_iter()
         .map(|(part, missing)| {
             if missing.is_empty() {
                 return Ok(Part {
-                    keys: characters(xkb, &keymap, group, part)?,
+                    keys: characters(&mut base, part)?,
                     extended: None,
                 });
             }
             let (extended, serialized) = extend(xkb, map, &keymap, &missing)?;
             Ok(Part {
-                keys: characters(xkb, &extended, group, part)?,
+                keys: characters(&mut TextKeys::new(xkb, &extended, group), part)?,
                 extended: Some(serialized),
             })
         })
         .collect()
 }
 
-fn characters(xkb: &Xkb1, keymap: &xkb::Keymap, group: u32, text: &str) -> Result<Vec<Key>> {
+/// A symbol's reachability and the available modifier keys are specific to
+/// one layout of one keymap. An extended map gets its own cache.
+struct TextKeys<'a> {
+    xkb: &'a Xkb1,
+    map: &'a xkb::Keymap,
+    group: u32,
+    plain: xkb::State,
+    known: HashMap<xkb::Keysym, Option<Key>>,
+    chords: Option<Vec<Vec<u32>>>,
+}
+
+impl<'a> TextKeys<'a> {
+    fn new(xkb: &'a Xkb1, map: &'a xkb::Keymap, group: u32) -> Self {
+        let mut plain = xkb::State::new(map);
+        plain.update_mask(0, 0, 0, 0, 0, group);
+        Self {
+            xkb,
+            map,
+            group,
+            plain,
+            known: HashMap::new(),
+            chords: None,
+        }
+    }
+
+    fn find(&mut self, sym: xkb::Keysym) -> Option<Key> {
+        *self.known.entry(sym).or_insert_with(|| {
+            let (map, group) = (self.map, self.group);
+            let (code, (order, depressed)) = find_key(self.xkb, map, group, sym, |code, mask| {
+                if mask == 0 {
+                    return (self.plain.key_get_one_sym(code) == sym)
+                        .then_some((0, (Vec::new(), 0)));
+                }
+                let chords = self
+                    .chords
+                    .get_or_insert_with(|| modifier_chords(map, group));
+                let (order, depressed) = typing_modifiers(map, group, 0, chords, code, sym)?;
+                Some((order.len() as u32, (order, depressed)))
+            })?;
+            Some(Key::new(code, depressed, group, &order))
+        })
+    }
+}
+
+fn characters(keys: &mut TextKeys<'_>, text: &str) -> Result<Vec<Key>> {
     text.chars()
         .map(|c| {
-            find(xkb, keymap, group, text_sym(xkb, c)?)
+            keys.find(text_sym(keys.xkb, c)?)
                 .ok_or_else(|| refused(format!("U+{:04X} is absent from the keymap", u32::from(c))))
         })
         .collect()
@@ -138,9 +195,7 @@ fn characters(xkb: &Xkb1, keymap: &xkb::Keymap, group: u32, text: &str) -> Resul
 /// `text` cut at character boundaries into parts, each with the distinct
 /// symbols the layout lacks, in order of use, at most `spare` of them.
 fn split<'t>(
-    xkb: &Xkb1,
-    keymap: &xkb::Keymap,
-    group: u32,
+    keys: &mut TextKeys<'_>,
     text: &'t str,
     spare: usize,
 ) -> Result<Vec<(&'t str, Vec<xkb::Keysym>)>> {
@@ -148,8 +203,10 @@ fn split<'t>(
     let (mut rest, mut start) = (text, 0);
     let mut missing = Vec::new();
     for (at, c) in text.char_indices() {
-        let sym = text_sym(xkb, c)?;
-        let present = find(xkb, keymap, group, sym).is_some_and(|key| chromium_receives(key.code));
+        let sym = text_sym(keys.xkb, c)?;
+        let present = keys
+            .find(sym)
+            .is_some_and(|key| chromium_receives(key.code));
         if present || missing.contains(&sym) {
             continue;
         }
@@ -311,22 +368,15 @@ fn compile(map: &str) -> Result<xkb::Keymap> {
         .ok_or_else(|| refused("niri supplied a keymap libxkbcommon cannot compile"))
 }
 
-/// The key and modifiers that type `sym` in layout `group`. A virtual keyboard
-/// sets niri's modifier state outright, so nothing else is on when the key goes.
-fn find(xkb: &Xkb1, map: &xkb::Keymap, group: u32, sym: xkb::Keysym) -> Option<Key> {
+/// Named keys can use the virtual keyboard's mask even if the layout has
+/// no physical key that depresses one of the required modifiers.
+fn chord_key(xkb: &Xkb1, map: &xkb::Keymap, group: u32, sym: xkb::Keysym) -> Option<Key> {
     let (code, modifiers) = find_key(xkb, map, group, sym, |code, modifiers| {
         let mut state = xkb::State::new(map);
         state.update_mask(modifiers, 0, 0, 0, 0, group);
         (state.key_get_one_sym(code) == sym).then_some((modifiers.count_ones(), modifiers))
     })?;
-    let (modifier_codes, modifier_count) = modifier_keys(map, modifiers);
-    Some(Key {
-        code,
-        modifiers,
-        group,
-        modifier_codes,
-        modifier_count,
-    })
+    Some(Key::new(code, modifiers, group, &[]))
 }
 
 /// Evdev keys for the xkb modifiers in `mask`. Sending real modifier key
@@ -363,11 +413,11 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[Modifier], name: &st
         .map(|flags| xkb::keysym_from_name(name, flags))
         .find(|sym| sym.raw() != 0)
         .ok_or_else(|| refused(format!("{name:?} is not a key name")))?;
-    let mut key = find(xkb, &keymap, group, sym)
+    let mut key = chord_key(xkb, &keymap, group, sym)
         .or_else(|| {
             (0..keymap.num_layouts())
                 .filter(|&other| other != group)
-                .find_map(|other| find(xkb, &keymap, other, sym))
+                .find_map(|other| chord_key(xkb, &keymap, other, sym))
         })
         .ok_or_else(|| refused(format!("key {name:?} is in no layout of niri's keymap")))?;
     for modifier in modifiers {
@@ -817,9 +867,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wayland::text_keys::EVDEV_OFFSET;
 
     /// niri 26.04's keymap for `layout "us,de"`, as its `wl_keyboard` sends it.
     const US_DE: &str = include_str!("../../../tests/fixtures/niri-us-de.xkb");
+
+    /// Apply XKB options to the fixture without reading system XKB data.
+    fn remap(symbols: &str) -> String {
+        let (head, tail) = US_DE.split_at(symbols_end(US_DE).unwrap());
+        format!("{head}{symbols}\n{tail}")
+    }
+
+    fn one_part(map: &str, group: u32, text: &str) -> Part {
+        let [part] =
+            <[Part; 1]>::try_from(plan_text(xkb1().unwrap(), map, group, text).unwrap()).unwrap();
+        part
+    }
+
+    const COMPOSE_RALT: &str =
+        "replace key <RALT> { [ Multi_key ], actions[Group1] = [ NoAction() ] };";
 
     // Evdev codes `wtype` gives the first, 14th and 28th distinct characters
     // of a call, which Chromium reads as Escape, Backspace and Enter.
@@ -881,6 +947,89 @@ mod tests {
         assert_eq!(codes(0, "yz"), [21, 44]);
         assert_eq!(codes(1, "yz"), [44, 21]);
         assert_eq!(codes(1, "ä"), [40]);
+    }
+
+    #[test]
+    fn plain_text_reuses_symbol_lookups_without_scanning_modifiers() {
+        let map = compile(US_DE).unwrap();
+        let mut keys = TextKeys::new(xkb1().unwrap(), &map, 0);
+        let text = "abc abc";
+        split(&mut keys, text, 0).unwrap();
+        assert_eq!(keys.known.len(), 4);
+        let typed = characters(&mut keys, text).unwrap();
+        assert!(typed.iter().all(|key| key.modifier_codes().is_empty()));
+        assert_eq!(keys.known.len(), 4);
+        assert!(keys.chords.is_none());
+        assert_eq!(keys.find(xkb::Keysym::A).unwrap().modifier_codes(), [42]);
+        assert!(keys.chords.is_some());
+    }
+
+    #[test]
+    fn german_text_uses_left_win_when_right_alt_is_compose() {
+        // lv3:lwin_switch,compose:ralt
+        let map = remap(&format!(
+            "{COMPOSE_RALT}
+             replace key <LWIN> {{ [ ISO_Level3_Shift ], actions[Group1] = [ SetMods(modifiers = Mod5) ] }};"
+        ));
+        for (text, index, code) in [("a@b.de", 1, 16), ("€", 0, 18)] {
+            let part = one_part(&map, 1, text);
+            assert!(part.extended.is_none());
+            let key = part.keys[index];
+            assert_eq!((key.code, key.modifiers), (code, 1 << 7));
+            assert_eq!(key.modifier_codes(), [125]);
+            assert!(part
+                .keys
+                .iter()
+                .all(|key| !key.modifier_codes().contains(&100)));
+        }
+    }
+
+    #[test]
+    fn german_text_without_a_reachable_level_three_key_uses_a_plain_spare() {
+        let map = remap(COMPOSE_RALT);
+        let spare = spare_keys(&compile(&map).unwrap())[0].0;
+        for (text, index, symbol) in [("a@b.de", 1, '@'), ("€", 0, '€')] {
+            let part = one_part(&map, 1, text);
+            let extended = compile(part.extended.as_deref().unwrap()).unwrap();
+            let key = part.keys[index];
+            assert_eq!(key.code + EVDEV_OFFSET, spare.raw());
+            assert_eq!(key.modifiers, 0);
+            assert!(part.keys.iter().all(|key| key.modifier_codes().is_empty()));
+            let mut state = xkb::State::new(&extended);
+            state.update_mask(0, 0, 0, 0, 0, key.group);
+            assert_eq!(
+                state.key_get_one_sym(spare),
+                text_sym(xkb1().unwrap(), symbol).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_spare_still_works_when_there_are_no_chromium_spares() {
+        let map = r#"xkb_keymap {
+            xkb_keycodes { <AC01> = 38; <SPAR> = 92; };
+            xkb_types { type "ONE_LEVEL" { modifiers = none; }; };
+            xkb_compatibility {};
+            xkb_symbols { key <AC01> { [ a ] }; };
+        };"#;
+        let part = one_part(map, 0, "a€");
+        assert!(part.extended.is_some());
+        assert_eq!(part.keys[1].code, 84);
+        assert!(!chromium_receives(part.keys[1].code));
+    }
+
+    #[test]
+    fn altgr_is_pressed_before_shift_when_shift_would_select_compose() {
+        // lv3:ralt_switch_multikey
+        let map = remap(
+            "replace key <RALT> { [ ISO_Level3_Shift, Multi_key ],
+                actions[Group1] = [ SetMods(modifiers = Mod5), NoAction() ] };",
+        );
+        let part = one_part(&map, 1, "¡");
+        assert!(part.extended.is_none());
+        let key = part.keys[0];
+        assert_eq!((key.code, key.modifiers), (2, (1 << 7) | 1));
+        assert_eq!(key.modifier_codes(), [100, 42]);
     }
 
     #[test]

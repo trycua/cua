@@ -47,8 +47,8 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use super::kwin_keystate::{lock_keys, LockKeys};
 use super::portal::RestoreToken;
 use super::text_keys::{
-    chromium_receives, find_key, modifier_chords, refused, text_sym, with_line_feeds, xkb1, Xkb1,
-    EVDEV_OFFSET,
+    chromium_receives, find_key, modifier_chords, refused, text_sym, typing_modifiers,
+    with_line_feeds, xkb1, Xkb1, EVDEV_OFFSET,
 };
 use crate::input::{action::Action, Request};
 use cua_driver_core::drag_path::DragPath;
@@ -1605,27 +1605,6 @@ struct TypedKey {
     modifiers: Vec<u32>,
 }
 
-/// Whether holding `modifiers` and pressing `code` types `sym`, worked out with
-/// the same xkb state machine the compositor runs.
-fn types_sym(
-    map: &xkb::Keymap,
-    keyboard: KeyboardState,
-    modifiers: &[u32],
-    code: xkb::Keycode,
-    sym: xkb::Keysym,
-) -> bool {
-    let mut state = xkb::State::new(map);
-    state.update_mask(0, 0, keyboard.locked, 0, 0, keyboard.group);
-    for &modifier in modifiers {
-        state.update_key(
-            xkb::Keycode::new(modifier + EVDEV_OFFSET),
-            xkb::KeyDirection::Down,
-        );
-    }
-    state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE) == keyboard.group
-        && state.key_get_one_sym(code) == sym
-}
-
 /// The key that types `sym` now, on a key every app receives, and the fewest
 /// modifiers to hold for it. Which ones depends on the locks: under Caps Lock, `a`
 /// takes Shift. Modifier keys can depend on each other (Shift held first turns
@@ -1638,13 +1617,8 @@ fn typed_key(
     sym: xkb::Keysym,
 ) -> Option<TypedKey> {
     let (code, modifiers) = find_key(xkb, map, keyboard.group, sym, |code, _| {
-        chords.iter().find_map(|chord| {
-            let reversed = chord.iter().rev().copied().collect();
-            let order = [chord.clone(), reversed]
-                .into_iter()
-                .find(|order| types_sym(map, keyboard, order, code, sym))?;
-            Some((u32::try_from(order.len()).ok()?, order))
-        })
+        let (order, _) = typing_modifiers(map, keyboard.group, keyboard.locked, chords, code, sym)?;
+        Some((u32::try_from(order.len()).ok()?, order))
     })?;
     chromium_receives(code).then_some(TypedKey { code, modifiers })
 }

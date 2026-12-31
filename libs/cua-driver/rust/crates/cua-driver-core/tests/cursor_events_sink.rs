@@ -69,11 +69,11 @@ fn global_sink_delivers_replaces_and_clears() {
     );
     assert!(matches!(
         &first_before_replace[0],
-        CursorEvent::Action { session, doing: Some(_) } if session == "first"
+        CursorEvent::Action { session } if session == "first"
     ));
     assert!(matches!(
         &first_before_replace[1],
-        CursorEvent::Action { session, doing: None } if session == "first"
+        CursorEvent::Action { session } if session == "first"
     ));
 
     // Reinstalling replaces the previous sink so the old sink receives nothing further.
@@ -100,11 +100,11 @@ fn global_sink_delivers_replaces_and_clears() {
     );
     assert!(matches!(
         &second_before_clear[0],
-        CursorEvent::Action { session, doing: Some(_) } if session == "second"
+        CursorEvent::Action { session } if session == "second"
     ));
     assert!(matches!(
         &second_before_clear[1],
-        CursorEvent::Action { session, doing: None } if session == "second"
+        CursorEvent::Action { session } if session == "second"
     ));
 
     // Clearing the slot stops delivery completely.

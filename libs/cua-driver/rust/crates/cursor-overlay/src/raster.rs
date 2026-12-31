@@ -3,7 +3,7 @@
 
 //! Layer 2: one cursor drawn into one small tile.
 //!
-//! A tile covers the arrow, its glow and its label pill, never the
+//! A tile covers the arrow, its click ripple and its label pill, never the
 //! display. The hotspot sits on a whole device pixel, so a moving cursor keeps
 //! the same pixels and a surface only has to move its window.
 
@@ -11,12 +11,10 @@ use std::sync::{Arc, OnceLock};
 
 use fontdue::layout::{CoordinateSystem, Layout, LayoutSettings, TextStyle};
 use tiny_skia::{
-    Color, FillRule, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Stroke,
-    Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8,
+    Rect, Stroke, Transform,
 };
 
-use crate::art::{fade, Atlas, REACH_DOWN, REACH_SIDE, REACH_UP};
-use crate::state::{AgentCursorState, Light};
 use crate::SessionKey;
 
 pub const MAX_SESSION_LABEL_CHARS: usize = 28;
@@ -29,6 +27,10 @@ pub const BADGE_TOP: f32 = 34.0;
 
 const FONT_SIZE: f32 = 11.5;
 const BADGE_PADDING: f32 = 10.0;
+/// Room for the arrow and the widest ripple around the hotspot.
+const REACH: f32 = 26.0;
+const ARROW_BOTTOM: f32 = 32.0;
+const RIPPLE_RADIUS: std::ops::Range<f32> = 6.0..24.0;
 /// A display never enlarges the cursor more than this, whatever it reports.
 const MAX_SCALE: f64 = 8.0;
 
@@ -45,8 +47,8 @@ const SESSION_CURSOR_FILLS: [[u8; 3]; 9] = [
     [80, 126, 236],
 ];
 
-/// The stable colour of one session, on its label pill, so concurrent sessions
-/// are easy to tell apart. The anonymous session is Cua blue.
+/// The stable colour of one session's cursor, so concurrent sessions are easy
+/// to tell apart. The anonymous cursor is Cua blue.
 pub fn session_fill(session: &str) -> [u8; 3] {
     if session.is_empty() || session == crate::DEFAULT_CURSOR_KEY {
         return DEFAULT_CURSOR_FILL;
@@ -69,11 +71,11 @@ pub fn session_fill(session: &str) -> [u8; 3] {
 /// Everything that decides a tile's pixels. Equal looks have equal pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Look {
-    pub state: AgentCursorState,
-    pub light: Light,
-    /// The session's colour, for its label.
     pub fill: [u8; 3],
     pub label: Option<String>,
+    /// Ripple progress, `0..1`.
+    pub ripple: Option<f32>,
+    pub pressed: bool,
     pub alpha: f32,
     /// Device pixels per logical point.
     pub scale: f32,
@@ -219,6 +221,24 @@ fn solid([r, g, b]: [u8; 3], alpha: f32) -> Paint<'static> {
     paint
 }
 
+/// The Cua dart, with its tip on the origin and its left edge upright.
+fn arrow() -> Option<Path> {
+    let mut path = PathBuilder::new();
+    path.move_to(0.0, 0.0);
+    path.cubic_to(-7.0, -2.0, -13.0, 3.0, -12.0, 11.0);
+    path.line_to(9.0, 68.0);
+    path.cubic_to(12.0, 76.0, 18.0, 76.0, 22.0, 69.0);
+    path.line_to(31.0, 49.0);
+    path.cubic_to(33.0, 45.0, 36.0, 42.0, 40.0, 40.0);
+    path.line_to(53.0, 33.0);
+    path.cubic_to(60.0, 29.0, 59.0, 23.0, 52.0, 20.0);
+    path.close();
+    path.finish()?.transform(Transform::from_rotate(20.0))
+}
+
+/// 42 points of artwork drawn on a 128 unit canvas.
+const ARROW_SCALE: f32 = 42.0 / 128.0;
+
 fn pill(rect: Rect) -> Option<Path> {
     const K: f32 = 0.552_284_8;
     let (left, top, right, bottom) = (rect.left(), rect.top(), rect.right(), rect.bottom());
@@ -250,8 +270,7 @@ fn mix(base: [u8; 3], tint: [u8; 3], amount: f32) -> [u8; 3] {
     })
 }
 
-/// Draw `look` from `atlas`, which is for the same scale.
-pub(crate) fn rasterize(look: &Look, atlas: &Atlas) -> Option<Raster> {
+pub(crate) fn rasterize(look: &Look) -> Option<Raster> {
     let scale = look.scale;
     let label = look
         .label
@@ -262,19 +281,69 @@ pub(crate) fn rasterize(look: &Look, atlas: &Atlas) -> Option<Raster> {
         .map(|(_, label)| (label.width + 2.0 * BADGE_PADDING * scale).max(BADGE_HEIGHT * scale));
 
     let half = badge_width.map_or(0.0, |width| width / 2.0 + 2.0 * scale);
-    let side = REACH_SIDE * scale;
-    let left = side.max(half - BADGE_CENTER_X * scale).ceil();
-    let right = side.max(half + BADGE_CENTER_X * scale).ceil();
-    let top = (REACH_UP * scale).ceil();
+    let left = (REACH * scale).max(half - BADGE_CENTER_X * scale).ceil();
+    let right = (REACH * scale).max(half + BADGE_CENTER_X * scale).ceil();
+    let top = (REACH * scale).ceil();
     let bottom = if label.is_some() {
         BADGE_TOP + BADGE_HEIGHT + 2.0
     } else {
-        REACH_DOWN
+        ARROW_BOTTOM
     };
     let bottom = (bottom * scale).ceil();
     let (width, height) = ((left + right) as u32, (top + bottom) as u32);
     let mut pixmap = Pixmap::new(width, height)?;
-    atlas.paint(&mut pixmap, (left, top), look.state, &look.light)?;
+    let points = Transform::from_scale(scale, scale).post_translate(left, top);
+
+    if let Some(progress) = look.ripple {
+        let progress = progress.clamp(0.0, 1.0);
+        let radius = RIPPLE_RADIUS.start
+            + (RIPPLE_RADIUS.end - RIPPLE_RADIUS.start)
+                * crate::state::ease_out(progress.into()) as f32;
+        let ring = PathBuilder::from_circle(0.0, 0.0, radius)?;
+        let fade = 1.0 - progress;
+        pixmap.fill_path(
+            &ring,
+            &solid(look.fill, 0.22 * fade),
+            FillRule::Winding,
+            points,
+            None,
+        );
+        let stroke = Stroke {
+            width: 2.0,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&ring, &solid(look.fill, 0.9 * fade), &stroke, points, None);
+    }
+    if look.pressed {
+        let disc = PathBuilder::from_circle(0.0, 0.0, 12.0)?;
+        pixmap.fill_path(
+            &disc,
+            &solid(look.fill, 0.35),
+            FillRule::Winding,
+            points,
+            None,
+        );
+    }
+
+    let arrow = arrow()?;
+    let canvas = points.pre_scale(ARROW_SCALE, ARROW_SCALE);
+    let mut stroke = Stroke {
+        width: 8.0,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    // A faint dark edge keeps the white outline readable on white.
+    pixmap.stroke_path(&arrow, &solid([0, 0, 0], 0.28), &stroke, canvas, None);
+    pixmap.fill_path(
+        &arrow,
+        &solid(look.fill, 1.0),
+        FillRule::Winding,
+        canvas,
+        None,
+    );
+    stroke.width = 5.0;
+    pixmap.stroke_path(&arrow, &solid([255; 3], 1.0), &stroke, canvas, None);
 
     if let (Some((font, label)), Some(badge_width)) = (&label, badge_width) {
         let badge_left = left + BADGE_CENTER_X * scale - badge_width / 2.0;
@@ -317,7 +386,10 @@ pub(crate) fn rasterize(look: &Look, atlas: &Atlas) -> Option<Raster> {
     }
 
     if look.alpha < 1.0 {
-        fade(&mut pixmap, look.alpha);
+        let alpha = (look.alpha.max(0.0) * 256.0) as u16;
+        for channel in pixmap.data_mut() {
+            *channel = ((u16::from(*channel) * alpha) >> 8) as u8;
+        }
     }
     Some(Raster {
         width,
@@ -351,17 +423,13 @@ mod tests {
 
     fn look(scale: f32) -> Look {
         Look {
-            state: AgentCursorState::default(),
-            light: Light::default(),
             fill: session_fill("run-1"),
             label: None,
+            ripple: None,
+            pressed: false,
             alpha: 1.0,
             scale,
         }
-    }
-
-    fn draw(look: &Look) -> Raster {
-        rasterize(look, &Atlas::new(look.scale).unwrap()).unwrap()
     }
 
     fn pixel(raster: &Raster, x: f32, y: f32, scale: f32) -> [u8; 4] {
@@ -378,15 +446,12 @@ mod tests {
     #[test]
     fn the_arrow_scales_with_the_display_and_stays_in_a_small_tile() {
         for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
-            let raster = draw(&look(scale));
-            assert!(
-                raster.width as f32 <= 2.0 * REACH_SIDE * scale + 2.0,
-                "{scale}"
-            );
-            assert!(raster.height as f32 <= (REACH_UP + REACH_DOWN) * scale + 2.0);
-            let [r, g, b, a] = pixel(&raster, 3.0, 12.0, scale);
-            assert!(a == 255 && crate::is_body_color([r, g, b]), "{scale}");
-            assert_eq!(pixel(&raster, -20.0, -10.0, scale), [0; 4], "{scale}");
+            let raster = rasterize(&look(scale)).unwrap();
+            assert!(raster.width as f32 <= 2.0 * REACH * scale + 2.0, "{scale}");
+            assert!(raster.height as f32 <= (REACH + ARROW_BOTTOM) * scale + 2.0);
+            let [r, g, b] = session_fill("run-1");
+            assert_eq!(pixel(&raster, 3.0, 9.0, scale), [r, g, b, 255], "{scale}");
+            assert_eq!(pixel(&raster, -20.0, -20.0, scale), [0; 4], "{scale}");
             // Nothing reaches the tile's edge, so nothing was cut off.
             let row = raster.width as usize * 4;
             let last = raster.pixels.len() - row;
@@ -396,11 +461,15 @@ mod tests {
     }
 
     #[test]
-    fn the_light_of_a_click_and_the_label_add_pixels() {
-        let plain = painted(&draw(&look(1.0)));
+    fn the_ripple_the_pressed_disc_and_the_label_add_pixels() {
+        let plain = painted(&rasterize(&look(1.0)).unwrap());
         for change in [
             Look {
-                light: crate::state::breath(35.0),
+                ripple: Some(0.5),
+                ..look(1.0)
+            },
+            Look {
+                pressed: true,
                 ..look(1.0)
             },
             Look {
@@ -408,7 +477,7 @@ mod tests {
                 ..look(1.0)
             },
         ] {
-            assert!(painted(&draw(&change)) > plain, "{change:?}");
+            assert!(painted(&rasterize(&change).unwrap()) > plain, "{change:?}");
         }
     }
 
@@ -420,7 +489,7 @@ mod tests {
                 fill,
                 ..look(2.0)
             };
-            draw(&look)
+            rasterize(&look).unwrap()
         };
         let (a, b) = (named(session_fill("run-1")), named(session_fill("run-2")));
         assert_ne!(a.pixels, b.pixels);
@@ -434,7 +503,7 @@ mod tests {
             .chunks_exact(4)
             .filter(|p| p[..] == [255; 4])
             .count();
-        let none = draw(&look(2.0));
+        let none = rasterize(&look(2.0)).unwrap();
         let outline = none
             .pixels
             .chunks_exact(4)
@@ -449,29 +518,32 @@ mod tests {
     #[test]
     fn the_widest_label_fits_the_widest_pill() {
         for text in ["W".repeat(200), "word ".repeat(40), "漢".repeat(60)] {
-            let raster = draw(&Look {
+            let raster = rasterize(&Look {
                 label: Some(text),
                 ..look(1.0)
-            });
+            })
+            .unwrap();
             assert!(raster.width as f32 <= BADGE_MAX_WIDTH + 2.0 * BADGE_CENTER_X + 6.0);
         }
     }
 
     #[test]
     fn a_fading_cursor_stays_premultiplied_and_ends_empty() {
-        let half = draw(&Look {
+        let half = rasterize(&Look {
             alpha: 0.5,
             ..look(1.0)
-        });
+        })
+        .unwrap();
         assert!(half
             .pixels
             .chunks_exact(4)
             .all(|p| p[..3].iter().all(|c| *c <= p[3])));
-        assert_eq!(pixel(&half, 3.0, 12.0, 1.0)[3], 127);
-        let gone = draw(&Look {
+        assert_eq!(pixel(&half, 3.0, 9.0, 1.0)[3], 127);
+        let gone = rasterize(&Look {
             alpha: 0.0,
             ..look(1.0)
-        });
+        })
+        .unwrap();
         assert_eq!(painted(&gone), 0);
     }
 

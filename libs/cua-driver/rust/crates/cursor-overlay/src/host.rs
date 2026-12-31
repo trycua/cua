@@ -18,7 +18,6 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use cua_driver_contract::CursorAction;
 use cua_driver_core::agent_cursor::{
     overlay_suppressed, OverlayHostState, OverlayHostTracker, OverlayUnavailableReason,
     DEFAULT_OVERLAY_STARTUP_TIMEOUT,
@@ -26,10 +25,9 @@ use cua_driver_core::agent_cursor::{
 use cua_driver_core::cursor_events::{install_cursor_event_sink, CursorEvent};
 use cua_driver_core::session;
 
-use crate::art::Atlas;
 use crate::raster::{rasterize, sane_scale, session_fill, Look, Pose, Raster, Tile};
 use crate::settings::{self, BadgeMode};
-use crate::state::{Activity, AgentCursorState, CursorState, Cursors, Light};
+use crate::state::{Activity, CursorState, Cursors};
 use crate::{CursorConfig, OverlayCommand, SessionKey};
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -103,12 +101,6 @@ pub trait OverlaySurface {
     /// Native ids of the windows this surface owns now, for capture filters,
     /// window lists and focus guards to leave out.
     fn excluded_window_ids(&self) -> Vec<u64>;
-
-    /// Whether the user asked the system for less motion, now. A platform
-    /// whose setting the driver cannot read says no.
-    fn prefers_reduced_motion(&self) -> bool {
-        false
-    }
 }
 
 /// A surface that shows nothing, for tests that need a working overlay.
@@ -226,7 +218,7 @@ impl OverlayHost {
         let mut model = lock(&self.model);
         if model.is_none() {
             *model = Some(Model {
-                cursors: Cursors::new(config.reduced_motion.applies(false), config.idle_hide_ms),
+                cursors: Cursors::new(config.reduced_motion, config.idle_hide_ms),
                 config,
                 at: Instant::now(),
             });
@@ -349,8 +341,7 @@ impl OverlayHost {
         }
     }
 
-    /// Read the display layout and settings again, however new the last ones
-    /// are.
+    /// Read the display layout again, however new the last one is.
     pub fn displays_changed(&self) {
         self.moved_displays.store(true, Ordering::Release);
         self.wake();
@@ -442,23 +433,9 @@ impl OverlayHost {
             CursorEvent::SetSessionLabelVisible { session, visible } => {
                 (session, OverlayCommand::SetSessionLabelVisible(visible))
             }
-            CursorEvent::Action { session, doing } => (session, work(doing)),
+            CursorEvent::Action { session } => (session, OverlayCommand::Touch),
         };
         self.send(&session, command);
-    }
-}
-
-/// How a cursor shows that its session began (or, for `None`, ended) an action.
-fn work(doing: Option<CursorAction>) -> OverlayCommand {
-    match doing {
-        None => OverlayCommand::EndWork,
-        Some(CursorAction::Text | CursorAction::Key) => {
-            OverlayCommand::BeginWork(AgentCursorState::Typing)
-        }
-        // Sessions, permissions and settings are not work on the desktop:
-        // they read state but do not act on it visibly.
-        Some(CursorAction::Idle | CursorAction::System) => OverlayCommand::Touch,
-        Some(_) => OverlayCommand::BeginWork(AgentCursorState::Active),
     }
 }
 
@@ -497,8 +474,8 @@ struct Sprite {
     at: (f64, f64),
     pin: Option<u64>,
     pose: Pose,
-    state: AgentCursorState,
-    light: Light,
+    ripple: Option<f64>,
+    pressed: bool,
     alpha: f64,
 }
 
@@ -508,8 +485,6 @@ struct HostThread {
     surface: Option<Box<dyn OverlaySurface>>,
     displays: Vec<Display>,
     cache: HashMap<SessionKey, Cached>,
-    /// The artwork for every display scale in use.
-    atlases: Vec<Atlas>,
     serial: u64,
     shown: Vec<Tile>,
     concealed: bool,
@@ -528,7 +503,6 @@ impl HostThread {
             surface: None,
             displays: Vec::new(),
             cache: HashMap::new(),
-            atlases: Vec::new(),
             serial: 0,
             shown: Vec::new(),
             concealed: false,
@@ -619,14 +593,14 @@ impl HostThread {
         {
             return Ok(Some(due - started));
         }
-        let (activity, next_change, sprites) = {
+        let (activity, next_fade, sprites) = {
             let mut model = lock(&self.host.model);
             let Some(model) = model.as_mut() else {
                 return Ok(None);
             };
             (
                 model.step(),
-                model.cursors.next_change(),
+                model.cursors.next_fade(),
                 sprites(&model.cursors),
             )
         };
@@ -649,14 +623,12 @@ impl HostThread {
         if activity == Activity::Animating {
             return Ok(Some(FRAME.saturating_sub(started.elapsed())));
         }
-        let change = next_change.map(Duration::from_secs_f64);
+        let fade = next_fade.map(Duration::from_secs_f64);
         if showing && self.restacks > 0 {
             self.restacks -= 1;
-            return Ok(Some(
-                change.map_or(RESTACK_AFTER, |at| at.min(RESTACK_AFTER)),
-            ));
+            return Ok(Some(fade.map_or(RESTACK_AFTER, |at| at.min(RESTACK_AFTER))));
         }
-        Ok(change)
+        Ok(fade)
     }
 
     /// Give the surface a frame, reopening a lost one once.
@@ -695,15 +667,6 @@ impl HostThread {
                         .map_err(|_| OverlayUnavailableReason::NoDisplay)?
                 }
             };
-            self.atlases.retain(|atlas| {
-                self.displays
-                    .iter()
-                    .any(|d| artwork_scale(d) == atlas.scale())
-            });
-            let system = self.surface()?.prefers_reduced_motion();
-            if let Some(model) = lock(&self.host.model).as_mut() {
-                model.cursors.reduced_motion = model.config.reduced_motion.applies(system);
-            }
         }
         let mut cache = std::mem::take(&mut self.cache);
         let tiles = sprites
@@ -727,15 +690,15 @@ impl HostThread {
         let look = Look {
             fill: sprite.pose.fill,
             label: sprite.pose.label.clone(),
-            state: sprite.state,
-            light: sprite.light,
+            ripple: sprite.ripple.map(|progress| progress as f32),
+            pressed: sprite.pressed,
             alpha: sprite.alpha as f32,
-            scale: artwork_scale(&display),
+            scale: sane_scale(display.scale) as f32,
         };
         let cached = match cached.filter(|cached| cached.look == look) {
             Some(cached) => cached,
             None => {
-                let mut raster = rasterize(&look, self.atlas(look.scale)?)?;
+                let mut raster = rasterize(&look)?;
                 self.serial += 1;
                 Cached {
                     pixels: Arc::new(std::mem::take(&mut raster.pixels)),
@@ -762,22 +725,6 @@ impl HostThread {
         let on_screen = self.displays.iter().any(|display| display.shows(&tile));
         on_screen.then_some((tile, cached))
     }
-
-    fn atlas(&mut self, scale: f32) -> Option<&Atlas> {
-        let known = self.atlases.iter().position(|a| a.scale() == scale);
-        let index = match known {
-            Some(index) => index,
-            None => {
-                self.atlases.push(Atlas::new(scale)?);
-                self.atlases.len() - 1
-            }
-        };
-        self.atlases.get(index)
-    }
-}
-
-fn artwork_scale(display: &Display) -> f32 {
-    sane_scale(display.scale) as f32
 }
 
 /// Copy what is visible out of the model, so painting never holds its lock.
@@ -802,8 +749,8 @@ fn sprites(cursors: &Cursors) -> Vec<Sprite> {
                     clicks: cursor.clicks,
                     acted: cursor.acted,
                 },
-                state: cursor.state(),
-                light: cursor.light(cursors.reduced_motion),
+                ripple: cursor.ripple(),
+                pressed: cursor.pressed,
                 alpha,
                 session: session.clone(),
             })
@@ -814,7 +761,6 @@ fn sprites(cursors: &Cursors) -> Vec<Sprite> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ReducedMotion;
     use std::sync::atomic::AtomicUsize;
     use OverlayCommand::*;
 
@@ -826,7 +772,6 @@ mod tests {
         synced: AtomicUsize,
         fail_next: AtomicBool,
         send_on_open: AtomicBool,
-        reduced_motion: AtomicBool,
         host: OnceLock<&'static OverlayHost>,
     }
 
@@ -857,10 +802,6 @@ mod tests {
         fn excluded_window_ids(&self) -> Vec<u64> {
             vec![7, 8]
         }
-
-        fn prefers_reduced_motion(&self) -> bool {
-            self.0.reduced_motion.load(Ordering::Acquire)
-        }
     }
 
     impl Screen {
@@ -887,7 +828,7 @@ mod tests {
     fn configured(config: CursorConfig) -> &'static OverlayHost {
         let host: &'static OverlayHost = Box::leak(Box::default());
         *lock(&host.model) = Some(Model {
-            cursors: Cursors::new(config.reduced_motion.applies(false), config.idle_hide_ms),
+            cursors: Cursors::new(config.reduced_motion, config.idle_hide_ms),
             config,
             at: Instant::now(),
         });
@@ -998,120 +939,6 @@ mod tests {
         assert!(glide.iter().all(|tile| tile.serial == glide[0].serial));
         assert!(glide.iter().all(|tile| tile.width * tile.height < 64 * 64));
         assert!(glide.windows(2).all(|pair| pair[1].x >= pair[0].x));
-    }
-
-    #[test]
-    fn a_click_lights_the_cursor_and_ends_on_the_pixels_it_began_with() {
-        let (host, screen) = running(CursorConfig::default());
-        host.send("breath", SnapTo { x: 100.0, y: 100.0 });
-        let rest = screen.settled().remove(0);
-        std::thread::sleep(RESTED);
-        let before = screen.frames();
-        host.send("breath", ClickPulse { x: 100.0, y: 100.0 });
-        let after = screen.settled().remove(0);
-        assert_eq!(after.pixels, rest.pixels);
-        let frames = lock(&screen.frames);
-        let lit = frames[before..].iter().map(|tiles| &tiles[0]);
-        assert!(lit.clone().any(|tile| tile.pixels != rest.pixels));
-        // Its light stays in the tile, so the hotspot never moves.
-        assert!(lit
-            .clone()
-            .all(|tile| (tile.x, tile.width) == (rest.x, rest.width)));
-    }
-
-    #[test]
-    fn a_frame_of_a_click_reuses_the_artwork_of_the_last_one() {
-        let host = configured(CursorConfig::default());
-        let mut thread = HostThread::new(host, Box::new(Blank::open));
-        thread.displays = vec![Display {
-            x: 0.0,
-            y: 0.0,
-            width: 1000.0,
-            height: 800.0,
-            scale: 2.0,
-            pixels_per_unit: 2.0,
-        }];
-        let mut cursors = Cursors::new(false, 0.0);
-        cursors.apply("reuse", ClickPulse { x: 10.0, y: 10.0 });
-        let mut serials = Vec::new();
-        let mut drawn = Vec::new();
-        while cursors.step(FRAME.as_secs_f64()) == Activity::Animating {
-            let tiles = thread.tiles(sprites(&cursors)).unwrap();
-            serials.push(tiles[0].serial);
-            drawn.push(thread.atlases[0].drawn());
-        }
-        assert_eq!(serials.len(), 15, "260 ms at 60 frames a second");
-        assert!(serials.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(thread.atlases.len(), 1);
-        // The idle and active arrows, the glow and the flash, all in the first.
-        assert!(drawn.iter().all(|count| *count == 4), "{drawn:?}");
-    }
-
-    #[test]
-    fn reduced_motion_follows_the_system_unless_it_is_set() {
-        for (setting, system, reduced) in [
-            (ReducedMotion::Auto, false, false),
-            (ReducedMotion::Auto, true, true),
-            (ReducedMotion::On, false, true),
-            (ReducedMotion::Off, true, false),
-        ] {
-            let (host, screen) = running(CursorConfig {
-                reduced_motion: setting,
-                ..CursorConfig::default()
-            });
-            screen.reduced_motion.store(system, Ordering::Release);
-            host.send("motion", SnapTo { x: 100.0, y: 100.0 });
-            screen.settled();
-            let now = || lock(&host.model).as_ref().unwrap().cursors.reduced_motion;
-            assert_eq!(now(), reduced, "{setting:?}, system {system}");
-            // The system's setting changes under a resting cursor.
-            screen.reduced_motion.store(!system, Ordering::Release);
-            host.displays_changed();
-            screen.settled();
-            assert_eq!(now(), setting.applies(!system));
-        }
-    }
-
-    #[test]
-    fn a_cursor_shows_what_its_session_does() {
-        let host = configured(CursorConfig::default());
-        let state = || host.read("doing", CursorState::state).unwrap();
-        let act = |doing| {
-            let session = "doing".into();
-            host.on_event(CursorEvent::Action { session, doing });
-        };
-        act(Some(CursorAction::System));
-        assert_eq!(state(), AgentCursorState::Idle);
-        for (action, shown) in [
-            (CursorAction::Click, AgentCursorState::Active),
-            (CursorAction::Observe, AgentCursorState::Active),
-            (CursorAction::Text, AgentCursorState::Typing),
-            (CursorAction::Key, AgentCursorState::Typing),
-        ] {
-            act(Some(action));
-            assert_eq!(state(), shown, "{action:?}");
-        }
-        host.send("doing", SetState(Some(AgentCursorState::Approval)));
-        act(None);
-        assert_eq!(state(), AgentCursorState::Approval);
-    }
-
-    #[test]
-    fn reduced_motion_pin_renders_the_cursor_on_the_first_frame() {
-        use crate::state::still_breath;
-        let mut cursors = Cursors::new(true, 0.0);
-        cursors.apply("pin", PinAbove(42));
-        cursors.apply("pin", MoveTo { x: 100.0, y: 100.0 });
-        cursors.apply("pin", ClickPulse { x: 100.0, y: 100.0 });
-        let visible = sprites(&cursors);
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].pin, Some(42));
-        assert_eq!(cursors.step(FRAME.as_secs_f64()), Activity::Animating);
-        let after = sprites(&cursors);
-        assert_eq!(after[0].pin, Some(42));
-        let ms = FRAME.as_secs_f64() * 1000.0;
-        assert_eq!(after[0].light, still_breath(ms));
-        assert!(after[0].light.still > 0.0);
     }
 
     #[test]

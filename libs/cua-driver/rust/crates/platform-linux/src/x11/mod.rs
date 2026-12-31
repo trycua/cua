@@ -776,11 +776,12 @@ const UNATTRIBUTED_OWNER: &str = "the client publishes no _NET_WM_PID and the X 
 X-Resource extension could not attribute it to a local process: XRes 1.2 is unavailable, \
 the client is remote or forwarded, or the server is outside this PID namespace";
 
-/// Owner pid of client-list toplevels: `_NET_WM_PID` when published, else
-/// the X-Resource `LocalClientPID` of the connection that created the window,
-/// subject to the fail-closed rules in [`crate::x11_client_pid`]. The XRes
-/// probe runs at most once per connection and only for windows that lack
-/// `_NET_WM_PID`.
+/// Owner pid of client-list toplevels: the X-Resource `LocalClientPID` of the
+/// connection that created the window, else `_NET_WM_PID` when published,
+/// subject to the fail-closed rules in [`crate::x11_client_pid`]. X-Resource
+/// names the host process even when an app runs in its own PID namespace
+/// (Flatpak, unshare), where `_NET_WM_PID` holds a PID from inside it.
+/// The XRes probe runs at most once per connection.
 struct OwnerResolver<'c> {
     conn: &'c RustConnection,
     xres: std::cell::OnceCell<bool>,
@@ -797,16 +798,16 @@ impl<'c> OwnerResolver<'c> {
     }
 
     fn owner_pid(&self, window: Window) -> Option<u32> {
-        self.resolve(window, pid_property(self.conn, window).ok()?)
+        let reply = pid_property(self.conn, window).ok()?;
+        self.resolve(window, reply)
     }
 
-    // Only a successful property reply can fall through to XRes. A lookup
-    // error (e.g. BadWindow) must leave the owner unknown.
+    // Only a successful property reply can lead to an owner. A lookup error
+    // (e.g. BadWindow) must leave the owner unknown.
     fn resolve(&self, window: Window, reply: GetPropertyReply) -> Option<u32> {
-        reply
-            .value32()
-            .and_then(|mut i| i.next())
-            .or_else(|| self.xres_pid(window))
+        choose_window_owner_pid(self.xres_pid(window), || {
+            reply.value32().and_then(|mut i| i.next())
+        })
     }
 
     fn xres_pid(&self, window: Window) -> Option<u32> {
@@ -867,6 +868,15 @@ impl<'c> OwnerResolver<'c> {
         self.conn.get_window_attributes(window).ok()?.reply().ok()?;
         Some(pid)
     }
+}
+
+/// Prefer the X-Resource owner, which is a host PID, over `_NET_WM_PID`,
+/// which a sandboxed app writes with the PID from its own namespace.
+fn choose_window_owner_pid(
+    xres: Option<u32>,
+    property: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    xres.or_else(property)
 }
 
 /// `WM_CLIENT_MACHINE`, `None` when unset. Errors when the window is gone.
@@ -1095,6 +1105,20 @@ mod tests {
         }
         assert!(valid_wm_state(&[1, 0]));
         assert!(valid_wm_state(&[3, 0]));
+    }
+
+    #[test]
+    fn the_xres_owner_pid_wins_over_a_sandbox_pid_in_the_property() {
+        let property = std::cell::Cell::new(false);
+        let owner = choose_window_owner_pid(Some(7096), || {
+            property.set(true);
+            Some(2)
+        });
+        assert_eq!(owner, Some(7096));
+        assert!(!property.get());
+
+        assert_eq!(choose_window_owner_pid(None, || Some(7081)), Some(7081));
+        assert_eq!(choose_window_owner_pid(None, || None), None);
     }
 
     #[test]

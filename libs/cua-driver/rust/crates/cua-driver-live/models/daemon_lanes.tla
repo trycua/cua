@@ -37,7 +37,8 @@ Reap == /\ phase = "lost"
         /\ Mutation # "stuck" \/ pending = {}
         /\ phase' = "closed"
         /\ handles' = IF Mutation = "leak" THEN handles ELSE {}
-        /\ pending' = {} /\ writing' = 0 /\ reading' = 0
+        /\ pending' = IF Mutation = "keep_call" THEN pending \ {2} ELSE {}
+        /\ writing' = 0 /\ reading' = 0
         /\ UNCHANGED <<peer,finished,stopped,events,serial,seq,generation,
                        left,right,want,a,b,torn>>
 

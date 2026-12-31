@@ -27,7 +27,10 @@ use crate::{
     window_change_detector::{Snapshot, WindowChangeDetector},
     windows::OnScreenWindows,
 };
-use cua_driver_core::os::{AfterRelease, Refusal, RefusalCode};
+use cua_driver_core::{
+    desktop_state::{DesktopMode, Dispatch, Window},
+    os::{AfterRelease, Refusal, RefusalCode},
+};
 use std::{
     cell::Cell,
     time::{Duration, Instant},
@@ -102,10 +105,15 @@ pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
         WindowChangeDetector::snapshot_without_suppression_with_windows(prior, &mut windows)
     };
     let fronting = typing.map(|_| await_typing(pid, apps::frontmost_pid()));
+    let shared = Dispatch::current().shares_foreground(Window {
+        pid: pid as u32,
+        id: window.into(),
+    });
     let browser = typing
         .filter(|_| !target.hid && is_browser_pid(pid))
-        .map(|keep_field| BrowserActivation::enter(pid, window, keep_field));
-    let hold = ForegroundHold::acquire(target)
+        .map(|keep_field| BrowserActivation::enter(pid, window, keep_field, shared));
+    let activate = (shared && browser.is_some()).then_some(BrowserActivation::activate as fn(_, _));
+    let hold = ForegroundHold::acquire(target, activate)
         .map_err(|error| unavailable(error).target(pid as u32, u64::from(window)))?;
     Ok(Guard {
         hold: Some(hold),
@@ -240,26 +248,36 @@ struct BrowserActivation {
 }
 
 impl BrowserActivation {
-    fn enter(pid: i32, window_id: u32, keep_focused_field: bool) -> Self {
+    fn enter(pid: i32, window_id: u32, keep_focused_field: bool, shared: bool) -> Self {
         let field = keep_focused_field
             .then(|| focused_element_in_window(pid, window_id))
             .flatten();
         let selection = field
             .as_ref()
             .and_then(|field| unsafe { copy_range_attr(**field, SELECTED_RANGE) });
+        // In a batch the request must save the original front *before*
+        // Cocoa activation. Only the field selection belongs to this step.
         let activation = Self {
-            previous_pid: KEY_FOCUS.prior().filter(|previous| *previous != pid),
+            previous_pid: if shared {
+                None
+            } else {
+                KEY_FOCUS.prior().filter(|previous| *previous != pid)
+            },
             field,
             selection,
         };
-        if !cua_driver_core::desktop_state::DesktopMode::foreground() {
-            let already_front = skylight::front_process_matches(pid, window_id) == Some(true)
-                && crate::ax::bindings::focused_window_id_of_pid(pid)
-                    .is_some_and(|window| window.own == window_id);
-            let confirmed = front::borrow(pid, window_id);
-            await_front_settled(pid, window_id, front_hold(already_front, confirmed));
+        if !shared && !DesktopMode::foreground() {
+            Self::activate(pid, window_id);
         }
         activation
+    }
+
+    fn activate(pid: i32, window_id: u32) {
+        let already_front = skylight::front_process_matches(pid, window_id) == Some(true)
+            && crate::ax::bindings::focused_window_id_of_pid(pid)
+                .is_some_and(|window| window.own == window_id);
+        let confirmed = front::borrow(pid, window_id);
+        await_front_settled(pid, window_id, front_hold(already_front, confirmed));
     }
 
     fn refocus_field(&self) {

@@ -247,6 +247,9 @@ impl BackgroundPixelFocus {
         // better: the prologue causes one, and the target must handle the input while it is active.
         strict_timer::wait(std::time::Duration::from_millis(50));
         apps::invalidate_frontmost_pid_cache();
+        if !crate::focus_steal::can_restore(user, self.prior_key_wid) {
+            return apps::frontmost_pid_fresh();
+        }
         let observed_front = apps::frontmost_pid_fresh();
         let reactivated = observed_front == Some(self.pid)
             && self

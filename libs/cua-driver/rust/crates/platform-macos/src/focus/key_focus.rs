@@ -115,6 +115,9 @@ pub trait KeyFocusNative: Sync {
     /// so an app switch may be theirs.
     fn user_switched(&self) -> bool;
 
+    /// Whether this prior app or window may be activated on handback.
+    fn can_restore(&self, pid: i32, window: Option<u32>) -> bool;
+
     /// Make `window` of `pid` frontmost and key.
     fn return_key(&self, pid: i32, window: u32) -> bool;
     /// Ask for `pid` to be activated, a request the system may ignore.
@@ -423,7 +426,10 @@ impl KeyFocus {
         known_front: Option<i32>,
     ) -> bool {
         let current = known_front.or_else(|| self.native.frontmost());
-        if current != Some(front) || !self.raised(target, front) {
+        if current != Some(front)
+            || !self.raised(target, front)
+            || !self.native.can_restore(front, None)
+        {
             return false;
         }
         let restored = self.native.raise(front) || self.native.activate(front, true);
@@ -474,6 +480,9 @@ impl KeyFocus {
         let started = Instant::now();
         // Front the exact window first: activating the app is only a request.
         let window = self.native.key_window(front);
+        if !self.native.can_restore(front, window) {
+            return (false, current);
+        }
         let restored = window.is_some_and(|window| self.native.return_key(front, window))
             && self.native.front_process() == Some(front);
         if !restored {
@@ -508,7 +517,9 @@ impl KeyFocus {
         self.state().activation_changed(
             pid,
             move || self.native.user_switched(),
-            move || self.native.frontmost(),
+            move |prior| {
+                self.native.can_restore(prior, None) && self.native.frontmost() == Some(pid)
+            },
             move |prior| {
                 self.with_keys(|keys| keys.undone.activations += 1);
                 self.native.activate(prior, false);
@@ -684,6 +695,7 @@ pub(super) mod tests {
         pub(in crate::focus) key: Option<i32>,
         pub(in crate::focus) stack: WindowStack,
         pub(in crate::focus) user_switched: bool,
+        unsafe_prior: Option<i32>,
         /// Whether fronting an exact window works.
         pub(in crate::focus) obeys: bool,
         menu: bool,
@@ -746,6 +758,7 @@ pub(super) mod tests {
                 key: Some(USER),
                 stack: stack(&[win(USER, true, 5), win(TARGET, true, 3)]),
                 user_switched: false,
+                unsafe_prior: None,
                 obeys: true,
                 menu: false,
                 thefts: Vec::new(),
@@ -809,6 +822,9 @@ pub(super) mod tests {
         }
         fn user_switched(&self) -> bool {
             self.desk().user_switched
+        }
+        fn can_restore(&self, pid: i32, _: Option<u32>) -> bool {
+            self.desk().unsafe_prior != Some(pid)
         }
         fn return_key(&self, pid: i32, _: u32) -> bool {
             self.call(format!("return_key {pid}"));
@@ -926,6 +942,28 @@ pub(super) mod tests {
         fake.desk().front = Some(TARGET);
         let unread = || panic!("the app in front needs no window order");
         assert!(!guard.menu_would_raise(TARGET, 3, unread));
+    }
+
+    #[test]
+    fn a_hud_is_never_reactivated_and_detached_callbacks_recheck_on_dispatch() {
+        let (fake, guard) = desk();
+        let undo = || UndoWatch::arm_on(|| guard.desktop());
+        let lease = guard.state().suppress(Some(TARGET), None, USER, undo());
+        guard.detach(Some(lease), Instant::now() + Duration::from_secs(30));
+        fake.desk().front = Some(TARGET);
+        let queued = guard.activated(TARGET).unwrap();
+        fake.desk().unsafe_prior = Some(USER);
+        queued();
+        assert!(!guard.revert(TARGET, USER, &undo()));
+        assert!(fake.desk().calls.is_empty());
+
+        fake.desk().unsafe_prior = None;
+        let queued = guard.activated(TARGET).unwrap();
+        guard.end_detached();
+        queued();
+        assert!(fake.desk().calls.is_empty());
+        assert!(guard.revert(TARGET, USER, &undo()));
+        assert_eq!(fake.desk().front, Some(USER));
     }
 
     #[test]

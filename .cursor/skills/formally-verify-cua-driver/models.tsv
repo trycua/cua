@@ -19,6 +19,10 @@ serve_drain.tla	serve_drain.cfg	pass
 serve_drain.tla	serve_drain_windows.cfg	SD1
 foreground_restore.tla	foreground_restore.cfg	FR1
 foreground_restore.tla	foreground_restore_fixed.cfg	pass
+foreground_restore.tla	foreground_restore_per_step.cfg	OneTurn
+foreground_restore.tla	foreground_restore_hud.cfg	SafePrior
+foreground_restore.tla	foreground_restore_drop.cfg	FR2
+foreground_restore.tla	foreground_restore_keep_watch.cfg	NoLateWatch
 invoke_menu_cancel.tla	invoke_menu_cancel.cfg	MC2
 invoke_menu_cancel.tla	invoke_menu_cancel_fixed.cfg	pass
 invoke_menu_cancel.tla	invoke_menu_cancel_pre6953.cfg	MC1
@@ -171,6 +175,7 @@ cua-driver-live/desktop_watch.tla	desktop_watch_any_close.cfg	CurrentHint
 cua-driver-live/daemon_lanes.tla	daemon_lanes.cfg	pass
 cua-driver-live/daemon_lanes.tla	daemon_lanes_skip_auth.cfg	Authenticated
 cua-driver-live/daemon_lanes.tla	daemon_lanes_leak.cfg	Clean
+cua-driver-live/daemon_lanes.tla	daemon_lanes_keep_call.cfg	Clean
 cua-driver-live/daemon_lanes.tla	daemon_lanes_reorder.cfg	Ordered
 cua-driver-live/daemon_lanes.tla	daemon_lanes_queue_stop.cfg	StopReady
 cua-driver-live/daemon_lanes.tla	daemon_lanes_fifo.cfg	Independent

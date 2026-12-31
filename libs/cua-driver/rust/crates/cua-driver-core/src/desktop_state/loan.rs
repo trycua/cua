@@ -474,6 +474,15 @@ impl Dispatch {
         self.on_loan(|loan| (loan.mode, loan.target))
     }
 
+    pub(crate) fn yield_foreground_unless(&self, next: Option<Window>) {
+        self.on_loan(|loan| {
+            if loan.mode != Mode::Background && Some(loan.target) != next {
+                loan.yield_focus();
+                desktop().notify();
+            }
+        });
+    }
+
     /// Check cancellation without extending the native input idle deadline.
     /// An activation can race the deadline worker while still Acquiring.
     pub fn check(&self) -> Result<()> {
@@ -482,7 +491,8 @@ impl Dispatch {
             .map_or(Ok(()), |owner| owner.check(self.mode))
     }
 
-    pub(crate) fn stopped(&self) -> Option<&'static str> {
+    /// A latched interruption, read without taking the desktop lock.
+    pub fn stopped(&self) -> Option<&'static str> {
         self.owner.as_ref()?.stopped.get().copied()
     }
 

@@ -119,6 +119,10 @@ impl KeyFocusNative for WindowServer {
         crate::hid_activity::user_switched_recently()
     }
 
+    fn can_restore(&self, pid: i32, window: Option<u32>) -> bool {
+        crate::focus_steal::can_restore(pid, window)
+    }
+
     /// The way the foreground tools front an exact window: a user-generated
     /// front request plus the make-key records.
     fn return_key(&self, pid: i32, window: u32) -> bool {

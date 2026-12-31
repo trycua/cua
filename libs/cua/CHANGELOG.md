@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.36.33](https://github.com/trycua/cua/compare/cua-sdk-v0.36.32...cua-sdk-v0.36.33) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-agents:** do not skip event data when read_page is called with max=0 ([#11682](https://github.com/trycua/cua/issues/11682)) ([ece4dae](https://github.com/trycua/cua/commit/ece4dae222c69ba6ad6a2139a98b8ebbedf604b2))
+* **cua-cli:** check ZIP format limits in ZipWriter before writing ([#11691](https://github.com/trycua/cua/issues/11691)) ([3c0ec8b](https://github.com/trycua/cua/commit/3c0ec8bc0219e6470bd6f3fe97b4dd9c4f8533f3))
+* **cua-compat:** keep accents, CJK and emoji whole in Modal and E2B logs ([#11672](https://github.com/trycua/cua/issues/11672)) ([e160613](https://github.com/trycua/cua/commit/e16061327b0f23735608755f4f25d9e0f209893e))
+* **cua-sdk:** add a group chat reply once when polls overlap ([#11665](https://github.com/trycua/cua/issues/11665)) ([c06f79b](https://github.com/trycua/cua/commit/c06f79b64e44023bacc29a8f1b030a4ceee8472c))
+* **cua-spaces:** parse bare-number sleep durations as seconds ([#11686](https://github.com/trycua/cua/issues/11686)) ([5a0a7b3](https://github.com/trycua/cua/commit/5a0a7b30054ce01f9dd06a2b0322c5d113d81777))
+* **cua-vmm:** keep multi-byte characters whole in container console logs ([#11679](https://github.com/trycua/cua/issues/11679)) ([880a53a](https://github.com/trycua/cua/commit/880a53afb9741b2f63acb4ed9f91efdf64e224d4))
+* **cua:** bound the queues of viewer input, media control and replica links ([#11655](https://github.com/trycua/cua/issues/11655)) ([2f7ef8e](https://github.com/trycua/cua/commit/2f7ef8e493abb6dac966bde9787057f8db03cc6e))
+
+
+### Performance Improvements
+
+* **cua-sdk:** read scrolled agent transcripts 7 times faster or more ([#11642](https://github.com/trycua/cua/issues/11642)) ([aa9f123](https://github.com/trycua/cua/commit/aa9f123f93ce8827112421b7931d2203da48655f))
+* **cua-spacesd,cua-compat:** find form upload boundaries 20 times faster ([#11624](https://github.com/trycua/cua/issues/11624)) ([ac45880](https://github.com/trycua/cua/commit/ac4588081a39e3f166f68bd22f3b6980181c40a7))
+* **cua-spaces:** read new thread messages 9 to 20 times faster ([#11649](https://github.com/trycua/cua/issues/11649)) ([5a243cb](https://github.com/trycua/cua/commit/5a243cba2e969e4e1e90a00d375e6ed2666051c2))
+* **cua-volume:** halve dirty-file lock contention on the mount's read path ([#11685](https://github.com/trycua/cua/issues/11685)) ([28bf833](https://github.com/trycua/cua/commit/28bf8330ba2fe61c356fad572c676ec6611bba5c))
+* **cua-volume:** scan agent files for secrets 4 to 8 times faster ([#11631](https://github.com/trycua/cua/issues/11631)) ([c1a0421](https://github.com/trycua/cua/commit/c1a04218e9497113c6ef37f885ee7d964d806d75))
+* **cua-volume:** scan agent files for secrets 4 to 8 times faster ([#11631](https://github.com/trycua/cua/issues/11631)) ([e3e7dfb](https://github.com/trycua/cua/commit/e3e7dfb6536085df237ab6044711e4a5f5defda4))
+
 ## [0.36.32](https://github.com/trycua/cua/compare/cua-sdk-v0.36.31...cua-sdk-v0.36.32) (2026-12-31)
 
 

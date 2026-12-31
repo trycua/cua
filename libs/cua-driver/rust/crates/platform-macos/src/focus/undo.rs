@@ -21,7 +21,29 @@ const ORDER_TAIL: Duration = Duration::from_millis(2500);
 // Some stacking changes have no native notification. Desktop events
 // wake the worker early. Polling is bounded to the background watch.
 const ORDER_POLL: Duration = Duration::from_millis(20);
+const ORDER_POLL_MAX: Duration = ORDER_TAIL;
 const MAX_RESTORES: u32 = 3;
+
+/// Compute the next idle poll deadline for `cua-order-watch`, backing off to
+/// `max(ORDER_POLL, 2 * last_scan_duration)` (capped at `ORDER_POLL_MAX`) when
+/// WindowServer scans are slow, while clamping idle tail waits to
+/// `order_until`. `DesktopState::epoch` changes still wake early.
+fn next_order_poll_deadline(
+    now: Instant,
+    last_scan_duration: Duration,
+    order_actions: usize,
+    order_until: Instant,
+) -> Instant {
+    let delay = last_scan_duration
+        .saturating_mul(2)
+        .clamp(ORDER_POLL, ORDER_POLL_MAX);
+    let next = now + delay;
+    if order_actions == 0 {
+        next.min(order_until)
+    } else {
+        next
+    }
+}
 
 /// Everything that may be undone now.
 #[derive(Default)]
@@ -214,6 +236,9 @@ impl KeyFocus {
 struct Order {
     target: i32,
     front: i32,
+    /// Most recently observed topmost ordinary window ID of `front`, used to
+    /// anchor targeted above-window queries instead of full-desktop scans.
+    front_anchor: Option<u32>,
     /// Also restore the window order (off when the user had put the target
     /// above their window before the action).
     raises: bool,
@@ -245,8 +270,7 @@ impl Rights {
             .is_some_and(|o| o.front == front && o.raises && o.is_live(now) && o.undo.is_armed())
     }
 
-    /// An action on `target` begins. Whether the order is restored, and
-    /// whether the caller must start the thread that does so.
+    #[cfg(test)]
     fn begin(
         &mut self,
         target: i32,
@@ -255,10 +279,25 @@ impl Rights {
         undo: UndoWatch,
         now: Instant,
     ) -> (bool, bool) {
+        self.begin_with_anchor(target, front, None, raises, undo, now)
+    }
+
+    /// An action on `target` begins. Whether the order is restored, and
+    /// whether the caller must start the thread that does so.
+    fn begin_with_anchor(
+        &mut self,
+        target: i32,
+        front: i32,
+        front_anchor: Option<u32>,
+        raises: bool,
+        undo: UndoWatch,
+        now: Instant,
+    ) -> (bool, bool) {
         let raises = raises || self.restores(target, front, now);
         let mut order = Order {
             target,
             front,
+            front_anchor,
             raises,
             undo,
             until: now + ORDER_TAIL,
@@ -272,14 +311,33 @@ impl Rights {
         order.actions += known.actions;
         if known.front == front {
             order.until = order.until.max(known.until);
+            order.front_anchor = front_anchor.or(known.front_anchor);
         }
         let watched = std::mem::replace(known, order).watched;
         (raises, !watched)
     }
 
+    /// The cached `front_anchor` for an active `(target, front)` order, if any.
+    fn anchor_for(&mut self, target: i32, front: i32, now: Instant) -> Option<u32> {
+        self.order(target)
+            .filter(|o| o.front == front && o.is_live(now))
+            .and_then(|o| o.front_anchor)
+    }
+
+    #[cfg(test)]
+    fn finish(&mut self, target: i32, front: i32, now: Instant) -> bool {
+        self.finish_with_anchor(target, front, None, now)
+    }
+
     /// An action on `target` ended, and its tail begins. Whether the caller
     /// must start a thread for it, as after a failed start.
-    fn finish(&mut self, target: i32, front: i32, now: Instant) -> bool {
+    fn finish_with_anchor(
+        &mut self,
+        target: i32,
+        front: i32,
+        front_anchor: Option<u32>,
+        now: Instant,
+    ) -> bool {
         // A running action keeps its order, whatever became of the thread.
         let Some(order) = self.order(target) else {
             return false;
@@ -287,6 +345,9 @@ impl Rights {
         order.actions -= 1;
         if order.front == front {
             order.until = order.until.max(now + ORDER_TAIL);
+            if front_anchor.is_some() {
+                order.front_anchor = front_anchor;
+            }
         }
         order.is_live(now) && !std::mem::replace(&mut order.watched, true)
     }
@@ -360,6 +421,7 @@ impl Spent {
 pub struct OrderWatch {
     target: i32,
     front: i32,
+    front_anchor: Option<u32>,
     raises: bool,
     undo: UndoWatch,
     ops: KeyFocus,
@@ -371,25 +433,52 @@ impl OrderWatch {
     /// caller just read WindowServer's frontmost process with no intervening
     /// focus mutation.
     pub fn finish_with_observed_front(mut self, observed_front: Option<i32>) {
-        self.finish_inner(observed_front);
+        self.finish_inner(observed_front, None);
     }
 
-    fn finish_inner(&mut self, observed_front: Option<i32>) {
+    /// Like [`Self::finish_with_observed_front`], seeding `front_anchor` when
+    /// the watch does not already have one so the live above-window raise check
+    /// can avoid a full-desktop scan.
+    pub fn finish_with_observed_front_and_anchor(
+        mut self,
+        observed_front: Option<i32>,
+        front_anchor: Option<u32>,
+    ) {
+        self.finish_inner(observed_front, front_anchor);
+    }
+
+    fn finish_inner(&mut self, observed_front: Option<i32>, front_anchor: Option<u32>) {
         if self.finished {
             return;
         }
         self.finished = true;
+        if self.front_anchor.is_none() {
+            self.front_anchor = front_anchor;
+        }
         let Self { target, front, .. } = *self;
         if self.undo.is_armed() {
             let (_, current) =
                 self.ops
                     .revert_observing_front(target, front, &self.undo, observed_front);
             if self.raises && self.undo.is_armed() {
-                self.ops.restore_raise_with_front(target, front, current);
+                // Always run the live anchored above-window check so silent
+                // stacking raises without native notifications are not missed.
+                self.ops.restore_raise_with_anchor(
+                    target,
+                    front,
+                    current,
+                    &mut self.front_anchor,
+                    None,
+                );
             }
         }
         let now = Instant::now();
-        let restart = self.ops.state().lock().rights.finish(target, front, now);
+        let restart = self.ops.state().lock().rights.finish_with_anchor(
+            target,
+            front,
+            self.front_anchor,
+            now,
+        );
         if restart {
             self.ops.watch_order(target);
         }
@@ -398,7 +487,7 @@ impl OrderWatch {
 
 impl Drop for OrderWatch {
     fn drop(&mut self) {
-        self.finish_inner(None);
+        self.finish_inner(None, None);
     }
 }
 
@@ -412,8 +501,11 @@ impl KeyFocus {
         stack: Option<&WindowStack>,
     ) -> OrderWatch {
         self.guard_order_with_raised(target, front, undo, || match stack {
-            Some(stack) => stack.raised(target, front),
-            None => self.raised(target, front),
+            Some(stack) => (
+                stack.raised(target, front),
+                stack.top_ordinary_window(front),
+            ),
+            None => self.raised_with_anchor(target, front, None),
         })
     }
 
@@ -422,14 +514,28 @@ impl KeyFocus {
         target: i32,
         front: i32,
         undo: UndoWatch,
-        is_raised: impl FnOnce() -> bool,
+        is_raised: impl FnOnce() -> (bool, Option<u32>),
     ) -> OrderWatch {
         let now = Instant::now();
-        let restores = self.state().lock().rights.restores(target, front, now);
-        let raises = restores || !is_raised();
+        let (restores, existing_anchor) = {
+            let mut state = self.state().lock();
+            (
+                state.rights.restores(target, front, now),
+                state.rights.anchor_for(target, front, now),
+            )
+        };
+        let (raises, front_anchor) = if restores {
+            (true, existing_anchor)
+        } else {
+            let (raised, anchor) = is_raised();
+            (!raised, anchor)
+        };
         let now = Instant::now();
         let mut state = self.state().lock();
-        let (raises, start) = state.rights.begin(target, front, raises, undo.clone(), now);
+        let (raises, start) =
+            state
+                .rights
+                .begin_with_anchor(target, front, front_anchor, raises, undo.clone(), now);
         drop(state);
         if start {
             self.watch_order(target);
@@ -437,6 +543,7 @@ impl KeyFocus {
         OrderWatch {
             target,
             front,
+            front_anchor,
             raises,
             undo,
             ops: self,
@@ -447,6 +554,7 @@ impl KeyFocus {
     fn watch_order(self, target: i32) {
         let watch = move || {
             let mut spent = Spent::default();
+            let mut tracked_front: Option<(i32, Option<u32>)> = None;
             loop {
                 // Before the order and its native reads, so a notice that
                 // races them is not slept through.
@@ -455,13 +563,34 @@ impl KeyFocus {
                 let Some(order) = kept else {
                     return;
                 };
+                let mut front_anchor = match tracked_front {
+                    Some((pid, anchor)) if pid == order.front => anchor.or(order.front_anchor),
+                    _ => order.front_anchor,
+                };
+                let mut last_scan = Duration::ZERO;
                 spent.step(
                     &order,
                     || self.revert_observing_front(target, order.front, &order.undo, None),
-                    |front| self.restore_raise_with_front(target, order.front, front),
+                    |front| {
+                        let restored = self.restore_raise_with_anchor(
+                            target,
+                            order.front,
+                            front,
+                            &mut front_anchor,
+                            Some(&mut last_scan),
+                        );
+                        // Do not back off right after restoring a raise so a
+                        // prompt re-raise is caught at `ORDER_POLL`.
+                        if restored {
+                            last_scan = Duration::ZERO;
+                        }
+                        restored
+                    },
                 );
-                self.desktop()
-                    .changed_after(epoch, Instant::now() + ORDER_POLL);
+                tracked_front = Some((order.front, front_anchor));
+                let wake_at =
+                    next_order_poll_deadline(Instant::now(), last_scan, order.actions, order.until);
+                self.desktop().changed_after(epoch, wake_at);
             }
         };
         let thread = std::thread::Builder::new().name("cua-order-watch".into());
@@ -787,6 +916,7 @@ mod tests {
         let watch = OrderWatch {
             target: TARGET,
             front: USER,
+            front_anchor: None,
             raises: true,
             undo: armed(guard.desktop()),
             ops: guard,
@@ -809,6 +939,7 @@ mod tests {
         let watch = OrderWatch {
             target: TARGET,
             front: USER,
+            front_anchor: None,
             raises: true,
             undo: armed(guard.desktop()),
             ops: guard,
@@ -832,6 +963,7 @@ mod tests {
         let watch = OrderWatch {
             target: TARGET,
             front: USER,
+            front_anchor: None,
             raises: true,
             undo: armed(guard.desktop()),
             ops: guard,
@@ -881,5 +1013,61 @@ mod tests {
             },
         );
         assert_eq!(seen_after_revert.get(), None);
+    }
+
+    #[test]
+    fn next_order_poll_deadline_backs_off_adaptively_and_clamps_idle_tail() {
+        let now = Instant::now();
+        let far_until = now + Duration::from_secs(10);
+        for (scan_ms, expected_ms) in [
+            (0, 20),
+            (5, 20),
+            (10, 20),
+            (100, 200),
+            (1_000, 2_000),
+            (2_000, ORDER_POLL_MAX.as_millis() as u64),
+        ] {
+            assert_eq!(
+                next_order_poll_deadline(now, Duration::from_millis(scan_ms), 1, far_until)
+                    .duration_since(now),
+                Duration::from_millis(expected_ms),
+                "scan_ms={scan_ms}"
+            );
+        }
+        let soon_until = now + Duration::from_millis(30);
+        assert_eq!(
+            next_order_poll_deadline(now, Duration::from_millis(500), 0, soon_until),
+            soon_until,
+            "idle tail must not oversleep past order.until"
+        );
+        assert_eq!(
+            next_order_poll_deadline(now, Duration::from_millis(500), 1, soon_until),
+            now + Duration::from_millis(1_000),
+            "active action stays bounded by adaptive poll delay"
+        );
+    }
+
+    #[test]
+    fn order_watch_finish_seeds_anchor_and_always_catches_silent_raise() {
+        let (fake, guard) = desk();
+        fake.desk().front = Some(USER);
+        // TARGET silently raised above USER without changing focus.
+        fake.desk().stack = stack(&[win(TARGET, true, 3), win(USER, true, 5)]);
+        let watch = OrderWatch {
+            target: TARGET,
+            front: USER,
+            front_anchor: None,
+            raises: true,
+            undo: armed(guard.desktop()),
+            ops: guard,
+            finished: false,
+        };
+        watch.finish_with_observed_front_and_anchor(Some(USER), Some(5));
+        assert_eq!(fake.desk().stack_calls, 1, "must still check live stack");
+        assert!(fake
+            .desk()
+            .calls
+            .iter()
+            .any(|c| c == &format!("raise {USER}")));
     }
 }

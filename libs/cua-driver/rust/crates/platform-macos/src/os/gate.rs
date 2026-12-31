@@ -15,7 +15,7 @@ use crate::{
             in_parentless_menu, AxGatherOutcome, AxWindowId, GATE_PHASE_AX, GATE_PHASE_INIT,
             GATE_PHASE_SESSION_LOCK, GATE_PHASE_WINDOWSERVER,
         },
-        responsiveness::AxIpcStop,
+        responsiveness::{AxIpcStop, MIN_UNRESPONSIVE_TIMEOUT_SECONDS},
         snapshot::RetainedElement,
     },
     windows::{ActionWindowSnapshot, WindowDescription},
@@ -30,19 +30,21 @@ use cua_driver_core::{
     desktop_state::{desktop, DesktopSnapshot},
     os::{Refusal, RefusalCode},
 };
-use facts::LiveFacts;
 pub(super) use facts::Probe;
+use facts::{LiveFacts, SharedWindow};
 use std::{
     future::Future,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 
 /// The gather loop stops by itself within this time.
-const COOPERATIVE_BUDGET: Duration = RetryPolicy::DEFAULT.unresponsive_budget;
+pub(super) const COOPERATIVE_BUDGET: Duration = RetryPolicy::DEFAULT.unresponsive_budget;
+/// Headroom reserved between the cooperative deadline and the outer hard timer
+/// so a clamped tail IPC can settle without misattributing a WindowServer wait.
+pub(super) const COOPERATIVE_MARGIN: Duration = Duration::from_millis(500);
 /// The answer is a refusal when a stalled native call keeps it from stopping.
-pub(crate) const HARD_DEADLINE: Duration =
-    COOPERATIVE_BUDGET.saturating_add(Duration::from_millis(500));
+pub(crate) const HARD_DEADLINE: Duration = COOPERATIVE_BUDGET.saturating_add(COOPERATIVE_MARGIN);
 
 /// How one gate ran, for the log.
 #[derive(Clone, Copy, Default)]
@@ -55,6 +57,32 @@ struct Ran {
     saw_unresponsive: bool,
     ax_timed_out: bool,
     lock_timed_out: bool,
+}
+
+impl Ran {
+    fn from_probe(probe: &Probe) -> Self {
+        Self {
+            gathers: probe.gathers(),
+            ax_ms: probe.ax_ms(),
+            lock_ms: probe.lock_ms(),
+            wall_ms: 0,
+            saw_unresponsive: probe.unresponsive.load(Ordering::Acquire),
+            ax_timed_out: probe.ax_timed_out(),
+            lock_timed_out: probe.lock_timed_out(),
+        }
+    }
+}
+
+/// Retry policy that avoids starting another `app_unresponsive` gather when the
+/// remaining cooperative budget would fall below `MIN_UNRESPONSIVE_TIMEOUT_SECONDS`.
+fn gate_retry_policy() -> RetryPolicy {
+    let min_slice = Duration::from_secs_f32(MIN_UNRESPONSIVE_TIMEOUT_SECONDS);
+    RetryPolicy {
+        unresponsive_budget: RetryPolicy::DEFAULT
+            .unresponsive_budget
+            .saturating_sub(min_slice),
+        ..RetryPolicy::DEFAULT
+    }
 }
 
 /// An admitted background action, with what the gate read about its window.
@@ -222,13 +250,40 @@ impl Asked {
         probe: &Arc<Probe>,
         anchor: Instant,
     ) -> (Result<Admitted, Refused>, Ran) {
-        let mut source = LiveFacts::new_anchored(self, element, window, Arc::clone(probe), anchor);
+        self.decide_within_anchored_shared(element, window, None, probe, anchor)
+    }
+
+    fn decide_within_anchored_shared(
+        self,
+        element: Option<usize>,
+        window: Option<WindowDescription>,
+        shared_window: Option<SharedWindow>,
+        probe: &Arc<Probe>,
+        anchor: Instant,
+    ) -> (Result<Admitted, Refused>, Ran) {
+        let mut source = LiveFacts::new_anchored_shared(
+            self,
+            element,
+            window,
+            shared_window,
+            Arc::clone(probe),
+            anchor,
+        );
         let menu_open = || {
-            element.is_some_and(|ptr| unsafe { in_parentless_menu(ptr as AXUIElementRef) })
-                && crate::windows::menu_window_ids(self.pid).is_some_and(|ids| !ids.is_empty())
+            let Some(ptr) = element else {
+                return false;
+            };
+            probe.phase.store(GATE_PHASE_AX, Ordering::Release);
+            if !unsafe { in_parentless_menu(ptr as AXUIElementRef) } {
+                return false;
+            }
+            probe
+                .phase
+                .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
+            crate::windows::menu_window_ids(self.pid).is_some_and(|ids| !ids.is_empty())
         };
         let (facts, decision, report) =
-            decide_with_retry(&mut source, RetryPolicy::DEFAULT, |facts| {
+            decide_with_retry(&mut source, gate_retry_policy(), |facts| {
                 self.judge(facts, probe, menu_open)
             });
         if let Some(stop) = probe.label(&facts) {
@@ -274,6 +329,18 @@ impl Asked {
         let answered = !facts.app_unresponsive;
         if probe.cancelled() || probe.lock_timed_out() && answered && !facts.screen_locked {
             return BackgroundInputDecision::Refuse(timed_out(Stalled::LockProbe));
+        }
+        // Handle a timed-out WindowServer description before `screen_locked` so
+        // an unanswered lookup never reports `window_not_found`. When both AX
+        // and WS timed out (AX ran first on the speculative-cache path), keep
+        // `Stalled::App` precedence.
+        if probe.ws_timed_out() && answered {
+            let stalled = if probe.ax_timed_out() {
+                Stalled::App
+            } else {
+                Stalled::WindowServer
+            };
+            return BackgroundInputDecision::Refuse(timed_out(stalled));
         }
         // The lock explains every fact that is missing under it.
         if facts.screen_locked {
@@ -342,6 +409,18 @@ impl Asked {
         hard_limit: Duration,
         anchor: Instant,
     ) -> (Result<Admitted, Refused>, Ran) {
+        self.admit_timed_within_shared(element, window, None, hard_limit, anchor)
+            .await
+    }
+
+    async fn admit_timed_within_shared(
+        self,
+        element: Option<usize>,
+        window: Option<WindowDescription>,
+        shared_window: Option<SharedWindow>,
+        hard_limit: Duration,
+        anchor: Instant,
+    ) -> (Result<Admitted, Refused>, Ran) {
         let call_started = Instant::now();
         if hard_limit.is_zero() {
             let refused = Refused {
@@ -351,18 +430,18 @@ impl Asked {
             return (Err(refused), Ran::default());
         }
         let element = element.map(|ptr| unsafe { RetainedElement::retain(ptr) });
-        let decided = within(hard_limit, move |probe| {
+        let decided = within_probe(hard_limit, move |probe| {
             let element = element.as_ref().map(RetainedElement::as_ptr);
-            self.decide_within_anchored(element, window, probe, anchor)
+            self.decide_within_anchored_shared(element, window, shared_window, probe, anchor)
         });
-        let (answer, mut ran) = decided.await.unwrap_or_else(|stalled| {
+        let (answer, mut ran) = decided.await.unwrap_or_else(|(stalled, probe)| {
             let stop = stalled.label();
             tracing::debug!(self.pid, self.window_id, stop, "the gate never answered");
             let refused = Refused {
                 refusal: self.refused(timed_out(stalled)),
                 facts: None,
             };
-            (Err(refused), Ran::default())
+            (Err(refused), Ran::from_probe(&probe))
         });
         ran.wall_ms = call_started.elapsed().as_millis() as u64;
         (answer, ran)
@@ -426,7 +505,7 @@ impl Asked {
         }
 
         let worker_desc = desc.clone();
-        let ran = within(remaining, move |probe| {
+        let ran = within_probe(remaining, move |probe| {
             if probe.cancelled() {
                 return SpeculativeWork::FrameMissed { frame_ms: 0 };
             }
@@ -449,6 +528,7 @@ impl Asked {
             if probe.cancelled() || Instant::now() >= coop_deadline {
                 return SpeculativeWork::FrameMissed { frame_ms };
             }
+            probe.record_gather();
             let outcome = gather_ax_background_facts_within(
                 self.pid,
                 self.window_id,
@@ -460,6 +540,8 @@ impl Asked {
                 Some(&probe.phase),
                 true,
             );
+            probe.add_ax_ms(outcome.ax_ms);
+            probe.add_lock_ms(outcome.lock_ms);
             if outcome.ax.app_unresponsive {
                 probe.unresponsive.store(true, Ordering::Release);
             }
@@ -535,29 +617,40 @@ impl Asked {
                 make_timeout(Stalled::WindowServer, frame_ms, wall_ms, 0, 0, 0)
             }
             Ok(_) => SpeculativeClickOutcome::Fallback,
-            Err(stalled) => {
+            Err((stalled, probe)) => {
                 tracing::debug!(
                     self.pid,
                     self.window_id,
                     stop = stalled.label(),
                     "the speculative gate never answered"
                 );
-                make_timeout(stalled, 0, wall_ms, 0, 0, 0)
+                make_timeout(
+                    stalled,
+                    0,
+                    wall_ms,
+                    probe.ax_ms(),
+                    probe.lock_ms(),
+                    probe.gathers(),
+                )
             }
         }
     }
 
-    /// The gate and the `lookup` of its window at the same time, both anchored
-    /// to `started` + [`HARD_DEADLINE`]. The answer counts only through
+    /// Run the gate and `lookup` of its window concurrently, both anchored to
+    /// `started` + [`HARD_DEADLINE`]. The answer counts only through
     /// [`Self::admit_from`]. A failed lookup stops the gate, and a terminal
-    /// gate timeout or deadline expiry stops a still-pending lookup instead of
-    /// waiting past `HARD_DEADLINE`.
-    pub(crate) async fn beside<T>(
+    /// gate timeout or deadline expiry stops a still-pending lookup. Publishes
+    /// the `WindowDescription` returned by `lookup` as soon as it resolves so
+    /// an in-flight retry gather can reuse it without re-issuing `describe_window`.
+    pub(crate) async fn beside_with_window<T>(
         self,
         started: Instant,
         lookup: impl Future<Output = Result<T, Refusal>>,
+        extract_window: impl FnOnce(&T) -> Option<WindowDescription>,
     ) -> Result<(T, Early), Refusal> {
         let deadline = started + HARD_DEADLINE;
+        let shared_window: SharedWindow = Arc::new(Mutex::new(None));
+        let gate_window = Arc::clone(&shared_window);
         let gate = async move {
             let stamp = Stamp::now(self.pid);
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -568,7 +661,7 @@ impl Asked {
                 };
                 (Err(refused), Ran::default())
             } else {
-                self.admit_timed_within(None, None, remaining, started)
+                self.admit_timed_within_shared(None, None, Some(gate_window), remaining, started)
                     .await
             };
             Early {
@@ -578,6 +671,15 @@ impl Asked {
                 answer,
                 ran,
             }
+        };
+        let lookup = async move {
+            let found = lookup.await?;
+            if let Some(desc) = extract_window(&found) {
+                *shared_window
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(desc);
+            }
+            Ok(found)
         };
         self.together_bounded(lookup, gate, deadline, Instant::now())
             .await
@@ -845,14 +947,22 @@ pub(super) enum Stalled {
 }
 
 impl Stalled {
-    fn at(probe: &Probe) -> Self {
-        match probe.phase.load(Ordering::Acquire) {
-            _ if probe.unresponsive.load(Ordering::Acquire) => Self::App,
+    pub(super) fn at_phase(phase: u8) -> Self {
+        match phase {
             GATE_PHASE_AX => Self::App,
+            GATE_PHASE_WINDOWSERVER => Self::WindowServer,
             GATE_PHASE_SESSION_LOCK => Self::LockProbe,
             GATE_PHASE_INIT => Self::Init,
             _ => Self::WindowServer,
         }
+    }
+
+    fn at(probe: &Probe) -> Self {
+        let phase = probe.phase.load(Ordering::Acquire);
+        if phase == GATE_PHASE_INIT && probe.unresponsive.load(Ordering::Acquire) {
+            return Self::App;
+        }
+        Self::at_phase(phase)
     }
 
     fn label(self) -> &'static str {
@@ -874,19 +984,35 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Run the blocking `work` for at most `limit`, returning the `Probe` on
+/// timeout or panic so callers preserve recorded counters. A caller that gives
+/// up earlier stops the worker as well.
+pub(super) async fn within_probe<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce(&Arc<Probe>) -> T + Send + 'static,
+) -> Result<T, (Stalled, Arc<Probe>)> {
+    let probe = Arc::<Probe>::default();
+    let waiting = CancelOnDrop(Arc::clone(&probe));
+    // Run on raw `tokio::task::spawn_blocking` so an abandoned read-only gate
+    // worker does not hold `DesktopLease`/`WindowLease` past the hard deadline.
+    // Callers that may emit input or take activation leases propagate
+    // `Dispatch::current()` explicitly inside `work`.
+    let worker = tokio::task::spawn_blocking(move || work(&probe));
+    match tokio::time::timeout(limit, worker).await {
+        Ok(done) => done.map_err(|_| (Stalled::Worker, Arc::clone(&waiting.0))),
+        Err(_) => Err((Stalled::at(&waiting.0), Arc::clone(&waiting.0))),
+    }
+}
+
 /// Run the blocking `work` for at most `limit`. A caller that gives up earlier
 /// stops it as well.
 pub(super) async fn within<T: Send + 'static>(
     limit: Duration,
     work: impl FnOnce(&Arc<Probe>) -> T + Send + 'static,
 ) -> Result<T, Stalled> {
-    let probe = Arc::<Probe>::default();
-    let waiting = CancelOnDrop(Arc::clone(&probe));
-    let worker = tokio::task::spawn_blocking(move || work(&probe));
-    match tokio::time::timeout(limit, worker).await {
-        Ok(done) => done.map_err(|_| Stalled::Worker),
-        Err(_) => Err(Stalled::at(&waiting.0)),
-    }
+    within_probe(limit, work)
+        .await
+        .map_err(|(stalled, _)| stalled)
 }
 
 /// The exact-target decision with its own code.
@@ -1652,5 +1778,115 @@ mod tests {
             assert_eq!(timeout.stop, "hard_timeout_ws");
             assert_eq!(timeout.gathers, 0);
         }
+    }
+
+    #[test]
+    fn stalled_at_does_not_let_prior_unresponsive_mask_active_windowserver_or_lock_phase() {
+        let probe = Probe::default();
+        probe.unresponsive.store(true, Ordering::Release);
+
+        probe
+            .phase
+            .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
+        assert_eq!(Stalled::at(&probe), Stalled::WindowServer);
+
+        probe
+            .phase
+            .store(GATE_PHASE_SESSION_LOCK, Ordering::Release);
+        assert_eq!(Stalled::at(&probe), Stalled::LockProbe);
+
+        probe.phase.store(GATE_PHASE_AX, Ordering::Release);
+        assert_eq!(Stalled::at(&probe), Stalled::App);
+
+        probe.phase.store(GATE_PHASE_INIT, Ordering::Release);
+        assert_eq!(Stalled::at(&probe), Stalled::App);
+    }
+
+    #[tokio::test]
+    async fn within_probe_preserves_counters_on_hard_timeout() {
+        let (stalled, probe) = within_probe(Duration::from_millis(20), |probe: &Arc<Probe>| {
+            probe.record_gather();
+            probe.add_ax_ms(321);
+            probe.add_lock_ms(45);
+            probe
+                .phase
+                .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
+            while !probe.cancelled() {
+                std::thread::yield_now();
+            }
+        })
+        .await
+        .expect_err("must time out");
+        assert_eq!(stalled, Stalled::WindowServer);
+        let ran = Ran::from_probe(&probe);
+        assert_eq!(ran.gathers, 1);
+        assert_eq!(ran.ax_ms, 321);
+        assert_eq!(ran.lock_ms, 45);
+    }
+
+    #[test]
+    fn judge_reports_windowserver_timeout_and_retry_policy_reserves_min_slice() {
+        let probe = Probe::default();
+        probe.set_ws_timed_out(true);
+        let missing = BackgroundTargetFacts {
+            window_server: cua_driver_core::background_input::WindowServerOwnership::NotFound,
+            ax_window_present: false,
+            ..facts(ElementAncestry::NotAddressed, false)
+        };
+        let decision = asked(BackgroundAction::WindowPointer)
+            .judge(&missing, &probe, || panic!("must not check menu"));
+        let refusal = refused(decision);
+        assert_eq!(refusal.code, WINDOWSERVER_BUSY);
+        assert_eq!(probe.label(&missing), Some("hard_timeout_ws"));
+        assert_eq!(
+            gate_retry_policy().unresponsive_budget,
+            Duration::from_millis(4_500)
+        );
+
+        // When both AX and WS timed out, AX precedence wins (AX ran first on speculative path).
+        let both = Probe::default();
+        both.set_ws_timed_out(true);
+        both.incomplete(false, true);
+        let both_refusal =
+            refused(
+                asked(BackgroundAction::GenericKey).judge(&missing, &both, || panic!("no menu")),
+            );
+        assert_eq!(both_refusal.code, refusal_codes::APP_UNRESPONSIVE);
+        assert_eq!(both.label(&missing), Some("ax_timeout"));
+
+        // When screen is locked and WS timed out (window is None), report windowserver_busy
+        // instead of window_not_found.
+        let locked_missing = BackgroundTargetFacts {
+            screen_locked: true,
+            ..missing
+        };
+        let locked_refusal = refused(asked(BackgroundAction::GenericKey).judge(
+            &locked_missing,
+            &probe,
+            || panic!("no menu"),
+        ));
+        assert_eq!(locked_refusal.code, WINDOWSERVER_BUSY);
+        assert_eq!(probe.label(&locked_missing), Some("hard_timeout_ws"));
+    }
+
+    #[tokio::test]
+    async fn within_probe_does_not_capture_dispatch_leases_for_read_only_gates() {
+        use cua_driver_core::desktop_state::{Dispatch, DisplayFrameHandoff};
+        let handoff = DisplayFrameHandoff {
+            root: std::path::PathBuf::from("root"),
+            path: std::path::PathBuf::from("root/frame.rgba"),
+            info: None,
+        };
+        let seen = Dispatch::with_display_frame(handoff, async {
+            within_probe(Duration::from_secs(1), |_| Dispatch::take_display_frame())
+                .await
+                .ok()
+                .expect("worker finishes")
+        })
+        .await;
+        assert!(
+            seen.is_none(),
+            "read-only gate workers must not retain caller Dispatch/lane leases past hard timeout"
+        );
     }
 }

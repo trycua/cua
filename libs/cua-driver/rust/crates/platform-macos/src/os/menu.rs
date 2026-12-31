@@ -505,12 +505,15 @@ fn make_menu_window_key(
         MenuWindowStatus::Other => {}
     }
     admit()?;
-    key_scope::key_scope(pid, Some(window_id)).map_err(|reason| {
+    key_scope::key_scope(pid, Some(window_id)).map_err(|err| {
         // The activation record may have gone out before the window was refused as key.
         defocus_if_still_background(pid, window_id);
-        BackgroundPressError::KeyNotConfirmed {
-            reason,
-            key: crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.own),
+        match err {
+            key_scope::KeyScopeErr::Stopped(refusal) => BackgroundPressError::Other(refusal),
+            key_scope::KeyScopeErr::Unconfirmed(reason) => BackgroundPressError::KeyNotConfirmed {
+                reason,
+                key: crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.own),
+            },
         }
     })
 }

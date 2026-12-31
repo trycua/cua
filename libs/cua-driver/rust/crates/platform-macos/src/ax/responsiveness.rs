@@ -33,7 +33,7 @@ pub(crate) const MIN_AX_MESSAGING_TIMEOUT_SECONDS: f32 = 0.05;
 /// Shortest applied messaging timeout that can still prove an application's
 /// main thread is unresponsive. Clamped tail slices below this threshold are
 /// classified as plain timeouts instead of `AppUnresponsive`.
-const MIN_UNRESPONSIVE_TIMEOUT_SECONDS: f32 = 0.5;
+pub(crate) const MIN_UNRESPONSIVE_TIMEOUT_SECONDS: f32 = 0.5;
 
 /// Fraction of the applied messaging timeout a failed `kAXErrorCannotComplete`
 /// call must have waited to count as having waited out that timeout.

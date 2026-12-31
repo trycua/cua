@@ -5,16 +5,18 @@
 //! point through the wheel, and otherwise the focused view with keys.
 
 use super::{
+    click::{click_defers_window_cache_invalidation, resolve_and_admit_window_pixel},
     cover,
     cursor::resolve_cursor_key,
     event_transport,
     foreground::{Front, Guard},
-    gate::admit_background,
-    guarded::{run_guarded, run_input},
+    gate::Asked,
+    guarded::{run_guarded_with_snapshot, run_input},
     key_scope::{acquire_key_scope, window_keyboard_action, KeyScopeHints},
     px_frame,
     refuse::{bad_argument, needs_window},
     text::is_chromium_identity,
+    timing::Steps,
     Native,
 };
 use crate::{
@@ -29,10 +31,13 @@ use crate::{
         ax_actions,
         keyboard::{press_key, press_key_while},
         mouse::{scroll_wheel_at, scroll_wheel_desktop, Aim},
-        skylight::{self, ForegroundTarget},
+        skylight::{self, ForegroundTarget, WindowKeyScope},
     },
-    key_focus_guard::KEY_FOCUS,
-    windows::{self, window_bounds_by_id, OnScreenWindows, PanelRoute},
+    window_change_detector::WindowChangeDetector,
+    windows::{
+        self, window_bounds_by_id, ActionWindowSnapshot, InvalidateWindowCacheGuard,
+        OnScreenWindows, PanelRoute, WindowBounds,
+    },
 };
 use cua_driver_contract::{ScrollBy, ScrollDirection};
 use cua_driver_core::os::Sent;
@@ -40,11 +45,15 @@ use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
     desktop_state::{spawn_blocking, Dispatch},
+    element_token::ResolvedElement,
     os::{Aimed, Attempt, DeliveryOutcome, Input, Refusal, RefusalCode, Scroll},
     pacing::poll_until,
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
-use std::{thread::sleep, time::Duration};
+use std::{
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 /// How far one wheel notch goes: a few lines of text, or about a screenful.
 const WHEEL_STEP_LINE_PX: i32 = 120;
@@ -84,19 +93,30 @@ enum Route {
     Keys,
 }
 
+pub(crate) fn scroll_defers_window_cache_invalidation(
+    desktop: bool,
+    has_element: bool,
+    foreground: bool,
+) -> bool {
+    click_defers_window_cache_invalidation(desktop, has_element, foreground)
+}
+
 pub(crate) struct ScrollAim {
     window: Option<u32>,
     element: Option<RetainedElement>,
     /// A background Chromium browser takes a wheel only while in front.
     browser: bool,
-    windows: OnScreenWindows,
+    snapshot: ActionWindowSnapshot,
     route: Route,
+    steps: Steps,
+    _cache_guard: InvalidateWindowCacheGuard,
 }
 
 impl ScrollAim {
-    /// Prove for `action` that the exact window can take it in the background.
+    /// Prove for `action` that the exact window can take it in the background,
+    /// seeding `snapshot` and recording gate timings in `steps`.
     async fn admit(
-        &self,
+        &mut self,
         input: &Input<Native, Scroll>,
         action: BackgroundAction,
     ) -> Result<(), Refusal> {
@@ -105,13 +125,31 @@ impl ScrollAim {
             return Ok(());
         };
         let element = self.element.as_ref().map(RetainedElement::as_ptr);
-        admit_background(input.pid as i32, window, element, action).await
+        let asked = Asked::new(input.pid as i32, window, action);
+        asked
+            .admit_from(&mut self.snapshot, element, None, &mut self.steps)
+            .await
+            .map(drop)
     }
 
     /// The browser can leave the front while a gate, the drawn cursor or a
-    /// settle takes its time, so this is asked again before each send.
-    fn still_reaches(&mut self, pid: i32) -> Result<(), Refusal> {
-        if self.browser && !wheel_reaches_window_in(pid, self.window, &mut self.windows) {
+    /// settle takes its time, so this is asked again off the runtime before
+    /// each send.
+    async fn still_reaches_async(&mut self, pid: i32) -> Result<(), Refusal> {
+        if !self.browser {
+            return Ok(());
+        }
+        let window = self.window;
+        self.snapshot.invalidate_on_screen_if_epoch_changed();
+        let mut windows = std::mem::take(self.snapshot.on_screen_mut());
+        let (reaches, windows) = spawn_blocking(move || {
+            let reaches = wheel_reaches_window_in(pid, window, &mut windows);
+            (reaches, windows)
+        })
+        .await
+        .map_err(Refusal::task)?;
+        *self.snapshot.on_screen_mut() = windows;
+        if !reaches {
             return Err(drops_scrolls());
         }
         Ok(())
@@ -134,7 +172,8 @@ impl Native {
     }
 
     async fn scroll_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+        let _invalidate = InvalidateWindowCacheGuard::new();
+        let mut steps = Steps::start("scroll", (input.pid, input.window_id), true);
         let (x, y) = input
             .point
             .ok_or_else(|| bad_argument("a desktop scroll needs x and y"))?;
@@ -142,22 +181,43 @@ impl Native {
         cover::check("scroll", &input.call, vec![(x, y)]).await?;
         let (delta_y, delta_x) = wheel_delta(&input.action);
         let (prompt, amount) = (input.call.prompt, input.action.amount);
+        let started = Instant::now();
         run_input(move || scroll_wheel_desktop(prompt, x, y, delta_y, delta_x, amount)).await?;
+        steps.add("deliver_ms", started);
         Ok(DeliveryOutcome::untargeted(ActionTransport::MacosCgEventHid).at(x, y))
     }
 
     async fn scroll_aim(&self, input: &Input<Self, Scroll>) -> Result<ScrollAim, Refusal> {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let pid = input.pid as i32;
-        let background = !input.call.delivery.is_foreground();
+        let foreground = input.call.delivery.is_foreground();
+        let has_element = !matches!(input.element, ResolvedElement::None);
+        let defer_invalidation =
+            scroll_defers_window_cache_invalidation(input.desktop, has_element, foreground);
+        let _cache_guard = if defer_invalidation {
+            InvalidateWindowCacheGuard::on_drop()
+        } else {
+            InvalidateWindowCacheGuard::new()
+        };
+        let steps = Steps::start("scroll", (input.pid, input.window_id), foreground);
         let (_, window, element) = self.target(input)?;
+        let mut snapshot = ActionWindowSnapshot::default();
+        if defer_invalidation {
+            if let Some(cached) = u32::try_from(pid)
+                .ok()
+                .and_then(crate::windows::cached_on_screen_for_observed_pid)
+            {
+                snapshot.seed_on_screen(cached);
+            }
+        }
         let mut aim = ScrollAim {
             window,
             element,
-            browser: background
+            browser: !foreground
                 && is_chromium_identity(&apps::bundle_id_for_pid(pid).unwrap_or_default()),
-            windows: OnScreenWindows::default(),
+            snapshot,
             route: Route::Keys,
+            steps,
+            _cache_guard,
         };
         // AppKit exposes the scroll bar's buttons beneath the text area's
         // AXScrollArea parent.
@@ -174,10 +234,12 @@ impl Native {
             });
             if let Some(button) = button.await.map_err(Refusal::task)? {
                 aim.route = Route::Button(button);
+                aim.steps.add("aim_ms", aim.steps.started());
                 return Ok(aim);
             }
         }
         aim.route = self.wheel_or_keys(input, &mut aim).await?;
+        aim.steps.add("aim_ms", aim.steps.started());
         Ok(aim)
     }
 
@@ -197,20 +259,20 @@ impl Native {
         Some(Front::Window {
             target: ForegroundTarget::assist(input.pid as i32, window),
             undo_others: true,
-            windows: OnScreenWindows::default(),
+            windows: aim.snapshot.on_screen().clone(),
         })
     }
 }
 
 impl Native {
     async fn control_scroll(&self, act: &mut Act) -> Result<Attempt, Refusal> {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let Aimed { input, aim } = act;
         let (pid, amount) = (input.pid as i32, input.action.amount);
         let button = match &aim.route {
             Route::Button(button) if input.call.delivery.is_background() => button.clone(),
             _ => return Ok(Attempt::Fallback),
         };
+        let _invalidate = InvalidateWindowCacheGuard::new();
         let pressed = spawn_blocking(move || unsafe { press_button(pid, &button, amount) });
         if pressed.await.map_err(Refusal::task)? {
             return Ok(Attempt::Done(DeliveryOutcome::sent(
@@ -218,15 +280,19 @@ impl Native {
                 input.call.delivery,
             )));
         }
+        aim.snapshot.invalidate_after_mutation();
         aim.route = self.wheel_or_keys(input, aim).await?;
         self.scroll_show(act).await;
         Ok(Attempt::Fallback)
     }
 
     async fn bg_scroll(&self, Aimed { input, mut aim }: Act) -> Result<DeliveryOutcome, Refusal> {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
-        // Whatever was read of the window order is from before the cursor moved.
-        aim.windows.clear();
+        if aim.browser {
+            // Re-check Chromium's frontmost window live after cursor placement.
+            aim.snapshot.on_screen_mut().clear();
+        } else {
+            aim.snapshot.invalidate_on_screen_if_epoch_changed();
+        }
         match aim.route {
             Route::Wheel(at) => roll_wheel(&input, aim, at).await,
             _ => press_scroll_keys(&input, aim).await,
@@ -238,7 +304,7 @@ impl Native {
         front: &Guard,
         Aimed { input, aim }: &Act,
     ) -> Result<DeliveryOutcome, Refusal> {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+        let _invalidate = InvalidateWindowCacheGuard::new();
         let (pid, mode, amount) = (input.pid as i32, input.call.delivery, input.action.amount);
         let sent = front.send(|| {
             let at = match &aim.route {
@@ -251,6 +317,7 @@ impl Native {
                 }
                 _ => aim.element.as_ref().and_then(|element| unsafe {
                     scrolled_into_view(element.as_ptr() as AXUIElementRef, aim.window)
+                        .map(|(at, _)| at)
                 }),
             };
             let at = at.ok_or_else(|| {
@@ -285,13 +352,13 @@ impl Native {
         } else if crate::browser::is_electron(pid) {
             Err(drops_scrolls())
         } else {
-            aim.still_reaches(pid)
+            aim.still_reaches_async(pid).await
         };
         if let Err(refusal) = reached {
             aim.admit(input, BackgroundAction::AxSemantic).await?;
             return Err(refusal);
         }
-        let at = if let Some(element) = aim.element.clone() {
+        let aimed = if let Some(element) = aim.element.clone() {
             // AXScrollToVisible changes the app, so prove first that the cached
             // element still belongs to the requested window.
             aim.admit(input, BackgroundAction::AxSemantic).await?;
@@ -299,24 +366,35 @@ impl Native {
             let at = spawn_blocking(move || unsafe {
                 scrolled_into_view(element.as_ptr() as AXUIElementRef, window)
             });
-            at.await.ok().flatten()
+            let resolved = at.await.ok().flatten();
+            // `AXScrollToVisible` mutates the app and sleeps to settle.
+            aim.snapshot.invalidate_after_mutation();
+            resolved
         } else if let Some((x, y)) = input.point {
             let window = aim.window.ok_or_else(needs_window)?;
             let ratio = self.screenshot_scale(&input.call, pid, Some(window))?;
-            let (frame, _) = px_frame::resolve_for(input.call.delivery, pid, window).await?;
-            let (screen, local) = frame.to_screen(x * ratio, y * ratio);
-            Some(Aim::in_window(window, screen, local))
+            // Shares `click`'s speculative observer path, single `HARD_DEADLINE`
+            // `Asked::beside_with_window` lookup, bounds check against
+            // `frame.bounds`, and `WindowPointer` admission.
+            let at = resolve_and_admit_window_pixel(
+                pid,
+                window,
+                foreground,
+                |frame| Ok(frame.to_screen(x * ratio, y * ratio)),
+                &mut aim.snapshot,
+                &mut aim.steps,
+            )
+            .await?;
+            return Ok(Route::Wheel(at));
         } else {
             None
         };
-        let Some(at) = at else {
+        let Some((at, bounds)) = aimed else {
             return Ok(Route::Keys);
         };
         if !foreground {
-            if let Some((window, local)) = at.window {
-                if let Some(bounds) = window_bounds_by_id(window) {
-                    px_frame::refuse_outside(window, local, &bounds)?;
-                }
+            if let Some(((window, local), bounds)) = at.window.zip(bounds.as_ref()) {
+                px_frame::refuse_outside(window, local, bounds)?;
             }
             // The semantic gate above does not authorize pointer delivery.
             aim.admit(input, BackgroundAction::WindowPointer).await?;
@@ -331,17 +409,37 @@ async fn roll_wheel(
     at: Aim,
 ) -> Result<DeliveryOutcome, Refusal> {
     let (pid, mode) = (input.pid as i32, input.call.delivery);
-    aim.still_reaches(pid)?;
+    let (browser, window) = (aim.browser, aim.window);
+    let snap_started = Instant::now();
+    let mut snapshot = std::mem::take(&mut aim.snapshot);
+    let watched = spawn_blocking(move || {
+        snapshot.invalidate_on_screen_if_epoch_changed();
+        if browser && !wheel_reaches_window_in(pid, window, snapshot.on_screen_mut()) {
+            return Err(drops_scrolls());
+        }
+        let prior_front = snapshot.prior_front();
+        let watch =
+            WindowChangeDetector::snapshot_with_windows(prior_front, snapshot.on_screen_mut());
+        Ok((snapshot, prior_front, watch))
+    })
+    .await
+    .map_err(Refusal::task)?;
+    aim.steps.add("watch_snap_ms", snap_started);
+    let (snapshot, prior_front, watch) = watched?;
+    let on_screen = snapshot.on_screen().clone();
     let (delta_y, delta_x) = wheel_delta(&input.action);
     let amount = input.action.amount;
-    let (rolled, changes) = run_guarded(
+    let (rolled, changes, guarded) = run_guarded_with_snapshot(
         Some(pid),
-        KEY_FOCUS.prior(),
+        prior_front,
         "scroll.CGScrollWheel",
-        &mut aim.windows,
+        watch,
+        on_screen,
         move || scroll_wheel_at(pid, at, delta_y, delta_x, amount),
     )
     .await;
+    aim.steps.put("deliver_ms", guarded.deliver_ms);
+    aim.steps.put("watch_detect_ms", guarded.watch_detect_ms);
     rolled?;
     let (x, y) = at.screen;
     Ok(changes.after(DeliveryOutcome::sent(event_transport(mode), mode).at(x, y)))
@@ -355,33 +453,85 @@ async fn press_scroll_keys(
     let (key, amount) = (scroll_key(&input.action), input.action.amount);
     let action = window_keyboard_action(BackgroundAction::GenericKey);
     aim.admit(input, action).await?;
-    aim.still_reaches(pid)?;
+    aim.still_reaches_async(pid).await?;
+    aim.snapshot.invalidate_on_screen_if_epoch_changed();
+    let on_screen_hint = aim.snapshot.on_screen();
+    let hints = KeyScopeHints {
+        focused_window: aim.snapshot.cached_focused_window_with_epoch(),
+        focused_element_window: aim.window.and_then(|wid| {
+            aim.snapshot
+                .cached_focused_element_window_with_stamp(pid, wid)
+        }),
+        on_screen: on_screen_hint
+            .as_deref()
+            .is_some()
+            .then(|| on_screen_hint.clone()),
+    };
     // The exact window takes the keys, as for press_key. If it can't be made
     // the key window, nothing is posted.
-    let key_scope = acquire_key_scope(
-        pid,
-        aim.window,
-        mode.is_foreground(),
-        KeyScopeHints::default(),
-    )
-    .await?;
-    if key_scope.is_some() {
-        aim.windows.clear();
+    let scope_started = Instant::now();
+    let key_scope = acquire_key_scope(pid, aim.window, mode.is_foreground(), hints).await?;
+    aim.steps.add("key_scope_ms", scope_started);
+    if key_scope
+        .as_ref()
+        .is_some_and(WindowKeyScope::mutated_focus)
+    {
+        crate::windows::invalidate_window_description_cache();
+        aim.snapshot.clear_focus_after_scope_mutation();
+        if let Some((focused, epoch)) = key_scope
+            .as_ref()
+            .and_then(WindowKeyScope::confirmed_focused_window)
+        {
+            aim.snapshot.seed_focused_window(Some(focused), epoch);
+        }
     }
-    if let Err(refusal) = aim.still_reaches(pid) {
-        // Hand the key window back off the runtime.
-        let _ = spawn_blocking(move || drop(key_scope)).await;
-        return Err(refusal);
+    let (browser, window) = (aim.browser, aim.window);
+    if browser {
+        // Re-check Chromium's frontmost window live after key-scope entry.
+        aim.snapshot.on_screen_mut().clear();
     }
-    let (element, window) = (aim.element.take(), aim.window);
+    let snap_started = Instant::now();
+    let mut snapshot = std::mem::take(&mut aim.snapshot);
+    // Move `key_scope` onto the blocking worker while the snapshot runs so
+    // mid-snapshot cancellation or refusal drops it off the Tokio executor.
+    let watched = spawn_blocking(move || {
+        snapshot.invalidate_on_screen_if_epoch_changed();
+        if browser && !wheel_reaches_window_in(pid, window, snapshot.on_screen_mut()) {
+            let drop_started = Instant::now();
+            drop(key_scope);
+            return Err((
+                drops_scrolls(),
+                Some(drop_started.elapsed().as_millis() as u64),
+            ));
+        }
+        let prior_front = snapshot.prior_front();
+        let watch =
+            WindowChangeDetector::snapshot_with_windows(prior_front, snapshot.on_screen_mut());
+        Ok((snapshot, prior_front, watch, key_scope))
+    })
+    .await;
+    aim.steps.add("watch_snap_ms", snap_started);
+    let (snapshot, prior_front, watch, key_scope) = match watched {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err((refusal, drop_ms))) => {
+            if let Some(ms) = drop_ms {
+                aim.steps.put("key_scope_drop_ms", ms);
+            }
+            return Err(refusal);
+        }
+        Err(error) => return Err(Refusal::task(error)),
+    };
+    let on_screen = snapshot.on_screen().clone();
+    let element = aim.element.take();
     let exact = window.filter(|_| !mode.is_foreground());
     // Scroll keys in a search box can open autocomplete windows, and focusing
     // the element can activate the app, so both run guarded.
-    let (sent, changes) = run_guarded(
+    let (sent, changes, guarded) = run_guarded_with_snapshot(
         Some(pid),
-        KEY_FOCUS.prior(),
+        prior_front,
         "scroll.CGEvent",
-        &mut aim.windows,
+        watch,
+        on_screen,
         move || {
             // Hands the keyboard back when the worker ends.
             let scope = key_scope;
@@ -408,12 +558,18 @@ async fn press_scroll_keys(
         },
     )
     .await;
+    aim.steps.put("deliver_ms", guarded.deliver_ms);
+    aim.steps.put("watch_detect_ms", guarded.watch_detect_ms);
     sent?;
     Ok(changes.after(DeliveryOutcome::sent(event_transport(mode), mode)))
 }
 
-/// Bring an element into view and aim at the part of it that shows.
-unsafe fn scrolled_into_view(element: AXUIElementRef, window: Option<u32>) -> Option<Aim> {
+/// Bring an element into view and aim at the part of it that shows, returning
+/// the window bounds read alongside so callers validate without a second IPC.
+unsafe fn scrolled_into_view(
+    element: AXUIElementRef,
+    window: Option<u32>,
+) -> Option<(Aim, Option<WindowBounds>)> {
     let read = || unsafe { element_screen_rect(element) };
     let before = read();
     let scrolled = perform_action(element, "AXScrollToVisible") == kAXErrorSuccess;
@@ -424,10 +580,11 @@ unsafe fn scrolled_into_view(element: AXUIElementRef, window: Option<u32>) -> Op
     let bounds = window.and_then(window_bounds_by_id);
     let frame = bounds.as_ref().map(|b| [b.x, b.y, b.width, b.height]);
     let point = element_wheel_point(rect, frame);
-    Some(match window.zip(bounds.as_ref()) {
+    let aim = match window.zip(bounds.as_ref()) {
         Some((window, bounds)) => Aim::over(window, point, bounds),
         None => Aim::desktop(point.0, point.1),
-    })
+    };
+    Some((aim, bounds))
 }
 
 /// Send the key `amount` times, for as long as `send` finds its recipient.
@@ -648,6 +805,21 @@ mod tests {
             ([0.0, 50.0, 800.0, 3000.0], None, (400.0, 1550.0)),
         ] {
             assert_eq!(element_wheel_point(element, window), point, "{element:?}");
+        }
+    }
+
+    #[test]
+    fn scroll_defers_window_cache_invalidation_only_for_background_window_scrolls() {
+        for desktop in [false, true] {
+            for has_element in [false, true] {
+                for foreground in [false, true] {
+                    assert_eq!(
+                        scroll_defers_window_cache_invalidation(desktop, has_element, foreground),
+                        !desktop && !has_element && !foreground,
+                        "desktop={desktop} has_element={has_element} foreground={foreground}"
+                    );
+                }
+            }
         }
     }
 }

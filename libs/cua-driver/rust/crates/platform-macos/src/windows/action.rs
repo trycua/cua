@@ -74,13 +74,33 @@ impl OnScreenWindows {
     /// stamping it with the `(windows_epoch, epoch)` snapshot read immediately
     /// beforehand.
     pub(crate) fn get_or_capture(&mut self) -> &[WindowDescription] {
+        match self.get_or_capture_within(None) {
+            crate::event_cache::Bounded::Ready(windows) => windows,
+            crate::event_cache::Bounded::TimedOut => {
+                unreachable!("unbounded on-screen capture cannot time out")
+            }
+        }
+    }
+
+    /// Like [`Self::get_or_capture`], returning [`Bounded::TimedOut`] when
+    /// `deadline` is reached before a capture starts or while waiting on an
+    /// in-flight scan leader.
+    pub(crate) fn get_or_capture_within(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> crate::event_cache::Bounded<&[WindowDescription]> {
         if self.windows.is_none() {
             let snap = cua_driver_core::desktop_state::desktop().snapshot();
-            self.windows = Some(on_screen_descriptions_shared());
+            let crate::event_cache::Bounded::Ready(windows) =
+                on_screen_descriptions_shared_within(deadline)
+            else {
+                return crate::event_cache::Bounded::TimedOut;
+            };
+            self.windows = Some(windows);
             self.captured_at = Some((snap.windows_epoch, snap.epoch));
             self.fence = None;
         }
-        self.windows.as_deref().unwrap_or(&[])
+        crate::event_cache::Bounded::Ready(self.windows.as_deref().unwrap_or(&[]))
     }
 
     /// Discard the captured snapshot when either `(windows_epoch, epoch)` has
@@ -101,9 +121,13 @@ impl OnScreenWindows {
         if self.windows.is_none() {
             return;
         }
+        if !snap.connected {
+            self.clear();
+            return;
+        }
         self.clear_if_stale((snap.windows_epoch, snap.epoch));
         if let Some(fence) = self.fence.as_deref() {
-            if !snap.connected || fence_for_snapshot(snap) != *fence {
+            if fence_for_snapshot(snap) != *fence {
                 self.clear();
             }
         }
@@ -492,6 +516,19 @@ mod tests {
         assert!(unstamped.as_deref().is_some());
         unstamped.clear_if_stale((3, 7));
         assert!(unstamped.as_deref().is_none());
+
+        // Disconnected snapshot clears even unfenced captures so unchanged
+        // epochs cannot pin a stale window list.
+        let mut unfenced =
+            OnScreenWindows::from_captured(vec![cover_window(10, 42, 0, 1.0, 0.0)], (3, 7));
+        let disconnected = cua_driver_core::desktop_state::DesktopSnapshot {
+            connected: false,
+            windows_epoch: 3,
+            epoch: 7,
+            ..Default::default()
+        };
+        unfenced.clear_if_stale_for_snapshot(disconnected);
+        assert!(unfenced.as_deref().is_none());
     }
 
     #[test]

@@ -565,117 +565,16 @@ impl Native {
             };
             Ok(frame.to_screen(x, y))
         };
-        let asked = Asked::new(pid, wid, BackgroundAction::WindowPointer);
-        let bg_started = (!call.delivery.is_foreground()).then(Instant::now);
-        if let Some(started) = bg_started.filter(|_| pid > 0) {
-            let snap_before = desktop().snapshot();
-            let candidate = snap_before
-                .connected
-                .then(|| crate::events::active_geometry_observer_generation(pid as u32))
-                .flatten()
-                .and_then(|obs_gen| {
-                    let (desc, token) = crate::windows::observer_backed_cached_window_description(
-                        wid, pid as u32, obs_gen,
-                    )?;
-                    (desc.window_id == wid
-                        && px_frame::cached_dimensions_eligible(&desc, false)
-                        && px_frame::framed(&desc, Some(pid)))
-                    .then_some((desc, obs_gen, token))
-                });
-            if let Some((desc, obs_gen, token)) = candidate {
-                match asked
-                    .admit_speculative_pixel_click(desc, snap_before, obs_gen, token, started)
-                    .await
-                {
-                    SpeculativeClickOutcome::Accepted(hit) => {
-                        for (step, value) in [
-                            ("aim_px_frame_ms", hit.px_ms),
-                            ("aim_gate_ms", hit.gate_ms),
-                            ("aim_gate_ax_ms", hit.ax_ms),
-                            ("aim_gate_lock_ms", hit.lock_ms),
-                            ("aim_gate_gathers", 1),
-                        ] {
-                            steps.put(step, value);
-                        }
-                        tracing::debug!(
-                            window_id = wid,
-                            px_frame_source = hit.source,
-                            px_desc_source = "observer_cache",
-                            "pixel frame"
-                        );
-                        snapshot.seed_window_description(hit.window);
-                        snapshot.seed_focused_window(hit.focused_window, snap_before.epoch);
-                        let (screen, local) = project(&hit.frame)?;
-                        px_frame::refuse_outside(wid, local, &hit.frame.bounds)?;
-                        return Ok((Aim::in_window(wid, screen, local), snapshot));
-                    }
-                    SpeculativeClickOutcome::Fallback => {
-                        crate::windows::invalidate_window_description(wid);
-                    }
-                    SpeculativeClickOutcome::TimedOut(timeout) => {
-                        crate::windows::invalidate_window_description(wid);
-                        for (step, value) in [
-                            ("aim_px_frame_ms", timeout.px_ms),
-                            ("aim_gate_ms", timeout.gate_ms),
-                            ("aim_gate_ax_ms", timeout.ax_ms),
-                            ("aim_gate_lock_ms", timeout.lock_ms),
-                            ("aim_gate_gathers", timeout.gathers),
-                        ] {
-                            steps.put(step, value);
-                        }
-                        tracing::debug!(
-                            window_id = wid,
-                            px_desc_source = "observer_cache",
-                            stop = timeout.stop,
-                            "speculative pixel click timed out"
-                        );
-                        return Err(timeout.refusal);
-                    }
-                }
-            }
-        }
-        // The gate reads the app while the window is looked up: the two take
-        // about the same time, and neither needs the other. On background
-        // delivery both share `gate::HARD_DEADLINE` (anchored to `bg_started`,
-        // including any speculative Path-1 attempt) so a stalled WindowServer
-        // lookup or discarded fallback cannot overshoot the deadline.
-        let ((frame, description), early) = if let Some(started) = bg_started {
-            let deadline = started + gate::HARD_DEADLINE;
-            let lookup_ms = AtomicU64::new(u64::MAX);
-            let lookup = async {
-                let lookup_started = Instant::now();
-                let resolved = px_frame::resolve_or_refuse_within(pid, wid, deadline).await;
-                lookup_ms.store(
-                    lookup_started.elapsed().as_millis() as u64,
-                    Ordering::Release,
-                );
-                resolved
-            };
-            let result = asked.beside(started, lookup).await;
-            let recorded = lookup_ms.load(Ordering::Acquire);
-            steps.put(
-                "aim_px_frame_ms",
-                if recorded == u64::MAX {
-                    started.elapsed().as_millis() as u64
-                } else {
-                    recorded
-                },
-            );
-            let (found, early) = result?;
-            (found, Some(early))
-        } else {
-            let started = Instant::now();
-            let resolved = px_frame::resolve_or_refuse(pid, wid).await;
-            steps.add("aim_px_frame_ms", started);
-            (resolved?, None)
-        };
-        snapshot.seed_window_description(description);
-        let (screen, local) = project(&frame)?;
-        if early.is_some() {
-            px_frame::refuse_outside(wid, local, &frame.bounds)?;
-            asked.admit_from(&mut snapshot, None, early, steps).await?;
-        }
-        Ok((Aim::in_window(wid, screen, local), snapshot))
+        let aim = resolve_and_admit_window_pixel(
+            pid,
+            wid,
+            call.delivery.is_foreground(),
+            project,
+            &mut snapshot,
+            steps,
+        )
+        .await?;
+        Ok((aim, snapshot))
     }
 
     /// What a click that went out reports.
@@ -851,6 +750,134 @@ impl Native {
             .map_err(|error| input_failed((pid, window_id), false, error));
         Ok((sent, watch))
     }
+}
+
+/// Resolve `wid`'s pixel frame and admit `WindowPointer` under a single
+/// `gate::HARD_DEADLINE` anchor, using the observer-backed speculative path
+/// when available and overlapping `px_frame` with `Asked::beside_with_window`
+/// on fallback. Shared by pixel `click` and wheel `scroll`.
+#[allow(clippy::type_complexity)]
+pub(super) async fn resolve_and_admit_window_pixel(
+    pid: i32,
+    wid: u32,
+    foreground: bool,
+    project: impl Fn(&px_frame::WindowPxFrame) -> Result<((f64, f64), (f64, f64)), Refusal>,
+    snapshot: &mut ActionWindowSnapshot,
+    steps: &mut Steps,
+) -> Result<Aim, Refusal> {
+    let asked = Asked::new(pid, wid, BackgroundAction::WindowPointer);
+    let bg_started = (!foreground).then(Instant::now);
+    if let Some(started) = bg_started.filter(|_| pid > 0) {
+        let snap_before = desktop().snapshot();
+        let candidate = snap_before
+            .connected
+            .then(|| crate::events::active_geometry_observer_generation(pid as u32))
+            .flatten()
+            .and_then(|obs_gen| {
+                let (desc, token) = crate::windows::observer_backed_cached_window_description(
+                    wid, pid as u32, obs_gen,
+                )?;
+                (desc.window_id == wid
+                    && px_frame::cached_dimensions_eligible(&desc, false)
+                    && px_frame::framed(&desc, Some(pid)))
+                .then_some((desc, obs_gen, token))
+            });
+        if let Some((desc, obs_gen, token)) = candidate {
+            match asked
+                .admit_speculative_pixel_click(desc, snap_before, obs_gen, token, started)
+                .await
+            {
+                SpeculativeClickOutcome::Accepted(hit) => {
+                    for (step, value) in [
+                        ("aim_px_frame_ms", hit.px_ms),
+                        ("aim_gate_ms", hit.gate_ms),
+                        ("aim_gate_ax_ms", hit.ax_ms),
+                        ("aim_gate_lock_ms", hit.lock_ms),
+                        ("aim_gate_gathers", 1),
+                    ] {
+                        steps.put(step, value);
+                    }
+                    tracing::debug!(
+                        window_id = wid,
+                        px_frame_source = hit.source,
+                        px_desc_source = "observer_cache",
+                        "pixel frame"
+                    );
+                    snapshot.seed_window_description(hit.window);
+                    snapshot.seed_focused_window(hit.focused_window, snap_before.epoch);
+                    let (screen, local) = project(&hit.frame)?;
+                    px_frame::refuse_outside(wid, local, &hit.frame.bounds)?;
+                    return Ok(Aim::in_window(wid, screen, local));
+                }
+                SpeculativeClickOutcome::Fallback => {
+                    crate::windows::invalidate_window_description(wid);
+                }
+                SpeculativeClickOutcome::TimedOut(timeout) => {
+                    crate::windows::invalidate_window_description(wid);
+                    for (step, value) in [
+                        ("aim_px_frame_ms", timeout.px_ms),
+                        ("aim_gate_ms", timeout.gate_ms),
+                        ("aim_gate_ax_ms", timeout.ax_ms),
+                        ("aim_gate_lock_ms", timeout.lock_ms),
+                        ("aim_gate_gathers", timeout.gathers),
+                    ] {
+                        steps.put(step, value);
+                    }
+                    tracing::debug!(
+                        window_id = wid,
+                        px_desc_source = "observer_cache",
+                        stop = timeout.stop,
+                        "speculative pixel frame timed out"
+                    );
+                    return Err(timeout.refusal);
+                }
+            }
+        }
+    }
+    // The gate reads the app while the window is looked up: the two take
+    // about the same time, and neither needs the other. On background
+    // delivery both share `gate::HARD_DEADLINE` (anchored to `bg_started`,
+    // including any speculative Path-1 attempt) so a stalled WindowServer
+    // lookup or discarded fallback cannot overshoot the deadline.
+    let ((frame, description), early) = if let Some(started) = bg_started {
+        let deadline = started + gate::HARD_DEADLINE;
+        let lookup_ms = AtomicU64::new(u64::MAX);
+        let lookup = async {
+            let lookup_started = Instant::now();
+            let resolved = px_frame::resolve_or_refuse_within(pid, wid, deadline).await;
+            lookup_ms.store(
+                lookup_started.elapsed().as_millis() as u64,
+                Ordering::Release,
+            );
+            resolved
+        };
+        let result = asked
+            .beside_with_window(started, lookup, |(_, desc)| Some(desc.clone()))
+            .await;
+        let recorded = lookup_ms.load(Ordering::Acquire);
+        steps.put(
+            "aim_px_frame_ms",
+            if recorded == u64::MAX {
+                started.elapsed().as_millis() as u64
+            } else {
+                recorded
+            },
+        );
+        let (found, early) = result?;
+        (found, Some(early))
+    } else {
+        let started = Instant::now();
+        let resolved = px_frame::resolve_or_refuse(pid, wid).await;
+        steps.add("aim_px_frame_ms", started);
+        (resolved?, None)
+    };
+    snapshot.seed_window_description(description);
+    let (screen, local) = project(&frame)?;
+    if early.is_some() {
+        px_frame::refuse_outside(wid, local, &frame.bounds)?;
+        asked.admit_from(snapshot, None, early, steps).await?;
+    }
+    Ok(Aim::in_window(wid, screen, local))
 }
 
 /// Whether WindowServer already said that `window` is `pid`'s.

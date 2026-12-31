@@ -170,6 +170,10 @@ pub(crate) fn is_description_indicator_shaped(window: &WindowDescription) -> boo
     indicator_shaped(window.layer, &window.bounds)
 }
 
+pub(crate) fn is_bounds_indicator_shaped(layer: i32, bounds: &WindowBounds) -> bool {
+    indicator_shaped(layer, bounds)
+}
+
 fn indicator_shaped(layer: i32, bounds: &WindowBounds) -> bool {
     layer == 0
         && INDICATOR_WIDTH.contains(&bounds.width)

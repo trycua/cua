@@ -27,7 +27,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_int;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -175,6 +175,129 @@ impl KeyFocus {
     }
 }
 
+/// Outcome of one priming step (`key_records` or `ax_focus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrimeAttempt {
+    posted: bool,
+    /// Focus already observed while waiting for the step to settle. When
+    /// `Some`, callers reuse it directly instead of re-reading AX.
+    observed: Option<KeyFocus>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyPrimeFailure {
+    /// Entry was cancelled or its deadline expired before confirmation.
+    Stopped(String),
+    /// Priming completed without proving `target` receives keys.
+    Unconfirmed {
+        message: String,
+        blocker: Option<u32>,
+    },
+}
+
+impl KeyPrimeFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Stopped(message) | Self::Unconfirmed { message, .. } => message,
+        }
+    }
+}
+
+/// Typed error returned by [`enter_exact_window_key_with_hints`] so callers
+/// can distinguish cooperative deadline/cancellation stops (which must fail
+/// closed via `gate::stalled_refusal` without advising foreground delivery)
+/// from genuine unconfirmed-key-window refusals.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyScopeError {
+    Stopped,
+    Unconfirmed(String),
+}
+
+fn scope_stopped_message(target: u32) -> String {
+    format!(
+        "window {target} could not be confirmed as the app's key window before the deadline, so no keys were sent"
+    )
+}
+
+fn scope_cancelled_or_expired(cancel: Option<&AtomicBool>, deadline: Option<Instant>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        || deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+fn set_scope_phase(phase: Option<&AtomicU8>, value: u8) {
+    if let Some(phase) = phase {
+        phase.store(value, Ordering::Release);
+    }
+}
+
+fn prime_exact_window_key_with(
+    target: u32,
+    mut focus: impl FnMut() -> KeyFocus,
+    mut focus_window_only: impl FnMut() -> KeyFocus,
+    mut key_records: impl FnMut() -> PrimeAttempt,
+    mut ax_focus: impl FnMut() -> PrimeAttempt,
+    should_stop: impl Fn() -> bool,
+) -> Result<(KeyPrime, Option<KeyFocus>), KeyPrimeFailure> {
+    if should_stop() {
+        return Err(KeyPrimeFailure::Stopped(scope_stopped_message(target)));
+    }
+    let initial = focus();
+    if initial.settled_on(target) {
+        return Ok((KeyPrime::AlreadyKey, Some(initial)));
+    }
+    let mut last_observed: Option<KeyFocus> = None;
+    let mut observed_after = |attempt: PrimeAttempt| -> Result<Option<KeyFocus>, KeyPrimeFailure> {
+        if !attempt.posted {
+            return Ok(None);
+        }
+        if let Some(observed) = attempt.observed {
+            return Ok(Some(observed));
+        }
+        if should_stop() {
+            return Err(KeyPrimeFailure::Stopped(scope_stopped_message(target)));
+        }
+        Ok(Some(focus_window_only()))
+    };
+    // The records go out at most twice: WindowServer delivers them
+    // asynchronously, and the second pass catches an app that was still
+    // handling the first.
+    for _ in 0..2 {
+        if should_stop() {
+            return Err(KeyPrimeFailure::Stopped(scope_stopped_message(target)));
+        }
+        let attempt = key_records();
+        if let Some(observed) = observed_after(attempt)? {
+            last_observed = Some(observed);
+            if observed.routes_to(target) {
+                return Ok((KeyPrime::KeyRecords, Some(observed)));
+            }
+        }
+    }
+    if should_stop() {
+        return Err(KeyPrimeFailure::Stopped(scope_stopped_message(target)));
+    }
+    let attempt = ax_focus();
+    if let Some(observed) = observed_after(attempt)? {
+        last_observed = Some(observed);
+        if observed.routes_to(target) {
+            return Ok((KeyPrime::AxFocusedWindow, Some(observed)));
+        }
+    }
+    if should_stop() {
+        return Err(KeyPrimeFailure::Stopped(scope_stopped_message(target)));
+    }
+    let now = last_observed.unwrap_or_else(focus);
+    let blocker = now.window.map(|window| window.own);
+    Err(KeyPrimeFailure::Unconfirmed {
+        message: format!(
+            "window {target} could not be confirmed as the app's key window (the app's focused window is {:?}, its focused element is in window {:?}), so no keys were sent: they could have gone to another window of the same app. Close the other window, or use delivery_mode:\"foreground\"",
+            now.window.map(|window| window.own),
+            now.element_window
+        ),
+        blocker,
+    })
+}
+
 /// Make `target` the app's key window and PROVE it before any key is posted.
 ///
 /// `focus` re-reads the app's focus; `key_records` posts the in-app key-window
@@ -185,34 +308,35 @@ impl KeyFocus {
 /// field, another document) is not.
 pub fn prime_exact_window_key(
     target: u32,
-    mut focus: impl FnMut() -> KeyFocus,
+    focus: impl FnMut() -> KeyFocus,
     mut key_records: impl FnMut() -> bool,
     mut ax_focus: impl FnMut() -> bool,
 ) -> Result<KeyPrime, String> {
-    if focus().settled_on(target) {
-        return Ok(KeyPrime::AlreadyKey);
-    }
-    // The records go out at most twice: WindowServer delivers them
-    // asynchronously, and the second pass catches an app that was still
-    // handling the first.
-    for _ in 0..2 {
-        if key_records() && focus().routes_to(target) {
-            return Ok(KeyPrime::KeyRecords);
-        }
-    }
-    if ax_focus() && focus().routes_to(target) {
-        return Ok(KeyPrime::AxFocusedWindow);
-    }
-    let now = focus();
-    Err(format!(
-        "window {target} could not be confirmed as the app's key window (the app's focused \
-         window is {:?}, its focused element is in window {:?}), so no keys were sent: they \
-         could have gone to another window of the same app. Close the other window, or use \
-         delivery_mode:\"foreground\"",
-        now.window.map(|window| window.own),
-        now.element_window
-    ))
+    let focus = RefCell::new(focus);
+    prime_exact_window_key_with(
+        target,
+        || (focus.borrow_mut())(),
+        || (focus.borrow_mut())(),
+        || PrimeAttempt {
+            posted: key_records(),
+            observed: None,
+        },
+        || PrimeAttempt {
+            posted: ax_focus(),
+            observed: None,
+        },
+        || false,
+    )
+    .map(|(primed, _)| primed)
+    .map_err(KeyPrimeFailure::into_message)
 }
+
+/// Maximum time [`WindowKeyScope::drop`] / [`WindowKeyScope::release_async`]
+/// may spend restoring the app's previous key window.
+const KEY_SCOPE_RESTORE_DEADLINE: Duration = Duration::from_secs(2);
+/// Tighter rollback budget used when entry fails or stops after posting key
+/// records, sized to stay inside the 500 ms cooperative gate margin.
+const KEY_SCOPE_ROLLBACK_DEADLINE: Duration = Duration::from_millis(400);
 
 /// Holds an exact window as the app's key window; hands key back on drop
 /// (with the same in-app records, so the app is never activated or raised).
@@ -229,6 +353,12 @@ pub struct WindowKeyScope {
     /// Held for apps that route keys only while AppKit-active (GTK 3); it
     /// drops after key is handed back.
     activation: Option<ActivationLease>,
+    /// The confirming `AXFocusedWindow` read on entry paired with the connected
+    /// `DesktopState::epoch` captured immediately before that read.
+    focused_window: Option<(crate::ax::exact_target::AxWindowId, u64)>,
+    /// Cached PSN verified to belong to `pid`, reused across priming retries
+    /// and restore on drop.
+    cached_psn: Option<Psn>,
 }
 
 impl WindowKeyScope {
@@ -247,6 +377,14 @@ impl WindowKeyScope {
     /// first-run blocker before retrying into `KeyPrime::AlreadyKey`).
     pub(crate) fn mutated_focus(&self) -> bool {
         self.posted_records() || self.has_activation() || self.dismissed_blocker
+    }
+
+    /// The `AXFocusedWindow` proven when entering this scope and the connected
+    /// `DesktopState::epoch` sampled immediately before that read.
+    pub(crate) fn confirmed_focused_window(
+        &self,
+    ) -> Option<(crate::ax::exact_target::AxWindowId, u64)> {
+        self.focused_window
     }
 }
 
@@ -275,17 +413,202 @@ fn restore_target(
         .or_else(|| order_before.iter().copied().find(present))
 }
 
-/// `pid`'s on-screen layer-0 windows, front to back.
-fn app_window_order(pid: pid_t) -> Vec<u32> {
-    app_window_order_in(&crate::windows::on_screen_descriptions(), pid)
+/// Distinct candidate window IDs that [`restore_target`] might hand key back
+/// to, excluding `0` and `target`, preserving `previous` before `order_before`.
+fn restore_candidate_ids(target: u32, previous: Option<u32>, order_before: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for id in previous.into_iter().chain(order_before.iter().copied()) {
+        if id != 0 && id != target && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn is_keyable_window_candidate(w: &crate::windows::WindowDescription, pid: pid_t) -> bool {
+    is_keyable_window_candidate_with_previous(w, pid, None)
+}
+
+/// Like [`is_keyable_window_candidate`], exempting `previous` from the geometry
+/// indicator-shape heuristic because `previous` came from `AXFocusedWindow` (a
+/// real accessibility window, never a sharing-indicator pill).
+fn is_keyable_window_candidate_with_previous(
+    w: &crate::windows::WindowDescription,
+    pid: pid_t,
+    previous: Option<u32>,
+) -> bool {
+    w.pid == pid
+        && w.layer == 0
+        && w.is_on_screen
+        && w.alpha.is_finite()
+        && w.alpha > 0.0
+        && w.bounds.width.is_finite()
+        && w.bounds.height.is_finite()
+        && w.bounds.width > 1.0
+        && w.bounds.height > 1.0
+        && (previous == Some(w.window_id) || !crate::windows::is_description_indicator_shaped(w))
 }
 
 fn app_window_order_in(windows: &[crate::windows::WindowDescription], pid: pid_t) -> Vec<u32> {
     windows
         .iter()
-        .filter(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
+        .filter(|w| is_keyable_window_candidate(w, pid))
         .map(|w| w.window_id)
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn app_window_order_for_entry_with(
+    pid: pid_t,
+    target_wid: u32,
+    previous: Option<u32>,
+    list_ids: impl FnOnce(pid_t) -> Option<Vec<u32>>,
+    query_geoms: impl FnOnce(&[u32]) -> Option<Vec<QueriedWindowGeometry>>,
+    describe_ids: impl FnOnce(&[u32]) -> Option<Vec<crate::windows::WindowDescription>>,
+    on_screen_ids: impl FnOnce() -> Option<Vec<u32>>,
+    fallback_on_screen: impl FnOnce() -> Vec<u32>,
+) -> Vec<u32> {
+    if let Some(raw_ids) = list_ids(pid) {
+        let mut ids = Vec::with_capacity(raw_ids.len());
+        for id in raw_ids {
+            if id != 0 && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let candidates = match query_geoms(&ids) {
+            Some(geoms) => {
+                let mut by_id = HashMap::with_capacity(geoms.len());
+                let mut unique = true;
+                for geom in geoms {
+                    if by_id.insert(geom.window_id, geom).is_some() {
+                        unique = false;
+                        break;
+                    }
+                }
+                if unique && ids.iter().all(|id| by_id.contains_key(id)) {
+                    ids.iter()
+                        .copied()
+                        .filter(|id| {
+                            let g = &by_id[id];
+                            g.pid == pid
+                                && g.layer == 0
+                                && g.bounds.width.is_finite()
+                                && g.bounds.height.is_finite()
+                                && g.bounds.width > 1.0
+                                && g.bounds.height > 1.0
+                                && !crate::windows::is_bounds_indicator_shaped(g.layer, &g.bounds)
+                        })
+                        .collect()
+                } else {
+                    ids
+                }
+            }
+            None => ids,
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        if candidates.len() == 1
+            && candidates[0] == target_wid
+            && previous.is_none_or(|prev| prev == target_wid)
+        {
+            return candidates;
+        }
+        if let Some(described) = describe_ids(&candidates) {
+            let mut keyable = app_window_order_in(&described, pid);
+            if keyable.len() <= 1 {
+                return keyable;
+            }
+            // `SLSGetWindowList` is not guaranteed to reflect recent raises;
+            // rank 2+ candidates by the lightweight ID-only on-screen z-order.
+            if let Some(z_order) = on_screen_ids() {
+                let rank: HashMap<u32, usize> = z_order
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, id)| (id, idx))
+                    .collect();
+                keyable.retain(|id| rank.contains_key(id));
+                keyable.sort_by_key(|id| rank[id]);
+                return keyable;
+            }
+        }
+    }
+    fallback_on_screen()
+}
+
+/// `pid`'s keyable on-screen layer-0 windows, front to back, scoped to `pid`'s
+/// own window IDs via `window_ids_of_pid` + `query_window_geometries` /
+/// `describe_window_ids` instead of a full-desktop `CGWindowListCopyWindowInfo`.
+fn app_window_order_for_entry(
+    pid: pid_t,
+    target_wid: u32,
+    previous: Option<u32>,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
+) -> Vec<u32> {
+    if scope_cancelled_or_expired(cancel, deadline) {
+        return Vec::new();
+    }
+    set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+    app_window_order_for_entry_with(
+        pid,
+        target_wid,
+        previous,
+        window_ids_of_pid,
+        query_window_geometries,
+        |candidates| {
+            if scope_cancelled_or_expired(cancel, deadline) {
+                return Some(Vec::new());
+            }
+            crate::windows::describe_window_ids(candidates)
+        },
+        || {
+            if scope_cancelled_or_expired(cancel, deadline) {
+                return Some(Vec::new());
+            }
+            crate::windows::on_screen_window_ids()
+        },
+        || {
+            if scope_cancelled_or_expired(cancel, deadline) {
+                return Vec::new();
+            }
+            match crate::windows::on_screen_descriptions_shared_within(deadline) {
+                crate::event_cache::Bounded::Ready(windows) => app_window_order_in(&windows, pid),
+                crate::event_cache::Bounded::TimedOut => Vec::new(),
+            }
+        },
+    )
+}
+
+fn on_screen_restore_candidates_in(
+    windows: &[crate::windows::WindowDescription],
+    pid: pid_t,
+    previous: Option<u32>,
+) -> Vec<u32> {
+    windows
+        .iter()
+        .filter(|w| is_keyable_window_candidate_with_previous(w, pid, previous))
+        .map(|w| w.window_id)
+        .collect()
+}
+
+fn on_screen_restore_candidates(
+    pid: pid_t,
+    previous: Option<u32>,
+    candidates: &[u32],
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Vec<u32> {
+    if candidates.is_empty() || scope_cancelled_or_expired(cancel, deadline) {
+        return Vec::new();
+    }
+    crate::windows::describe_window_ids(candidates)
+        .map(|described| on_screen_restore_candidates_in(&described, pid, previous))
+        .unwrap_or_default()
 }
 
 impl WindowKeyScope {
@@ -301,24 +624,80 @@ impl WindowKeyScope {
     }
 
     /// Whether dropping this scope may perform blocking WindowServer / AX work
-    /// (querying `app_window_order` and restoring another window as key).
+    /// (querying restore candidates and restoring another window as key).
     pub(crate) fn needs_blocking_release(&self) -> bool {
         self.primed != KeyPrime::AlreadyKey
             && has_restore_candidate(self.target, self.previous, &self.order_before)
     }
 
     /// Release this scope off the Tokio async executor whenever a blocking
-    /// restore is required. Returns inline without spawning when already key or
-    /// when no restore candidate exists. `Drop` remains the synchronous fallback
-    /// for cancellation and unwind.
-    pub(crate) async fn release_async(self) {
-        if self.needs_blocking_release() {
-            let _ = cua_driver_core::desktop_state::spawn_blocking(move || drop(self)).await;
+    /// restore is required, bounded by [`KEY_SCOPE_RESTORE_DEADLINE`]. Returns
+    /// inline without spawning when already key or when no restore candidate
+    /// exists. `Drop` remains the synchronous fallback for cancellation and unwind.
+    pub(crate) async fn release_async(mut self) {
+        if !self.needs_blocking_release() {
+            return;
         }
+        // Bound the worker by `KEY_SCOPE_RESTORE_DEADLINE` without cancelling
+        // it when the caller future is dropped so client disconnect still hands
+        // key focus back to the previous window within the budget.
+        let deadline = Instant::now() + KEY_SCOPE_RESTORE_DEADLINE;
+        let worker = cua_driver_core::desktop_state::spawn_blocking(move || {
+            self.release_with_budget(Some(deadline), None);
+        });
+        let _ = tokio::time::timeout(KEY_SCOPE_RESTORE_DEADLINE, worker).await;
+    }
+
+    fn release_with_budget(&mut self, deadline: Option<Instant>, cancel: Option<&AtomicBool>) {
+        let primed = self.primed;
+        if primed == KeyPrime::AlreadyKey
+            || !has_restore_candidate(self.target, self.previous, &self.order_before)
+        {
+            self.primed = KeyPrime::AlreadyKey;
+            return;
+        }
+        if scope_cancelled_or_expired(cancel, deadline) {
+            self.primed = KeyPrime::AlreadyKey;
+            return;
+        }
+        let candidates = restore_candidate_ids(self.target, self.previous, &self.order_before);
+        let on_screen =
+            on_screen_restore_candidates(self.pid, self.previous, &candidates, deadline, cancel);
+        let Some(previous) =
+            restore_target(self.target, self.previous, &self.order_before, &on_screen)
+        else {
+            self.primed = KeyPrime::AlreadyKey;
+            return;
+        };
+        if scope_cancelled_or_expired(cancel, deadline) {
+            self.primed = KeyPrime::AlreadyKey;
+            return;
+        }
+        let mut cached_psn = self.cached_psn;
+        match primed {
+            KeyPrime::AlreadyKey => {}
+            KeyPrime::KeyRecords => {
+                post_window_key_records_inner(
+                    self.pid,
+                    Some(self.target),
+                    previous,
+                    &mut cached_psn,
+                    deadline,
+                    cancel,
+                    None,
+                    || None,
+                );
+            }
+            KeyPrime::AxFocusedWindow => {
+                set_app_focused_window_within(self.pid, previous, deadline, cancel);
+            }
+        }
+        self.primed = KeyPrime::AlreadyKey;
     }
 }
 
 impl WindowKeyScope {
+    #[cfg(test)]
     fn restore_on_drop_with(
         &self,
         read_order: impl FnOnce() -> Vec<u32>,
@@ -343,27 +722,38 @@ impl WindowKeyScope {
 
 impl Drop for WindowKeyScope {
     fn drop(&mut self) {
-        self.restore_on_drop_with(
-            || app_window_order(self.pid),
-            |primed, previous| match primed {
-                KeyPrime::AlreadyKey => {}
-                KeyPrime::KeyRecords => {
-                    post_window_key_records(self.pid, Some(self.target), previous);
-                }
-                KeyPrime::AxFocusedWindow => {
-                    set_app_focused_window(self.pid, previous);
-                }
-            },
-        );
+        self.release_with_budget(Some(Instant::now() + KEY_SCOPE_RESTORE_DEADLINE), None);
     }
 }
 
-fn set_app_focused_window(pid: pid_t, wid: u32) -> bool {
-    use crate::ax::bindings::{listed_window, set_element_attr, Ax};
+fn set_app_focused_window_within(
+    pid: pid_t,
+    wid: u32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    use crate::ax::{
+        bindings::{listed_window_within, set_element_attr, Ax},
+        responsiveness::{
+            apply_messaging_timeout, ElementTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+        },
+    };
+    if scope_cancelled_or_expired(cancel, deadline) {
+        return false;
+    }
     invalidate_primed_key_windows_for_pid(pid);
     let ok = Ax::app(pid).is_some_and(|app| unsafe {
-        listed_window(*app, wid)
-            .is_some_and(|window| set_element_attr(*app, "AXFocusedWindow", &window) == 0)
+        let _reset = deadline.map(|_| ElementTimeoutReset::new(&app));
+        let Some(window) = listed_window_within(*app, wid, deadline, cancel) else {
+            return false;
+        };
+        if scope_cancelled_or_expired(cancel, deadline) {
+            return false;
+        }
+        if apply_messaging_timeout(*app, deadline, AX_MESSAGING_TIMEOUT_SECONDS).is_none() {
+            return false;
+        }
+        set_element_attr(*app, "AXFocusedWindow", &window) == 0
     });
     invalidate_primed_key_windows_for_pid(pid);
     ok
@@ -655,6 +1045,12 @@ pub(crate) struct KeyScopeEntryHints<'a> {
     /// Whether the per-`(pid, start_stamp, wid)` primed-once set may be
     /// consulted and updated.
     pub(crate) allow_primed_cache: bool,
+    /// Optional cooperative deadline bounding every AX and WindowServer call.
+    pub(crate) deadline: Option<Instant>,
+    /// Optional cancellation flag raised by the caller's outer timeout.
+    pub(crate) cancel: Option<&'a AtomicBool>,
+    /// Optional phase tag updated before AX and WindowServer calls.
+    pub(crate) phase: Option<&'a AtomicU8>,
 }
 
 fn resolve_initial_key_focus(
@@ -686,22 +1082,23 @@ fn key_focus_of_pid_with_cached(
     target_wid: u32,
     cached_window: Option<crate::ax::exact_target::AxWindowId>,
     cached_element_window: Option<Option<u32>>,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
 ) -> KeyFocus {
     resolve_initial_key_focus(
         target_wid,
         cached_window,
         cached_element_window,
-        || crate::ax::bindings::focused_window_id_of_pid(pid),
-        || crate::ax::bindings::focused_element_window_id_of_pid(pid),
+        || {
+            set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+            crate::ax::bindings::focused_window_id_of_pid_within(pid, deadline, cancel)
+        },
+        || {
+            set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+            crate::ax::bindings::focused_element_window_id_of_pid_within(pid, deadline, cancel)
+        },
     )
-}
-
-/// The app's focus as Accessibility reports it.
-fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
-    KeyFocus {
-        window: crate::ax::bindings::focused_window_id_of_pid(pid),
-        element_window: crate::ax::bindings::focused_element_window_id_of_pid(pid),
-    }
 }
 
 fn resolve_order_before(
@@ -723,7 +1120,23 @@ fn resolve_order_before(
 }
 
 fn ax_frontmost_of_pid(pid: pid_t) -> Option<bool> {
+    ax_frontmost_of_pid_within(pid, None, None)
+}
+
+fn ax_frontmost_of_pid_within(
+    pid: pid_t,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Option<bool> {
+    use crate::ax::responsiveness::{
+        apply_messaging_timeout, ElementTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    if scope_cancelled_or_expired(cancel, deadline) {
+        return None;
+    }
     let app = crate::ax::bindings::Ax::app(pid)?;
+    let _reset = deadline.map(|_| ElementTimeoutReset::new(&app));
+    unsafe { apply_messaging_timeout(*app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
     unsafe { crate::ax::bindings::copy_bool_attr(*app, "AXFrontmost") }
 }
 
@@ -738,12 +1151,54 @@ fn prime_is_confirmed(settled: bool, read_ax_frontmost: impl FnOnce() -> Option<
 const KEY_RECORD_SETTLE: Duration = Duration::from_millis(120);
 
 /// Wait until the app has handled the record whose effect `taken` was armed
-/// for, at most [`KEY_RECORD_SETTLE`].
-fn await_record_taken(pid: pid_t, taken: &AxWait) {
-    if taken.arrived(KEY_RECORD_SETTLE) {
-        // The notice goes out from inside the app's handler; let it finish.
-        main_thread_turn(pid, KEY_RECORD_SETTLE);
+/// for, at most [`KEY_RECORD_SETTLE`], clamped to `deadline` and respecting
+/// `cancel`.
+fn await_record_taken_within(
+    pid: pid_t,
+    taken: &AxWait,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
+) {
+    if scope_cancelled_or_expired(cancel, deadline) {
+        return;
     }
+    let cap = match deadline {
+        Some(d) => d
+            .saturating_duration_since(Instant::now())
+            .min(KEY_RECORD_SETTLE),
+        None => KEY_RECORD_SETTLE,
+    };
+    if cap.is_zero() {
+        return;
+    }
+    if taken.arrived(cap) {
+        if scope_cancelled_or_expired(cancel, deadline) {
+            return;
+        }
+        let turn_cap = match deadline {
+            Some(d) => d
+                .saturating_duration_since(Instant::now())
+                .min(KEY_RECORD_SETTLE),
+            None => KEY_RECORD_SETTLE,
+        };
+        if !turn_cap.is_zero() {
+            // The notice goes out from inside the app's handler; let it finish.
+            set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+            main_thread_turn(pid, turn_cap);
+        }
+    }
+}
+
+fn resolve_cached_psn_for_pid(pid: pid_t, wid: u32, cached_psn: &mut Option<Psn>) -> Option<Psn> {
+    if let Some(psn) = *cached_psn {
+        return Some(psn);
+    }
+    let psn = psn_of_window(wid, pid)?;
+    if pid_of(psn) == Some(pid) {
+        *cached_psn = Some(psn);
+    }
+    Some(psn)
 }
 
 /// Move key status inside `pid` from `current` to `target` without activating
@@ -760,37 +1215,69 @@ fn await_record_taken(pid: pid_t, taken: &AxWait) {
 /// Returns `true` when every record was posted. Whether the app acted on them
 /// is for the caller to confirm.
 pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) -> bool {
-    post_window_key_records_with_prime_token(pid, current, target, || None).0
+    let mut cached = None;
+    post_window_key_records_inner(pid, current, target, &mut cached, None, None, None, || None).0
 }
 
-fn post_window_key_records_with_prime_token(
+/// Returns `(primed, posted_any, valid_token)`. Checks `cancel` / `deadline`
+/// only before the very first record is posted; once any record is sent, the
+/// remaining records are posted unconditionally (with only settle waits
+/// clamped) so the app is never left defocused without a follow-up key record.
+#[allow(clippy::too_many_arguments)]
+fn post_window_key_records_inner(
     pid: pid_t,
     current: Option<u32>,
     target: u32,
+    cached_psn: &mut Option<Psn>,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
     capture_token: impl FnOnce() -> Option<PrimeToken>,
-) -> (bool, Option<PrimeToken>) {
+) -> (bool, bool, Option<PrimeToken>) {
+    if scope_cancelled_or_expired(cancel, deadline) {
+        return (false, false, None);
+    }
     KEY_FOCUS.end_detached();
     invalidate_primed_key_windows_for_pid(pid);
     let token = capture_token();
-    let Some(psn) = psn_of_window(target, pid) else {
+    set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+    let Some(psn) = resolve_cached_psn_for_pid(pid, target, cached_psn) else {
         invalidate_primed_key_windows_for_pid(pid);
         crate::apps::invalidate_frontmost_pid_cache();
-        return (false, None);
+        return (false, false, None);
     };
+    if scope_cancelled_or_expired(cancel, deadline) {
+        invalidate_primed_key_windows_for_pid(pid);
+        return (false, false, None);
+    }
     let mut ok = true;
+    let mut posted_any = false;
     // Key-window notices of the defocus can still trail in after it, so then
     // only the activation itself shows that the focus record was taken.
     let mut focus_shown_by = ACTIVATION_SIGNALS;
     if let Some(current) = defocused(current, target) {
         let taken = AxWait::arm(pid, &[AxSignal::Deactivated]);
-        ok &= post_records_to_psn(&psn, &[app_activation_record(current, false)]);
-        await_record_taken(pid, &taken);
+        set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+        let sent = post_records_to_psn(&psn, &[app_activation_record(current, false)]);
+        posted_any |= sent;
+        ok &= sent;
+        await_record_taken_within(pid, &taken, deadline, cancel, phase);
         focus_shown_by = &[AxSignal::Activated];
     }
-    let taken = AxWait::arm(pid, focus_shown_by);
-    ok &= post_records_to_psn(&psn, &[app_activation_record(target, true)]);
-    await_record_taken(pid, &taken);
-    let primed = ok && post_records_to_psn(&psn, &make_key_window_records(target));
+    if ok {
+        let taken = AxWait::arm(pid, focus_shown_by);
+        set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+        let sent = post_records_to_psn(&psn, &[app_activation_record(target, true)]);
+        posted_any |= sent;
+        ok &= sent;
+        await_record_taken_within(pid, &taken, deadline, cancel, phase);
+    }
+    let primed = ok && {
+        set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+        let sent = post_records_to_psn(&psn, &make_key_window_records(target));
+        posted_any |= sent;
+        sent
+    };
     crate::apps::invalidate_frontmost_pid_cache();
     let valid_token = if primed {
         token.filter(|tok| lock_primed_key_windows().generation() == tok.generation)
@@ -804,7 +1291,7 @@ fn post_window_key_records_with_prime_token(
         // commit a stale entry across the post.
         invalidate_primed_key_windows_for_pid(pid);
     }
-    (primed, valid_token)
+    (primed, posted_any, valid_token)
 }
 
 /// The window the key records defocus first: none when it is `target`, since a
@@ -813,14 +1300,77 @@ fn defocused(current: Option<u32>, target: u32) -> Option<u32> {
     current.filter(|&c| c != target)
 }
 
-/// Wait until the app's focus has settled on `target`, for at most `budget`.
-/// The make-key records are handled on the app's main thread, so the change
-/// trails the post; a never-active LibreOffice shows it last, when a focused
-/// element appears. The caller re-reads and decides.
-fn await_key_focus(pid: pid_t, target: u32, budget: Duration) -> bool {
-    desktop().confirm(Instant::now() + budget, || {
-        key_focus_of_pid(pid).settled_on(target)
-    })
+/// Wait until the app's focus has reached `target`, polling for at most
+/// `budget` clamped to `deadline`, and return the last observed `KeyFocus`
+/// paired with the connected `DesktopState::epoch` captured before that read.
+///
+/// `budget` governs only how long to wait between reads; each individual AX
+/// read is clamped to the overall `deadline` (and `AX_MESSAGING_TIMEOUT_SECONDS`)
+/// so a slow but healthy app is not falsely rejected by a truncated slice. If
+/// `deadline` or `cancel` expires mid-read, returns `None` (unproven) rather
+/// than reporting "no focused window".
+fn await_key_focus_within(
+    pid: pid_t,
+    target: u32,
+    budget: Duration,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
+    need_element: bool,
+) -> Option<(KeyFocus, Option<u64>)> {
+    if scope_cancelled_or_expired(cancel, deadline) {
+        return None;
+    }
+    let step_deadline = match deadline {
+        Some(d) => (Instant::now() + budget).min(d),
+        None => Instant::now() + budget,
+    };
+    let mut last: Option<(KeyFocus, Option<u64>, Instant)> = None;
+    desktop().poll(step_deadline, Duration::MAX, || {
+        if scope_cancelled_or_expired(cancel, deadline) {
+            return Some(());
+        }
+        let now = Instant::now();
+        if now >= step_deadline
+            && last
+                .as_ref()
+                .is_some_and(|(_, _, at)| at.elapsed() < Duration::from_millis(50))
+        {
+            return Some(());
+        }
+        let snap_before = desktop().snapshot();
+        set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+        let window = crate::ax::bindings::focused_window_id_of_pid_within(pid, deadline, cancel);
+        if scope_cancelled_or_expired(cancel, deadline) {
+            last = None;
+            return Some(());
+        }
+        let element_window = if need_element && window.is_some_and(|w| w.is(target)) {
+            crate::ax::bindings::focused_element_window_id_of_pid_within(pid, deadline, cancel)
+        } else {
+            None
+        };
+        let focus = KeyFocus {
+            window,
+            element_window,
+        };
+        let epoch = snap_before.connected.then_some(snap_before.epoch);
+        last = Some((focus, epoch, Instant::now()));
+        let done = if need_element {
+            focus.settled_on(target)
+        } else {
+            focus.routes_to(target)
+        };
+        if done || scope_cancelled_or_expired(cancel, deadline) || now >= step_deadline {
+            Some(())
+        } else {
+            None
+        }
+    });
+    if scope_cancelled_or_expired(cancel, deadline) {
+        return None;
+    }
+    last.map(|(focus, epoch, _)| (focus, epoch))
 }
 
 /// Name the window that holds key focus in a refused-key message, so the next
@@ -854,12 +1404,32 @@ fn is_first_run_window_title(title: &str) -> bool {
 
 /// The app's key window when it is a first-run window (see
 /// [`is_first_run_window_title`]) other than `target_wid`, as `(window id)`.
-fn first_run_blocker(pid: pid_t, target_wid: u32) -> Option<u32> {
-    let own = key_focus_of_pid(pid).window?.own;
-    if own == target_wid {
+fn first_run_blocker_within(
+    pid: pid_t,
+    target_wid: u32,
+    known_blocker: Option<u32>,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
+) -> Option<u32> {
+    // Skip work when the last focus read already showed `target_wid` itself
+    // (no competing blocker); otherwise re-read `AXFocusedWindow` live before
+    // classifying so neither a transient failed read nor a late-landing key
+    // record causes a wrong decision.
+    if known_blocker == Some(target_wid) || scope_cancelled_or_expired(cancel, deadline) {
         return None;
     }
-    let info = crate::windows::describe_window(own)?;
+    set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+    let own = crate::ax::bindings::focused_window_id_of_pid_within(pid, deadline, cancel)?.own;
+    if own == target_wid || scope_cancelled_or_expired(cancel, deadline) {
+        return None;
+    }
+    set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+    let crate::event_cache::Bounded::Ready(Some(info)) =
+        crate::windows::describe_window_coalesced_within(own, deadline)
+    else {
+        return None;
+    };
     (info.pid == pid && info.is_on_screen && is_first_run_window_title(&info.title)).then_some(own)
 }
 
@@ -867,20 +1437,52 @@ fn first_run_blocker(pid: pid_t, target_wid: u32) -> Option<u32> {
 /// window of the same app can be confirmed instead of refused. The window gets
 /// the Escape key it already has focus for: no activation, no raise, no
 /// pointer. Returns whether the window is gone.
-fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
+fn dismiss_first_run_blocker_within(
+    pid: pid_t,
+    blocker: u32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
+) -> bool {
+    if scope_cancelled_or_expired(cancel, deadline) {
+        return false;
+    }
+    set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+    let still_focused = crate::ax::bindings::focused_window_id_of_pid_within(pid, deadline, cancel)
+        .is_some_and(|window| window.own == blocker);
+    if !still_focused || scope_cancelled_or_expired(cancel, deadline) {
+        return false;
+    }
     invalidate_primed_key_windows_for_pid(pid);
-    if crate::input::keyboard::press_key(pid, "escape", &[]).is_err() {
+    set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+    if Dispatch::current().check().is_err()
+        || crate::input::keyboard::press_key(pid, "escape", &[]).is_err()
+    {
         invalidate_primed_key_windows_for_pid(pid);
         return false;
     }
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let dismiss_deadline = {
+        let cap = Instant::now() + Duration::from_millis(1500);
+        deadline.map_or(cap, |d| d.min(cap))
+    };
     let dismissed = desktop()
-        .poll(deadline, Duration::from_millis(50), || {
-            crate::windows::describe_window(blocker)
-                .is_none_or(|info| !info.is_on_screen)
-                .then_some(())
+        .poll(dismiss_deadline, Duration::from_millis(50), || {
+            if scope_cancelled_or_expired(cancel, deadline) {
+                return Some(false);
+            }
+            set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+            match crate::windows::describe_window_coalesced_within(blocker, Some(dismiss_deadline))
+            {
+                crate::event_cache::Bounded::Ready(info)
+                    if info.as_ref().is_none_or(|info| !info.is_on_screen) =>
+                {
+                    Some(true)
+                }
+                crate::event_cache::Bounded::Ready(_) => None,
+                crate::event_cache::Bounded::TimedOut => Some(false),
+            }
         })
-        .is_some();
+        .unwrap_or(false);
     invalidate_primed_key_windows_for_pid(pid);
     dismissed
 }
@@ -909,12 +1511,62 @@ pub(crate) fn enter_exact_window_key_with_hints(
     pid: pid_t,
     target_wid: u32,
     hints: KeyScopeEntryHints<'_>,
-) -> Result<WindowKeyScope, String> {
-    enter_exact_window_key_retry_with(
-        || enter_exact_window_key_once(pid, target_wid, hints),
-        || first_run_blocker(pid, target_wid).is_some_and(|b| dismiss_first_run_blocker(pid, b)),
-        || enter_exact_window_key_once(pid, target_wid, KeyScopeEntryHints::default()),
-    )
+) -> Result<WindowKeyScope, KeyScopeError> {
+    let deadline = hints.deadline;
+    let cancel = hints.cancel;
+    let phase = hints.phase;
+    let last_blocker = std::cell::Cell::new(None);
+    let stopped = std::cell::Cell::new(false);
+    let result = enter_exact_window_key_retry_with(
+        || match enter_exact_window_key_once(pid, target_wid, hints) {
+            Ok(scope) => Ok(scope),
+            Err(KeyPrimeFailure::Stopped(message)) => {
+                stopped.set(true);
+                Err(message)
+            }
+            Err(KeyPrimeFailure::Unconfirmed { message, blocker }) => {
+                last_blocker.set(blocker);
+                Err(message)
+            }
+        },
+        || {
+            !stopped.get()
+                && !scope_cancelled_or_expired(cancel, deadline)
+                && first_run_blocker_within(
+                    pid,
+                    target_wid,
+                    last_blocker.get(),
+                    deadline,
+                    cancel,
+                    phase,
+                )
+                .is_some_and(|b| dismiss_first_run_blocker_within(pid, b, deadline, cancel, phase))
+        },
+        || match enter_exact_window_key_once(
+            pid,
+            target_wid,
+            KeyScopeEntryHints {
+                deadline,
+                cancel,
+                phase,
+                ..KeyScopeEntryHints::default()
+            },
+        ) {
+            Ok(scope) => Ok(scope),
+            Err(KeyPrimeFailure::Stopped(message)) => {
+                stopped.set(true);
+                Err(message)
+            }
+            Err(KeyPrimeFailure::Unconfirmed { message, .. }) => Err(message),
+        },
+    );
+    result.map_err(|message| {
+        if stopped.get() {
+            KeyScopeError::Stopped
+        } else {
+            KeyScopeError::Unconfirmed(message)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -942,6 +1594,7 @@ fn enter_exact_window_key_with(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn enter_exact_window_key_with_policy<T>(
     pid: pid_t,
@@ -949,19 +1602,69 @@ fn enter_exact_window_key_with_policy<T>(
     on_screen: Option<&[crate::windows::WindowDescription]>,
     is_already_primed: impl FnOnce() -> bool,
     record_primed: impl FnOnce(T),
-    mut read_focus: impl FnMut() -> KeyFocus,
+    read_focus: impl FnMut() -> KeyFocus,
     read_order: impl FnOnce() -> Vec<u32>,
     mut post_records_for: impl FnMut(Option<u32>) -> (bool, Option<T>),
-    ax_focus: impl FnMut() -> bool,
+    mut ax_focus: impl FnMut() -> bool,
     describe_blocker: impl FnOnce(u32) -> String,
 ) -> Result<WindowKeyScope, String> {
+    let read_focus = RefCell::new(read_focus);
+    let mut read_order = Some(read_order);
+    enter_exact_window_key_bounded(
+        pid,
+        target_wid,
+        on_screen,
+        is_already_primed,
+        record_primed,
+        || (read_focus.borrow_mut())(),
+        || (read_focus.borrow_mut())(),
+        |_| read_order.take().map_or_else(Vec::new, |f| f()),
+        |previous| {
+            let (posted, token) = post_records_for(previous);
+            (
+                PrimeAttempt {
+                    posted,
+                    observed: None,
+                },
+                token,
+            )
+        },
+        || PrimeAttempt {
+            posted: ax_focus(),
+            observed: None,
+        },
+        describe_blocker,
+        |_, _, _| {},
+        || false,
+    )
+    .map_err(KeyPrimeFailure::into_message)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_exact_window_key_bounded<T>(
+    pid: pid_t,
+    target_wid: u32,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+    is_already_primed: impl FnOnce() -> bool,
+    record_primed: impl FnOnce(T),
+    mut read_focus: impl FnMut() -> KeyFocus,
+    mut read_focus_window_only: impl FnMut() -> KeyFocus,
+    read_order: impl FnOnce(Option<u32>) -> Vec<u32>,
+    mut post_records_for: impl FnMut(Option<u32>) -> (PrimeAttempt, Option<T>),
+    mut ax_focus: impl FnMut() -> PrimeAttempt,
+    describe_blocker: impl FnOnce(u32) -> String,
+    on_rollback: impl FnOnce(KeyPrime, Option<u32>, Vec<u32>),
+    should_stop: impl Fn() -> bool,
+) -> Result<WindowKeyScope, KeyPrimeFailure> {
+    if should_stop() {
+        return Err(KeyPrimeFailure::Stopped(scope_stopped_message(target_wid)));
+    }
     let before = read_focus();
     let previous = before.window.map(|window| window.own);
     // Check whether the target window is already settled (or was already primed
     // without an intervening deactivation/focus change/disconnect while still
-    // the exact focused window) BEFORE querying `app_window_order`
-    // (`CGWindowListCopyWindowInfo`), so steady-state windows perform zero
-    // WindowServer IPCs on entry and drop.
+    // the exact focused window) BEFORE querying `app_window_order`, so
+    // steady-state windows perform zero WindowServer IPCs on entry and drop.
     // Exclude sheets (`own != root`) even when directly targeted (`target_wid == own`).
     let is_exact_non_sheet = |window: crate::ax::exact_target::AxWindowId| {
         window.own == target_wid && window.own == window.root
@@ -977,34 +1680,74 @@ fn enter_exact_window_key_with_policy<T>(
             primed: KeyPrime::AlreadyKey,
             dismissed_blocker: false,
             activation: None,
+            focused_window: None,
+            cached_psn: None,
         });
     }
-    let order_before = resolve_order_before(pid, target_wid, previous, on_screen, read_order);
+    if should_stop() {
+        return Err(KeyPrimeFailure::Stopped(scope_stopped_message(target_wid)));
+    }
+    let order_before = resolve_order_before(pid, target_wid, previous, on_screen, || {
+        read_order(previous)
+    });
     let mut initial = Some(before);
-    let mut last_focus: Option<KeyFocus> = None;
     let mut last_token: Option<T> = None;
-    let primed = prime_exact_window_key(
+    let mutated_method: std::cell::Cell<Option<KeyPrime>> = std::cell::Cell::new(None);
+    let primed_result = prime_exact_window_key_with(
         target_wid,
+        || initial.take().unwrap_or_else(&mut read_focus),
+        &mut read_focus_window_only,
         || {
-            let focus = initial.take().unwrap_or_else(&mut read_focus);
-            last_focus = Some(focus);
-            focus
-        },
-        || {
-            let (ok, token) = post_records_for(previous);
+            let (attempt, token) = post_records_for(previous);
+            if attempt.posted {
+                mutated_method.set(Some(KeyPrime::KeyRecords));
+            }
             last_token = token;
-            ok
+            attempt
         },
-        ax_focus,
-    )
-    .map_err(|message| {
-        let blocker = read_focus()
-            .window
-            .map(|window| window.own)
-            .filter(|own| *own != target_wid)
-            .map(|own| (own, describe_blocker(own)));
-        with_blocker_hint(message, blocker.as_ref().map(|(id, t)| (*id, t.as_str())))
-    })?;
+        || {
+            let attempt = ax_focus();
+            if attempt.posted {
+                mutated_method.set(Some(KeyPrime::AxFocusedWindow));
+            }
+            attempt
+        },
+        &should_stop,
+    );
+    let (primed, last_focus) = match primed_result {
+        Ok(ok) => ok,
+        Err(failure) => {
+            if let Some(method) = mutated_method.get() {
+                // Only hand key back on failed entry when another window was
+                // previously focused (or focus was unknown with another candidate);
+                // never move key away from `target_wid` when it was already focused.
+                if previous != Some(target_wid)
+                    && has_restore_candidate(target_wid, previous, &order_before)
+                {
+                    on_rollback(method, previous, order_before);
+                }
+            }
+            return Err(match failure {
+                KeyPrimeFailure::Stopped(message) => KeyPrimeFailure::Stopped(message),
+                KeyPrimeFailure::Unconfirmed { message, blocker } => {
+                    if should_stop() {
+                        KeyPrimeFailure::Stopped(scope_stopped_message(target_wid))
+                    } else {
+                        let described = blocker
+                            .filter(|&own| own != target_wid)
+                            .map(|own| (own, describe_blocker(own)));
+                        KeyPrimeFailure::Unconfirmed {
+                            message: with_blocker_hint(
+                                message,
+                                described.as_ref().map(|(id, t)| (*id, t.as_str())),
+                            ),
+                            blocker,
+                        }
+                    }
+                }
+            });
+        }
+    };
     if primed == KeyPrime::KeyRecords
         && !has_restore_candidate(target_wid, previous, &order_before)
         && last_focus.is_some_and(|f| f.window.is_some_and(is_exact_non_sheet))
@@ -1021,6 +1764,8 @@ fn enter_exact_window_key_with_policy<T>(
         primed,
         dismissed_blocker: false,
         activation: None,
+        focused_window: None,
+        cached_psn: None,
     })
 }
 
@@ -1028,15 +1773,30 @@ fn enter_exact_window_key_once(
     pid: pid_t,
     target_wid: u32,
     hints: KeyScopeEntryHints<'_>,
-) -> Result<WindowKeyScope, String> {
+) -> Result<WindowKeyScope, KeyPrimeFailure> {
     let KeyScopeEntryHints {
         mut focused_window,
         mut focused_element_window,
         on_screen,
         allow_primed_cache,
+        deadline,
+        cancel,
+        phase,
     } = hints;
-    let mut initial_read = true;
-    enter_exact_window_key_with_policy(
+    let initial_read = std::cell::Cell::new(true);
+    let cached_psn = RefCell::new(None);
+    let posted_any_record = std::cell::Cell::new(false);
+    let rolled_back = std::cell::Cell::new(false);
+    let recorded_order: RefCell<Option<(Option<u32>, Vec<u32>)>> = RefCell::new(None);
+    let confirmed_focus = RefCell::new(None);
+    let record_live_focus = |focus: KeyFocus, epoch: Option<u64>| {
+        if let (Some(window), Some(epoch)) = (focus.window, epoch) {
+            if window.is(target_wid) {
+                *confirmed_focus.borrow_mut() = Some((window, epoch));
+            }
+        }
+    };
+    let scope = enter_exact_window_key_bounded(
         pid,
         target_wid,
         on_screen,
@@ -1047,50 +1807,207 @@ fn enter_exact_window_key_once(
             }
         },
         || {
-            if std::mem::take(&mut initial_read) {
+            if initial_read.replace(false) {
                 key_focus_of_pid_with_cached(
                     pid,
                     target_wid,
                     focused_window.take(),
                     focused_element_window.take(),
+                    deadline,
+                    cancel,
+                    phase,
                 )
             } else {
-                key_focus_of_pid(pid)
-            }
-        },
-        || app_window_order(pid),
-        |previous| {
-            let (ok, token) =
-                post_window_key_records_with_prime_token(pid, previous, target_wid, || {
-                    allow_primed_cache
-                        .then(|| capture_prime_token(pid))
-                        .flatten()
-                });
-            if ok {
-                let settled = await_key_focus(pid, target_wid, Duration::from_millis(400));
-                let confirmed =
-                    token.is_some() && prime_is_confirmed(settled, || ax_frontmost_of_pid(pid));
-                if !confirmed && token.is_some() {
-                    invalidate_primed_key_windows_for_pid(pid);
-                }
-                (true, confirmed.then_some(token).flatten())
-            } else {
-                (false, None)
+                let snap_before = desktop().snapshot();
+                set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+                let window =
+                    crate::ax::bindings::focused_window_id_of_pid_within(pid, deadline, cancel);
+                let element_window = if window.is_some_and(|w| w.is(target_wid)) {
+                    crate::ax::bindings::focused_element_window_id_of_pid_within(
+                        pid, deadline, cancel,
+                    )
+                } else {
+                    None
+                };
+                let focus = KeyFocus {
+                    window,
+                    element_window,
+                };
+                record_live_focus(focus, snap_before.connected.then_some(snap_before.epoch));
+                focus
             }
         },
         || {
-            let ok = set_app_focused_window(pid, target_wid);
-            if ok {
-                let _ = await_key_focus(pid, target_wid, Duration::from_millis(200));
+            let snap_before = desktop().snapshot();
+            set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+            let window =
+                crate::ax::bindings::focused_window_id_of_pid_within(pid, deadline, cancel);
+            let focus = KeyFocus {
+                window,
+                element_window: None,
+            };
+            record_live_focus(focus, snap_before.connected.then_some(snap_before.epoch));
+            focus
+        },
+        |previous| {
+            let order =
+                app_window_order_for_entry(pid, target_wid, previous, deadline, cancel, phase);
+            *recorded_order.borrow_mut() = Some((previous, order.clone()));
+            order
+        },
+        |previous| {
+            let mut psn = *cached_psn.borrow();
+            let (ok, posted_any, token) = post_window_key_records_inner(
+                pid,
+                previous,
+                target_wid,
+                &mut psn,
+                deadline,
+                cancel,
+                phase,
+                || {
+                    allow_primed_cache
+                        .then(|| capture_prime_token(pid))
+                        .flatten()
+                },
+            );
+            if posted_any {
+                posted_any_record.set(true);
             }
-            ok
+            *cached_psn.borrow_mut() = psn;
+            if ok {
+                let observed = await_key_focus_within(
+                    pid,
+                    target_wid,
+                    Duration::from_millis(400),
+                    deadline,
+                    cancel,
+                    phase,
+                    true,
+                );
+                let observed_focus = observed.map(|(focus, epoch)| {
+                    record_live_focus(focus, epoch);
+                    focus
+                });
+                let settled = observed_focus.is_some_and(|f| f.settled_on(target_wid));
+                let confirmed = token.is_some()
+                    && prime_is_confirmed(settled, || {
+                        set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+                        ax_frontmost_of_pid_within(pid, deadline, cancel)
+                    });
+                if !confirmed && token.is_some() {
+                    invalidate_primed_key_windows_for_pid(pid);
+                }
+                (
+                    PrimeAttempt {
+                        posted: true,
+                        observed: observed_focus,
+                    },
+                    confirmed.then_some(token).flatten(),
+                )
+            } else {
+                (
+                    PrimeAttempt {
+                        posted: false,
+                        observed: None,
+                    },
+                    None,
+                )
+            }
+        },
+        || {
+            set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_AX);
+            let ok = set_app_focused_window_within(pid, target_wid, deadline, cancel);
+            let observed = if ok {
+                await_key_focus_within(
+                    pid,
+                    target_wid,
+                    Duration::from_millis(200),
+                    deadline,
+                    cancel,
+                    phase,
+                    false,
+                )
+                .map(|(focus, epoch)| {
+                    record_live_focus(focus, epoch);
+                    focus
+                })
+            } else {
+                None
+            };
+            PrimeAttempt {
+                posted: ok,
+                observed,
+            }
         },
         |own| {
-            crate::windows::describe_window(own)
-                .map(|info| info.title)
-                .unwrap_or_default()
+            if scope_cancelled_or_expired(cancel, deadline) {
+                return String::new();
+            }
+            set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
+            match crate::windows::describe_window_coalesced_within(own, deadline) {
+                crate::event_cache::Bounded::Ready(Some(info)) => info.title,
+                _ => String::new(),
+            }
         },
-    )
+        |primed, previous, order_before| {
+            rolled_back.set(true);
+            let mut rollback = WindowKeyScope {
+                pid,
+                target: target_wid,
+                previous,
+                order_before,
+                primed,
+                dismissed_blocker: false,
+                activation: None,
+                focused_window: None,
+                cached_psn: *cached_psn.borrow(),
+            };
+            rollback.release_with_budget(Some(Instant::now() + KEY_SCOPE_ROLLBACK_DEADLINE), None);
+        },
+        || scope_cancelled_or_expired(cancel, deadline),
+    );
+    let mut scope = match scope {
+        Ok(scope) => scope,
+        Err(err) => {
+            if posted_any_record.get() && !rolled_back.get() {
+                if let Some((previous, order_before)) = recorded_order.borrow_mut().take() {
+                    if previous != Some(target_wid)
+                        && has_restore_candidate(target_wid, previous, &order_before)
+                    {
+                        let mut rollback = WindowKeyScope {
+                            pid,
+                            target: target_wid,
+                            previous,
+                            order_before,
+                            primed: KeyPrime::KeyRecords,
+                            dismissed_blocker: false,
+                            activation: None,
+                            focused_window: None,
+                            cached_psn: *cached_psn.borrow(),
+                        };
+                        rollback.release_with_budget(
+                            Some(Instant::now() + KEY_SCOPE_ROLLBACK_DEADLINE),
+                            None,
+                        );
+                    }
+                }
+                invalidate_primed_key_windows_for_pid(pid);
+            }
+            return Err(err);
+        }
+    };
+    scope.cached_psn = *cached_psn.borrow();
+    scope.focused_window = *confirmed_focus.borrow();
+    if scope_cancelled_or_expired(cancel, deadline) {
+        if scope.previous == Some(target_wid) {
+            scope.keep();
+        } else {
+            scope.release_with_budget(Some(Instant::now() + KEY_SCOPE_ROLLBACK_DEADLINE), None);
+        }
+        return Err(KeyPrimeFailure::Stopped(scope_stopped_message(target_wid)));
+    }
+    Ok(scope)
 }
 
 // ── WindowServer connection health (CUA-1777) ───────────────────────────────
@@ -3102,6 +4019,8 @@ mod tests {
             primed: KeyPrime::AlreadyKey,
             dismissed_blocker: false,
             activation: None,
+            focused_window: None,
+            cached_psn: None,
         };
         assert!(!scope.has_activation());
         assert!(!scope.posted_records());
@@ -3592,6 +4511,170 @@ mod tests {
         assert_eq!(app_window_order_in(&windows, 42), vec![13, 14]);
         assert!(app_window_order_in(&windows, 7).is_empty());
     }
+
+    #[test]
+    fn app_window_order_in_excludes_non_keyable_and_indicator_windows() {
+        let make = |window_id, alpha, width, height| crate::windows::WindowDescription {
+            window_id,
+            pid: 42,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha,
+        };
+        let windows = [
+            make(1, 0.0, 400.0, 300.0),      // transparent
+            make(2, f64::NAN, 400.0, 300.0), // NaN alpha
+            make(3, 1.0, 1.0, 300.0),        // 1px helper
+            make(4, 1.0, 400.0, 1.0),        // 1px helper
+            make(5, 1.0, f64::NAN, 300.0),   // non-finite width
+            make(6, 1.0, 66.0, 20.0),        // sharing-indicator shaped
+            make(7, 1.0, 400.0, 300.0),      // real keyable window
+        ];
+        assert_eq!(app_window_order_in(&windows, 42), vec![7]);
+    }
+
+    #[test]
+    fn app_window_order_for_entry_scopes_to_pid_and_skips_describe_when_sole_target() {
+        let geom = |window_id, pid, layer, width, height| QueriedWindowGeometry {
+            window_id,
+            pid,
+            layer,
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+        };
+        // Only target 10 survives after excluding layer-3, 1x1 helper, and 66x20 indicator.
+        let order = app_window_order_for_entry_with(
+            42,
+            10,
+            Some(10),
+            |_| Some(vec![10, 11, 12, 13, 10]),
+            |ids| {
+                assert_eq!(ids, &[10, 11, 12, 13]);
+                Some(vec![
+                    geom(10, 42, 0, 800.0, 600.0),
+                    geom(11, 42, 3, 200.0, 200.0),
+                    geom(12, 42, 0, 1.0, 1.0),
+                    geom(13, 42, 0, 66.0, 20.0),
+                ])
+            },
+            |_| panic!("must skip describe_ids when only target survives geometry filter"),
+            || panic!("must skip on_screen_ids when only target survives"),
+            || panic!("must not fall back to full-desktop scan"),
+        );
+        assert_eq!(order, vec![10]);
+
+        // Two keyable windows -> describe_ids only called for those two, then
+        // reordered front-to-back using the lightweight ID-only on-screen list.
+        let described_ids = RefCell::new(Vec::new());
+        let order = app_window_order_for_entry_with(
+            42,
+            10,
+            Some(10),
+            |_| Some(vec![20, 10, 12]),
+            |_| {
+                Some(vec![
+                    geom(20, 42, 0, 500.0, 400.0),
+                    geom(10, 42, 0, 800.0, 600.0),
+                    geom(12, 42, 0, 1.0, 1.0),
+                ])
+            },
+            |ids| {
+                *described_ids.borrow_mut() = ids.to_vec();
+                Some(vec![
+                    crate::windows::fixture(20, 42, 0, [0.0, 0.0, 500.0, 400.0]),
+                    crate::windows::fixture(10, 42, 0, [0.0, 0.0, 800.0, 600.0]),
+                ])
+            },
+            || Some(vec![999, 10, 888, 20]),
+            || panic!("must not fall back to full-desktop scan"),
+        );
+        assert_eq!(*described_ids.borrow(), vec![20, 10]);
+        assert_eq!(order, vec![10, 20]);
+
+        // If on_screen_ids is unavailable with 2+ candidates, fall back.
+        let fell_back_rank = std::cell::Cell::new(false);
+        let order = app_window_order_for_entry_with(
+            42,
+            10,
+            Some(10),
+            |_| Some(vec![20, 10]),
+            |_| None,
+            |_| {
+                Some(vec![
+                    crate::windows::fixture(20, 42, 0, [0.0, 0.0, 500.0, 400.0]),
+                    crate::windows::fixture(10, 42, 0, [0.0, 0.0, 800.0, 600.0]),
+                ])
+            },
+            || None,
+            || {
+                fell_back_rank.set(true);
+                vec![10, 20]
+            },
+        );
+        assert!(fell_back_rank.get());
+        assert_eq!(order, vec![10, 20]);
+
+        // Unavailable pid window list -> falls back.
+        let fell_back = std::cell::Cell::new(false);
+        let order = app_window_order_for_entry_with(
+            42,
+            10,
+            None,
+            |_| None,
+            |_| panic!("must not query geometries without ids"),
+            |_| panic!("must not describe without ids"),
+            || panic!("must not read on_screen_ids without ids"),
+            || {
+                fell_back.set(true);
+                vec![10]
+            },
+        );
+        assert!(fell_back.get());
+        assert_eq!(order, vec![10]);
+    }
+
+    #[test]
+    fn on_screen_restore_candidates_preserves_indicator_shaped_previous_window() {
+        let windows = [
+            crate::windows::fixture(9, 42, 0, [0.0, 0.0, 100.0, 30.0]),
+            crate::windows::fixture(11, 42, 0, [0.0, 0.0, 66.0, 20.0]),
+            crate::windows::fixture(12, 42, 0, [0.0, 0.0, 500.0, 400.0]),
+        ];
+        // Window 9 came from AXFocusedWindow (`previous`), so it is kept even
+        // though it is indicator-shaped; non-previous window 11 is filtered out.
+        assert_eq!(
+            on_screen_restore_candidates_in(&windows, 42, Some(9)),
+            vec![9, 12]
+        );
+        assert_eq!(
+            on_screen_restore_candidates_in(&windows, 42, None),
+            vec![12]
+        );
+    }
+
+    #[test]
+    fn restore_candidate_ids_deduplicates_and_excludes_target_and_zero() {
+        assert_eq!(
+            restore_candidate_ids(7, Some(9), &[0, 7, 9, 5, 9, 3]),
+            vec![9, 5, 3]
+        );
+        assert_eq!(
+            restore_candidate_ids(7, Some(7), &[7, 0]),
+            Vec::<u32>::new()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3916,6 +4999,8 @@ mod key_prime_tests {
                     primed,
                     dismissed_blocker: false,
                     activation: None,
+                    focused_window: None,
+                    cached_psn: None,
                 };
                 scope.restore_on_drop_with(
                     || panic!("must not query app_window_order when only target is present"),
@@ -3933,6 +5018,8 @@ mod key_prime_tests {
             primed: KeyPrime::AlreadyKey,
             dismissed_blocker: false,
             activation: None,
+            focused_window: None,
+            cached_psn: None,
         };
         already.restore_on_drop_with(
             || panic!("must not query app_window_order when already key"),
@@ -4010,6 +5097,8 @@ mod key_prime_tests {
                 primed,
                 dismissed_blocker: false,
                 activation: None,
+                focused_window: None,
+                cached_psn: None,
             };
             let queried = Cell::new(false);
             let restored = Cell::new(None);
@@ -4508,6 +5597,8 @@ mod press_key_ipc_tests {
                     primed: KeyPrime::AlreadyKey,
                     dismissed_blocker: false,
                     activation: None,
+                    focused_window: None,
+                    cached_psn: None,
                 })
             },
         )
@@ -4527,6 +5618,8 @@ mod press_key_ipc_tests {
             primed: KeyPrime::AlreadyKey,
             dismissed_blocker: false,
             activation: None,
+            focused_window: None,
+            cached_psn: None,
         };
         assert!(!already.needs_blocking_release());
         assert!(!already.mutated_focus());
@@ -4540,6 +5633,8 @@ mod press_key_ipc_tests {
             primed: KeyPrime::KeyRecords,
             dismissed_blocker: false,
             activation: None,
+            focused_window: None,
+            cached_psn: None,
         };
         assert!(!single.needs_blocking_release());
         assert!(single.mutated_focus());
@@ -4553,9 +5648,185 @@ mod press_key_ipc_tests {
             primed: KeyPrime::KeyRecords,
             dismissed_blocker: false,
             activation: None,
+            focused_window: None,
+            cached_psn: None,
         };
         assert!(multi.needs_blocking_release());
         multi.keep();
+    }
+
+    #[test]
+    fn prime_reuses_observed_focus_and_fails_closed_on_stop() {
+        let at = |window: Option<u32>, element_window: Option<u32>| {
+            focus_at(window.map(AxWindowId::window), element_window)
+        };
+        let full_reads = Cell::new(0);
+        let window_only_reads = Cell::new(0);
+        let target_focus = at(Some(7), None);
+        let (primed, observed) = super::prime_exact_window_key_with(
+            7,
+            || {
+                full_reads.set(full_reads.get() + 1);
+                at(Some(9), Some(9))
+            },
+            || {
+                window_only_reads.set(window_only_reads.get() + 1);
+                panic!("must reuse observed focus instead of re-reading AX")
+            },
+            || super::PrimeAttempt {
+                posted: true,
+                observed: Some(target_focus),
+            },
+            || panic!("ax_focus must not run after key_records confirmed target"),
+            || false,
+        )
+        .expect("primed using observed focus");
+        assert_eq!(primed, KeyPrime::KeyRecords);
+        assert_eq!(observed, Some(target_focus));
+        assert_eq!(full_reads.get(), 1);
+        assert_eq!(window_only_reads.get(), 0);
+
+        // When observed is None, post-step check uses window-only reader (not full reader).
+        let full_reads2 = Cell::new(0);
+        let window_only_reads2 = Cell::new(0);
+        let (primed2, _) = super::prime_exact_window_key_with(
+            7,
+            || {
+                full_reads2.set(full_reads2.get() + 1);
+                at(Some(9), None)
+            },
+            || {
+                window_only_reads2.set(window_only_reads2.get() + 1);
+                at(Some(7), None)
+            },
+            || super::PrimeAttempt {
+                posted: true,
+                observed: None,
+            },
+            || panic!("ax_focus"),
+            || false,
+        )
+        .expect("primed using window-only fallback");
+        assert_eq!(primed2, KeyPrime::KeyRecords);
+        assert_eq!(full_reads2.get(), 1);
+        assert_eq!(window_only_reads2.get(), 1);
+
+        // When stopped, fail closed without invoking any step.
+        let err = super::prime_exact_window_key_with(
+            7,
+            || panic!("must not read focus once stopped"),
+            || panic!("must not read window once stopped"),
+            || panic!("must not post key records once stopped"),
+            || panic!("must not set ax focus once stopped"),
+            || true,
+        )
+        .expect_err("must fail closed when stopped");
+        assert!(matches!(err, super::KeyPrimeFailure::Stopped(_)));
+    }
+
+    #[test]
+    fn key_scope_entry_and_release_fail_closed_and_skip_work_when_expired() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        for (deadline, cancel_flag) in [(Some(expired), None), (None, Some(&cancel))] {
+            let err = super::enter_exact_window_key_with_hints(
+                42,
+                7,
+                super::KeyScopeEntryHints {
+                    deadline,
+                    cancel: cancel_flag,
+                    ..super::KeyScopeEntryHints::default()
+                },
+            )
+            .err()
+            .expect("expired or cancelled entry must fail closed");
+            assert_eq!(err, super::KeyScopeError::Stopped);
+        }
+
+        let mut scope = super::WindowKeyScope {
+            pid: 42,
+            target: 7,
+            previous: Some(9),
+            order_before: vec![9, 7],
+            primed: KeyPrime::KeyRecords,
+            dismissed_blocker: false,
+            activation: None,
+            focused_window: Some((crate::ax::exact_target::AxWindowId::window(7), 55)),
+            cached_psn: None,
+        };
+        assert_eq!(
+            scope.confirmed_focused_window(),
+            Some((crate::ax::exact_target::AxWindowId::window(7), 55))
+        );
+        scope.release_with_budget(Some(expired), None);
+        assert!(!scope.needs_blocking_release());
+
+        // When entry stops after posting key records, rollback runs with previous window.
+        let stop = Cell::new(false);
+        let rolled = RefCell::new(None);
+        let err = super::enter_exact_window_key_bounded::<()>(
+            42,
+            7,
+            None,
+            || false,
+            |_| {},
+            || focus_at(Some(AxWindowId::window(9)), Some(9)),
+            || panic!("must not re-read after stop"),
+            |_| vec![9, 7],
+            |_| {
+                stop.set(true);
+                (
+                    super::PrimeAttempt {
+                        posted: true,
+                        observed: None,
+                    },
+                    None,
+                )
+            },
+            || panic!("ax_focus must not run after stop"),
+            |_| panic!("describe_blocker must not run after stop"),
+            |method, prev, order| *rolled.borrow_mut() = Some((method, prev, order)),
+            || stop.get(),
+        )
+        .err()
+        .expect("must stop");
+        assert!(matches!(err, super::KeyPrimeFailure::Stopped(_)));
+        assert_eq!(
+            *rolled.borrow(),
+            Some((KeyPrime::KeyRecords, Some(9), vec![9, 7]))
+        );
+
+        // When target 7 was already AXFocusedWindow, failed entry must not roll back to sibling 9.
+        let stop2 = Cell::new(false);
+        let rolled2 = Cell::new(false);
+        let err2 = super::enter_exact_window_key_bounded::<()>(
+            42,
+            7,
+            None,
+            || false,
+            |_| {},
+            || focus_at(Some(AxWindowId::window(7)), None),
+            || panic!("must not re-read after stop"),
+            |_| vec![7, 9],
+            |_| {
+                stop2.set(true);
+                (
+                    super::PrimeAttempt {
+                        posted: true,
+                        observed: None,
+                    },
+                    None,
+                )
+            },
+            || panic!("ax_focus"),
+            |_| panic!("describe_blocker"),
+            |_, _, _| rolled2.set(true),
+            || stop2.get(),
+        )
+        .err()
+        .expect("must stop");
+        assert!(matches!(err2, super::KeyPrimeFailure::Stopped(_)));
+        assert!(!rolled2.get());
     }
 
     #[test]

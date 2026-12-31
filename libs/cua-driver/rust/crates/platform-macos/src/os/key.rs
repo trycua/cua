@@ -42,6 +42,7 @@ use crate::{
         snapshot::RetainedElement,
     },
     element_effect::{Action, State},
+    event_cache::Bounded,
     events::{active_focused_element_observer_state, AxWait},
     input::{
         ax_actions,
@@ -51,7 +52,7 @@ use crate::{
         },
         skylight::{self, ForegroundTarget, WindowKeyScope},
     },
-    key_focus_guard::menu_would_raise,
+    key_focus_guard::menu_would_raise_within,
     window_change_detector::WindowChangeDetector,
     windows::{
         ActionWindowSnapshot, FocusedElementStamp, InvalidateWindowCacheGuard, OnScreenWindows,
@@ -67,7 +68,11 @@ use cua_driver_core::{
     os::{notes, Aimed, Attempt, DeliveryOutcome, Input, Key, Refusal},
 };
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    cell::Cell,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -918,7 +923,7 @@ impl KeyAim {
         input: &Input<Native, Key>,
         wid: u32,
         gate_outcome: SnapshotGateOutcome,
-        gate_deadline: Instant,
+        gate_started: Instant,
     ) -> Result<(), Refusal> {
         let modifiers: Vec<&str> = self.modifiers.iter().map(String::as_str).collect();
         let foreground = input.call.delivery.is_foreground();
@@ -932,11 +937,17 @@ impl KeyAim {
             return Ok(());
         }
         let started = Instant::now();
+        let coop_deadline = gate_started + gate::COOPERATIVE_BUDGET;
+        let gate_deadline = gate_started + gate::HARD_DEADLINE;
         let pid = input.pid as i32;
         let index = self.element_index;
         let target = self.element.clone();
         let snapshot = &mut self.snapshot;
         let doing = format!("pressing \"{}\"", input.action.key);
+        let ws_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let ax_ms = Arc::new(AtomicU64::new(0));
+        let ws_ms_worker = Arc::clone(&ws_ms);
+        let ax_ms_worker = Arc::clone(&ax_ms);
         let checked = run_after_gate_popup_check_with(
             pid,
             wid,
@@ -944,6 +955,10 @@ impl KeyAim {
             gate_deadline,
             started,
             |remaining_hard, window_has_sheets| async move {
+                if started >= coop_deadline {
+                    ws_ms_worker.store(0, Ordering::Release);
+                    return Err(gate::stalled_refusal(pid, wid, Stalled::WindowServer));
+                }
                 let mut windows = std::mem::take(snapshot.on_screen_mut());
                 let outcome = gate::within(remaining_hard, move |probe| {
                     // Keep `target` owned inside the worker until exit so a
@@ -955,9 +970,14 @@ impl KeyAim {
                         .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
                     windows.clear_if_stale_for_snapshot(desktop().snapshot());
                     let cancel = &probe.cancel;
+                    let ws_timed_out = Cell::new(false);
+                    let ax_started: Cell<Option<Instant>> = Cell::new(None);
+                    // Preserve `gate::COOPERATIVE_MARGIN` between the AX probe
+                    // deadline and the outer hard timer so a WindowServer-slowed
+                    // popup check stops cleanly as `windowserver_busy`.
                     let mut ops = LivePopupCheckOps {
                         pid,
-                        deadline: gate_deadline,
+                        deadline: coop_deadline,
                         cancel,
                         would_raise: true,
                     };
@@ -967,9 +987,33 @@ impl KeyAim {
                         index,
                         window_has_sheets,
                         &doing,
-                        || menu_would_raise(pid, wid, Some(&mut windows)),
-                        || cancel.load(Ordering::Acquire) || Instant::now() >= gate_deadline,
                         || {
+                            let ws_t0 = Instant::now();
+                            let raises = match menu_would_raise_within(
+                                pid,
+                                wid,
+                                None,
+                                &mut windows,
+                                coop_deadline,
+                            ) {
+                                Bounded::Ready(raises) => raises,
+                                Bounded::TimedOut => {
+                                    ws_timed_out.set(true);
+                                    true
+                                }
+                            };
+                            ws_ms_worker
+                                .store(ws_t0.elapsed().as_millis() as u64, Ordering::Release);
+                            raises
+                        },
+                        || {
+                            ws_timed_out.get()
+                                || cancel.load(Ordering::Acquire)
+                                || Instant::now() >= coop_deadline
+                        },
+                        || {
+                            ax_ms_worker.store(u64::MAX, Ordering::Release);
+                            ax_started.set(Some(Instant::now()));
                             probe.phase.store(GATE_PHASE_AX, Ordering::Release);
                             let before = desktop().snapshot();
                             let observer = u32::try_from(pid)
@@ -982,6 +1026,9 @@ impl KeyAim {
                         },
                         &mut ops,
                     );
+                    if let Some(ax_t0) = ax_started.get() {
+                        ax_ms_worker.store(ax_t0.elapsed().as_millis() as u64, Ordering::Release);
+                    }
                     match result {
                         Ok((checked, stamp_state)) => {
                             let cached = stamp_state.and_then(|(connected, epoch, focus_obs)| {
@@ -1008,7 +1055,22 @@ impl KeyAim {
             },
         )
         .await;
-        self.steps.add("popup_check_ms", started);
+        let total_ms = started.elapsed().as_millis() as u64;
+        let recorded_ws = ws_ms.load(Ordering::Acquire);
+        let final_ws = if recorded_ws == u64::MAX {
+            total_ms
+        } else {
+            recorded_ws
+        };
+        let recorded_ax = ax_ms.load(Ordering::Acquire);
+        let final_ax = if recorded_ax == u64::MAX {
+            total_ms.saturating_sub(final_ws)
+        } else {
+            recorded_ax
+        };
+        self.steps.put("popup_ws_ms", final_ws);
+        self.steps.put("popup_ax_ms", final_ax);
+        self.steps.put("popup_check_ms", total_ms);
         checked
     }
 
@@ -1050,7 +1112,6 @@ impl KeyAim {
             }
         }
         let gate_started = Instant::now();
-        let gate_deadline = gate_started + gate::HARD_DEADLINE;
         let asked = Asked {
             pid,
             window_id: wid,
@@ -1064,7 +1125,7 @@ impl KeyAim {
             .admit_from_with_budget(&mut self.snapshot, element, gate_started, &mut self.steps)
             .await?;
         self.under_lock = gate_outcome.under_lock;
-        self.refuse_covered_popup(input, wid, gate_outcome, gate_deadline)
+        self.refuse_covered_popup(input, wid, gate_outcome, gate_started)
             .await?;
         if self.scope.is_none() && !self.under_lock {
             self.snapshot.invalidate_on_screen_if_epoch_changed();
@@ -1087,6 +1148,13 @@ impl KeyAim {
         {
             crate::windows::invalidate_window_description_cache();
             self.snapshot.clear_focus_after_scope_mutation();
+            if let Some((focused, epoch)) = self
+                .scope
+                .as_ref()
+                .and_then(WindowKeyScope::confirmed_focused_window)
+            {
+                self.snapshot.seed_focused_window(Some(focused), epoch);
+            }
         }
         if self.under_lock && input.point.is_some() {
             return Err(locked_pixel_refusal(pid, wid));
@@ -2352,5 +2420,36 @@ mod tests {
                 .map(|w| w.window_id),
             Some(77)
         );
+    }
+
+    #[test]
+    fn popup_check_preserves_cooperative_margin_before_hard_deadline() {
+        assert_eq!(gate::COOPERATIVE_MARGIN, Duration::from_millis(500));
+        assert_eq!(
+            gate::HARD_DEADLINE,
+            gate::COOPERATIVE_BUDGET + gate::COOPERATIVE_MARGIN
+        );
+        let gate_started = Instant::now();
+        let coop_deadline = gate_started + gate::COOPERATIVE_BUDGET;
+        let now_in_margin = coop_deadline + Duration::from_millis(50);
+        assert!(now_in_margin < gate_started + gate::HARD_DEADLINE);
+
+        let mut ops = FakePopupOps::new(Ok(FocusedProbe::Absent));
+        let stop = run_popup_worker_with(
+            42,
+            7,
+            None,
+            false,
+            "pressing \"space\"",
+            || true,
+            || now_in_margin >= coop_deadline,
+            || -> (Option<FakeAxNode>, ()) {
+                panic!("must not enter AX phase once cooperative deadline expired")
+            },
+            &mut ops,
+        )
+        .err()
+        .expect("must stop before entering AX phase");
+        assert_eq!(stop, PopupWorkerStop::WindowServerTimeout);
     }
 }

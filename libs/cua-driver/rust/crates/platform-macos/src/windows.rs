@@ -36,10 +36,10 @@ pub(crate) use services::{
 };
 pub(crate) use services::{
     invalidate_panel_negative_cache, invalidate_panel_negative_for_pid,
-    invalidate_panel_negative_window, is_description_indicator_shaped, is_indicator_shaped,
-    is_open_save_panel_within, panel_key_recipient, prewarm_panel_service_cache,
-    prewarm_panel_service_for_pid, prewarm_panel_service_if_single, window_sharing_indicator_ids,
-    window_sharing_indicator_ids_in, PanelRoute,
+    invalidate_panel_negative_window, is_bounds_indicator_shaped, is_description_indicator_shaped,
+    is_indicator_shaped, is_open_save_panel_within, panel_key_recipient,
+    prewarm_panel_service_cache, prewarm_panel_service_for_pid, prewarm_panel_service_if_single,
+    window_sharing_indicator_ids, window_sharing_indicator_ids_in, PanelRoute,
 };
 
 use crate::input::skylight::SpaceQuery;
@@ -197,9 +197,14 @@ const kCGWindowListExcludeDesktopElements: u32 = 16;
 #[allow(non_upper_case_globals)]
 const kCGWindowListOptionOnScreenOnly: u32 = 1;
 #[allow(non_upper_case_globals)]
+const kCGWindowListOptionOnScreenAboveWindow: u32 = 2;
+#[allow(non_upper_case_globals)]
+const kCGWindowListOptionIncludingWindow: u32 = 8;
+#[allow(non_upper_case_globals)]
 const kCGNullWindowID: u32 = 0;
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGWindowListCreate(option: u32, relativeToWindow: u32) -> CFArrayRef;
     fn CGWindowListCopyWindowInfo(option: u32, relativeToWindow: u32) -> CFArrayRef;
     fn CGWindowListCreateDescriptionFromArray(windowArray: CFArrayRef) -> CFArrayRef;
 }
@@ -231,6 +236,36 @@ fn read_list_raw(on_screen_only: bool) -> Option<Vec<WindowDescription>> {
     };
     let options = kCGWindowListExcludeDesktopElements | on_screen;
     parse_list(unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) })
+}
+
+/// IDs of every on-screen non-desktop window, ordered front to back, without
+/// materializing window description dictionaries.
+pub(crate) fn on_screen_window_ids() -> Option<Vec<u32>> {
+    let options = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    let raw = unsafe { CGWindowListCreate(options, kCGNullWindowID) };
+    if raw.is_null() {
+        return None;
+    }
+    let array: CFArray<*const c_void> = unsafe { CFArray::wrap_under_create_rule(raw as _) };
+    Some(
+        array
+            .iter()
+            .filter_map(|ptr| u32::try_from(*ptr as usize).ok())
+            .filter(|&id| id != kCGNullWindowID)
+            .collect(),
+    )
+}
+
+/// On-screen non-desktop windows at or above `window_id`, ordered front to back.
+/// Returns `None` for `kCGNullWindowID` or when WindowServer does not answer.
+pub(crate) fn on_screen_above_including(window_id: u32) -> Option<Vec<WindowDescription>> {
+    if window_id == kCGNullWindowID {
+        return None;
+    }
+    let options = kCGWindowListOptionOnScreenAboveWindow
+        | kCGWindowListOptionIncludingWindow
+        | kCGWindowListExcludeDesktopElements;
+    parse_list(unsafe { CGWindowListCopyWindowInfo(options, window_id) })
 }
 
 /// A fresh, complete WindowServer snapshot. Filtered pixels must never use
@@ -879,6 +914,29 @@ fn on_screen_descriptions_shared_inner_within(
 /// matches on completion.
 pub(crate) fn on_screen_descriptions_shared() -> Arc<[WindowDescription]> {
     on_screen_descriptions_shared_inner().descriptions
+}
+
+/// Like [`on_screen_descriptions_shared`], returning [`Bounded::TimedOut`] when
+/// `deadline` is reached before starting a scan or while waiting on an in-flight
+/// leader.
+pub(crate) fn on_screen_descriptions_shared_within(
+    deadline: Option<Instant>,
+) -> crate::event_cache::Bounded<Arc<[WindowDescription]>> {
+    match on_screen_descriptions_shared_inner_within(deadline) {
+        crate::event_cache::Bounded::Ready(snapshot) => {
+            crate::event_cache::Bounded::Ready(snapshot.descriptions)
+        }
+        crate::event_cache::Bounded::TimedOut => crate::event_cache::Bounded::TimedOut,
+    }
+}
+
+/// Describe only the requested `ids` via `CGWindowListCreateDescriptionFromArray`,
+/// preserving their order (omitting windows WindowServer no longer lists).
+pub(crate) fn describe_window_ids(ids: &[u32]) -> Option<Vec<WindowDescription>> {
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    read_ids(ids.iter().copied())
 }
 
 /// Like [`on_screen_descriptions_shared`], but distinguish a failed read

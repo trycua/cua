@@ -14,6 +14,7 @@
 
 use super::{
     displays::{self, pixels},
+    menu_bar,
     pixels::{is_transparent, of_sck},
     RgbaFrame,
 };
@@ -344,9 +345,20 @@ fn filtered_display(
             Ok(())
         };
         protected()?;
+        let hidden: Vec<_> = blocked
+            .iter()
+            .filter(|app| excluded(app))
+            .map(|app| app.process_id())
+            .collect();
         let mut native = builder.with_excluding_applications(&blocked, &[]).build();
-        native.set_include_menu_bar(false);
-        let shot = take_display(&display, &native, cap)?;
+        let shot = menu_bar::capture(
+            || menu_bar::allowed(policy, id, &hidden),
+            |show| {
+                anyhow::ensure!(!gave_up.load(Ordering::Acquire), GIVEN_UP);
+                native.set_include_menu_bar(show);
+                take_display(&display, &native, cap)
+            },
+        )?;
         protected()?;
         return Ok(shot);
     } else {

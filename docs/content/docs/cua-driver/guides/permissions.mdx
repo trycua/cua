@@ -414,6 +414,20 @@ entire rectangle of each excluded window, even behind a selection. A backend
 that cannot establish safe geometry or stacking order, including an unsupported
 Wayland desktop capture, refuses the filtered request.
 
+On macOS, a filtered display capture leaves out the menu bar. To keep it, add
+`"include_menu_bar": true` next to your exclusions:
+
+```bash test="cli-shape" id="cua-driver-call-filtered-menu-bar"
+cua-driver call get_desktop_state '{"capture_filter":{"exclude_pids":[1234],"include_menu_bar":true}}'
+```
+
+The driver still leaves the menu bar out when an excluded app owns it, when an
+excluded app has a status item, or when it can't verify either one. That
+includes a display without the active menu bar, an accessory app in front, and
+a missing Accessibility permission. If ScreenCaptureKit is unavailable, the
+request is refused. You can't combine `include_menu_bar` with
+`include_window_ids`.
+
 ## Host authorization
 
 An embedding app can install a `DriverAuthorizationHost` callback to decide

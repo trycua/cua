@@ -326,6 +326,7 @@ test(
   async () => {
     const sdk = await import("@trycua/cua-driver")
     assert.deepEqual(sdk.CaptureFilter.new({}).includeWindowIds, [])
+    assert.equal(sdk.CaptureFilter.new({}).includeMenuBar, false)
     const policy = sdk.ExcludedAppsPolicy.new({ passwordManagers: true })
     const driver = sdk.CuaDriver.createWithExcludedApps(policy)
     try {

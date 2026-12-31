@@ -387,6 +387,7 @@ except FileNotFoundError:
 
         async def scenario() -> None:
             self.assertEqual(CaptureFilter().include_window_ids, [])
+            self.assertIs(CaptureFilter().include_menu_bar, False)
             policy = ExcludedAppsPolicy(password_managers=True)
             driver = CuaDriver.create_with_excluded_apps(policy)
             try:

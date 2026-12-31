@@ -81,6 +81,9 @@ symbols! {
     /// `(cid, window)`, a +1 display identifier string.
     fn copy_managed_display_for_window_fn(u32, u32) -> *mut c_void
         = c"SLSCopyManagedDisplayForWindow" | c"CGSCopyManagedDisplayForWindow";
+    /// `(cid)`, a +1 identifier string of the display with the active menu bar.
+    fn copy_active_menu_bar_display_fn(u32) -> *mut c_void
+        = c"SLSCopyActiveMenuBarDisplayIdentifier" | c"CGSCopyActiveMenuBarDisplayIdentifier";
     fn managed_display_get_current_space_fn(u32, *const c_void) -> u64
         = c"SLSManagedDisplayGetCurrentSpace" | c"CGSManagedDisplayGetCurrentSpace";
     /// `(psn, window, options)`
@@ -1161,6 +1164,22 @@ pub(super) fn set_integer_field(event: *mut c_void, field: u32, value: i64) -> b
 /// Return the Skylight main connection ID for the current process.
 pub fn main_connection_id() -> Option<u32> {
     connection_id_fn().map(|f| unsafe { f() })
+}
+
+/// The display whose menu bar belongs to the frontmost app: its UUID, or
+/// `"Main"` when all displays share one Space.
+pub(crate) fn active_menu_bar_display() -> Option<String> {
+    use core_foundation::{
+        base::{CFType, TCFType},
+        string::CFString,
+    };
+    let raw = unsafe { copy_active_menu_bar_display_fn()?(main_connection_id()?) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: a successful Copy returns an owned CoreFoundation object.
+    let owned = unsafe { CFType::wrap_under_create_rule(raw as _) };
+    owned.downcast::<CFString>().map(|id| id.to_string())
 }
 
 fn find_window_order_op(below_window: u32) -> i32 {

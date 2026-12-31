@@ -56,6 +56,13 @@ pub(super) fn masked(
     capture: impl FnOnce() -> anyhow::Result<RawCapture>,
 ) -> anyhow::Result<RawCapture> {
     policy.validate()?;
+    if policy.include_menu_bar {
+        // Only a native capture can take the menu bar out again.
+        return Err(CaptureFilter::unavailable(
+            "Cannot verify the menu bar without ScreenCaptureKit",
+        )
+        .into());
+    }
     let b = super::displays::bounds(id);
     let before = surfaces(policy)?;
     let mut shot = capture()?;

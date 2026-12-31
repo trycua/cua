@@ -12,7 +12,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 /// An empty filter uses the ordinary capture path. Exclusions always win over
-/// an included window, including when the two come from different callers.
+/// an included window or menu bar, including when the two come from different
+/// callers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaptureFilter {
@@ -22,6 +23,13 @@ pub struct CaptureFilter {
     pub exclude_pids: Vec<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "included")]
     pub include_window_ids: Vec<u64>,
+    /// Let a filtered macOS display capture show the menu bar, which it leaves
+    /// out by default. This is a request: the driver still leaves the menu bar
+    /// out unless it can verify that no excluded app draws in it. It narrows
+    /// nothing, so it doesn't make a filter nonempty, and it can't be combined
+    /// with `include_window_ids`. Other captures ignore it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_menu_bar: bool,
 }
 
 fn included<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
@@ -97,6 +105,12 @@ impl CaptureFilter {
         {
             return Err(Refusal::new(RefusalCode::InvalidArguments,
                 "capture_filter requires nonempty app identifiers and positive process and window IDs"));
+        }
+        if self.include_menu_bar && !self.include_window_ids.is_empty() {
+            return Err(Refusal::new(
+                RefusalCode::InvalidArguments,
+                "capture_filter cannot combine include_menu_bar with include_window_ids",
+            ));
         }
         Ok(())
     }
@@ -286,7 +300,9 @@ impl CaptureAccess {
         })?;
         filter.validate()?;
         Ok(Self {
-            request: (!filter.is_empty()).then(|| Box::new(filter)),
+            // A menu bar request alone narrows nothing, but a session policy
+            // can still turn this into a filtered capture.
+            request: (filter != CaptureFilter::default()).then(|| Box::new(filter)),
             policy: None,
         })
     }
@@ -301,6 +317,7 @@ impl CaptureAccess {
     pub fn filter(&self) -> Option<&CaptureFilter> {
         self.request
             .as_deref()
+            .filter(|request| !request.is_empty())
             .or_else(|| self.policy.as_ref().map(|p| &p.filter))
     }
 
@@ -514,6 +531,80 @@ mod tests {
         assert!(filter
             .mask_stable(&mut frame, Frame::Pixels(0, 0, 4, 1), &[before], &[after])
             .is_err());
+    }
+
+    #[test]
+    fn the_menu_bar_is_an_opt_in_that_leaves_existing_payloads_unchanged() {
+        use serde_json::json;
+        let old = json!({"exclude_pids": [2]});
+        let filter: CaptureFilter = serde_json::from_value(old.clone()).unwrap();
+        assert!(!filter.include_menu_bar && !CaptureFilter::default().include_menu_bar);
+        assert_eq!(serde_json::to_value(&filter).unwrap(), old);
+        assert_eq!(
+            serde_json::to_value(CaptureFilter::default()).unwrap(),
+            json!({})
+        );
+        let off: CaptureFilter =
+            serde_json::from_value(json!({"exclude_pids": [2], "include_menu_bar": false}))
+                .unwrap();
+        assert_eq!(off, filter);
+
+        let new = json!({"exclude_pids": [2], "include_menu_bar": true});
+        let filter: CaptureFilter = serde_json::from_value(new.clone()).unwrap();
+        assert!(filter.include_menu_bar);
+        filter.validate().unwrap();
+        assert_eq!(serde_json::to_value(&filter).unwrap(), new);
+        for bad in [json!(null), json!(1), json!("true")] {
+            assert!(
+                serde_json::from_value::<CaptureFilter>(json!({"include_menu_bar": bad})).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_allowlist_refuses_the_menu_bar() {
+        let filter = CaptureFilter {
+            include_window_ids: vec![1],
+            include_menu_bar: true,
+            ..Default::default()
+        };
+        assert_eq!(filter.validate().unwrap_err().code(), "invalid_arguments");
+    }
+
+    #[test]
+    fn a_menu_bar_request_keeps_the_ordinary_path_and_survives_a_policy() {
+        use serde_json::json;
+        let request = json!({"capture_filter": {"include_menu_bar": true}});
+        let mut access = CaptureAccess::parse(&request).unwrap();
+        assert!(
+            access.filter().is_none(),
+            "nothing to filter without a policy"
+        );
+        let policy = |section: &str| {
+            crate::Restrictions::parse(section)
+                .unwrap()
+                .exclusions()
+                .unwrap()
+        };
+        let rule = policy("excluded_apps: {exclude_pids: [7]}");
+        access.narrow(&rule);
+        let filter = access.filter().unwrap();
+        assert!(filter.include_menu_bar);
+        assert_eq!(filter.exclude_pids, [7]);
+
+        // The policy alone never asks for it.
+        for args in [json!({}), json!({"capture_filter": {"exclude_pids": [3]}})] {
+            let mut access = CaptureAccess::parse(&args).unwrap();
+            access.narrow(&rule);
+            assert!(!access.filter().unwrap().include_menu_bar);
+        }
+        assert!(
+            crate::Restrictions::parse(
+                "excluded_apps: {exclude_pids: [7], include_menu_bar: true}"
+            )
+            .is_err(),
+            "a policy can only exclude"
+        );
     }
 
     #[test]

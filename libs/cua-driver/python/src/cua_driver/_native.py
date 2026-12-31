@@ -2377,9 +2377,30 @@ class _UniffiFfiConverterSequenceUInt64(_UniffiConverterRustBuffer):
             _UniffiFfiConverterUInt64.read(buf) for i in range(count)
         ]
 
+class _UniffiFfiConverterBoolean:
+    @classmethod
+    def check_lower(cls, value):
+        return not not value
+
+    @classmethod
+    def lower(cls, value):
+        return 1 if value else 0
+
+    @staticmethod
+    def lift(value):
+        return value != 0
+
+    @classmethod
+    def read(cls, buf):
+        return cls.lift(buf.read_u8())
+
+    @classmethod
+    def write(cls, value, buf):
+        buf.write_u8(value)
+
 @dataclass
 class CaptureFilter:
-    def __init__(self, *, exclude_bundle_ids:typing.List[str] = _DEFAULT, exclude_pids:typing.List[int] = _DEFAULT, include_window_ids:typing.List[int] = _DEFAULT):
+    def __init__(self, *, exclude_bundle_ids:typing.List[str] = _DEFAULT, exclude_pids:typing.List[int] = _DEFAULT, include_window_ids:typing.List[int] = _DEFAULT, include_menu_bar:bool = False):
         if exclude_bundle_ids is _DEFAULT:
             self.exclude_bundle_ids = []
         else:
@@ -2392,18 +2413,21 @@ class CaptureFilter:
             self.include_window_ids = []
         else:
             self.include_window_ids = include_window_ids
+        self.include_menu_bar = include_menu_bar
 
 
 
 
     def __str__(self):
-        return "CaptureFilter(exclude_bundle_ids={}, exclude_pids={}, include_window_ids={})".format(self.exclude_bundle_ids, self.exclude_pids, self.include_window_ids)
+        return "CaptureFilter(exclude_bundle_ids={}, exclude_pids={}, include_window_ids={}, include_menu_bar={})".format(self.exclude_bundle_ids, self.exclude_pids, self.include_window_ids, self.include_menu_bar)
     def __eq__(self, other):
         if self.exclude_bundle_ids != other.exclude_bundle_ids:
             return False
         if self.exclude_pids != other.exclude_pids:
             return False
         if self.include_window_ids != other.include_window_ids:
+            return False
+        if self.include_menu_bar != other.include_menu_bar:
             return False
         return True
 
@@ -2414,6 +2438,7 @@ class _UniffiFfiConverterTypeCaptureFilter(_UniffiConverterRustBuffer):
             exclude_bundle_ids=_UniffiFfiConverterSequenceString.read(buf),
             exclude_pids=_UniffiFfiConverterSequenceUInt32.read(buf),
             include_window_ids=_UniffiFfiConverterSequenceUInt64.read(buf),
+            include_menu_bar=_UniffiFfiConverterBoolean.read(buf),
         )
 
     @staticmethod
@@ -2421,12 +2446,14 @@ class _UniffiFfiConverterTypeCaptureFilter(_UniffiConverterRustBuffer):
         _UniffiFfiConverterSequenceString.check_lower(value.exclude_bundle_ids)
         _UniffiFfiConverterSequenceUInt32.check_lower(value.exclude_pids)
         _UniffiFfiConverterSequenceUInt64.check_lower(value.include_window_ids)
+        _UniffiFfiConverterBoolean.check_lower(value.include_menu_bar)
 
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterSequenceString.write(value.exclude_bundle_ids, buf)
         _UniffiFfiConverterSequenceUInt32.write(value.exclude_pids, buf)
         _UniffiFfiConverterSequenceUInt64.write(value.include_window_ids, buf)
+        _UniffiFfiConverterBoolean.write(value.include_menu_bar, buf)
 
 
 
@@ -2526,27 +2553,6 @@ class _UniffiFfiConverterOptionalString(_UniffiConverterRustBuffer):
             return _UniffiFfiConverterString.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterBoolean:
-    @classmethod
-    def check_lower(cls, value):
-        return not not value
-
-    @classmethod
-    def lower(cls, value):
-        return 1 if value else 0
-
-    @staticmethod
-    def lift(value):
-        return value != 0
-
-    @classmethod
-    def read(cls, buf):
-        return cls.lift(buf.read_u8())
-
-    @classmethod
-    def write(cls, value, buf):
-        buf.write_u8(value)
 
 @dataclass
 class RuntimeAuthorizationOptions:

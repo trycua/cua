@@ -56,6 +56,19 @@ fn window_server_order_controls_occlusion_but_never_overrides_exclusions() {
     }
 }
 
+#[test]
+fn the_fallback_refuses_a_menu_bar_it_cannot_verify() {
+    let policy = CaptureFilter {
+        exclude_pids: vec![9],
+        include_menu_bar: true,
+        ..Default::default()
+    };
+    let error = masked(0, &policy, || panic!("captured an unverified menu bar"))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("menu bar"), "{error}");
+}
+
 struct Display(u32);
 
 impl Display {

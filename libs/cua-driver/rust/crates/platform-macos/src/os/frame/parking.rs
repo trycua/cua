@@ -24,7 +24,7 @@ extern "C" {
     fn CGDisplayCreateUUIDFromDisplayID(id: u32) -> CFUUIDRef;
 }
 
-fn uuid(id: u32) -> Option<String> {
+pub(crate) fn uuid(id: u32) -> Option<String> {
     unsafe {
         let raw = CGDisplayCreateUUIDFromDisplayID(id);
         if raw.is_null() {

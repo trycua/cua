@@ -180,7 +180,8 @@ pub fn capture_filter_schema() -> serde_json::Value {
         "properties": {
             "exclude_bundle_ids": {"type":"array","items":{"type":"string","minLength":1},"description":"Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers."},
             "exclude_pids": {"type":"array","items":{"type":"integer","minimum":1}},
-            "include_window_ids": {"type":"array","minItems":1,"items":{"type":"integer","minimum":1},"description":"Only these exact native window IDs may appear."}
+            "include_window_ids": {"type":"array","minItems":1,"items":{"type":"integer","minimum":1},"description":"Only these exact native window IDs may appear."},
+            "include_menu_bar": {"type":"boolean","default":false,"description":"Let a filtered macOS display capture show the menu bar, which it otherwise leaves out. The driver still leaves it out unless it can verify that no excluded app owns the menu bar or a status item. Cannot be combined with include_window_ids. No effect on window captures or on other platforms."}
         }
     })
 }

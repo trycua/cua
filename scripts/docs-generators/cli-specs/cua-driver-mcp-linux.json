@@ -76,6 +76,11 @@
         },
         "type": "array"
        },
+       "include_menu_bar": {
+        "default": false,
+        "description": "Let a filtered macOS display capture show the menu bar, which it otherwise leaves out. The driver still leaves it out unless it can verify that no excluded app owns the menu bar or a status item. Cannot be combined with include_window_ids. No effect on window captures or on other platforms.",
+        "type": "boolean"
+       },
        "include_window_ids": {
         "description": "Only these exact native window IDs may appear.",
         "items": {
@@ -1687,6 +1692,11 @@
          "type": "integer"
         },
         "type": "array"
+       },
+       "include_menu_bar": {
+        "default": false,
+        "description": "Let a filtered macOS display capture show the menu bar, which it otherwise leaves out. The driver still leaves it out unless it can verify that no excluded app owns the menu bar or a status item. Cannot be combined with include_window_ids. No effect on window captures or on other platforms.",
+        "type": "boolean"
        },
        "include_window_ids": {
         "description": "Only these exact native window IDs may appear.",

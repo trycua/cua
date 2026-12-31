@@ -45,7 +45,8 @@ def parse_size(text: str) -> int:
 
 def format_size(size: float) -> str:
     for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if size < 1024 or unit == "TiB":
+        limit = 1023.5 if unit == "B" else 1023.95
+        if size < limit or unit == "TiB":
             return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} TiB"

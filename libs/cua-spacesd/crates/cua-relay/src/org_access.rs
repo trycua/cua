@@ -293,6 +293,8 @@ struct ShareEntry {
     allowed: bool,
     /// The owner is in no team that can share.
     no_team: bool,
+    /// When the question was sent. The answer is no older than this.
+    asked: Instant,
     at: Instant,
     ttl: Duration,
 }
@@ -300,6 +302,11 @@ struct ShareEntry {
 impl ShareEntry {
     fn fresh(&self) -> bool {
         self.at.elapsed() < self.ttl
+    }
+
+    /// Fresh, and not a refusal asked for before `refusals_since`.
+    fn usable(&self, refusals_since: Option<Instant>) -> bool {
+        self.fresh() && (self.allowed || refusals_since.is_none_or(|t| self.asked >= t))
     }
 }
 
@@ -1089,11 +1096,48 @@ impl OrgAccess {
         owner: &str,
         who: &[String],
     ) -> Result<Result<(), ShareRefusal>, String> {
+        self.share_check_since(owner, who, None).await
+    }
+
+    /// [`Self::share_check`] for a share being made. A refusal asked for
+    /// before this call is not used: the owner may have started a team, or
+    /// its plan may have become active, since then, and the Spaces API
+    /// pushes neither. Once the share is allowed, the owner's other cached
+    /// refusals are asked for again before their next use, so the person can
+    /// open the computer under any of their names.
+    pub async fn new_share_check(
+        &self,
+        owner: &str,
+        who: &[String],
+    ) -> Result<Result<(), ShareRefusal>, String> {
+        let since = Instant::now();
+        let verdict = self.share_check_since(owner, who, Some(since)).await?;
+        if verdict.is_ok() {
+            let mut shares = self.shares.lock().expect("share entries");
+            for ((o, _), e) in shares.iter_mut() {
+                if o == owner && !e.usable(Some(since)) {
+                    e.ttl = Duration::ZERO;
+                }
+            }
+        }
+        Ok(verdict)
+    }
+
+    async fn share_check_since(
+        &self,
+        owner: &str,
+        who: &[String],
+        refusals_since: Option<Instant>,
+    ) -> Result<Result<(), ShareRefusal>, String> {
         let key = |w: &String| (owner.to_owned(), w.to_ascii_lowercase());
         let missing_now = || -> Vec<String> {
             let shares = self.shares.lock().expect("share entries");
             who.iter()
-                .filter(|w| shares.get(&key(w)).is_none_or(|e| !e.fresh()))
+                .filter(|w| {
+                    shares
+                        .get(&key(w))
+                        .is_none_or(|e| !e.usable(refusals_since))
+                })
                 .cloned()
                 .collect()
         };
@@ -1196,6 +1240,7 @@ impl OrgAccess {
     /// One call; false when its answers were overtaken and not kept.
     async fn ask_share_once(&self, owner: &str, missing: &[String]) -> Result<bool, String> {
         let question = self.asking_shares.begin(());
+        let asked = Instant::now();
         let key = |w: &String| (owner.to_owned(), w.to_ascii_lowercase());
         let body = serde_json::json!({"owner_sub": owner, "who": missing});
         match self
@@ -1237,6 +1282,7 @@ impl OrgAccess {
                         ShareEntry {
                             allowed,
                             no_team: needs_team,
+                            asked,
                             at: Instant::now(),
                             ttl,
                         },
@@ -1635,6 +1681,7 @@ impl OrgAccess {
             ShareEntry {
                 allowed,
                 no_team: false,
+                asked: Instant::now(),
                 at: Instant::now(),
                 ttl: self.ttl(),
             },
@@ -2308,6 +2355,53 @@ mod tests {
             "the yes predates the push"
         );
         assert_eq!(o.cached_share_allowed("ada", &bob), Some(false));
+    }
+
+    /// A question sent before a share was made may have been answered before
+    /// the owner's team existed: its refusal does not decide the share.
+    #[tokio::test]
+    async fn a_new_share_does_not_use_a_refusal_asked_for_before_it() {
+        let (asked, answer): (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) =
+            Default::default();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (a, b, c) = (asked.clone(), answer.clone(), calls.clone());
+        let app = axum::Router::new().fallback(move || {
+            let (asked, answer, calls) = (a.clone(), b.clone(), c.clone());
+            async move {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                if first {
+                    asked.notify_one();
+                    answer.notified().await;
+                }
+                axum::Json(serde_json::json!({
+                    "can_share": !first,
+                    "results": [{"who": "bob@team.test", "allowed": !first}],
+                }))
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let o = org_for(&url, 60_000, 60_000);
+        let bob = ["bob@team.test".to_owned()];
+        let (open, share, ()) = tokio::join!(
+            o.share_check("ada", &bob),
+            async {
+                asked.notified().await;
+                o.new_share_check("ada", &bob).await
+            },
+            async {
+                // The new share is waiting for the open question by now.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                answer.notify_one();
+            }
+        );
+        assert_eq!(open.unwrap(), Err(ShareRefusal::NeedsTeam));
+        assert_eq!(share.unwrap(), Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The yes is cached for both kinds of question.
+        assert_eq!(o.share_check("ada", &bob).await.unwrap(), Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

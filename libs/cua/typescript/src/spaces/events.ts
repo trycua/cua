@@ -273,11 +273,28 @@ export class TranscriptAdapter {
 // its length: a backtracking pattern would let one long line block the caller's
 // event loop for minutes.
 
-/**
- * The length of the longest suffix of `before` that is a prefix of `after`
- * (Knuth-Morris-Pratt).
- */
+/** How much of the new tail is searched for in the old one, and how many matches are tried. */
+const SEED_LENGTH = 128;
+const MAX_SEED_MATCHES = 16;
+
+/** The length of the longest suffix of `before` that is a prefix of `after`. */
 function overlapLength(before: string, after: string): number {
+  // An overlap of at least a seed starts where the seed does; the first is the longest.
+  const seed = after.slice(0, SEED_LENGTH);
+  let at = before.indexOf(seed, before.length - after.length);
+  for (let tried = 0; at >= 0; at = before.indexOf(seed, at + 1)) {
+    // Repetitive output matches almost everywhere, and trying each match is quadratic.
+    if (tried++ === MAX_SEED_MATCHES) return repetitiveOverlapLength(before, after);
+    // `===` compares memory; `startsWith` goes character by character.
+    if (before.slice(at) === after.slice(0, before.length - at)) return before.length - at;
+  }
+  let length = seed.length - 1;
+  while (length > 0 && !before.endsWith(seed.slice(0, length))) length--;
+  return length;
+}
+
+/** {@link overlapLength} in linear time whatever the text (Knuth-Morris-Pratt). */
+function repetitiveOverlapLength(before: string, after: string): number {
   const border = new Int32Array(after.length);
   const extend = (matched: number, char: number): number => {
     let k = matched;
@@ -360,11 +377,11 @@ function trimTrailingPunctuation(value: string): string {
 export function detectApproval(
   output: string,
 ): { prompt: string; options: string[] } | null {
-  const lines = output.split(/\r?\n/);
-  let lastIndex = lines.length - 1;
-  while (lastIndex >= 0 && (lines[lastIndex] ?? '').trim() === '') lastIndex--;
-  if (lastIndex < 0) return null;
-  const tail = (lines[lastIndex] ?? '').trim();
+  // Read from the end, line by line: the rest of the scrollback is not looked at.
+  const end = output.trimEnd().length;
+  if (end === 0) return null;
+  let start = output.lastIndexOf('\n', end - 1) + 1;
+  const tail = output.slice(start, end).trim();
 
   const question = /[?:]$/.test(tail) ? tail.slice(0, -1).trimEnd() : tail;
   const yesNo = question.match(/[[(]\s*(y(?:es)?)\s*\/\s*(n(?:o)?)\s*[\])]$/i);
@@ -377,16 +394,15 @@ export function detectApproval(
 
   // A numbered menu: collect contiguous "1) …" / "2. …" lines above the prompt.
   const options: string[] = [];
-  let cursor = lastIndex;
   const promptLooksLikeQuestion = /[?:]$/.test(tail) || /^[>❯]/.test(tail);
   if (!promptLooksLikeQuestion) return null;
-  cursor--;
-  while (cursor >= 0) {
-    const candidate = (lines[cursor] ?? '').trim();
+  while (start > 0) {
+    const lineEnd = start - 1;
+    start = lineEnd > 0 ? output.lastIndexOf('\n', lineEnd - 1) + 1 : 0;
+    const candidate = output.slice(start, lineEnd).trim();
     const numbered = candidate.match(/^\d+\s*[).](?=\s)/);
     if (!numbered) break;
     options.push(candidate.slice(numbered[0].length).trim());
-    cursor--;
   }
   if (options.length < 2) return null;
   return { prompt: tail, options: options.reverse() };

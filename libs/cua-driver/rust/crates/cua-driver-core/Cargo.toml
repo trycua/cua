@@ -50,6 +50,12 @@ jsonschema = { version = "0.46", default-features = false }
 # Private per-request working directory for the optional perception worker.
 tempfile = "3"
 
+# SHA-256 with the CPU's SHA instructions on arm64 (Apple silicon, Graviton):
+# the driver hashes its executable, captures and downloaded archives, and the
+# portable code is about 5x slower.
+[target.'cfg(all(target_arch = "aarch64", not(windows)))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 memmap2 = "0.9"

@@ -1467,13 +1467,14 @@ resources:
             )
         }
 
+        const PID: i32 = 7_700_001;
         type Mac = crate::engine::observe::window::tests::Fake<'m'>;
         let session = locked_driver(Mac::default()).session(Default::default());
         let text = session
             .run(decoded(
                 &session.os,
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "window_id": 9, "text": "hello", "locked_input": true}),
             ))
             .await;
         assert!(!is_screen_locked(&text));
@@ -1481,7 +1482,7 @@ resources:
             .run(decoded(
                 &session.os,
                 Operation::PressKey,
-                json!({"pid": 7, "window_id": 9, "key": "return", "locked_input": true}),
+                json!({"pid": PID, "window_id": 9, "key": "return", "locked_input": true}),
             ))
             .await;
         assert!(!is_screen_locked(&key));
@@ -1490,37 +1491,37 @@ resources:
             session
                 .snapshots
                 .rows
-                .publish(7, 9, crate::snapshot_test_support::Payload(vec![1])),
+                .publish(PID, 9, crate::snapshot_test_support::Payload(vec![1])),
             0,
         );
         for (op, args) in [
             (
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello"}),
+                json!({"pid": PID, "window_id": 9, "text": "hello"}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true, "x": 10, "y": 20}),
+                json!({"pid": PID, "window_id": 9, "text": "hello", "locked_input": true, "x": 10, "y": 20}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true, "delivery_mode": "foreground"}),
+                json!({"pid": PID, "window_id": 9, "text": "hello", "locked_input": true, "delivery_mode": "foreground"}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "text": "hello", "locked_input": true}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "scope": "desktop", "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "window_id": 9, "scope": "desktop", "text": "hello", "locked_input": true}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "element_token": token, "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "element_token": token, "text": "hello", "locked_input": true}),
             ),
             (
                 Operation::PressKey,
-                json!({"pid": 7, "window_id": 9, "key": "return", "locked_input": true, "x": 10, "y": 20}),
+                json!({"pid": PID, "window_id": 9, "key": "return", "locked_input": true, "x": 10, "y": 20}),
             ),
         ] {
             let result = session.run(decoded(&session.os, op, args.clone())).await;
@@ -1533,7 +1534,7 @@ resources:
             .run(decoded(
                 &linux.os,
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "window_id": 9, "text": "hello", "locked_input": true}),
             ))
             .await;
         assert!(is_screen_locked(&refused));

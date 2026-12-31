@@ -63,6 +63,8 @@ use std::{
     time::Instant,
 };
 
+pub(super) const POINT_NOT_FOCUSED: &str = "point_not_focused";
+
 /// The app to go back to: a target that a failed AX press brought to the front is not it.
 fn effective_prior_front(
     preserved_prior: Option<i32>,
@@ -109,6 +111,8 @@ struct PixelFacts {
     under_point: Option<Option<Ax>>,
     /// A press of the element there failed, with this app in front before it.
     failed_press: Option<Option<i32>>,
+    /// Background `focus` click from `focus_by_pixel`.
+    focus: bool,
 }
 
 pub(super) fn click_defers_window_cache_invalidation(
@@ -282,7 +286,7 @@ impl Native {
                 let Some(window) = click.window().filter(|_| presses(&input.action, click)) else {
                     return Ok(Attempt::Fallback);
                 };
-                let focus = input.action.action == "focus";
+                let focus = facts.focus;
                 let under = facts.under_point.take();
                 let (pid, point) = (click.pid, click.aim.screen);
                 let snapshot = &mut facts.snapshot;
@@ -298,7 +302,7 @@ impl Native {
                             || "nothing at the point takes the focus".into(),
                             |failed| failed.error,
                         );
-                        Err(Refusal::background(why).reason("point_not_focused"))
+                        Err(Refusal::background(why).reason(POINT_NOT_FOCUSED))
                     }
                     Err(failed) => {
                         facts.failed_press = failed.map(|failed| failed.prior_front);
@@ -431,6 +435,7 @@ impl Native {
                 .await
                 .map_err(Refusal::task)??;
         }
+        let focus = !foreground && action == "focus";
         let mut under_point = None;
         if let Some(wid) = window_id.filter(|_| !foreground) {
             if snapshot.on_screen().as_deref().is_none() {
@@ -443,7 +448,7 @@ impl Native {
             }
             let menu_started = Instant::now();
             let context = button == "right";
-            let checked = refuse_menu_at(&mut snapshot, pid, wid, aim.screen, context).await;
+            let checked = refuse_menu_at(&mut snapshot, pid, wid, aim.screen, context, focus).await;
             steps.add("menu_check_ms", menu_started);
             under_point = checked?;
         }
@@ -456,6 +461,7 @@ impl Native {
             snapshot,
             under_point,
             failed_press: None,
+            focus,
         };
         Ok(ClickTarget::Pixel(Box::new(click), Box::new(facts)))
     }

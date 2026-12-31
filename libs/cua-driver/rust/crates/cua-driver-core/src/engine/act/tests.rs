@@ -527,7 +527,7 @@ fn press() -> Click {
     }
 }
 
-pub(crate) fn steps(os: &TestOs) -> Vec<String> {
+pub(crate) fn steps<const OS: char>(os: &Fake<OS>) -> Vec<String> {
     std::mem::take(&mut *os.0.acts.log.lock().unwrap())
 }
 
@@ -709,6 +709,29 @@ async fn keys_at_a_point_follow_a_click_there() {
     let place = "aim, show, aim, show, a11y can't, take window, press in front, give back, look";
     let keys = "a11y can't, take window, text in front, give back, look";
     assert_eq!(steps, format!("{place}, {keys}"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_focus_click_can_request_a_press_without_taking_the_foreground() {
+    let mut call = input((), FRONT);
+    call.point = Some((1.0, 2.0));
+    let click = call.focus_click(call.window_id).unwrap();
+    let mac = Fake::<'m'>::default();
+    let background = FocusClickMode::for_delivery(false);
+    click.send(&mac, background).await.unwrap();
+    assert_eq!(steps(&mac), ["aim", "show", "a11y can't", "focus behind"]);
+    click
+        .send(&mac, FocusClickMode::BackgroundPress)
+        .await
+        .unwrap();
+    assert_eq!(steps(&mac), ["aim", "show", "a11y can't", "press behind"]);
+
+    let windows = Fake::<'w'>::default();
+    click.send(&windows, background).await.unwrap();
+    assert_eq!(
+        steps(&windows),
+        ["aim", "show", "a11y can't", "press behind"]
+    );
 }
 
 #[tokio::test]

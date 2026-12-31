@@ -4,7 +4,7 @@
 //! Put the keyboard focus on the widget at a pixel.
 
 use super::{
-    click::link::holds,
+    click::{link::holds, POINT_NOT_FOCUSED},
     gate::admit_background,
     guarded::{hold_focus, run_input},
     px_frame, text, Native,
@@ -20,22 +20,81 @@ use crate::{
 use cua_driver_core::{
     background_input::BackgroundAction,
     desktop_state::{spawn_blocking, DesktopMode, Dispatch},
-    os::{FocusClick, Refusal},
+    os::{FocusClick, FocusClickMode, Refusal},
 };
 use std::time::{Duration, Instant};
 
-/// Focus the widget at a point, keeping its selection when it already has the focus. Only
-/// foreground delivery may fall back to a real click. `false`: it had the focus already, and nothing
-/// was sent.
-pub(crate) async fn focus_by_pixel(
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FocusOutcome {
+    AlreadyFocused,
+    FocusedAx,
+    Pressed(FocusClickMode),
+}
+
+impl FocusOutcome {
+    pub(super) fn acted(self) -> bool {
+        !matches!(self, Self::AlreadyFocused)
+    }
+
+    /// Restoring the user's focus after a routed press can deactivate the target window.
+    pub(super) fn used_background_pointer(self) -> bool {
+        matches!(self, Self::Pressed(FocusClickMode::BackgroundPress))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FocusNext {
+    Settle,
+    Press(FocusClickMode),
+    Refuse,
+}
+
+fn background_focus_next(foreground: bool, result: Result<(), &Refusal>) -> FocusNext {
+    match result {
+        Ok(()) => FocusNext::Settle,
+        Err(_) if foreground => FocusNext::Press(FocusClickMode::ForegroundPress),
+        Err(refusal)
+            if refusal
+                .fault()
+                .is_some_and(|fault| fault.reason == Some(POINT_NOT_FOCUSED)) =>
+        {
+            FocusNext::Press(FocusClickMode::BackgroundPress)
+        }
+        Err(_) => FocusNext::Refuse,
+    }
+}
+
+/// Match the window pixels used by the click. Without a screenshot, let the
+/// click report its own refusal instead of checking focus at an unscaled point.
+fn native_focus_point(os: &Native, click: &FocusClick<'_>) -> Option<(f64, f64)> {
+    if click.native {
+        return Some(click.point);
+    }
+    let window_id = click.window_id?;
+    let pid = click.pid as i32;
+    let scale = os
+        .state
+        .snapshots
+        .screenshot_context(pid, Some(window_id), click.parent.session())
+        .ok()?
+        .scale;
+    Some((click.point.0 * scale, click.point.1 * scale))
+}
+
+/// Focus the widget at a point, preserving the selection of an already focused field.
+pub(super) async fn focus_by_pixel(
     os: &Native,
     click: FocusClick<'_>,
     foreground: bool,
     target: Option<&RetainedElement>,
-) -> Result<bool, Refusal> {
+) -> Result<FocusOutcome, Refusal> {
     let pid = click.pid as i32;
     let window_id = click.window_id.map(|id| id as u32);
-    let point = click.point;
+    let point = if target.is_none() {
+        native_focus_point(os, &click)
+    } else {
+        None
+    };
     let focused = |wait| check_focus(pid, window_id, point, target, foreground, wait);
     let arm = || AxWait::arm(pid, &[AxSignal::FocusedElement, AxSignal::KeyWindow]);
     let background = window_id.filter(|_| !foreground);
@@ -55,10 +114,11 @@ pub(crate) async fn focus_by_pixel(
         if let (Some(wid), None) = (background, target) {
             admit_background(pid, wid, None, BackgroundAction::WindowPointer).await?;
         }
-        return Ok(false);
+        return Ok(FocusOutcome::AlreadyFocused);
     }
 
     let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+    let mut press = FocusClickMode::ForegroundPress;
     if let Some(element) = target {
         // A self-activation is undone, so that a later one still records the user's app.
         let prior_front = KEY_FOCUS.prior();
@@ -84,21 +144,26 @@ pub(crate) async fn focus_by_pixel(
         .await
         .unwrap_or(false);
         if (ax_written && focused(Some(wait)).await) || !foreground {
-            return Ok(true);
+            return Ok(FocusOutcome::FocusedAx);
         }
     } else if !foreground || !DesktopMode::foreground() {
         // A successful AX write alone cannot confirm renderer focus.
         let wait = arm();
-        match click.send(os, false).await {
-            Ok(()) if focused(Some(wait)).await || !foreground => return Ok(true),
-            Err(refusal) if !foreground => return Err(refusal),
-            _ => {}
+        let result = click.send(os, FocusClickMode::BackgroundFocus).await;
+        match background_focus_next(foreground, result.as_ref().copied()) {
+            FocusNext::Settle => {
+                if focused(Some(wait)).await || !foreground {
+                    return Ok(FocusOutcome::FocusedAx);
+                }
+            }
+            FocusNext::Press(mode) => press = mode,
+            FocusNext::Refuse => result?,
         }
     }
     let wait = arm();
-    click.send(os, true).await?;
+    click.send(os, press).await?;
     focused(Some(wait)).await;
-    Ok(true)
+    Ok(FocusOutcome::Pressed(press))
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
@@ -111,7 +176,7 @@ const PX_FOCUS_SETTLE: Duration = Duration::from_millis(120);
 async fn check_focus(
     pid: i32,
     window_id: Option<u32>,
-    point: (f64, f64),
+    point: Option<(f64, f64)>,
     target: Option<&RetainedElement>,
     foreground: bool,
     wait: Option<AxWait<'static>>,
@@ -128,7 +193,9 @@ async fn check_focus(
                 foreground,
             )
         },
-        None => focused_element_holds_point(pid, window_id, point, require_window),
+        None => point.is_some_and(|point| {
+            focused_element_holds_point(pid, window_id, point, require_window)
+        }),
     };
     let Some(wait) = wait else {
         return spawn_blocking(read).await.unwrap_or(false);
@@ -203,7 +270,6 @@ fn focused_element_holds_point(
         copy_bool_attr, copy_string_attr, element_at_screen_position, element_screen_rect,
         focused_element_of_pid, Ax,
     };
-    use crate::ax::tree::is_web_content_role;
     let Some(wid) = window_id else {
         return false;
     };
@@ -227,54 +293,70 @@ fn focused_element_holds_point(
             hit.is_some_and(|hit| crate::ax::bindings::is_self_or_ancestor(*focused, **hit));
         let hit_reports_focus =
             hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
-        let hit_is_web_document = (focused_within_hit || hit_reports_focus)
-            && hit
-                .and_then(|hit| copy_string_attr(**hit, "AXRole"))
-                .as_deref()
-                .is_some_and(is_web_content_role);
+        let hit_role = hit_role_for_focus(focused_within_hit, hit_reports_focus, || {
+            hit.and_then(|hit| copy_string_attr(**hit, "AXRole"))
+        });
         let evidence = PixelFocusEvidence {
             focused_covers_point: element_screen_rect(*focused)
                 .is_some_and(|rect| holds(rect, (screen_x, screen_y))),
             focused_within_hit,
-            focused_is_text_input: focused_role
-                .as_deref()
-                .is_some_and(text::is_text_input_role),
-            focused_is_web_document: focused_role.as_deref().is_some_and(is_web_content_role),
+            focused_role: focused_role.as_deref(),
             hit_reports_focus,
-            hit_is_web_document,
+            hit_role: hit_role.as_deref(),
         };
         focus_holds_pixel(evidence)
     }
 }
 
+/// An unrelated hit cannot prove focus, so spare the AXRole round trip.
+fn hit_role_for_focus(
+    focused_within_hit: bool,
+    hit_reports_focus: bool,
+    read_role: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    (focused_within_hit || hit_reports_focus)
+        .then(read_role)
+        .flatten()
+}
+
+/// These containers can report `AXFocused` without identifying the control
+/// that holds the caret (Zed and other GPUI apps, #11569).
+pub(super) fn is_window_role(role: &str) -> bool {
+    matches!(role, "AXWindow" | "AXSheet" | "AXApplication")
+}
+
 /// What the accessibility tree says about keyboard focus at a pixel.
 #[derive(Clone, Copy, Debug)]
-struct PixelFocusEvidence {
+struct PixelFocusEvidence<'a> {
     /// The application's focused element's rect contains the point.
     focused_covers_point: bool,
     /// The focused element is the element hit-tested at the point, or inside
     /// it (Chromium's omnibox hit-tests to an enclosing `AXGroup`).
     focused_within_hit: bool,
-    /// The focused element has a text input role.
-    focused_is_text_input: bool,
-    /// The focused element is a page, which Chromium reports when its `body` has the focus.
-    focused_is_web_document: bool,
+    focused_role: Option<&'a str>,
     /// The element hit-tested at the point reports `AXFocused` itself.
     hit_reports_focus: bool,
-    /// The element at the point is a page: Chromium's cached hit-test can return it for any point
-    /// (#9747).
-    hit_is_web_document: bool,
+    hit_role: Option<&'a str>,
 }
 
 /// A pixel holds the focus when its field does. A focused element around the point is not enough:
 /// Firefox reports the page while the input in it has no focus (#5384). It must also be the hit
-/// element or inside it, or a text input. A page as the hit or the focus proves nothing (#9747).
-fn focus_holds_pixel(evidence: PixelFocusEvidence) -> bool {
-    (evidence.hit_reports_focus && !evidence.hit_is_web_document)
-        || (evidence.focused_covers_point
-            && !evidence.focused_is_web_document
-            && ((evidence.focused_within_hit && !evidence.hit_is_web_document)
-                || evidence.focused_is_text_input))
+/// element or inside it, or a text input. A page (#9747) or a window (#11569) as the hit or the
+/// focus proves nothing.
+fn focus_holds_pixel(evidence: PixelFocusEvidence<'_>) -> bool {
+    let container = |role: &str| is_window_role(role) || crate::ax::tree::is_web_content_role(role);
+    if evidence.hit_reports_focus && !evidence.hit_role.is_some_and(container) {
+        return true;
+    }
+    if !evidence.focused_covers_point {
+        return false;
+    }
+    if evidence.focused_role.is_some_and(text::is_text_input_role) {
+        return true;
+    }
+    evidence.focused_within_hit
+        && !evidence.focused_role.is_some_and(container)
+        && !evidence.hit_role.is_some_and(container)
 }
 
 #[cfg(test)]
@@ -291,6 +373,37 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn focus_preflight_checks_the_same_native_window_point_as_the_click() {
+        let os = Native {
+            state: Arc::new(State::new(false, true, None)),
+        };
+        let parent = Call::parse(&json!({"session": "focus-scale"}));
+        let check = |native, window_id| {
+            let click = FocusClick {
+                pid: 1,
+                window_id,
+                point: (200.0, 300.0),
+                parent: &parent,
+                native,
+            };
+            native_focus_point(&os, &click)
+        };
+        assert_eq!(check(false, Some(2)), None);
+        assert_eq!(check(false, None), None);
+        assert_eq!(check(true, Some(2)), Some((200.0, 300.0)));
+        os.state.snapshots.publish_for_session(
+            1,
+            2,
+            AxSnapshot::from_nodes(&[]),
+            parent.session(),
+            Some(2.0),
+        );
+        assert_eq!(check(false, Some(2)), Some((400.0, 600.0)));
+        assert_eq!(check(false, None), None);
+        assert_eq!(check(true, Some(2)), Some((200.0, 300.0)));
+    }
 
     #[test]
     fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
@@ -328,14 +441,85 @@ mod tests {
     }
 
     #[test]
+    fn only_a_refused_point_focus_can_retry_with_a_background_press() {
+        let missed = Refusal::background("nothing takes focus").reason(POINT_NOT_FOCUSED);
+        assert_eq!(
+            background_focus_next(false, Err(&missed)),
+            FocusNext::Press(FocusClickMode::BackgroundPress)
+        );
+        assert_eq!(
+            background_focus_next(true, Err(&missed)),
+            FocusNext::Press(FocusClickMode::ForegroundPress)
+        );
+        for refusal in [
+            Refusal::new(cua_driver_core::os::RefusalCode::WindowNotFound, "gone"),
+            Refusal::background(POINT_NOT_FOCUSED).reason("pointer_reading_toolkit"),
+            Refusal::background(POINT_NOT_FOCUSED),
+        ] {
+            assert_eq!(
+                background_focus_next(false, Err(&refusal)),
+                FocusNext::Refuse
+            );
+            assert_eq!(
+                background_focus_next(true, Err(&refusal)),
+                FocusNext::Press(FocusClickMode::ForegroundPress)
+            );
+        }
+        for foreground in [false, true] {
+            assert_eq!(background_focus_next(foreground, Ok(())), FocusNext::Settle);
+        }
+    }
+
+    #[test]
+    fn only_a_background_press_invalidates_a_held_key_scope() {
+        use FocusOutcome::*;
+        assert!(!AlreadyFocused.acted());
+        assert!(!AlreadyFocused.used_background_pointer());
+        for outcome in [FocusedAx, Pressed(FocusClickMode::ForegroundPress)] {
+            assert!(outcome.acted());
+            assert!(!outcome.used_background_pointer());
+        }
+        let pressed = Pressed(FocusClickMode::BackgroundPress);
+        assert!(pressed.acted());
+        assert!(pressed.used_background_pointer());
+    }
+
+    #[test]
+    fn only_window_containers_are_window_roles() {
+        for role in ["AXWindow", "AXSheet", "AXApplication"] {
+            assert!(is_window_role(role), "{role}");
+        }
+        for role in [
+            "AXTextField",
+            "AXGroup",
+            "AXButton",
+            "AXWebArea",
+            "AXDocumentWeb",
+        ] {
+            assert!(!is_window_role(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn only_a_hit_that_can_prove_focus_reads_its_role() {
+        assert_eq!(
+            hit_role_for_focus(false, false, || panic!("unrelated hit")),
+            None
+        );
+        for (inside, reports) in [(true, false), (false, true), (true, true)] {
+            let role = hit_role_for_focus(inside, reports, || Some("AXSheet".into()));
+            assert_eq!(role.as_deref(), Some("AXSheet"));
+        }
+    }
+
+    #[test]
     fn only_the_field_at_the_point_holds_it() {
         let elsewhere = PixelFocusEvidence {
             focused_covers_point: false,
             focused_within_hit: false,
-            focused_is_text_input: false,
-            focused_is_web_document: false,
+            focused_role: None,
             hit_reports_focus: false,
-            hit_is_web_document: false,
+            hit_role: None,
         };
         let around = PixelFocusEvidence {
             focused_covers_point: true,
@@ -343,10 +527,11 @@ mod tests {
         };
         let inside = PixelFocusEvidence {
             focused_within_hit: true,
+            hit_role: Some("AXGroup"),
             ..around
         };
         let field = PixelFocusEvidence {
-            focused_is_text_input: true,
+            focused_role: Some("AXTextField"),
             ..inside
         };
         for held in [
@@ -358,50 +543,57 @@ mod tests {
                 focused_within_hit: false,
                 ..field
             },
-            // Chromium's cached hit-test returns the page for a focused field.
-            PixelFocusEvidence {
-                hit_is_web_document: true,
-                ..field
-            },
             // Tauri in the background: only the control reports its focus.
             PixelFocusEvidence {
-                focused_is_web_document: true,
+                focused_role: Some("AXWebArea"),
                 hit_reports_focus: true,
+                hit_role: Some("AXTextField"),
                 ..elsewhere
             },
         ] {
             assert!(focus_holds_pixel(held), "{held:?}");
         }
-        for missed in [
-            // Firefox (#5384): the page around the input has the focus.
-            PixelFocusEvidence {
-                focused_is_web_document: true,
-                ..around
-            },
-            // Chromium (#9747): the page has it, and the cached hit-test
-            // returns the same page for any point.
-            PixelFocusEvidence {
-                focused_is_web_document: true,
-                hit_reports_focus: true,
-                hit_is_web_document: true,
-                ..inside
-            },
-            // The same with an ancestor of the page as the hit.
-            PixelFocusEvidence {
-                focused_is_web_document: true,
-                ..inside
-            },
-            PixelFocusEvidence {
-                hit_is_web_document: true,
-                ..inside
-            },
-            // WhatsApp: focus stayed on the transcript above the composer.
-            PixelFocusEvidence {
-                focused_is_text_input: true,
-                ..elsewhere
-            },
-        ] {
-            assert!(!focus_holds_pixel(missed), "{missed:?}");
+        // WhatsApp: focus stayed on the transcript above the composer.
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_role: Some("AXTextField"),
+            ..elsewhere
+        }));
+        for role in ["AXWebArea", "AXWindow", "AXSheet", "AXApplication"] {
+            let container = Some(role);
+            // A focused field still counts when the hit-test returns its page (#9747).
+            assert!(focus_holds_pixel(PixelFocusEvidence {
+                hit_role: container,
+                ..field
+            }));
+            for missed in [
+                // Firefox (#5384): the page around the input has the focus.
+                PixelFocusEvidence {
+                    focused_role: container,
+                    ..around
+                },
+                PixelFocusEvidence {
+                    focused_role: container,
+                    ..inside
+                },
+                PixelFocusEvidence {
+                    hit_role: container,
+                    ..inside
+                },
+                PixelFocusEvidence {
+                    hit_role: container,
+                    hit_reports_focus: true,
+                    ..elsewhere
+                },
+                // Zed (#11569): the same focused window is hit at every point.
+                PixelFocusEvidence {
+                    focused_role: container,
+                    hit_role: container,
+                    hit_reports_focus: true,
+                    ..inside
+                },
+            ] {
+                assert!(!focus_holds_pixel(missed), "{missed:?}");
+            }
         }
     }
 

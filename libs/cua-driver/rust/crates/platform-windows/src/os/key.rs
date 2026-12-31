@@ -18,7 +18,7 @@ use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EscalationKind},
     desktop_state::spawn_blocking,
-    os::{Aimed, Attempt, DeliveryOutcome, FocusClick, Input, Key, Refusal},
+    os::{Aimed, Attempt, DeliveryOutcome, FocusClick, FocusClickMode, Input, Key, Refusal},
 };
 
 pub(crate) struct Aim {
@@ -176,7 +176,7 @@ impl Native {
             parent: &input.call,
             native: true,
         };
-        click.send(self, false).await
+        click.send(self, FocusClickMode::BackgroundFocus).await
     }
 }
 

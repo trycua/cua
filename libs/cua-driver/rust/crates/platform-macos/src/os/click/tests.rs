@@ -219,13 +219,37 @@ fn an_erroring_toggle_press_counts_only_when_its_value_settles() {
 #[test]
 fn hit_test_acts_only_on_an_advertised_native_press_or_a_focus() {
     let native = || false;
-    assert!(hit_test_acts_on(false, native, || vec!["AXPress".into()]));
-    assert!(!hit_test_acts_on(false, native, || vec![
+    let unread_focus = || panic!("a press does not check focusability");
+    assert!(hit_test_acts_on(false, unread_focus, native, || vec![
+        "AXPress".into()
+    ]));
+    assert!(!hit_test_acts_on(false, unread_focus, native, || vec![
         "AXShowMenu".into()
     ]));
-    let unread = || panic!("a web element's actions are not read");
-    assert!(!hit_test_acts_on(false, || true, unread));
-    assert!(hit_test_acts_on(true, || panic!("not read"), Vec::new));
+    assert!(!hit_test_acts_on(false, unread_focus, native, Vec::new));
+    let unread_actions = || panic!("only a native press reads actions");
+    assert!(!hit_test_acts_on(
+        false,
+        unread_focus,
+        || true,
+        unread_actions
+    ));
+
+    let focus = |role: Option<&str>| {
+        hit_test_acts_on(
+            true,
+            || focusable_role(role),
+            || panic!("focus does not inspect web ancestry"),
+            unread_actions,
+        )
+    };
+    for role in ["AXWindow", "AXSheet", "AXApplication"] {
+        assert!(!focus(Some(role)), "{role}");
+    }
+    for role in ["AXTextField", "AXGroup", "AXWebArea"] {
+        assert!(focus(Some(role)), "{role}");
+    }
+    assert!(focus(None));
 }
 
 /// Errors that mean the request never reached the app keep failing.

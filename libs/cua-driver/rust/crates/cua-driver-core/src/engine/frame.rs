@@ -37,6 +37,14 @@ impl FrameReadback {
                 .zip(b)
                 .all(|(a, b)| (a - b).abs() <= self.tolerance)
         };
+        if !self.errors.is_empty() {
+            return match self.after {
+                Some(after) if self.before.is_some_and(|before| same(before, after)) => {
+                    ActionEffect::SuspectedNoop
+                }
+                _ => ActionEffect::Unverifiable,
+            };
+        }
         match self.after {
             Some(after) if same(after, self.requested) => ActionEffect::Confirmed,
             // A readback that shows no change is stronger evidence of a no-op
@@ -60,6 +68,8 @@ impl FrameReadback {
         if self.after.is_some() {
             let detail = if effect == ActionEffect::Confirmed {
                 "the window system reports the requested frame"
+            } else if !self.errors.is_empty() {
+                "the window system rejected the frame write"
             } else {
                 "the window system reports another frame"
             };
@@ -105,6 +115,7 @@ pub(crate) async fn set_frame<B: Os>(
         pid: Pid(input.pid),
         window: WindowId(input.window_id),
     };
+    let route = os.frame_route();
     let os = os.clone();
     let write = move || {
         let window = os.verify_window(target)?;
@@ -122,7 +133,7 @@ pub(crate) async fn set_frame<B: Os>(
         }
         _ => "The window frame did not settle at the requested geometry.",
     };
-    Ok((text, readback.record(B::FRAME_ROUTE)))
+    Ok((text, readback.record(route)))
 }
 
 #[cfg(test)]
@@ -154,6 +165,34 @@ mod tests {
             assert_eq!(record.effect, effect, "{before:?} {after:?}");
             let shown = record.public_result().unwrap().evidence;
             assert_eq!(shown.is_some(), evidence, "{before:?} {after:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_readback_with_errors_never_claims_confirmed() {
+        let asked = [10.0, 20.0, 800.0, 600.0];
+        let old = [0.0, 0.0, 500.0, 400.0];
+        for (before, after, expected) in [
+            (Some(asked), Some(asked), ActionEffect::SuspectedNoop),
+            (Some(old), Some(asked), ActionEffect::Unverifiable),
+            (None, Some(asked), ActionEffect::Unverifiable),
+            (Some(old), Some(old), ActionEffect::SuspectedNoop),
+            (Some(old), None, ActionEffect::Unverifiable),
+        ] {
+            let readback = FrameReadback {
+                requested: asked,
+                before,
+                after,
+                tolerance: 0.0,
+                errors: vec!["write rejected".into()],
+            };
+            let record = readback.record(ActionTransport::LinuxWaylandShellHelper);
+            assert_eq!(record.effect, expected, "{before:?} {after:?}");
+            assert_eq!(record.transport, ActionTransport::LinuxWaylandShellHelper);
+            assert_eq!(
+                record.public_result().unwrap().route,
+                cua_driver_contract::ActionRoute::SystemApi
+            );
         }
     }
 

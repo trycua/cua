@@ -8,9 +8,10 @@ Use [WORKFLOW.md](WORKFLOW.md) for exact targets and verification and
 
 On X11, `set_window_frame({pid, window_id, x, y, width, height})` sends an
 EWMH window-manager request and confirms it against `list_windows` geometry.
-Wayland has no portable protocol for setting another application's top-level
-geometry, so this tool refuses there unless a future compositor-owned adapter
-can provide exact targeting and readback.
+On GNOME Wayland with the bundled WinRects helper (API 15+), it invokes
+`org.cua.WinRects.MoveResize` against the verified PID-owned Shell sequence ID
+and verifies the resulting geometry against `GetRects`; other Wayland
+compositors without a verified geometry helper refuse with `not_supported`.
 
 AT-SPI is talked to natively over D-Bus (the `atspi`/zbus crate): no
 `pyatspi` or GObject-introspection typelibs are required at runtime.

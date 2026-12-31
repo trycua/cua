@@ -39,7 +39,9 @@ impl Os for Headless {
     type Front = Infallible;
     type ForegroundGuard = Infallible;
     const PLATFORM: cua_driver_contract::Platform = cua_driver_contract::Platform::Linux;
-    const FRAME_ROUTE: ActionTransport = ActionTransport::LinuxX11ConfigureWindow;
+    fn frame_route(&self) -> ActionTransport {
+        ActionTransport::LinuxX11ConfigureWindow
+    }
     const WALK_LIMITS: WalkLimits = WalkLimits {
         max_elements: 0,
         max_depth: None,

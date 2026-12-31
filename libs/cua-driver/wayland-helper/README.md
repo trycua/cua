@@ -37,9 +37,15 @@ It exposes `org.cua.WinRects` on the session bus:
   `GetRects` afterwards, the same accepted-then-verify contract `Activate`
   already uses. Refused (with `false`) for a fullscreen window, for a window
   that does not allow moving, and for an id that is no longer mapped.
-  Resizing is deliberately not offered: a Wayland client owns its own size, and
-  `move_resize_frame` on it sends a `xdg_toplevel.configure` the client is free
-  to ignore, so a `Resize` method would report success while nothing changed.
+- `MoveResize(id,pid,x,y,width,height) -> json` (API 15): move and resize a
+  top-level window frame in stage pixels (`{ok: true, id, x, y, w, h}` or
+  `{ok: false, error, message}`). Atomically verifies `window.get_pid() === pid`
+  when `pid > 0` (`owner_mismatch`), checks `allows_resize()` / `allows_move()`
+  before unmaximizing, refuses fullscreen/minimized/unmovable/non-resizable
+  targets with an explicit error code, and pairs with `cua-driver`'s post-write
+  `GetRects` `FrameReadback` loop so a Wayland client that ignores
+  `xdg_toplevel.configure` is reported honestly as a no-op or partial frame
+  rather than unverified success.
 - `Capture() -> png_base64`: capture the compositor stage through Shell's
   screenshot API. cua-driver crops it with the same authoritative geometry.
 - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()`: position and hide
@@ -89,7 +95,8 @@ Existing v8/v10 users on GNOME 50 must run
 it disabled. Replacing files does not unload an already-active extension.
 
 API 11 adds `PlayCursorPath` and `SetCursorLook`, API 13 adds `Move`, API 14
-adds `GetKeyboard` and the `popup` flag, and all keep this guard. T3 Code's v10 does
+adds `GetKeyboard` and the `popup` flag, API 15 adds `MoveResize`, and all keep
+this guard. T3 Code's v10 does
 not have this safety guard. Both installers overwrite an installed helper
 of the same version, so whichever app installed last determines whether the
 guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
@@ -160,6 +167,10 @@ any copy serve every client:
 | 8       | The semantic `SetCursorState` contract; shipped by Cua Driver 0.34 |
 | 9       | `CaptureWindow(id,pid)`                                            |
 | 10      | `CaptureWindowPreview(id,pid,max_dimension)`                       |
+| 11      | `PlayCursorPath(track_json)`, `SetCursorLook(look_json)`           |
+| 13      | `Move(id,x,y)`                                                     |
+| 14      | `GetKeyboard()`, `popup` flag in `GetRects()`                      |
+| 15      | `MoveResize(id,pid,x,y,width,height)`                              |
 
 Cua Driver 0.34 and earlier bundle v8 or older, and their installers overwrite
 an installed helper unconditionally. Running one of those installers after an app

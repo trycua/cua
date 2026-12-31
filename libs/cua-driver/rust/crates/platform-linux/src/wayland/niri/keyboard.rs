@@ -372,8 +372,8 @@ fn compile(map: &str) -> Result<xkb::Keymap> {
 /// Named keys can use the virtual keyboard's mask even if the layout has
 /// no physical key that depresses one of the required modifiers.
 fn chord_key(xkb: &Xkb1, map: &xkb::Keymap, group: u32, sym: xkb::Keysym) -> Option<Key> {
+    let mut state = xkb::State::new(map);
     let (code, modifiers) = find_key(xkb, map, group, sym, |code, modifiers| {
-        let mut state = xkb::State::new(map);
         state.update_mask(modifiers, 0, 0, 0, 0, group);
         (state.key_get_one_sym(code) == sym).then_some((modifiers.count_ones(), modifiers))
     })?;
@@ -406,9 +406,13 @@ fn chord_modifiers(map: &xkb::Keymap, key: &mut Key) {
         }
     }
     let order = &mut key.modifier_codes[..count];
-    if !order.is_empty()
-        && modifier_order(map, key.group, 0, order, |_, held| held == expected).is_some()
-    {
+    let valid = match order.len() {
+        0 => false,
+        // `modifier_keys` already proved a single key depresses `expected` cleanly.
+        1 => true,
+        _ => modifier_order(map, key.group, 0, order, |_, held| held == expected).is_some(),
+    };
+    if valid {
         key.modifier_count = count as u8;
     }
 }
@@ -634,13 +638,23 @@ impl KeySink for DeviceSink<'_> {
 }
 
 /// Send `key` and its modifier keys to `sink`, tracking every key pressed in
-/// `pressed` for cleanup on failure.
-fn emit_stroke(sink: &mut impl KeySink, pressed: &mut Vec<u32>, key: Key, group: u32) {
+/// `pressed` for cleanup on failure. `current_group` tracks the layout the
+/// virtual keyboard last sent; `None` means a fresh device or keymap upload.
+fn emit_stroke(
+    sink: &mut impl KeySink,
+    pressed: &mut Vec<u32>,
+    current_group: &mut Option<u32>,
+    key: Key,
+    group: u32,
+) {
     let modifiers = key.modifier_codes();
     pressed.extend_from_slice(modifiers);
     pressed.push(key.code);
-    // Right Alt, for example, can mean Alt in one layout and AltGr in another.
-    if key.group != group && !modifiers.is_empty() {
+    // Fresh virtual keyboards and keymap uploads leave Smithay on group 0,
+    // which matches the client only when the active layout is already 0.
+    // Right Alt, for example, can mean Compose or Alt in group 0 and AltGr in group 1.
+    let known_group = (*current_group).or_else(|| (group == 0).then_some(0));
+    if !modifiers.is_empty() && known_group != Some(key.group) {
         sink.modifiers(0, 0, 0, key.group);
     }
     // Press the keys first so their transitions can't cancel the mask.
@@ -655,6 +669,7 @@ fn emit_stroke(sink: &mut impl KeySink, pressed: &mut Vec<u32>, key: Key, group:
         sink.key(code, KEY_RELEASED);
     }
     sink.modifiers(0, 0, 0, group);
+    *current_group = Some(group);
 }
 
 /// Release any keys left tracked in `pressed` in reverse press order.
@@ -724,6 +739,8 @@ struct Keyboard<'a> {
     base: Keymap,
     /// Whether the device holds an extended keymap.
     extended: bool,
+    /// Layout group the virtual keyboard last sent, or `None` after bind/upload.
+    current_group: Option<u32>,
     pressed: Vec<u32>,
 }
 
@@ -766,6 +783,7 @@ impl<'a> Keyboard<'a> {
             device,
             base,
             extended: false,
+            current_group: None,
             pressed: Vec::new(),
         })
     }
@@ -803,20 +821,26 @@ impl Strokes for Keyboard<'_> {
             .context("the extended keymap is too large")?;
         self.device.keymap(1, file.as_fd(), size);
         self.extended = true;
+        self.current_group = None;
         Ok(())
     }
 
     fn stroke(&mut self, key: Key, group: u32, deadline: Instant) -> Result<()> {
         // Nothing goes out once the tool call is over (see
         // `crate::input::action`).
-        let (device, queue, pressed) = (&self.device, &self.client.queue, &mut self.pressed);
+        let (device, queue, pressed, current_group) = (
+            &self.device,
+            &self.client.queue,
+            &mut self.pressed,
+            &mut self.current_group,
+        );
         self.req
             .admit(|| {
                 let mut sink = DeviceSink {
                     device,
                     time_ms: super::super::pointer::event_time_ms(),
                 };
-                emit_stroke(&mut sink, pressed, key, group);
+                emit_stroke(&mut sink, pressed, current_group, key, group);
                 queue.flush()
             })?
             .context("flush to niri")?;
@@ -1309,7 +1333,7 @@ mod tests {
 
     fn assert_pressed_once(key: Key) {
         let mut sink = WireRecorder::default();
-        emit_stroke(&mut sink, &mut Vec::new(), key, key.group);
+        emit_stroke(&mut sink, &mut Vec::new(), &mut None, key, key.group);
         let transitions: Vec<_> = sink
             .0
             .into_iter()
@@ -1336,7 +1360,9 @@ mod tests {
         assert_eq!(key.group, 0);
         let mut sink = WireRecorder::default();
         let mut pressed = Vec::new();
-        emit_stroke(&mut sink, &mut pressed, key, 1);
+        let mut current_group = Some(1);
+        emit_stroke(&mut sink, &mut pressed, &mut current_group, key, 1);
+        assert_eq!(current_group, Some(1));
         assert_eq!(
             sink.0,
             [
@@ -1355,10 +1381,30 @@ mod tests {
     }
 
     #[test]
-    fn a_same_layout_stroke_starts_with_the_modifier_key() {
+    fn a_non_zero_group_primes_layout_after_bind_or_upload_then_skips_redundant_switches() {
         let key = plan_key(xkb1().unwrap(), US_DE, 1, &[], "EuroSign").unwrap();
         let mut sink = WireRecorder::default();
-        emit_stroke(&mut sink, &mut Vec::new(), key, 1);
+        let mut current_group = None;
+        // First stroke on a fresh device or after a keymap upload must select group 1
+        // before pressing Right Alt (which is Alt_R/Compose in group 0).
+        emit_stroke(&mut sink, &mut Vec::new(), &mut current_group, key, 1);
+        assert_eq!(current_group, Some(1));
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Modifiers(0, 1),
+                WireEvent::Key(100, KEY_PRESSED),
+                WireEvent::Modifiers(1 << 7, 1),
+                WireEvent::Key(18, KEY_PRESSED),
+                WireEvent::Key(18, KEY_RELEASED),
+                WireEvent::Key(100, KEY_RELEASED),
+                WireEvent::Modifiers(0, 1),
+            ]
+        );
+        // Once the virtual keyboard is known to be in group 1, the next stroke
+        // starts directly with the modifier key.
+        sink.0.clear();
+        emit_stroke(&mut sink, &mut Vec::new(), &mut current_group, key, 1);
         assert_eq!(
             sink.0,
             [
@@ -1373,6 +1419,45 @@ mod tests {
     }
 
     #[test]
+    fn a_group_zero_stroke_starts_with_the_modifier_key_even_when_fresh() {
+        let key = plan_key(xkb1().unwrap(), US_DE, 0, &[Modifier::Ctrl], "c").unwrap();
+        let mut sink = WireRecorder::default();
+        let mut current_group = None;
+        emit_stroke(&mut sink, &mut Vec::new(), &mut current_group, key, 0);
+        assert_eq!(current_group, Some(0));
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Key(29, KEY_PRESSED),
+                WireEvent::Modifiers(ctrl(), 0),
+                WireEvent::Key(46, KEY_PRESSED),
+                WireEvent::Key(46, KEY_RELEASED),
+                WireEvent::Key(29, KEY_RELEASED),
+                WireEvent::Modifiers(0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_symbol_on_its_own_modifier_key_uses_a_spare_key_instead_of_duplicate_transitions() {
+        // Like Latvian lv(fkey): `<AC04>` (evdev 33) latches Mod5 on level 1 and types `f` on level 3.
+        let map = remap(
+            r#"replace key <AC04> {
+                type = "THREE_LEVEL",
+                symbols[Group1] = [ ISO_Level3_Latch, ISO_Level3_Latch, f ],
+                actions[Group1] = [ LatchMods(modifiers = Mod5), LatchMods(modifiers = Mod5), NoAction() ]
+            };"#,
+        );
+        let [part] =
+            <[Part; 1]>::try_from(plan_text(xkb1().unwrap(), &map, 0, "fo").unwrap()).unwrap();
+        assert!(part.extended.is_some());
+        let f_key = part.keys[0];
+        assert!(f_key.modifier_codes().is_empty());
+        assert_ne!(f_key.code, 33);
+        assert_pressed_once(f_key);
+    }
+
+    #[test]
     fn failed_stroke_releases_tracked_modifiers_and_key_in_reverse_order() {
         let key = plan_key(
             xkb1().unwrap(),
@@ -1384,7 +1469,7 @@ mod tests {
         .unwrap();
         let mut send = WireRecorder::default();
         let mut pressed = Vec::new();
-        emit_stroke(&mut send, &mut pressed, key, 0);
+        emit_stroke(&mut send, &mut pressed, &mut None, key, 0);
         // Simulate flush or roundtrip failing before `pressed.clear()`.
         let mut cleanup = WireRecorder::default();
         release_pressed(&mut cleanup, &mut pressed);
@@ -1407,7 +1492,7 @@ mod tests {
         // Without a physical modifier there is no need for a separate
         // layout change before setting the mask.
         let mut sink = WireRecorder::default();
-        emit_stroke(&mut sink, &mut Vec::new(), grave, 1);
+        emit_stroke(&mut sink, &mut Vec::new(), &mut None, grave, 1);
         assert_eq!(
             sink.0,
             [

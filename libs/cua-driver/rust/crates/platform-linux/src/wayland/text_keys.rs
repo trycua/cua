@@ -228,6 +228,19 @@ fn state_in_group(map: &xkb::Keymap, group: u32, locked: u32) -> xkb::State {
     state
 }
 
+/// Keycodes in `map` whose evdev code Chromium receives, in ascending order.
+fn chromium_keycodes(map: &xkb::Keymap) -> impl Iterator<Item = xkb::Keycode> {
+    let min = map.min_keycode().raw().saturating_sub(EVDEV_OFFSET);
+    let max = map.max_keycode().raw().checked_sub(EVDEV_OFFSET);
+    CHROMIUM_CODES.into_iter().flat_map(move |range| {
+        let (start, end) = match max {
+            Some(max) => ((*range.start()).max(min), (*range.end()).min(max)),
+            None => (1, 0),
+        };
+        (start..=end).map(|evdev| xkb::Keycode::new(evdev + EVDEV_OFFSET))
+    })
+}
+
 /// One evdev key per distinct mask it depresses in this layout, preferring
 /// the main typing block. Ignore presses that change locks or layout, or
 /// hold any of the excluded modifiers.
@@ -238,9 +251,7 @@ pub(in crate::wayland) fn modifier_keys(
 ) -> Vec<(u32, u32)> {
     let mut state = state_in_group(map, group, 0);
     let mut found = Vec::new();
-    let range = map.min_keycode().raw().max(EVDEV_OFFSET)..=map.max_keycode().raw();
-    for raw in range.filter(|raw| chromium_receives(raw - EVDEV_OFFSET)) {
-        let code = xkb::Keycode::new(raw);
+    for code in chromium_keycodes(map) {
         let changed = state.update_key(code, xkb::KeyDirection::Down);
         if changed == 0 {
             continue;
@@ -251,7 +262,7 @@ pub(in crate::wayland) fn modifier_keys(
         let layout = state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
         if sticky == 0 && layout == group {
             if held != 0 && held & exclude == 0 {
-                found.push((raw - EVDEV_OFFSET, held));
+                found.push((code.raw() - EVDEV_OFFSET, held));
             }
             // LatchMods can leave a modifier latched only on release. Reuse
             // the state only when the next probe will start clean.
@@ -329,6 +340,7 @@ pub(in crate::wayland) fn modifier_order(
 }
 
 /// The shortest chord that types `sym` on `code` with the given locks.
+/// Rejects chords that hold `code` itself so one key never transitions twice.
 pub(in crate::wayland) fn typing_modifiers(
     map: &xkb::Keymap,
     group: u32,
@@ -337,7 +349,11 @@ pub(in crate::wayland) fn typing_modifiers(
     code: xkb::Keycode,
     sym: xkb::Keysym,
 ) -> Option<(Vec<u32>, u32)> {
+    let target = code.raw().checked_sub(EVDEV_OFFSET);
     chords.iter().find_map(|chord| {
+        if target.is_some_and(|evdev| chord.contains(&evdev)) {
+            return None;
+        }
         let mut order = chord.clone();
         let depressed = modifier_order(map, group, locked, &mut order, |state, _| {
             state.key_get_one_sym(code) == sym
@@ -592,6 +608,53 @@ pub(super) fn us_key(byte: u8) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_modifiers_excludes_chords_containing_the_target_key() {
+        let map = xkb::Keymap::compile(
+            r#"xkb_keymap {
+                xkb_keycodes { <AC04> = 41; <RALT> = 108; };
+                xkb_types {
+                    type "ONE_LEVEL" { modifiers = none; };
+                    type "THREE_LEVEL" {
+                        modifiers = Shift+Mod5;
+                        map[Shift] = Level2;
+                        map[Mod5] = Level3;
+                    };
+                };
+                xkb_compatibility {
+                    interpret Any+AnyOf(all) { action = SetMods(modifiers = modMapMods); };
+                };
+                xkb_symbols {
+                    key <AC04> {
+                        type = "THREE_LEVEL",
+                        [ ISO_Level3_Latch, ISO_Level3_Latch, f ],
+                        actions[Group1] = [ LatchMods(modifiers = Mod5), LatchMods(modifiers = Mod5), NoAction() ]
+                    };
+                    key <RALT> { [ ISO_Level3_Shift ] };
+                    modifier_map Mod5 { <RALT> };
+                };
+            };"#,
+        )
+        .unwrap();
+        let f_code = xkb::Keycode::new(41);
+        let mod5 = 1_u32 << map.mod_get_index("Mod5");
+        assert_eq!(
+            typing_modifiers(&map, 0, 0, &[vec![], vec![33]], f_code, xkb::Keysym::f),
+            None
+        );
+        assert_eq!(
+            typing_modifiers(
+                &map,
+                0,
+                0,
+                &[vec![], vec![33], vec![100]],
+                f_code,
+                xkb::Keysym::f
+            ),
+            Some((vec![100], mod5))
+        );
+    }
 
     #[test]
     fn a_modifier_that_latches_on_release_does_not_taint_the_next_probe() {

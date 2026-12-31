@@ -161,6 +161,7 @@ def _download_image(url: str, sha256: Optional[str] = None) -> str:
     from urllib.parse import unquote
 
     from cua_sandbox._atomic import atomic_file, sha256_file
+    from cua_sandbox.builder.cache import content_digest
     from cua_sandbox.disk_image import QCOW2, admit, admit_iso
     from cua_sandbox.runtime.compat import _arch_hint_from_text
 
@@ -183,7 +184,8 @@ def _download_image(url: str, sha256: Optional[str] = None) -> str:
                         f"because {verified} could not be read; move it away if you need it, "
                         f"or delete it, to download {loggable_url(url)} again"
                     ) from exc
-                if recorded != sha256_file(cached):
+                # Disks are many GB: this reads one again only when it changed.
+                if recorded != content_digest(cached):
                     raise ValueError(
                         f"The cached disk image {cached} changed after its sha256 was verified; "
                         f"move it away if you need it, or delete it, to download "

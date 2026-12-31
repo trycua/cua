@@ -5,6 +5,7 @@ from __future__ import annotations
 import email.message
 import hashlib
 import io
+import os
 import stat
 import urllib.request
 import urllib.response
@@ -12,7 +13,10 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from cua_sandbox import _atomic
 from cua_sandbox import image as image_mod
+from cua_sandbox._paths import cua_home
+from cua_sandbox.builder import cache
 from cua_sandbox.image import Image
 
 from ._disks import overlay_of, qcow2
@@ -224,6 +228,56 @@ def test_a_download_has_to_match_its_sha256(serve, monkeypatch, zipped):
     Path(path).write_bytes(qcow2(size=1 << 31))
     with pytest.raises(ValueError, match="changed after its sha256 was verified"):
         Image.from_file(url, sha256=served[0])
+
+
+@pytest.fixture
+def hashed(monkeypatch):
+    """The files hashed in full, with every file as large as a real disk."""
+    files: list[Path] = []
+    real = _atomic.sha256_file
+
+    def sha256_file(path):
+        files.append(Path(path))
+        return real(path)
+
+    monkeypatch.setattr(_atomic, "sha256_file", sha256_file)
+    monkeypatch.setattr(cache, "sha256_file", sha256_file)
+    monkeypatch.setattr(cache, "_ALWAYS_HASH_BYTES", 0)
+    return files
+
+
+def test_a_verified_disk_is_hashed_again_only_when_it_changed(serve, hashed):
+    raw = qcow2()
+    digest = hashlib.sha256(raw).hexdigest()
+    serve(raw)
+    path = Path(Image.from_file(URL, sha256=digest)._disk_path)
+    hashed.clear()
+    for _ in range(3):
+        assert Image.from_file(URL, sha256=digest)._disk_path == str(path)
+    assert len(hashed) == 1
+
+    before = path.stat()
+    changed = qcow2(size=1 << 31)
+    assert len(changed) == len(raw)
+    path.write_bytes(changed)
+    if os.name == "posix":  # the change time still tells
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    for _ in range(2):
+        with pytest.raises(ValueError, match="changed after its sha256 was verified"):
+            Image.from_file(URL, sha256=digest)
+    assert len(hashed) == 2
+
+
+def test_a_verified_disk_is_used_when_its_digest_cannot_be_remembered(serve, hashed):
+    raw = qcow2()
+    digest = hashlib.sha256(raw).hexdigest()
+    serve(raw)
+    path = Image.from_file(URL, sha256=digest)._disk_path
+    (cua_home() / "cua-sandbox" / "digests").write_text("not a directory")
+    hashed.clear()
+    for _ in range(2):
+        assert Image.from_file(URL, sha256=digest)._disk_path == path
+    assert len(hashed) == 2
 
 
 def test_a_cached_image_without_its_verified_digest_is_refused(serve):

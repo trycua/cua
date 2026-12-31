@@ -1,4 +1,5 @@
 import ast
+import math
 import re
 from typing import Any, Dict, Union
 
@@ -30,34 +31,45 @@ def _parse_literal(value: str) -> Any:
         raise ValueError(f"Invalid action literal: {value}") from error
 
 
+# Environment.step records repr(action). Fractional coordinates accepted by
+# the snake_case and dict parsers may be written as decimals or e.g. 1e-06.
+_COORD = r"\d+(?:\.\d+)?(?:e[+-]?\d+)?"
+_XY = rf"x=({_COORD}),\s*y=({_COORD})"
+_SCROLL = rf"direction=['\"](\w+)['\"],\s*amount=(\d+),\s*x=(None|{_COORD}),\s*y=(None|{_COORD})"
+_DRAG = rf"from_x=({_COORD}),\s*from_y=({_COORD}),\s*to_x=({_COORD}),\s*to_y=({_COORD})"
+
+
+def _repr_coord(value: str) -> int | float:
+    if value.isdecimal():
+        return int(value)
+    coord = float(value)
+    if not math.isfinite(coord):
+        raise ValueError(f"Invalid coordinate: {value}")
+    return coord
+
+
 # Patterns for repr format: ClickAction(x=100, y=200)
 _REPR_PATTERNS = {
     # Mouse click actions
-    r"ClickAction\(x=(\d+),\s*y=(\d+)\)": lambda m: ClickAction(x=int(m[0]), y=int(m[1])),
-    r"RightClickAction\(x=(\d+),\s*y=(\d+)\)": lambda m: RightClickAction(x=int(m[0]), y=int(m[1])),
-    r"DoubleClickAction\(x=(\d+),\s*y=(\d+)\)": lambda m: DoubleClickAction(
-        x=int(m[0]), y=int(m[1])
-    ),
-    r"MiddleClickAction\(x=(\d+),\s*y=(\d+)\)": lambda m: MiddleClickAction(
-        x=int(m[0]), y=int(m[1])
-    ),
+    rf"ClickAction\({_XY}\)": lambda m: ClickAction(*map(_repr_coord, m)),
+    rf"RightClickAction\({_XY}\)": lambda m: RightClickAction(*map(_repr_coord, m)),
+    rf"DoubleClickAction\({_XY}\)": lambda m: DoubleClickAction(*map(_repr_coord, m)),
+    rf"MiddleClickAction\({_XY}\)": lambda m: MiddleClickAction(*map(_repr_coord, m)),
     # Drag and move actions
-    r"DragAction\(from_x=(\d+),\s*from_y=(\d+),\s*to_x=(\d+),\s*to_y=(\d+),\s*duration=([0-9.]+)\)": lambda m: DragAction(
-        from_x=int(m[0]), from_y=int(m[1]), to_x=int(m[2]), to_y=int(m[3]), duration=float(m[4])
+    rf"DragAction\({_DRAG},\s*duration=([0-9.]+)\)": lambda m: DragAction(
+        *map(_repr_coord, m[:4]), duration=float(m[4])
     ),
-    r"DragAction\(from_x=(\d+),\s*from_y=(\d+),\s*to_x=(\d+),\s*to_y=(\d+)\)": lambda m: DragAction(
-        from_x=int(m[0]), from_y=int(m[1]), to_x=int(m[2]), to_y=int(m[3])
+    rf"DragAction\({_DRAG}\)": lambda m: DragAction(*map(_repr_coord, m)),
+    rf"MoveToAction\({_XY},\s*duration=([0-9.]+)\)": lambda m: MoveToAction(
+        *map(_repr_coord, m[:2]), duration=float(m[2])
     ),
-    r"MoveToAction\(x=(\d+),\s*y=(\d+),\s*duration=([0-9.]+)\)": lambda m: MoveToAction(
-        x=int(m[0]), y=int(m[1]), duration=float(m[2])
-    ),
-    r"MoveToAction\(x=(\d+),\s*y=(\d+)\)": lambda m: MoveToAction(x=int(m[0]), y=int(m[1])),
+    rf"MoveToAction\({_XY}\)": lambda m: MoveToAction(*map(_repr_coord, m)),
     # Scroll actions
-    r"ScrollAction\(direction=['\"](\w+)['\"],\s*amount=(\d+),\s*x=(None|\d+),\s*y=(None|\d+)\)": lambda m: ScrollAction(
+    rf"ScrollAction\({_SCROLL}\)": lambda m: ScrollAction(
         direction=m[0],
         amount=int(m[1]),
-        x=None if m[2] == "None" else int(m[2]),
-        y=None if m[3] == "None" else int(m[3]),
+        x=None if m[2] == "None" else _repr_coord(m[2]),
+        y=None if m[3] == "None" else _repr_coord(m[3]),
     ),
     r"ScrollAction\(direction=['\"](\w+)['\"]\,\s*amount=(\d+)\)": lambda m: ScrollAction(
         direction=m[0], amount=int(m[1])

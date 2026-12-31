@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.46.69](https://github.com/trycua/cua/compare/cua-spaces-v0.46.68...cua-spaces-v0.46.69) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-cli:** check ZIP format limits in ZipWriter before writing ([#11691](https://github.com/trycua/cua/issues/11691)) ([3c0ec8b](https://github.com/trycua/cua/commit/3c0ec8bc0219e6470bd6f3fe97b4dd9c4f8533f3))
+* **cua-spaces-web:** wait for Wipe button to re-enable after Dismiss in keyvault test ([#11698](https://github.com/trycua/cua/issues/11698)) ([6d6c612](https://github.com/trycua/cua/commit/6d6c612a9a19b386ca801d1612e8090e7e1399d9))
+* **cua-spaces:** parse bare-number sleep durations as seconds ([#11686](https://github.com/trycua/cua/issues/11686)) ([5a0a7b3](https://github.com/trycua/cua/commit/5a0a7b30054ce01f9dd06a2b0322c5d113d81777))
+
+
+### Performance Improvements
+
+* **cua-volume:** halve dirty-file lock contention on the mount's read path ([#11685](https://github.com/trycua/cua/issues/11685)) ([28bf833](https://github.com/trycua/cua/commit/28bf8330ba2fe61c356fad572c676ec6611bba5c))
+
 ## [0.46.68](https://github.com/trycua/cua/compare/cua-spaces-v0.46.67...cua-spaces-v0.46.68) (2026-12-31)
 
 

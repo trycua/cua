@@ -292,13 +292,45 @@ impl ZipWriter {
     /// Adds a file.
     pub fn add(&mut self, name: &str, data: &[u8]) -> Result<(), CuaError> {
         use flate2::{Compression, write::DeflateEncoder};
+        let n = name.as_bytes();
+        let nlen: u16 = n
+            .len()
+            .try_into()
+            .map_err(|_| internal("file name too long for ZIP"))?;
+        let size: u32 = data
+            .len()
+            .try_into()
+            .map_err(|_| internal("file too large for ZIP"))?;
+        let count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| internal("too many entries for ZIP"))?;
         let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
         enc.write_all(data).map_err(internal)?;
         let comp = enc.finish().map_err(internal)?;
+        let csize: u32 = comp
+            .len()
+            .try_into()
+            .map_err(|_| internal("compressed file too large for ZIP"))?;
         let crc = crc32fast::hash(data);
-        let offset = self.buf.len() as u32;
-        let (size, csize) = (data.len() as u32, comp.len() as u32);
-        let n = name.as_bytes();
+        let offset: u32 = self
+            .buf
+            .len()
+            .try_into()
+            .map_err(|_| internal("archive too large for ZIP"))?;
+        self.buf
+            .len()
+            .checked_add(30)
+            .and_then(|v| v.checked_add(n.len()))
+            .and_then(|v| v.checked_add(comp.len()))
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| internal("archive too large for ZIP"))?;
+        self.central
+            .len()
+            .checked_add(46)
+            .and_then(|v| v.checked_add(n.len()))
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| internal("central directory too large for ZIP"))?;
         // DOS time: 1980-01-01 00:00 (deterministic).
         let (time, date) = (0u16, (1u16 << 5) | 1);
         let mut local = vec![];
@@ -311,7 +343,7 @@ impl ZipWriter {
         local.extend(crc.to_le_bytes());
         local.extend(csize.to_le_bytes());
         local.extend(size.to_le_bytes());
-        local.extend((n.len() as u16).to_le_bytes());
+        local.extend(nlen.to_le_bytes());
         local.extend(0u16.to_le_bytes());
         local.extend(n);
         self.buf.extend(local);
@@ -327,12 +359,12 @@ impl ZipWriter {
         c.extend(crc.to_le_bytes());
         c.extend(csize.to_le_bytes());
         c.extend(size.to_le_bytes());
-        c.extend((n.len() as u16).to_le_bytes());
+        c.extend(nlen.to_le_bytes());
         c.extend([0u8; 8]); // extra, comment, disk, internal attrs
         c.extend(0u32.to_le_bytes()); // external attrs
         c.extend(offset.to_le_bytes());
         c.extend(n);
-        self.count += 1;
+        self.count = count;
         Ok(())
     }
 
@@ -1791,6 +1823,25 @@ mod tests {
             assert_eq!(close_during(is_listening).await, Ok(true));
             assert_eq!(close_during(wait_until_closed).await, Ok(true));
         }
+    }
+
+    #[test]
+    fn zip_rejects_entries_that_overflow_the_format() {
+        let mut w = ZipWriter {
+            count: u16::MAX,
+            ..Default::default()
+        };
+        let err = w.add("overflow.txt", b"x");
+        assert!(err.is_err(), "adding a 65536th entry must fail, not panic");
+
+        let mut w = ZipWriter::default();
+        let long_name = "x".repeat(u16::MAX as usize + 1);
+        let err = w.add(&long_name, b"x");
+        assert!(err.is_err(), "a name longer than 65535 bytes must fail");
+
+        let mut w = ZipWriter::default();
+        let ok = w.add("ok.txt", b"hello");
+        assert!(ok.is_ok());
     }
 
     #[test]

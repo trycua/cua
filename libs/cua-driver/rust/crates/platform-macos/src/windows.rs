@@ -239,14 +239,7 @@ pub(crate) fn visible_surfaces(include_desktop: bool) -> Option<Vec<WindowDescri
         .map(|item| {
             let window = parse(*item)?;
             let row = dictionary(*item)?;
-            let bounds = dictionary(value(&row, "kCGWindowBounds")?)?;
-            for key in ["X", "Y", "Width", "Height"] {
-                cast::<CFNumber>(&bounds, key)?
-                    .to_f64()?
-                    .is_finite()
-                    .then_some(())?;
-            }
-            (window.pid > 0 && window.window_id != 0).then_some(window)
+            (has_finite_bounds(&row) && window.pid > 0 && window.window_id != 0).then_some(window)
         })
         .collect()
 }
@@ -289,26 +282,83 @@ fn read_ids(ids: impl IntoIterator<Item = u32>) -> Option<Vec<WindowDescription>
     parse_list(unsafe { CGWindowListCreateDescriptionFromArray(request.as_concrete_TypeRef()) })
 }
 
+/// The dictionary keys a window is parsed with, kept because creating a
+/// CFString costs more than the lookup it is for, and each window needs twelve.
+struct WindowKeys {
+    number: CFString,
+    owner_pid: CFString,
+    owner_name: CFString,
+    name: CFString,
+    bounds: CFString,
+    layer: CFString,
+    is_on_screen: CFString,
+    alpha: CFString,
+    /// X, Y, width and height within `bounds`.
+    edges: [CFString; 4],
+}
+
+thread_local! {
+    static WINDOW_KEYS: WindowKeys = {
+        use core_graphics::window as cg;
+        // SAFETY: the constants are CFStrings that live as long as the process.
+        // The get rule takes a reference of our own on each.
+        unsafe {
+            WindowKeys {
+                number: CFString::wrap_under_get_rule(cg::kCGWindowNumber),
+                owner_pid: CFString::wrap_under_get_rule(cg::kCGWindowOwnerPID),
+                owner_name: CFString::wrap_under_get_rule(cg::kCGWindowOwnerName),
+                name: CFString::wrap_under_get_rule(cg::kCGWindowName),
+                bounds: CFString::wrap_under_get_rule(cg::kCGWindowBounds),
+                layer: CFString::wrap_under_get_rule(cg::kCGWindowLayer),
+                is_on_screen: CFString::wrap_under_get_rule(cg::kCGWindowIsOnscreen),
+                alpha: CFString::wrap_under_get_rule(cg::kCGWindowAlpha),
+                edges: ["X", "Y", "Width", "Height"].map(CFString::from_static_string),
+            }
+        }
+    };
+}
+
 /// Parse one window's dictionary. An absent or mistyped value reads as zero,
 /// false or empty.
 fn parse(item: CFTypeRef) -> Option<WindowDescription> {
     let row = dictionary(item)?;
-    let bounds = value(&row, "kCGWindowBounds").and_then(dictionary);
-    let edge = |key| bounds.as_ref().map_or(0.0, |bounds| real(bounds, key));
-    Some(WindowDescription {
-        window_id: integer(&row, "kCGWindowNumber") as u32,
-        pid: integer(&row, "kCGWindowOwnerPID") as i32,
-        app_name: text(&row, "kCGWindowOwnerName"),
-        title: text(&row, "kCGWindowName"),
-        bounds: WindowBounds {
-            x: edge("X"),
-            y: edge("Y"),
-            width: edge("Width"),
-            height: edge("Height"),
-        },
-        layer: integer(&row, "kCGWindowLayer") as i32,
-        is_on_screen: cast::<CFBoolean>(&row, "kCGWindowIsOnscreen").is_some_and(bool::from),
-        alpha: real(&row, "kCGWindowAlpha"),
+    WINDOW_KEYS.with(|keys| {
+        let bounds = value(&row, &keys.bounds).and_then(dictionary);
+        let [x, y, width, height] = keys
+            .edges
+            .each_ref()
+            .map(|key| bounds.as_ref().map_or(0.0, |bounds| real(bounds, key)));
+        Some(WindowDescription {
+            window_id: integer(&row, &keys.number) as u32,
+            pid: integer(&row, &keys.owner_pid) as i32,
+            app_name: text(&row, &keys.owner_name),
+            title: text(&row, &keys.name),
+            bounds: WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer: integer(&row, &keys.layer) as i32,
+            is_on_screen: cast::<CFBoolean>(&row, &keys.is_on_screen).is_some_and(bool::from),
+            alpha: real(&row, &keys.alpha),
+        })
+    })
+}
+
+/// Whether every edge of the window's bounds is there as a finite number,
+/// where [`parse`] would read a bad one as zero.
+fn has_finite_bounds(row: &Row) -> bool {
+    WINDOW_KEYS.with(|keys| {
+        value(row, &keys.bounds)
+            .and_then(dictionary)
+            .is_some_and(|bounds| {
+                keys.edges.iter().all(|key| {
+                    cast::<CFNumber>(&bounds, key)
+                        .and_then(|number| number.to_f64())
+                        .is_some_and(f64::is_finite)
+                })
+            })
     })
 }
 
@@ -319,32 +369,31 @@ fn dictionary(item: CFTypeRef) -> Option<Row> {
         .then(|| unsafe { Row::wrap_under_get_rule(item as _) })
 }
 
-fn value(row: &Row, key: &str) -> Option<CFTypeRef> {
-    let key = CFString::new(key);
+fn value(row: &Row, key: &CFString) -> Option<CFTypeRef> {
     row.find(key.as_concrete_TypeRef() as *const c_void)
         .map(|value| *value)
         .filter(|value| !value.is_null())
 }
 
-fn cast<T: core_foundation::ConcreteCFType>(row: &Row, key: &str) -> Option<T> {
+fn cast<T: core_foundation::ConcreteCFType>(row: &Row, key: &CFString) -> Option<T> {
     unsafe { core_foundation::base::CFType::wrap_under_get_rule(value(row, key)?) }
         .downcast_into::<T>()
 }
 
-fn integer(row: &Row, key: &str) -> i64 {
+fn integer(row: &Row, key: &CFString) -> i64 {
     cast::<CFNumber>(row, key)
         .and_then(|number| number.to_i64())
         .unwrap_or(0)
 }
 
-fn real(row: &Row, key: &str) -> f64 {
+fn real(row: &Row, key: &CFString) -> f64 {
     cast::<CFNumber>(row, key)
         .and_then(|number| number.to_f64())
         .filter(|number| number.is_finite())
         .unwrap_or(0.0)
 }
 
-fn text(row: &Row, key: &str) -> String {
+fn text(row: &Row, key: &CFString) -> String {
     cast::<CFString>(row, key)
         .map(|text| crate::ax::bindings::lossy_string(&text))
         .unwrap_or_default()
@@ -1457,11 +1506,11 @@ mod tests {
         ]);
         let bounds = unsafe { CFDictionary::wrap_under_get_rule(bounds.as_concrete_TypeRef()) };
 
-        assert_eq!(real(&bounds, "X"), 12.5);
-        assert_eq!(real(&bounds, "Y"), 0.0);
-        assert_eq!(real(&bounds, "Width"), 0.0);
-        assert_eq!(real(&bounds, "Height"), 0.0);
-        assert_eq!(real(&bounds, "Missing"), 0.0);
+        assert_eq!(real(&bounds, &CFString::new("X")), 12.5);
+        assert_eq!(real(&bounds, &CFString::new("Y")), 0.0);
+        assert_eq!(real(&bounds, &CFString::new("Width")), 0.0);
+        assert_eq!(real(&bounds, &CFString::new("Height")), 0.0);
+        assert_eq!(real(&bounds, &CFString::new("Missing")), 0.0);
     }
 
     fn window(window_id: u32, pid: i32, app_name: &str) -> WindowInfo {
@@ -1629,6 +1678,210 @@ mod tests {
         ];
         assert_eq!(menu_window_ids_in(&windows, 42), Some(vec![11]));
         assert_eq!(menu_window_ids_in(&windows, 7), Some(vec![]));
+    }
+
+    type Pairs = Vec<(CFString, core_foundation::base::CFType)>;
+
+    /// A window as WindowServer describes it, under freshly made keys, with
+    /// the keys the parser leaves alone.
+    fn described_pairs() -> Pairs {
+        let bounds = CFDictionary::from_CFType_pairs(&edge_pairs());
+        vec![
+            (
+                CFString::new("kCGWindowNumber"),
+                CFNumber::from(7i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowOwnerPID"),
+                CFNumber::from(42i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowOwnerName"),
+                CFString::new("Café").as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowName"),
+                CFString::new("Plan – draft").as_CFType(),
+            ),
+            (CFString::new("kCGWindowBounds"), bounds.as_CFType()),
+            (
+                CFString::new("kCGWindowLayer"),
+                CFNumber::from(-3i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowIsOnscreen"),
+                CFBoolean::true_value().as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowAlpha"),
+                CFNumber::from(0.5).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowMemoryUsage"),
+                CFNumber::from(2288i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowSharingState"),
+                CFNumber::from(1i64).as_CFType(),
+            ),
+        ]
+    }
+
+    fn edge_pairs() -> Pairs {
+        [
+            ("X", -1440.5),
+            ("Y", 25.0),
+            ("Width", 1280.0),
+            ("Height", 800.0),
+        ]
+        .map(|(key, edge)| (CFString::new(key), CFNumber::from(edge).as_CFType()))
+        .into()
+    }
+
+    fn described() -> WindowDescription {
+        WindowDescription {
+            window_id: 7,
+            pid: 42,
+            app_name: "Café".into(),
+            title: "Plan – draft".into(),
+            bounds: WindowBounds {
+                x: -1440.5,
+                y: 25.0,
+                width: 1280.0,
+                height: 800.0,
+            },
+            layer: -3,
+            is_on_screen: true,
+            alpha: 0.5,
+        }
+    }
+
+    /// What `field` reads as when the window does not say.
+    fn without(field: &str) -> WindowDescription {
+        let mut window = described();
+        match field {
+            "kCGWindowNumber" => window.window_id = 0,
+            "kCGWindowOwnerPID" => window.pid = 0,
+            "kCGWindowOwnerName" => window.app_name.clear(),
+            "kCGWindowName" => window.title.clear(),
+            "kCGWindowBounds" => {
+                window.bounds = WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                }
+            }
+            "kCGWindowLayer" => window.layer = 0,
+            "kCGWindowIsOnscreen" => window.is_on_screen = false,
+            "kCGWindowAlpha" => window.alpha = 0.0,
+            "X" => window.bounds.x = 0.0,
+            "Y" => window.bounds.y = 0.0,
+            "Width" => window.bounds.width = 0.0,
+            "Height" => window.bounds.height = 0.0,
+            _ => {}
+        }
+        window
+    }
+
+    /// `pairs` with each value in turn missing, null and of another type.
+    fn spoiled(pairs: &Pairs) -> Vec<(String, Pairs)> {
+        let null = unsafe {
+            core_foundation::base::CFType::wrap_under_get_rule(core_foundation::base::kCFNull as _)
+        };
+        let mistyped = CFArray::<CFString>::from_CFTypes(&[]).as_CFType();
+        let mut out = Vec::new();
+        for at in 0..pairs.len() {
+            let field = pairs[at].0.to_string();
+            let mut missing = pairs.clone();
+            missing.remove(at);
+            out.push((field.clone(), missing));
+            for bad in [&null, &mistyped] {
+                let mut replaced = pairs.clone();
+                replaced[at].1 = bad.clone();
+                out.push((field.clone(), replaced));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_window_reads_every_field_and_defaults_each_bad_one_alone() {
+        let whole = CFDictionary::from_CFType_pairs(&described_pairs());
+        assert_eq!(parse(whole.as_CFTypeRef()), Some(described()));
+        assert!(has_finite_bounds(
+            &dictionary(whole.as_CFTypeRef()).unwrap()
+        ));
+
+        for (field, pairs) in spoiled(&described_pairs()) {
+            let row = CFDictionary::from_CFType_pairs(&pairs);
+            assert_eq!(parse(row.as_CFTypeRef()), Some(without(&field)), "{field}");
+            assert_eq!(
+                has_finite_bounds(&dictionary(row.as_CFTypeRef()).unwrap()),
+                field != "kCGWindowBounds",
+                "{field}"
+            );
+        }
+
+        let mut bad_edges = spoiled(&edge_pairs());
+        for (at, (field, _)) in edge_pairs().iter().enumerate() {
+            for edge in [f64::NAN, f64::INFINITY] {
+                let mut edges = edge_pairs();
+                edges[at].1 = CFNumber::from(edge).as_CFType();
+                bad_edges.push((field.to_string(), edges));
+            }
+        }
+        for (field, edges) in bad_edges {
+            let mut pairs = described_pairs();
+            pairs[4].1 = CFDictionary::from_CFType_pairs(&edges).as_CFType();
+            let row = CFDictionary::from_CFType_pairs(&pairs);
+            assert_eq!(parse(row.as_CFTypeRef()), Some(without(&field)), "{field}");
+            assert!(
+                !has_finite_bounds(&dictionary(row.as_CFTypeRef()).unwrap()),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_keeps_order_skips_non_windows_and_owns_nothing_after() {
+        use core_foundation::base::CFGetRetainCount;
+
+        assert_eq!(parse_list(std::ptr::null()), None);
+        assert_eq!(parse(std::ptr::null()), None);
+
+        let window = CFDictionary::from_CFType_pairs(&described_pairs());
+        let empty = CFDictionary::<CFString, CFString>::from_CFType_pairs(&[]);
+        let list = |items: &[core_foundation::base::CFType]| {
+            let items = CFArray::from_CFTypes(items);
+            let raw = items.as_concrete_TypeRef();
+            // `parse_list` releases the reference it is given.
+            std::mem::forget(items);
+            parse_list(raw)
+        };
+        assert_eq!(list(&[]), Some(vec![]));
+
+        let blank = WindowDescription {
+            window_id: 0,
+            pid: 0,
+            layer: 0,
+            is_on_screen: false,
+            alpha: 0.0,
+            app_name: String::new(),
+            title: String::new(),
+            ..without("kCGWindowBounds")
+        };
+        let retained = |item: CFTypeRef| unsafe { CFGetRetainCount(item) };
+        let before = retained(window.as_CFTypeRef());
+        for _ in 0..3 {
+            let items = [
+                empty.as_CFType(),
+                CFString::new("not a window").as_CFType(),
+                window.as_CFType(),
+            ];
+            assert_eq!(list(&items), Some(vec![blank.clone(), described()]));
+        }
+        assert_eq!(retained(window.as_CFTypeRef()), before);
     }
 
     #[test]

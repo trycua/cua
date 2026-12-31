@@ -86,6 +86,7 @@ pub mod id;
 pub mod instance;
 pub mod keep;
 pub mod lifetimes;
+pub mod lines;
 pub mod list_watch;
 pub mod listing;
 mod local_load;

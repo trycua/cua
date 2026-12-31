@@ -16,6 +16,7 @@ use super::plan::{self, Shape};
 use super::recipe::{BuildOptions, BuildResult};
 use super::store::{self, BuildInfo};
 use crate::error::{Error, Result};
+use crate::lines::LineSplitter;
 use crate::network::NetworkSettings;
 use crate::spaces::{SpaceCreate, SpaceCreated, Spaces};
 
@@ -29,44 +30,10 @@ const DEFAULT_CPUS: u32 = 2;
 const DEFAULT_MEMORY_MB: u64 = 4096;
 const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// The longest line of a step's output that is passed on whole.
-const MAX_LINE: usize = 64 * 1024;
-
-/// Splits one stream of a step's output into lines. One with no end (a
-/// progress bar, binary output) is passed on in pieces of [`MAX_LINE`], so
-/// it does not pile up here.
-#[derive(Default)]
-struct Lines {
-    partial: Vec<u8>,
-}
-
-impl Lines {
-    fn push(&mut self, data: &[u8], on_line: &mut dyn LineSink) {
-        for piece in data.split_inclusive(|b| *b == b'\n') {
-            self.partial.extend_from_slice(piece);
-            if piece.ends_with(b"\n") {
-                self.end(on_line);
-                continue;
-            }
-            while self.partial.len() > MAX_LINE {
-                // Not inside a character.
-                let cut = (MAX_LINE - 3..=MAX_LINE)
-                    .rev()
-                    .find(|i| self.partial[*i] & 0xc0 != 0x80)
-                    .unwrap_or(MAX_LINE);
-                on_line.line(&String::from_utf8_lossy(&self.partial[..cut]));
-                self.partial.drain(..cut);
-            }
-        }
-    }
-
-    /// Passes on what is left as a line.
-    fn end(&mut self, on_line: &mut dyn LineSink) {
-        if !self.partial.is_empty() {
-            let line = String::from_utf8_lossy(&self.partial);
-            on_line.line(line.trim_end_matches(['\n', '\r']));
-            self.partial.clear();
-        }
+/// Passes on lines of a step's output, without their newlines.
+fn pass_on(lines: impl IntoIterator<Item = String>, on_line: &mut dyn LineSink) {
+    for line in lines {
+        on_line.line(line.trim_end_matches(['\n', '\r']));
     }
 }
 
@@ -121,18 +88,18 @@ impl BuildHost for Spaces {
         let mut h = client.spawn(cmd).await?;
         // A separate stream (stdout/stderr) may interleave mid-line; lines
         // are split per stream.
-        let (mut stdout, mut stderr) = (Lines::default(), Lines::default());
+        let (mut stdout, mut stderr) = (LineSplitter::default(), LineSplitter::default());
         loop {
             match h.next_event().await? {
                 Some(ProcessEvent::Stdout { data, .. } | ProcessEvent::Pty { data, .. }) => {
-                    stdout.push(&data, on_line);
+                    pass_on(stdout.push(&data), on_line);
                 }
                 Some(ProcessEvent::Stderr { data, .. }) => {
-                    stderr.push(&data, on_line);
+                    pass_on(stderr.push(&data), on_line);
                 }
                 Some(ProcessEvent::Exit(st)) => {
-                    stdout.end(on_line);
-                    stderr.end(on_line);
+                    pass_on(stdout.end(), on_line);
+                    pass_on(stderr.end(), on_line);
                     return Ok(ExecOutcome {
                         code: st.code,
                         error: st
@@ -646,41 +613,6 @@ fn builder_create(spec: &BuilderSpec) -> SpaceCreate {
         forkable: true,
         spacesd: Some(true),
         ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod output_tests {
-    use super::*;
-
-    #[test]
-    fn output_with_no_line_end_is_passed_on_in_bounded_pieces() {
-        let mut got: Vec<String> = vec![];
-        let mut on_line = |l: &str| got.push(l.to_string());
-        let mut lines = Lines::default();
-        // One byte first, so that pieces would end inside a character.
-        lines.push(b"x", &mut on_line);
-        let e = "\u{e9}".repeat(1000);
-        for _ in 0..200 {
-            lines.push(e.as_bytes(), &mut on_line);
-            assert!(lines.partial.len() <= MAX_LINE);
-        }
-        lines.push(b"\r\n\nlast", &mut on_line);
-        lines.end(&mut on_line);
-        assert!(got.iter().all(|l| l.len() <= MAX_LINE));
-        assert_eq!(got.concat(), format!("x{}last", e.repeat(200)));
-        assert_eq!(got[got.len() - 2..], ["", "last"]);
-    }
-
-    /// A character that arrives in two chunks is still that character.
-    #[test]
-    fn a_character_split_across_chunks_stays_whole() {
-        let mut got: Vec<String> = vec![];
-        let mut on_line = |l: &str| got.push(l.to_string());
-        let mut lines = Lines::default();
-        lines.push(b"caf\xc3", &mut on_line);
-        lines.push(b"\xa9\nnext\n", &mut on_line);
-        assert_eq!(got, ["caf\u{e9}", "next"]);
     }
 }
 

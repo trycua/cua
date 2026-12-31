@@ -10,6 +10,7 @@
 use crate::modal::containers::LogSink;
 use bytes::{Buf, Bytes, BytesMut};
 use cua_proto::env::v1 as pb;
+use cua_spaces::lines::LineSplitter;
 use cua_spacesd_client::{ProcessEvent, ProcessHandle, SpacesdClient};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -89,19 +90,6 @@ impl Decoder {
         }
         self.buf.advance(9);
         Ok(Some((kind, conn, self.buf.split_to(len).freeze())))
-    }
-}
-
-fn feed(buf: &mut String, data: &[u8], fd: usize, logs: &LogSink) {
-    buf.push_str(&String::from_utf8_lossy(data));
-    while let Some(i) = buf.find('\n') {
-        let line: String = buf.drain(..=i).collect();
-        logs(fd, &line);
-    }
-    // A line without end (a progress bar) goes out in pieces.
-    if buf.len() >= crate::modal::image::MAX_LINE {
-        logs(fd, buf);
-        buf.clear();
     }
 }
 
@@ -199,7 +187,7 @@ pub async fn serve(
     let mut dec = Decoder::default();
     let mut conns: HashMap<u32, mpsc::Sender<Bytes>> = HashMap::new();
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut lines = [String::new(), String::new()];
+    let mut lines = [LineSplitter::default(), LineSplitter::default()];
     let mut entry_exit: Option<i32> = None;
     let mut bridge_exit: Option<i32> = None;
     'bridge: while let Some(ev) = out.recv().await {
@@ -250,7 +238,9 @@ pub async fn serve(
                         }
                         LOG if !payload.is_empty() => {
                             let fd = usize::from(payload[0] == 1);
-                            feed(&mut lines[fd], &payload[1..], fd, &logs);
+                            for line in lines[fd].push(&payload[1..]) {
+                                logs(fd, &line);
+                            }
                             let _ = to_guest.send(frame(ACK, 0, &[])).await;
                         }
                         EXIT if payload.len() == 4 => {
@@ -263,7 +253,11 @@ pub async fn serve(
                 }
             }
             // The bridge's own stderr (a traceback, for one) is the container's log.
-            Out::Stderr(data) => feed(&mut lines[1], &data, 1, &logs),
+            Out::Stderr(data) => {
+                for line in lines[1].push(&data) {
+                    logs(1, &line);
+                }
+            }
             Out::Exit(code) => {
                 bridge_exit = code;
                 break;
@@ -274,9 +268,9 @@ pub async fn serve(
             }
         }
     }
-    for (fd, rest) in lines.iter().enumerate() {
-        if !rest.is_empty() {
-            logs(fd, rest);
+    for (fd, rest) in lines.iter_mut().enumerate() {
+        if let Some(line) = rest.end() {
+            logs(fd, &line);
         }
     }
     // The entrypoint's own code wins; a bridge that died without one lost it.
@@ -445,20 +439,31 @@ mod tests {
         bridge.abort();
     }
 
-    #[test]
-    fn a_line_without_end_is_not_held_back() {
-        let got = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let n = got.clone();
-        let logs: LogSink = std::sync::Arc::new(move |_, l| {
-            n.fetch_add(l.len(), std::sync::atomic::Ordering::SeqCst);
+    /// Output is read in pieces that end anywhere, also inside a character.
+    #[tokio::test]
+    async fn a_character_split_between_log_frames_stays_whole() {
+        let text = "caf\u{e9} \u{65e5}\u{672c} \u{1f600}\n";
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        let (to_guest, _guest) = mpsc::channel(4096);
+        let (logged, mut lines) = mpsc::unbounded_channel();
+        let logs: LogSink = std::sync::Arc::new(move |fd, l| {
+            logged.send((fd, l.to_string())).unwrap();
         });
-        let mut buf = String::new();
-        for _ in 0..100 {
-            feed(&mut buf, &[b'.'; 4096], 0, &logs);
+        let bridge =
+            tokio::spawn(async move { serve(&mut rx, to_guest, "127.0.0.1:1".into(), logs).await });
+        // One byte at a time, both streams in turn.
+        for b in text.bytes() {
+            for fd in [0, 1] {
+                let f = frame(LOG, 0, &[fd, b]);
+                tx.send(Out::Stdout(f)).await.unwrap();
+            }
         }
-        assert!(buf.len() < crate::modal::image::MAX_LINE);
-        let logged = got.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(logged + buf.len(), 100 * 4096);
+        tx.send(Out::Exit(Some(0))).await.unwrap();
+        bridge.await.unwrap();
+        for fd in [0, 1] {
+            assert_eq!(lines.recv().await, Some((fd, text.to_string())));
+        }
+        assert_eq!(lines.recv().await, None);
     }
 
     /// The real guest script, run as a local process, against `serve`: a

@@ -20,7 +20,7 @@ use crate::{
 use cua_driver_core::{
     background_input::BackgroundAction,
     desktop_state::{spawn_blocking, DesktopMode, Dispatch},
-    os::{FocusClick, Refusal},
+    os::{FocusClick, FocusClickMode, Refusal},
 };
 use std::time::{Duration, Instant};
 
@@ -89,14 +89,14 @@ pub(crate) async fn focus_by_pixel(
     } else if !foreground || !DesktopMode::foreground() {
         // A successful AX write alone cannot confirm renderer focus.
         let wait = arm();
-        match click.send(os, false).await {
+        match click.send(os, FocusClickMode::BackgroundFocus).await {
             Ok(()) if focused(Some(wait)).await || !foreground => return Ok(true),
             Err(refusal) if !foreground => return Err(refusal),
             _ => {}
         }
     }
     let wait = arm();
-    click.send(os, true).await?;
+    click.send(os, FocusClickMode::ForegroundPress).await?;
     focused(Some(wait)).await;
     Ok(true)
 }

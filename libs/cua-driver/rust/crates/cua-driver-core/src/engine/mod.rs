@@ -198,7 +198,7 @@ async fn bind_keyboard<B: Os, T>(os: &B, input: &mut Input<B, T>) -> Result<(), 
     // from a capture must focus that control before any keys are sent.
     if input.desktop && input.call.pixels == crate::command::Pixels::Native {
         if let Some(click) = input.focus_click(None) {
-            click.send(os, true).await?;
+            click.send(os, FocusClickMode::ForegroundPress).await?;
             input.point = None;
         }
     }

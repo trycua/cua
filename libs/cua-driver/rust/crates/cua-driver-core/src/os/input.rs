@@ -101,6 +101,26 @@ impl Scroll {
 /// The longest wait for a focus click to take effect before keys follow it.
 pub const FOCUS_CLICK_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// How a keyboard tool places focus at a point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusClickMode {
+    /// Ask for focus without pressing when the platform supports it.
+    BackgroundFocus,
+    /// Use the normal guarded background press when focus alone is unavailable.
+    BackgroundPress,
+    ForegroundPress,
+}
+
+impl FocusClickMode {
+    pub fn for_delivery(foreground: bool) -> Self {
+        if foreground {
+            Self::ForegroundPress
+        } else {
+            Self::BackgroundFocus
+        }
+    }
+}
+
 /// A keyboard tool's preliminary click uses the same snapshot, session,
 /// coordinate transform and structured refusals as a standalone click.
 pub struct FocusClick<'a> {
@@ -131,13 +151,15 @@ impl FocusClick<'_> {
         call
     }
 
-    pub async fn send<B: Os>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
+    pub async fn send<B: Os>(&self, os: &B, mode: FocusClickMode) -> Result<(), Refusal> {
+        let foreground = mode == FocusClickMode::ForegroundPress;
         let call = self.call(foreground);
         let desktop = call.desktop_scope && self.pid == 0;
         if !desktop {
             os.admit_pid(self.pid, call.prompt)?;
         }
-        let focus_only = os.capabilities().focus_without_press && !foreground;
+        let focus_only =
+            mode == FocusClickMode::BackgroundFocus && os.capabilities().focus_without_press;
         let click = Input {
             call,
             action: Click {

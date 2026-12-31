@@ -21,14 +21,14 @@ use anyhow::Result;
 use cua_driver_core::{
     image_defaults::ImageDefaults,
     ipc::lanes::{
-        too_long, Admitted, Commands, Dispatch, FrameWriter, Input, Lines, Message as Event,
-        TargetEpoch, MAX_COMMAND,
+        read_sync_input, too_long, Admitted, Commands, Dispatch, FrameWriter, Input, Lines,
+        Message as Event, TargetEpoch, MAX_COMMAND,
     },
     mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
 };
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Read};
+use std::io::BufRead;
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -350,22 +350,18 @@ async fn send_metadata(
     out.send(mcp_wire::finish_response(era, &req.method, reply))
 }
 
-/// The blocking form of [`Lines::next_input`]. A last line needs no newline.
-fn read_message(input: &mut impl BufRead) -> io::Result<Option<Message>> {
-    let mut line = Vec::new();
-    input
-        .by_ref()
-        .take(MAX_COMMAND as u64)
-        .read_until(b'\n', &mut line)?;
-    if line.len() == MAX_COMMAND && !line.ends_with(b"\n") {
-        input.skip_until(b'\n')?;
-        return Ok(Some(Err(too_long())));
-    }
-    Ok((!line.is_empty()).then(|| parse(&line)))
+/// The blocking form of [`Lines::next_input`]. Supports `Content-Length:`
+/// frames alongside JSONL, and a last JSONL line needs no newline.
+fn read_message(input: &mut impl BufRead) -> Result<Option<Message>> {
+    Ok(match read_sync_input(input, MAX_COMMAND)? {
+        Some(Input::Line(frame)) => Some(parse(&frame)),
+        Some(Input::TooLong) => Some(Err(too_long())),
+        None => None,
+    })
 }
 
 fn read_stdin() -> mpsc::Receiver<Message> {
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, rx) = mpsc::channel(64);
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
         while let Ok(Some(message)) = read_message(&mut input) {
@@ -378,7 +374,7 @@ fn read_stdin() -> mpsc::Receiver<Message> {
 }
 
 fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(input: R) -> mpsc::Receiver<Message> {
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut input = Lines::new(input, MAX_COMMAND);
         loop {
@@ -403,7 +399,7 @@ pub async fn serve(
     viewer: preview::Viewer,
     desktop: Option<&Desktop>,
 ) -> Result<()> {
-    let out = Output::open(io::stdout())?;
+    let out = Output::open(crate::stdio_guard::protocol_stdout()?)?;
     serve_with(live, viewer, desktop, read_stdin(), out).await
 }
 

@@ -14,7 +14,7 @@ use cua_driver_sdk::worker::{
 use cua_driver_sdk::{CuaDriver, CuaDriverSession, DriverHostOptions};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::Arc;
 
 struct InitializationSignal(Option<std::sync::mpsc::SyncSender<bool>>);
@@ -74,15 +74,17 @@ async fn run_async(
 ) -> anyhow::Result<()> {
     let mut initialized = InitializationSignal(initialized);
     let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
-    let stdout = std::io::stdout();
-    let mut writer = stdout.lock();
+    let mut reader = stdin.lock();
+    let mut writer = std::io::BufWriter::new(cua_driver_live::protocol_stdout()?);
 
-    let Some(first_line) = lines.next() else {
+    let Some(first_frame) = cua_driver_core::ipc::lanes::read_sync_frame(
+        &mut reader,
+        cua_driver_core::ipc::lanes::MAX_COMMAND,
+    )?
+    else {
         return Ok(());
     };
-    let first_line = first_line?;
-    let initialization_request: ChannelRequest = serde_json::from_str(&first_line)?;
+    let initialization_request: ChannelRequest = serde_json::from_slice(&first_frame)?;
     if initialization_request.protocol_version != PRIVATE_WORKER_PROTOCOL_VERSION
         || initialization_request.request_id != 0
         || initialization_request.generation != generation
@@ -166,12 +168,15 @@ async fn run_async(
     )?;
 
     let mut sessions: HashMap<String, Arc<CuaDriverSession>> = HashMap::new();
-    for line in lines {
-        let line = match line {
-            Ok(line) => line,
-            Err(_) => break,
+    loop {
+        let frame = match cua_driver_core::ipc::lanes::read_sync_frame(
+            &mut reader,
+            cua_driver_core::ipc::lanes::MAX_COMMAND,
+        ) {
+            Ok(Some(frame)) => frame,
+            Ok(None) | Err(_) => break,
         };
-        let request: ChannelRequest = match serde_json::from_str(&line) {
+        let request: ChannelRequest = match serde_json::from_slice(&frame) {
             Ok(request) => request,
             Err(error) => {
                 write_response(

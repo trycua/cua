@@ -9,6 +9,7 @@ use std::sync::Arc;
 use cua_driver_core::daemon::{
     DaemonClientKind, DaemonRequest, DaemonResponse, ToolObservationOrigin,
 };
+use cua_driver_core::ipc::lanes::{too_long, Input, Lines, MAX_COMMAND};
 use cua_driver_core::mcp_wire::ProtocolSession;
 use cua_driver_core::protocol::{Request, Response};
 use cua_driver_core::server::{
@@ -16,7 +17,7 @@ use cua_driver_core::server::{
 };
 use cua_driver_core::session::SessionTransport;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::sdk_adapter::SdkAdapter;
 
@@ -29,24 +30,22 @@ pub async fn serve_registry(
     driver: Arc<cua_driver_sdk::CuaDriver>,
     text_only: bool,
 ) -> anyhow::Result<()> {
+    let mut writer = tokio::io::BufWriter::new(crate::stdio_guard::async_protocol_stdout()?);
     let direct = DirectTransport::open(driver).await?;
     let sdk = direct.sdk.clone();
-    let mut reader = BufReader::new(tokio::io::stdin());
-    let mut writer = tokio::io::BufWriter::new(tokio::io::stdout());
-    let mut line = String::new();
+    let mut lines = Lines::new_stdio(BufReader::new(tokio::io::stdin()), MAX_COMMAND);
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
 
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<Request>(trimmed) {
+    while let Some(input) = lines.next_input().await? {
+        let frame = match input {
+            Input::Line(frame) => frame,
+            Input::TooLong => {
+                write_response(&mut writer, &too_long()).await?;
+                continue;
+            }
+        };
+        let response = match serde_json::from_slice::<Request>(&frame) {
             Err(error) => {
                 tracing::error!("JSON parse error: {error}");
                 Response::parse_error()

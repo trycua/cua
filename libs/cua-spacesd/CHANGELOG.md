@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.12...cua-spacesd-v0.28.13) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua:** keep quotes and words with spaces in commands for Windows guests ([#11604](https://github.com/trycua/cua/issues/11604)) ([9d0cf69](https://github.com/trycua/cua/commit/9d0cf6987d98ddb5c54bfba37e906d2df6ecb5e9)), closes [#11557](https://github.com/trycua/cua/issues/11557) [#11560](https://github.com/trycua/cua/issues/11560)
+
 ## [0.28.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.11...cua-spacesd-v0.28.12) (2026-12-31)
 
 

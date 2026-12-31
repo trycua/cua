@@ -9,7 +9,9 @@
 //!
 //! - when a share is created (`PATCH` of `allow` or `viewers`, or `allow` in
 //!   the `POST` that registers a computer), through
-//!   `POST /internal/v1/share-check` ([`OrgAccess::share_check`]);
+//!   `POST /internal/v1/share-check` ([`OrgAccess::new_share_check`]). A
+//!   cached yes is used, a cached refusal never is: the owner may have just
+//!   started a team;
 //! - each time a shared person connects (same call, cached 60 s, fail closed
 //!   for a person never asked about while the API is down);
 //! - on start, daily and after a membership push ([`spawn`]), [`sweep`]
@@ -199,7 +201,7 @@ pub(crate) async fn check_added_shares(
     if added.is_empty() {
         return Ok(());
     }
-    match relay.org.share_check(owner, &added).await {
+    match relay.org.new_share_check(owner, &added).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(crate::org_access::ShareRefusal::NeedsTeam)) => Err(error_code(
             StatusCode::FORBIDDEN,

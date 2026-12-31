@@ -414,6 +414,71 @@ async fn an_owner_without_a_team_gets_sharing_needs_team() {
     rig.stop.cancel();
 }
 
+/// Nothing tells the relay that a team was started or that its plan became
+/// active, so a refusal it cached a moment ago must not decide a new share.
+#[tokio::test]
+async fn a_share_right_after_the_team_starts_is_not_refused_from_the_cache() {
+    let rig = rig(true).await;
+    rig.api.lock().unwrap().no_team = true;
+    let (s, v) = rig.patch(json!({"viewers": ["BOB@team.test"]})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["code"], "sharing_needs_team", "{v}");
+
+    // The team exists now, with Bob not in it yet. No push.
+    rig.api.lock().unwrap().no_team = false;
+    let (s, v) = rig.patch(json!({"viewers": ["BOB@team.test"]})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["code"], "share_outside_team", "{v}");
+
+    // Bob joins. No push.
+    {
+        let mut a = rig.api.lock().unwrap();
+        a.team.insert("bob@team.test".into());
+        a.team.insert("bob".into());
+    }
+    let (s, v) = rig.patch(json!({"viewers": ["BOB@team.test"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let bob = rig.token("bob", "bob@team.test");
+    assert_eq!(rig.open(&bob).await, StatusCode::OK);
+
+    // A yes is still served from the cache.
+    let calls = rig.api.lock().unwrap().check_calls;
+    let (s, _) = rig.patch(json!({"viewers": []})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = rig.patch(json!({"viewers": ["bob@team.test"]})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rig.api.lock().unwrap().check_calls, calls);
+    rig.stop.cancel();
+}
+
+/// Someone refused under their account id while the owner had no team can open
+/// the computer as soon as it is shared again by email.
+#[tokio::test]
+async fn sharing_again_lets_a_person_refused_a_moment_ago_open() {
+    let rig = rig(true).await;
+    {
+        let mut a = rig.api.lock().unwrap();
+        a.team.insert("bob@team.test".into());
+        a.team.insert("bob".into());
+    }
+    let (s, _) = rig.patch(json!({"allow": ["bob@team.test"]})).await;
+    assert_eq!(s, StatusCode::OK);
+    let bob = rig.token("bob", "bob@team.test");
+    // The owner's team ends, and Bob is refused under both his names.
+    rig.api.lock().unwrap().no_team = true;
+    expire().await;
+    assert_eq!(rig.open(&bob).await, StatusCode::FORBIDDEN);
+
+    // The owner starts a team again and shares again. No push.
+    rig.api.lock().unwrap().no_team = false;
+    let (s, _) = rig.patch(json!({"allow": []})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = rig.patch(json!({"allow": ["bob@team.test"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(rig.open(&bob).await, StatusCode::OK);
+    rig.stop.cancel();
+}
+
 #[tokio::test]
 async fn a_new_share_fails_closed_when_the_control_plane_is_down() {
     let rig = rig(true).await;

@@ -151,7 +151,7 @@ jobs:
       - name: Pin npm
         # The npm that wrote the committed package-lock.json files.
         run: npm install -g npm@11.19.1
-      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Install actionlint

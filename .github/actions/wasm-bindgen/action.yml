@@ -12,6 +12,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+    - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
       with:
         tool: wasm-bindgen@${{ inputs.version }}

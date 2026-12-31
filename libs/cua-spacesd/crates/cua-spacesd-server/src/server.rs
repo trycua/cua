@@ -246,6 +246,16 @@ impl ServerBuilder {
         // `StartProcessRequest.request_id` / `epoch`, `GetExecRecord` and
         // `AdvanceEpoch`: idempotent, fenced execs for durable harnesses.
         core_features.push(feature(crate::process::EXEC_LEDGER_FEATURE, true, ""));
+        // The line after `cmd.exe /c` arrives as typed, with its quotes.
+        core_features.push(feature(
+            crate::process::command_line::FEATURE,
+            cfg!(windows),
+            if cfg!(windows) {
+                ""
+            } else {
+                "only a Windows guest has cmd.exe"
+            },
+        ));
         // `ProcessService.PutService` and the rest: commands kept running.
         core_features.push(feature(crate::process::services::FEATURE, true, ""));
         let driver = DriverServiceImpl::new(tools.clone(), ctx.clone());

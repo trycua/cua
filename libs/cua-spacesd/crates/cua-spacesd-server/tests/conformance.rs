@@ -125,6 +125,7 @@ async fn capabilities_report_contract_and_limitations() {
             "desktop_stream",
             "audio.uplink",
             "process.exec_ledger",
+            "process.cmd_line",
             "process.services",
             "fs.run_as",
             "fs.xattr",
@@ -715,6 +716,84 @@ async fn pty_resize_is_observed_by_stty() {
     }
     assert!(text.contains("30 100"), "{text:?}");
     assert!(text.contains("40 120"), "{text:?}");
+    t.cleanup().await;
+}
+
+/// `cmd.exe /c LINE` runs LINE as typed, over pipes and in a terminal: its
+/// quotes are quotes, and the exit status is the command's own.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_cmd_line_keeps_its_quotes_and_its_exit_status() {
+    let t = target().await;
+    let c = t.client(TransportPreference::Native).await;
+    assert!(c.has_feature("process.cmd_line").await.unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a b.txt");
+    std::fs::write(&file, "from the file").unwrap();
+    let cases = [
+        (r#"echo "a b""#.to_string(), 0, r#""a b""#),
+        (format!(r#"type "{}""#, file.display()), 0, "from the file"),
+        (
+            r#"powershell -NoProfile -Command "[Console]::Out.WriteLine(12300 + 45); exit 7""#
+                .to_string(),
+            7,
+            "12345",
+        ),
+        (
+            r#"if "a b"=="a b" (echo same& exit 9) else (exit 8)"#.to_string(),
+            9,
+            "same",
+        ),
+    ];
+    for (line, code, output) in cases {
+        for pty in [false, true] {
+            let what = format!("{line} (pty: {pty})");
+            let mut stream = c
+                .process()
+                .start_process(StartProcessRequest {
+                    config: Some(ProcessConfig {
+                        command: "cmd.exe".into(),
+                        args: vec!["/d".into(), "/s".into(), "/c".into(), line.clone()],
+                        ..Default::default()
+                    }),
+                    pty: pty.then(|| PtyConfig {
+                        size: Some(PtySize {
+                            cols: 200,
+                            rows: 30,
+                            ..Default::default()
+                        }),
+                        term: String::new(),
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let mut text = String::new();
+            let end = loop {
+                let event = tokio::time::timeout(Duration::from_secs(60), stream.message())
+                    .await
+                    .unwrap_or_else(|_| panic!("{what}: no end, so far {text:?}"))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{what}: the stream ended early: {text:?}"))
+                    .event
+                    .and_then(|e| e.event);
+                match event {
+                    Some(Event::Data(d)) => match d.output {
+                        Some(Output::Pty(b) | Output::Stdout(b) | Output::Stderr(b)) => {
+                            text.push_str(&String::from_utf8_lossy(&b));
+                        }
+                        None => {}
+                    },
+                    Some(Event::End(end)) => break end,
+                    _ => {}
+                }
+            };
+            assert_eq!(end.exit_code, Some(code), "{what}: {end:?} {text:?}");
+            assert!(text.contains(output), "{what}: {text:?}");
+            assert!(!text.contains(r#"\""#), "{what}: {text:?}");
+        }
+    }
     t.cleanup().await;
 }
 

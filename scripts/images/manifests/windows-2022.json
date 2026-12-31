@@ -46,6 +46,7 @@
     "volume.mount",
     "files.multipart",
     "process.exec_ledger",
+    "process.cmd_line",
     "driver.sealed_call"
   ],
   "feature_attributes": {

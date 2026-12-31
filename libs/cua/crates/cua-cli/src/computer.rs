@@ -240,7 +240,7 @@ impl Computer {
         line: &str,
         timeout_ms: Option<u32>,
     ) -> Result<cua_sdk::ProcessOutput, CuaError> {
-        let mut cmd = shell::command_of(&shell::line_argv(&self.env, line).await);
+        let mut cmd = shell::command_of(&shell::line_argv(&self.env, line).await?);
         cmd.timeout_ms = timeout_ms;
         self.env.run(cmd).await
     }

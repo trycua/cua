@@ -35,7 +35,8 @@ pub fn sh_argv(line: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-c".into(), line.into()]
 }
 
-/// `cmd.exe /d /s /c "line"`: `/s` keeps the quotes of the line as typed.
+/// `cmd.exe /d /s /c LINE`. The guest's cua-spacesd hands LINE over as typed
+/// when it reports [`CMD_LINE_FEATURE`].
 pub fn windows_argv(line: &str) -> Vec<String> {
     vec![
         "cmd.exe".into(),
@@ -46,12 +47,37 @@ pub fn windows_argv(line: &str) -> Vec<String> {
     ]
 }
 
+/// The capability of a cua-spacesd that passes the line of a `cmd.exe /c` on
+/// as typed. One without it writes each `"` in the line as `\"`.
+const CMD_LINE_FEATURE: &str = "process.cmd_line";
+
+/// The argv that runs `line` in the `cmd.exe` of `env`'s guest. An error when
+/// the guest's cua-spacesd would change the quotes in it: the command would do
+/// something else, and could still exit 0.
+pub async fn cmd_argv(env: &SpacesdClient, line: &str) -> Result<Vec<String>, CuaError> {
+    if line.contains('"') {
+        let caps = env.capabilities().await?;
+        let kept = |f: &cua_sdk::SpacesdFeature| f.name == CMD_LINE_FEATURE && f.supported;
+        if !caps.features.iter().any(kept) {
+            return Err(CuaError::Unsupported(format!(
+                "this Windows guest's cua-spacesd ({}) is too old to pass double quotes to \
+                 cmd.exe, and this command needs them: {line}\n\
+                 update cua-spacesd in the guest or create the sandbox again from a current \
+                 image; until then, copy a script in with `cua sb cp` and run it by a path \
+                 without spaces",
+                caps.version
+            )));
+        }
+    }
+    Ok(windows_argv(line))
+}
+
 /// The argv that runs `line` in the shell of `env`'s guest.
-pub async fn line_argv(env: &SpacesdClient, line: &str) -> Vec<String> {
+pub async fn line_argv(env: &SpacesdClient, line: &str) -> Result<Vec<String>, CuaError> {
     if is_windows(env).await {
-        windows_argv(line)
+        cmd_argv(env, line).await
     } else {
-        sh_argv(line)
+        Ok(sh_argv(line))
     }
 }
 
@@ -778,6 +804,32 @@ mod tests {
             assert_eq!([vec![cfg.command], cfg.args].concat(), want, "{family:?}");
             assert!(cfg.timeout.is_some(), "the time limit is kept");
         }
+    }
+
+    /// An older cua-spacesd turns `"` into `\"`: PowerShell then prints its
+    /// script instead of running it, and exits 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quotes_for_cmd_are_sent_only_to_a_guest_that_keeps_them() {
+        let fx = fixtures::start_env(Some("t"), None).await;
+        *fx.mock.state.os.lock().unwrap() = Some(Some(pb::OperatingSystem {
+            family: pb::OsFamily::Windows as i32,
+            ..Default::default()
+        }));
+        fx.mock.state.set_version("0.28.11");
+        let line = r#"powershell -Command "exit 7""#;
+        let old = crate::computer::Computer::new(client(&fx.url).await);
+        let e = old.shell(line, Some(5_000)).await.unwrap_err().to_string();
+        assert!(e.contains("cua-spacesd (0.28.11) is too old"), "{e}");
+        assert!(fx.mock.state.started_processes().is_empty());
+        // Without quotes there is nothing to change.
+        old.shell("echo hi", Some(5_000)).await.unwrap();
+
+        fx.mock.state.advertise(&[CMD_LINE_FEATURE]);
+        let new = crate::computer::Computer::new(client(&fx.url).await);
+        new.shell(line, Some(5_000)).await.unwrap();
+        let started = fx.mock.state.started_processes();
+        let cfg = started.last().unwrap().config.clone().unwrap();
+        assert_eq!(cfg.args, ["/d", "/s", "/c", line]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

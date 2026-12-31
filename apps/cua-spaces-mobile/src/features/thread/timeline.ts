@@ -69,13 +69,8 @@ export function buildRows(opts: {
   let lastTs = 0;
   let lastAuthor = "";
   let lastWasMessage = false;
-  // Calls of every agent that followed the same message are one group, in the order they happened.
   const toolsAfter = new Map<number, ToolCall[]>();
-  for (const t of opts.tools)
-    toolsAfter.set(
-      t.afterSeq,
-      [...(toolsAfter.get(t.afterSeq) ?? []), ...t.calls].sort((a, b) => a.atMs - b.atMs),
-    );
+  for (const t of opts.tools) toolsAfter.set(t.afterSeq, [...(toolsAfter.get(t.afterSeq) ?? []), ...t.calls]);
   for (const it of opts.items) {
     if (it.type === "unread") {
       rows.push({ type: "unread", key: it.key });
@@ -130,8 +125,9 @@ export function buildRows(opts: {
     rows.push({ type: "message", key: it.key, entry: e, mine, showAuthor, quote });
     lastWasMessage = true;
     lastAuthor = e.author.id;
-    const calls = toolsAfter.get(e.seq);
-    if (calls) rows.push({ type: "tools", key: `tools${e.seq}`, calls });
+    // Calls of every agent that followed the same message (or a copy of it) are one group, in the order they happened.
+    const calls = [e.seq, ...it.copies].flatMap((seq) => toolsAfter.get(seq) ?? []).sort((a, b) => a.atMs - b.atMs);
+    if (calls.length) rows.push({ type: "tools", key: `tools${e.seq}`, calls });
   }
   for (const l of opts.live)
     rows.push({

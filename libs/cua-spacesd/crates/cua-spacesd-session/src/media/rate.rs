@@ -104,10 +104,12 @@ impl RateController {
             if self.bad_windows >= BAD_WINDOWS_BEFORE_CUT {
                 self.bad_windows = 0;
                 if self.bitrate_kbps > MIN_BITRATE_KBPS {
-                    // At most a 20% cut per step.
-                    self.bitrate_kbps = (self.bitrate_kbps * 4 / 5).max(MIN_BITRATE_KBPS);
+                    self.bitrate_kbps =
+                        (u64::from(self.bitrate_kbps) * 4 / 5).min(u64::from(u32::MAX)) as u32;
+                    self.bitrate_kbps = self.bitrate_kbps.max(MIN_BITRATE_KBPS);
                 } else {
-                    self.fps = (self.fps * 4 / 5).max(MIN_FPS.min(self.target_fps));
+                    self.fps = (u32::from(self.fps) * 4 / 5) as u16;
+                    self.fps = self.fps.max(MIN_FPS.min(self.target_fps));
                 }
             }
         } else {
@@ -119,10 +121,16 @@ impl RateController {
                 self.good_windows = 0;
                 // Restore frame rate first (it was cut last), then bitrate.
                 if self.fps < self.target_fps {
-                    self.fps = (self.fps + (self.target_fps / 10).max(1)).min(self.target_fps);
+                    self.fps = self
+                        .fps
+                        .saturating_add((self.target_fps / 10).max(1))
+                        .min(self.target_fps);
                 } else if self.bitrate_kbps < self.target_bitrate_kbps {
                     let step = (self.bitrate_kbps / 10).max(50);
-                    self.bitrate_kbps = (self.bitrate_kbps + step).min(self.target_bitrate_kbps);
+                    self.bitrate_kbps = self
+                        .bitrate_kbps
+                        .saturating_add(step)
+                        .min(self.target_bitrate_kbps);
                 }
             }
         }
@@ -211,6 +219,46 @@ mod tests {
                 bitrate_kbps: 4000,
                 max_fps: 30
             }
+        );
+    }
+
+    #[test]
+    fn large_bitrate_does_not_overflow_on_cut_or_recovery() {
+        let mut controller = RateController::new(u32::MAX, 30);
+
+        // A severe delay halves to u32::MAX / 2 = 2_147_483_647.
+        controller.on_window(CongestionSample {
+            queue_delay_ms: 1500.0,
+            ..CongestionSample::default()
+        });
+        let after_halve = controller.current().bitrate_kbps;
+        assert_eq!(after_halve, u32::MAX / 2);
+
+        // A normal 20% cut: the intermediate `after_halve * 4` must not
+        // wrap u32 (2_147_483_647 * 4 > u32::MAX).
+        for _ in 0..3 {
+            controller.on_window(congested());
+        }
+        let expected = (u64::from(after_halve) * 4 / 5) as u32;
+        assert_eq!(
+            controller.current().bitrate_kbps,
+            expected,
+            "the 20% cut must use the correct value, not a wrapped one"
+        );
+
+        // Recovery: the add must not wrap.
+        let mut controller = RateController::new(u32::MAX, 30);
+        controller.on_window(CongestionSample {
+            queue_delay_ms: 1500.0,
+            ..CongestionSample::default()
+        });
+        for _ in 0..200 {
+            controller.on_window(healthy());
+        }
+        assert_eq!(
+            controller.current().bitrate_kbps,
+            u32::MAX,
+            "recovery reaches the target without wrapping"
         );
     }
 

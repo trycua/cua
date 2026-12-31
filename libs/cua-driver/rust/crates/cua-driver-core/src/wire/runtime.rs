@@ -116,6 +116,10 @@ impl Services {
     ) {
         self.running_pids = Some(f)
     }
+    #[doc(hidden)]
+    pub fn running_pids_resolver(&self) -> Option<Arc<dyn Fn() -> Option<Vec<i64>> + Send + Sync>> {
+        self.running_pids.clone()
+    }
     pub fn register_handler<
         F: Fn(Value) -> R + Send + Sync + 'static,
         R: Future<Output = ToolResult> + Send + 'static,

@@ -1404,6 +1404,33 @@ resources:
         driver.os.0.generation.fetch_add(1, Ordering::Release);
         assert!(session.authorize(&mut kill()).await.is_err());
     }
+    /// The fake desktop panics on an inventory read, so this also covers that
+    /// an installed resolver replaces it.
+    #[tokio::test]
+    async fn launch_ownership_follows_the_running_pids_resolver() {
+        let running = Arc::new(Mutex::new(Some(vec![42])));
+        let mut driver = Driver::new(Fake::default(), Default::default());
+        let resolved = running.clone();
+        driver.services.running_pids = Some(Arc::new(move || resolved.lock().unwrap().clone()));
+        let session = Arc::new(driver).session(Default::default());
+        let launch = || command("launch_app", json!({"name":"editor"}));
+        let kill = || command("kill_app", json!({"pid":42}));
+
+        // An app that already ran, as when it is reused, is not the driver's.
+        session.run(launch()).await.unwrap();
+        assert!(session.authorize(&mut kill()).await.is_err());
+        // Nor is one when the resolver has no answer.
+        *running.lock().unwrap() = None;
+        session.run(launch()).await.unwrap();
+        assert!(session.authorize(&mut kill()).await.is_err());
+        // A new process is, and stays so when it is launched again.
+        *running.lock().unwrap() = Some(vec![7]);
+        session.run(launch()).await.unwrap();
+        assert!(session.authorize(&mut kill()).await.is_ok());
+        *running.lock().unwrap() = Some(vec![7, 42]);
+        session.run(launch()).await.unwrap();
+        assert!(session.authorize(&mut kill()).await.is_ok());
+    }
     #[test]
     fn input_stays_cancelled_after_the_last_worker_drains() {
         let driver = Arc::new(Driver::new(Fake::default(), Default::default()));

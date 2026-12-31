@@ -378,7 +378,7 @@ fn rows(shared: &Shared, budget: &mut WalkBudget) -> Vec<(usize, String, String)
 #[test]
 fn chrome_reads_whole_and_in_order_with_links_under_captions() {
     for (class, children) in [(PLAIN, ENDLESS), (w!("UIRibbonCommandBarDock"), 0)] {
-        with_window(class, "", UIA_ListControlTypeId, children, |shared| {
+        with_window(class, "Chrome", UIA_ListControlTypeId, children, |shared| {
             // Room for the host window's own title bar, which comes first.
             let mut budget = WalkBudget::nodes_only(TREE.len() + 20);
             let names: Vec<_> = rows(shared, &mut budget)
@@ -419,12 +419,12 @@ fn chrome_reads_whole_and_in_order_with_links_under_captions() {
     }
 }
 
-/// A scroll by element needs the box's own row, also for a box that its
-/// provider keeps out of the control view.
+/// A scroll by element needs the box's own row, also for a box that Chromium
+/// keeps out of the control view.
 #[test]
-fn a_box_that_can_scroll_has_a_row_outside_the_control_view() {
+fn a_chromium_box_that_can_scroll_has_a_row_outside_the_control_view() {
     for (class, children) in [(PLAIN, ENDLESS), (w!("UIRibbonCommandBarDock"), 0)] {
-        with_window(class, "", UIA_ListControlTypeId, children, |shared| {
+        with_window(class, "Chrome", UIA_ListControlTypeId, children, |shared| {
             let nodes = nodes(shared, &mut WalkBudget::nodes_only(TREE.len() + 20));
             let named = |name: &str| nodes.iter().find(|n| n.name.as_deref() == Some(name));
             for name in ["scrolls down", "scrolls sideways"] {
@@ -436,6 +436,20 @@ fn a_box_that_can_scroll_has_a_row_outside_the_control_view() {
             }
         });
     }
+}
+
+/// A WPF text box scrolls by its own row. The viewer inside it is outside the
+/// control view, and a row for it would offer the same scroll twice.
+#[test]
+fn another_toolkit_gets_no_row_outside_the_control_view() {
+    with_window(PLAIN, "WPF", UIA_ListControlTypeId, 0, |shared| {
+        let nodes = nodes(shared, &mut WalkBudget::nodes_only(TREE.len() + 20));
+        let has = |name: &str| nodes.iter().any(|n| n.name.as_deref() == Some(name));
+        for (name, _) in OUTSIDE_CONTROL_VIEW {
+            assert!(has(&format!("in {name}")), "the button in {name} is lost");
+            assert!(!has(name), "{name} has a row");
+        }
+    });
 }
 
 /// A DirectUI row reads the same as any other toolkit's, but arrives whole: a

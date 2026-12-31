@@ -32,12 +32,45 @@ impl Redactions {
     }
 
     fn scrub_str(&self, text: &str) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut cursor: usize = 0;
         let mut out: Option<String> = None;
-        for value in self.0.iter() {
-            let current = out.as_deref().unwrap_or(text);
-            if current.contains(value.as_str()) {
-                out = Some(current.replace(value.as_str(), REDACTED));
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            let mut best_pos: Option<usize> = None;
+            let mut best_len: usize = 0;
+            for value in self.0.iter() {
+                if let Some(pos) = rest.find(value.as_str()) {
+                    match best_pos {
+                        None => {
+                            best_pos = Some(pos);
+                            best_len = value.len();
+                        }
+                        Some(bp) if pos < bp || (pos == bp && value.len() > best_len) => {
+                            best_pos = Some(pos);
+                            best_len = value.len();
+                        }
+                        _ => {}
+                    }
+                    if pos == 0 {
+                        break;
+                    }
+                }
             }
+            match best_pos {
+                None => break,
+                Some(pos) => {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    buf.push_str(&rest[..pos]);
+                    buf.push_str(REDACTED);
+                    cursor += pos + best_len;
+                }
+            }
+        }
+        if let Some(ref mut buf) = out {
+            buf.push_str(&text[cursor..]);
         }
         out
     }
@@ -103,5 +136,115 @@ impl Redactions {
             }
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_that_is_a_substring_of_the_marker_does_not_corrupt_other_markers() {
+        let redactions = Redactions::new(["my_api_key".into(), "ed".into()]);
+        let scrubbed = redactions
+            .scrub_str("token: my_api_key, editor: ed")
+            .unwrap();
+        assert_eq!(
+            scrubbed, "token: [redacted], [redacted]itor: [redacted]",
+            "the [redacted] marker from replacing my_api_key must survive intact \
+             when a later value (\"ed\") is a substring of the marker text"
+        );
+    }
+
+    #[test]
+    fn multiple_marker_substrings_leave_every_marker_intact() {
+        for value in ["ed", "act", "red", "redacted", "redact", "[", "]"] {
+            let redactions = Redactions::new(["SECRET".into(), value.into()]);
+            let scrubbed = redactions
+                .scrub_str(&format!("a]SECRET]b {value} c"))
+                .unwrap();
+            let count = scrubbed.matches(REDACTED).count();
+            assert!(
+                count >= 2,
+                "value {value:?}: expected at least 2 clean markers, got {count} in {scrubbed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn values_without_marker_overlap_still_work() {
+        let redactions = Redactions::new(["password123".into(), "token".into()]);
+        let scrubbed = redactions.scrub_str("my password123 and token").unwrap();
+        assert_eq!(scrubbed, "my [redacted] and [redacted]");
+    }
+
+    #[test]
+    fn json_scrub_with_marker_substring_values() {
+        let redactions = Redactions::new(["secret_key".into(), "act".into()]);
+        let mut json = serde_json::json!({
+            "key": "secret_key",
+            "note": "the act was recorded"
+        });
+        assert!(redactions.scrub_json(&mut json));
+        assert_eq!(json["key"], "[redacted]");
+        assert_eq!(json["note"], "the [redacted] was recorded");
+    }
+
+    #[test]
+    fn empty_and_absent_values_are_harmless() {
+        let redactions = Redactions::new(["".into(), "secret".into()]);
+        assert_eq!(redactions.scrub_str("my secret").unwrap(), "my [redacted]");
+        let empty = Redactions::new(Vec::<String>::new());
+        assert!(empty.scrub_str("anything").is_none());
+    }
+
+    #[test]
+    fn longest_value_wins_over_its_substrings() {
+        let redactions = Redactions::new(["pass".into(), "password".into()]);
+        let scrubbed = redactions.scrub_str("my password!").unwrap();
+        assert_eq!(scrubbed, "my [redacted]!");
+    }
+
+    #[test]
+    fn mixed_secret_r_ed_does_not_corrupt_markers() {
+        let redactions = Redactions::new(["SECRET".into(), "R".into(), "ed".into()]);
+        let scrubbed = redactions.scrub_str("SECRET and Red editor").unwrap();
+        assert!(
+            !scrubbed.contains('\x00'),
+            "no control characters in output: {scrubbed:?}"
+        );
+        assert!(
+            !scrubbed.contains("SCRUB"),
+            "no sentinel remnants in output: {scrubbed:?}"
+        );
+        assert!(
+            scrubbed.contains(REDACTED),
+            "must contain [redacted] markers: {scrubbed:?}"
+        );
+    }
+
+    #[test]
+    fn control_chars_and_redacted_literal_in_input_are_preserved() {
+        let redactions = Redactions::new(["SECRET".into()]);
+        let input = "keep \x00\x01 and [redacted] and SECRET gone";
+        let scrubbed = redactions.scrub_str(input).unwrap();
+        assert_eq!(scrubbed, "keep \x00\x01 and [redacted] and [redacted] gone");
+    }
+
+    #[test]
+    fn overlapping_and_adjacent_secrets() {
+        let redactions = Redactions::new(["password".into(), "pass".into()]);
+        let scrubbed = redactions.scrub_str("password pass bypass").unwrap();
+        assert_eq!(scrubbed, "[redacted] [redacted] by[redacted]");
+
+        let redactions2 = Redactions::new(["ed".into(), "editor".into()]);
+        let scrubbed2 = redactions2.scrub_str("editor ed edition").unwrap();
+        assert_eq!(scrubbed2, "[redacted] [redacted] [redacted]ition");
+    }
+
+    #[test]
+    fn no_match_allocates_nothing() {
+        let redactions = Redactions::new(["SECRET".into()]);
+        assert!(redactions.scrub_str("nothing here").is_none());
     }
 }

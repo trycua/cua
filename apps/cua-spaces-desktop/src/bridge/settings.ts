@@ -95,18 +95,10 @@ export function experimentsPage(model: AppModel) {
   return model.native.appExperimentsPage(model.settings.experiments);
 }
 
-/** The experiments the daemon enforces (CI runners, Public TCP shares, Phone app) as the cua home keeps them: what `cua experiments enable` set shows the next time Settings is read. */
-export function refreshDaemonExperiments(model: AppModel): void {
-  const kept = model.native.appSettingsLoad(model.settingsPath).experiments;
-  const now = model.settings.experiments;
-  if (kept.ciRunners === now.ciRunners && kept.tcpShares === now.tcpShares && kept.mobile === now.mobile) return;
-  model.settings = { ...model.settings, experiments: { ...now, ciRunners: kept.ciRunners, tcpShares: kept.tcpShares, mobile: kept.mobile } };
-}
-
 /** `settings.get`'s answer: General, Experiments, the update channel (null:
  * no updater), the global shortcut (null: none here) and the account app. */
 export function settingsState(model: AppModel, parts: HostParts) {
-  refreshDaemonExperiments(model);
+  model.refreshDaemonExperiments();
   return {
     page: encode(settingsPage(model, parts)),
     experiments: encode(experimentsPage(model)),
@@ -162,12 +154,13 @@ export function settingsUpdate(args: Record<string, unknown>): Partial<AppModel[
 
 /** A switch in Settings, Experiments: saved and recorded. Off hides; nothing is undone. */
 export function chooseExperiment(model: AppModel, row: string, option: string): void {
+  // The switches beside this one are saved with it: as they are now.
+  model.refreshDaemonExperiments();
   const before = model.settings.experiments;
   const after = model.native.appExperimentsChoose(before, row, option);
   const signals = model.native.appTelemetryExperimentsChanged(before, after);
   if (!signals.length) return;
-  model.settings = { ...model.settings, experiments: after };
-  model.saveSettings();
+  model.saveExperiments(after);
   model.telemetry?.record(signals);
 }
 

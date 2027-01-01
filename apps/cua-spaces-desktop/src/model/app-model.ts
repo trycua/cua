@@ -1094,7 +1094,33 @@ export class AppModel {
 
   // MARK: Settings and banners
 
+  /**
+   * The experiments the daemon enforces (CI runners, Public TCP shares, Phone
+   * app) as the cua home keeps them: `cua experiments enable|disable` changes
+   * them there while the app runs.
+   */
+  refreshDaemonExperiments(): void {
+    const kept = this.native.appSettingsLoad(this.settingsPath).experiments;
+    const now = this.settings.experiments;
+    if (kept.ciRunners === now.ciRunners && kept.tcpShares === now.tcpShares && kept.mobile === now.mobile) return;
+    this.settings = { ...this.settings, experiments: { ...now, ciRunners: kept.ciRunners, tcpShares: kept.tcpShares, mobile: kept.mobile } };
+  }
+
+  /** Saves the experiments as the person just chose them in the app. */
+  saveExperiments(experiments: AppSettings["experiments"]): void {
+    this.settings = { ...this.settings, experiments };
+    this.writeSettings();
+  }
+
+  /** Saves every other setting. The save writes the daemon's experiments to
+   * the cua home too, so they are read again first: this app's copy may be
+   * from before `cua experiments` changed them. */
   saveSettings(): void {
+    this.refreshDaemonExperiments();
+    this.writeSettings();
+  }
+
+  private writeSettings(): void {
     try {
       this.native.appSettingsSave(this.settingsPath, this.settings);
     } catch (error) {

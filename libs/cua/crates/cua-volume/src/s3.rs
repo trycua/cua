@@ -690,13 +690,37 @@ impl Backend for S3Backend {
 
 /// Files larger than this go up as a multipart upload.
 pub const MULTIPART_THRESHOLD: u64 = 16 * 1024 * 1024;
-/// The size of one part (a 10 GiB file is 640 parts; S3 allows 10,000).
+/// The size of one part (a 10 GiB file is 640 parts). A file too large for
+/// [`MAX_PARTS`] of these goes up in larger ones.
 pub const PART_SIZE: u64 = 16 * 1024 * 1024;
+/// The most parts S3 takes in one multipart upload.
+pub const MAX_PARTS: u64 = 10_000;
+/// The largest object sent by parts, 5 TiB: what S3-compatible stores take
+/// (R2 stops 5 GiB short of it; AWS itself has taken more since 2025). Its
+/// parts are 525 MiB, well below S3's 5 GiB a part.
+pub const MAX_OBJECT_SIZE: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 /// Parts in flight at once (each streams from the file; none is buffered
 /// whole in memory by the drive).
 pub const PART_CONCURRENCY: usize = 4;
 /// The largest single CopyObject.
 const COPY_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+/// The size of one part of a copy, which the store moves by itself; larger
+/// for an object too large for [`MAX_PARTS`] of these.
+const COPY_PART: u64 = 512 * 1024 * 1024;
+
+/// The size of each part (the last may be shorter) of an object of `size`
+/// bytes: `smallest`, or the whole MiB above it that keeps the object within
+/// [`MAX_PARTS`]. Every part but the last is the same size, which R2 asks
+/// for. Refuses an object larger than [`MAX_OBJECT_SIZE`].
+fn part_size(key: &str, size: u64, smallest: u64) -> Result<u64> {
+    const MIB: u64 = 1024 * 1024;
+    if size > MAX_OBJECT_SIZE {
+        return Err(Error::Invalid(format!(
+            "{key} is {size} bytes; the volume stores files of at most {MAX_OBJECT_SIZE} bytes (5 TiB) on S3"
+        )));
+    }
+    Ok(size.div_ceil(MAX_PARTS).next_multiple_of(MIB).max(smallest))
+}
 
 fn urlencode_key(k: &str) -> String {
     let mut out = String::with_capacity(k.len());
@@ -739,6 +763,8 @@ impl S3Backend {
         cond: Condition,
     ) -> Result<ObjectMeta> {
         use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+        let part_size = part_size(key, size, PART_SIZE)?;
+        let count = size.div_ceil(part_size);
         let full = self.full(key);
         let created = self
             .client
@@ -753,11 +779,10 @@ impl S3Backend {
             .ok_or_else(|| Error::Backend(format!("put {key}: no upload id")))?
             .to_string();
         let run = async {
-            let parts = size.div_ceil(PART_SIZE);
             let sem = Arc::new(tokio::sync::Semaphore::new(PART_CONCURRENCY));
             let mut tasks = tokio::task::JoinSet::new();
             let mut done = vec![];
-            for i in 0..parts {
+            for i in 0..count {
                 let permit = sem
                     .clone()
                     .acquire_owned()
@@ -770,8 +795,8 @@ impl S3Backend {
                     upload_id.clone(),
                     file.to_path_buf(),
                 );
-                let offset = i * PART_SIZE;
-                let len = PART_SIZE.min(size - offset);
+                let offset = i * part_size;
+                let len = part_size.min(size - offset);
                 let key = key.to_string();
                 tasks.spawn(async move {
                     let _permit = permit;
@@ -813,11 +838,10 @@ impl S3Backend {
         let result = async {
             let mut parts = run.await?;
             parts.sort_by_key(|p| p.part_number());
-            if parts.len() as u64 != size.div_ceil(PART_SIZE) {
+            if parts.len() as u64 != count {
                 return Err(Error::Backend(format!(
-                    "put {key}: {} of {} parts landed",
-                    parts.len(),
-                    size.div_ceil(PART_SIZE)
+                    "put {key}: {} of {count} parts landed",
+                    parts.len()
                 )));
             }
             let mut req = self
@@ -869,6 +893,7 @@ impl S3Backend {
     ) -> Result<ObjectMeta> {
         use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
         let (source, size) = (self.copy_source(src), src.size);
+        let part_size = part_size(&src.key, size, COPY_PART)?;
         let full = self.full(to);
         let created = self
             .client
@@ -878,13 +903,15 @@ impl S3Backend {
             .send()
             .await
             .map_err(|e| map_err("copy", to, e))?;
-        let upload_id = created.upload_id().unwrap_or_default().to_string();
+        let upload_id = created
+            .upload_id()
+            .ok_or_else(|| Error::Backend(format!("copy {to}: no upload id")))?
+            .to_string();
         let result = async {
-            const COPY_PART: u64 = 512 * 1024 * 1024;
             let mut parts = vec![];
-            for i in 0..size.div_ceil(COPY_PART) {
-                let start = i * COPY_PART;
-                let end = (start + COPY_PART).min(size) - 1;
+            for i in 0..size.div_ceil(part_size) {
+                let start = i * part_size;
+                let end = (start + part_size).min(size) - 1;
                 let out = self
                     .client
                     .upload_part_copy()
@@ -987,12 +1014,23 @@ mod tests {
         );
     }
 
-    /// A bucket holding `from` that answers a copy by parts: with `taken`,
-    /// another creator gets the name while the parts are copied. Returns its
-    /// address and the requests it saw (`METHOD target if-none-match`).
+    /// What goes wrong in a [`copying_bucket`].
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        /// Another creator gets the name while the parts are sent.
+        Taken,
+        /// Every part is refused, so a test of a huge object moves only the
+        /// first few parts.
+        Parts,
+    }
+
+    /// A bucket holding `from` that answers an upload or a copy by parts.
+    /// Returns its address and the requests it saw (`METHOD target bytes
+    /// if-none-match`, `bytes` being what a part carries or copies).
     async fn copying_bucket(
         size: u64,
-        taken: bool,
+        fault: Fault,
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1023,24 +1061,38 @@ mod tests {
                     };
                     let len = header("content-length").map_or(0, |v| v.parse().unwrap());
                     let mut body = vec![0u8; len];
-                    s.read_exact(&mut body).await.unwrap();
+                    if s.read_exact(&mut body).await.is_err() {
+                        // Given up on: another part was refused.
+                        return;
+                    }
                     let (method, target) = lines[0].split_once(' ').unwrap();
                     let target = target.rsplit_once(' ').unwrap().0;
                     let only_new = header("if-none-match").unwrap_or_default();
+                    let bytes = match header("x-amz-copy-source-range") {
+                        Some(range) => {
+                            let (a, b) = range["bytes=".len()..].split_once('-').unwrap();
+                            b.parse::<u64>().unwrap() - a.parse::<u64>().unwrap() + 1
+                        }
+                        None => header("x-amz-decoded-content-length")
+                            .map_or(len as u64, |v| v.parse().unwrap()),
+                    };
                     log.lock()
                         .unwrap()
-                        .push(format!("{method} {target} {only_new}"));
+                        .push(format!("{method} {target} {bytes} {only_new}"));
                     let xml = |b: &str| (200, b.len() as u64, b.to_string());
                     let (status, len, body) = match method {
                         "HEAD" if target.contains("/from") => (200, size, String::new()),
                         "HEAD" => (404, 0, String::new()),
-                        "POST" if target.contains("uploadId") && taken => (412, 0, String::new()),
+                        "POST" if target.contains("uploadId") && fault == Fault::Taken => {
+                            (412, 0, String::new())
+                        }
                         "POST" if target.contains("uploadId") => xml(
                             "<CompleteMultipartUploadResult><ETag>e</ETag></CompleteMultipartUploadResult>",
                         ),
                         "POST" => xml(
                             "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>",
                         ),
+                        "PUT" if fault == Fault::Parts => (400, 0, String::new()),
                         "PUT" => xml("<CopyPartResult><ETag>p</ETag></CopyPartResult>"),
                         _ => (204, 0, String::new()),
                     };
@@ -1055,6 +1107,164 @@ mod tests {
         (at, seen)
     }
 
+    fn backend_at(at: String) -> S3Backend {
+        S3Backend::new(
+            S3Config {
+                endpoint: Some(at),
+                region: "us-east-1".into(),
+                bucket: "b".into(),
+                root: String::new(),
+                path_style: true,
+            },
+            Arc::new(StaticCredentials(S3Credentials {
+                access_key_id: "a".into(),
+                secret_access_key: "s".into(),
+                session_token: None,
+                expires_ms: None,
+            })),
+        )
+        .unwrap()
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * GIB;
+
+    /// The size of the parts in `seen`, once it is sure that the upload was
+    /// dropped and never completed. Which of the parts in flight arrived
+    /// before that is up to chance; none of them is the last, shorter one.
+    fn refused_part(seen: &[String]) -> u64 {
+        let has = |method: &str| {
+            seen.iter()
+                .any(|r| r.starts_with(method) && r.contains("uploadId=u1"))
+        };
+        assert!(has("DELETE") && !has("POST"), "{seen:?}");
+        let part = seen
+            .iter()
+            .find(|r| r.starts_with("PUT") && r.contains("partNumber="))
+            .unwrap_or_else(|| panic!("no part: {seen:?}"));
+        part.split(' ').nth(2).unwrap().parse().unwrap()
+    }
+
+    /// A file of `size` bytes that takes no room on the disk.
+    #[cfg(unix)]
+    fn sparse(size: u64) -> tempfile::NamedTempFile {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        f.as_file().set_len(size).unwrap();
+        f
+    }
+
+    /// The default part size holds until 10,000 parts of it run out; from
+    /// there the parts grow by whole MiB and always cover the object.
+    #[test]
+    fn parts_grow_with_the_object() {
+        const MIB: u64 = 1024 * 1024;
+        let full = MAX_PARTS * PART_SIZE;
+        for (size, want) in [
+            (PART_SIZE + 1, 16 * MIB),
+            (full - 1, 16 * MIB),
+            (full, 16 * MIB),
+            (full + 1, 17 * MIB),
+            (MAX_PARTS * 17 * MIB, 17 * MIB),
+            (MAX_PARTS * 17 * MIB + 1, 18 * MIB),
+            (MAX_OBJECT_SIZE, 525 * MIB),
+        ] {
+            assert_eq!(part_size("k", size, PART_SIZE), Ok(want), "{size}");
+            let count = size.div_ceil(want);
+            let last = size - (count - 1) * want;
+            assert!(count <= MAX_PARTS, "{size}: {count} parts");
+            assert!((1..=want).contains(&last), "{size}: last part {last}");
+        }
+        let copied = MAX_PARTS * COPY_PART;
+        assert_eq!(part_size("k", copied, COPY_PART), Ok(COPY_PART));
+        assert_eq!(part_size("k", copied + 1, COPY_PART), Ok(513 * MIB));
+        for size in [MAX_OBJECT_SIZE + 1, u64::MAX] {
+            let refused = part_size("big.bin", size, PART_SIZE).unwrap_err();
+            assert_eq!(refused.tag(), "invalid_argument");
+            let text = refused.to_string();
+            assert!(text.contains("big.bin") && text.contains("5 TiB"), "{text}");
+        }
+    }
+
+    /// The parts of an upload cover the file, in order and with none empty.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_sends_every_byte_once() {
+        for (size, want) in [
+            (2 * PART_SIZE, vec![PART_SIZE, PART_SIZE]),
+            (2 * PART_SIZE + 5, vec![PART_SIZE, PART_SIZE, 5]),
+        ] {
+            let (at, seen) = copying_bucket(0, Fault::None).await;
+            let file = sparse(size);
+            let sent = backend_at(at)
+                .put_file("to", file.path(), Condition::None)
+                .await
+                .unwrap();
+            assert_eq!(sent.size, size);
+            let seen = seen.lock().unwrap();
+            let parts: Vec<u64> = (1..=want.len())
+                .map(|n| {
+                    let number = format!("partNumber={n}&");
+                    let mut puts = seen.iter().filter(|r| r.contains(&number));
+                    let put = puts.next().unwrap_or_else(|| panic!("{seen:?}"));
+                    assert!(puts.next().is_none(), "{seen:?}");
+                    put.split(' ').nth(2).unwrap().parse().unwrap()
+                })
+                .collect();
+            assert_eq!(parts, want);
+            let puts = seen.iter().filter(|r| r.starts_with("PUT")).count();
+            assert_eq!(puts, want.len(), "{seen:?}");
+        }
+    }
+
+    /// A file past 10,000 parts of 16 MiB (156.25 GiB) goes up in larger
+    /// parts, not in more of them than S3 takes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_huge_upload_stays_within_the_part_limit() {
+        for size in [10_000 * PART_SIZE, 10_000 * PART_SIZE + 1, 200 * GIB] {
+            let (at, seen) = copying_bucket(0, Fault::Parts).await;
+            let file = sparse(size);
+            let sent = backend_at(at)
+                .put_file("to", file.path(), Condition::None)
+                .await;
+            assert!(matches!(sent, Err(Error::Backend(_))), "{sent:?}");
+            let part = refused_part(&seen.lock().unwrap());
+            let parts = size.div_ceil(part);
+            assert!(parts <= 10_000, "{size} bytes in {parts} parts of {part}");
+        }
+    }
+
+    /// The same for a copy, whose 512 MiB parts run out before 5 TiB.
+    #[tokio::test]
+    async fn a_huge_copy_stays_within_the_part_limit() {
+        for size in [6 * GIB, 5 * TIB] {
+            let (at, seen) = copying_bucket(size, Fault::Parts).await;
+            let copied = backend_at(at).copy_new("from", "to").await;
+            assert!(matches!(copied, Err(Error::Backend(_))), "{copied:?}");
+            let part = refused_part(&seen.lock().unwrap());
+            let parts = size.div_ceil(part);
+            assert!(parts <= 10_000, "{size} bytes in {parts} parts of {part}");
+        }
+    }
+
+    /// An object past 5 TiB is refused before anything is sent.
+    #[tokio::test]
+    async fn an_object_past_the_s3_limit_is_refused_up_front() {
+        let size = 5 * TIB + 1;
+        let (at, seen) = copying_bucket(size, Fault::Parts).await;
+        let b = backend_at(at);
+        let copied = b.copy_new("from", "to").await;
+        assert!(matches!(copied, Err(Error::Invalid(_))), "{copied:?}");
+        #[cfg(unix)]
+        {
+            let file = sparse(size);
+            let sent = b.put_file("to", file.path(), Condition::None).await;
+            assert!(matches!(sent, Err(Error::Invalid(_))), "{sent:?}");
+        }
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|r| r.starts_with("HEAD")), "{seen:?}");
+    }
+
     /// A copy too large to pass through here takes a free name only: the
     /// store decides when the copy completes, and nothing is at the name
     /// before that.
@@ -1062,23 +1272,9 @@ mod tests {
     async fn a_large_copy_only_creates() {
         for taken in [false, true] {
             let size = MULTIPART_THRESHOLD + 1;
-            let (at, seen) = copying_bucket(size, taken).await;
-            let b = S3Backend::new(
-                S3Config {
-                    endpoint: Some(at),
-                    region: "us-east-1".into(),
-                    bucket: "b".into(),
-                    root: String::new(),
-                    path_style: true,
-                },
-                Arc::new(StaticCredentials(S3Credentials {
-                    access_key_id: "a".into(),
-                    secret_access_key: "s".into(),
-                    session_token: None,
-                    expires_ms: None,
-                })),
-            )
-            .unwrap();
+            let fault = if taken { Fault::Taken } else { Fault::None };
+            let (at, seen) = copying_bucket(size, fault).await;
+            let b = backend_at(at);
             let copied = b.copy_new("from", "to").await;
             let seen = seen.lock().unwrap().clone();
             // Only the parts are written before the completion, which carries

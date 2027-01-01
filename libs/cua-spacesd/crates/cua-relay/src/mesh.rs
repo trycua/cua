@@ -137,6 +137,15 @@ const QUEUE: usize = 1024;
 /// [`proto::MAX_RELAY_PACKET`], so their number alone would let a node that
 /// stops reading hold 64 MiB.
 const QUEUE_BYTES: usize = 2 << 20;
+/// The same over every connection, so that many nodes that stop reading
+/// cannot fill the relay's memory together.
+const QUEUES_BYTES: usize = 256 << 20;
+/// What a connection may queue though [`QUEUES_BYTES`] is spent: a node that
+/// reads keeps its queue this short, and does not lose packets to those that
+/// do not. Two of the largest packets.
+const QUEUE_SHARE_BYTES: usize = 2 * (proto::MAX_RELAY_PACKET + FRAME_HEAD);
+/// What [`proto::frame`] puts before a packet.
+const FRAME_HEAD: usize = 33;
 /// Most streams one usage report may hold open for one peer.
 const MAX_OPEN_PER_PEER: u32 = 64;
 /// How often a machine's metered mesh sessions are checked for relayed
@@ -535,11 +544,90 @@ struct Persisted {
     pairs: Vec<(String, PublicKey)>,
 }
 
+/// What waits in one connection's queue, apart from small control messages
+/// (their number is bounded by [`QUEUE`]).
+#[derive(Default)]
+struct Queued {
+    /// Bytes of relayed packets (see [`QUEUE_BYTES`]).
+    packets: AtomicUsize,
+    /// The same over every connection.
+    all: Arc<AtomicUsize>,
+    /// A network map waits. One may be large, and the next replaces it, so a
+    /// node that does not read is not queued another.
+    netmap: AtomicBool,
+}
+
+impl Queued {
+    fn new(all: &Arc<AtomicUsize>) -> Arc<Self> {
+        Arc::new(Self {
+            all: all.clone(),
+            ..Self::default()
+        })
+    }
+
+    /// Room for a packet of `bytes`, if there is any.
+    fn packet(self: &Arc<Self>, bytes: usize) -> Option<Waiting> {
+        let held = self
+            .packets
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes).filter(|n| *n <= QUEUE_BYTES)
+            })
+            .ok()?;
+        let all = self.all.fetch_add(bytes, Ordering::AcqRel);
+        // Gives both back when it does not fit after all.
+        let waiting = Waiting::Packet(self.clone(), bytes);
+        (all + bytes <= QUEUES_BYTES || held + bytes <= QUEUE_SHARE_BYTES).then_some(waiting)
+    }
+
+    /// The place of the one network map, if it is free.
+    fn netmap(self: &Arc<Self>) -> Option<Waiting> {
+        let free = !self.netmap.swap(true, Ordering::AcqRel);
+        free.then(|| Waiting::Netmap(self.clone()))
+    }
+}
+
+/// A message counted in [`Queued`] until this is dropped. It goes with the
+/// message, so it is given back however that leaves the queue.
+enum Waiting {
+    Packet(Arc<Queued>, usize),
+    Netmap(Arc<Queued>),
+}
+
+impl Waiting {
+    /// `data`, counted for as long as it is held.
+    fn with(self, data: Vec<u8>) -> bytes::Bytes {
+        struct Held(Vec<u8>, #[allow(dead_code)] Waiting);
+        impl AsRef<[u8]> for Held {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        bytes::Bytes::from_owner(Held(data, self))
+    }
+
+    /// `message` as text, counted for as long as it is held.
+    fn text(self, message: String) -> Message {
+        let text = axum::extract::ws::Utf8Bytes::try_from(self.with(message.into_bytes()));
+        Message::Text(text.expect("it was a String"))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        match self {
+            Self::Packet(queued, bytes) => {
+                queued.packets.fetch_sub(*bytes, Ordering::AcqRel);
+                queued.all.fetch_sub(*bytes, Ordering::AcqRel);
+            }
+            Self::Netmap(queued) => queued.netmap.store(false, Ordering::Release),
+        }
+    }
+}
+
 struct Conn {
     tx: mpsc::Sender<Message>,
-    /// Bytes of relayed packets in `tx` (see [`QUEUE_BYTES`]); the writer
-    /// takes them off once they are sent.
-    queued: Arc<AtomicUsize>,
+    /// What waits in `tx`.
+    queued: Arc<Queued>,
     /// Who this connection authenticated as (its node may meanwhile be
     /// registered again by a newer one).
     owner: Owner,
@@ -554,8 +642,9 @@ struct Conn {
     allowed: Arc<RwLock<HashSet<PublicKey>>>,
     /// The last network map queued to `tx` (`None` until the first one was).
     netmap: Option<Arc<fair::Map>>,
-    /// Whether the most recent delivery attempt deferred because `tx` was full
-    /// or the budget's next block was being saved.
+    /// Whether the most recent delivery attempt deferred because `tx` was
+    /// full, the map before it still waited there, or the budget's next block
+    /// was being saved.
     /// Only the `false -> true` transition kicks an immediate recompute so a
     /// persistently stalled client falls back to the 2 s periodic tick instead
     /// of pinning the relay in a ~4 Hz full-fleet recompute loop.
@@ -655,6 +744,8 @@ pub struct MeshState {
     nodes: Mutex<HashMap<PublicKey, Node>>,
     pairs: Mutex<BTreeSet<(String, PublicKey)>>,
     conns: Mutex<HashMap<PublicKey, Conn>>,
+    /// Bytes of relayed packets queued over every connection.
+    queued: Arc<AtomicUsize>,
     pending: Mutex<HashMap<String, PendingPair>>,
     joining: Mutex<HashMap<u64, (String, String)>>,
     /// Held while the registry is encoded and written, so an older snapshot
@@ -787,6 +878,7 @@ impl MeshState {
             dirty: Notify::new(),
             relayed_bytes: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            queued: Arc::default(),
             pair_seen: Mutex::new(HashMap::new()),
             usage_reports: AtomicU64::new(0),
             usage_rejected: AtomicU64::new(0),
@@ -1943,6 +2035,7 @@ struct MapUpdate {
 fn deliver_netmap(
     relay: &Relay,
     tx: &mpsc::Sender<Message>,
+    queued: &Arc<Queued>,
     sent: Option<&fair::Map>,
     mut map: fair::Map,
     mut peers: Vec<PeerInfo>,
@@ -1967,6 +2060,9 @@ fn deliver_netmap(
                 Delivered::Deferred
             };
         };
+        let Some(waiting) = queued.netmap() else {
+            return Delivered::Deferred;
+        };
         if peers.len() != granted.map.len() {
             peers.retain(|p| granted.map.has(&p.node_key));
         }
@@ -1984,7 +2080,7 @@ fn deliver_netmap(
                     let json = json.expect("netmap json");
                     budget.settle(paid, json.len());
                     ledger().charge(&granted, egress::wire_bytes(json.len()), reserve, now);
-                    slot.send(Message::Text(json.into()));
+                    slot.send(waiting.text(json));
                     return Delivered::Sent(granted.map);
                 }
                 Err(egress::Refusal::LimitReached { period, .. }) if reserve.is_none() => {
@@ -2006,7 +2102,8 @@ fn deliver_netmap(
                 Err(_) => {}
             }
         }
-        slot.send(text(&ServerMsg::Netmap { peers: Vec::new() }));
+        let none = ServerMsg::Netmap { peers: Vec::new() };
+        slot.send(waiting.text(serde_json::to_string(&none).expect("netmap json")));
         return Delivered::Sent(granted.map.emptied());
     }
 }
@@ -2098,8 +2195,9 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             conns
                 .iter()
                 .map(|(k, c)| {
-                    let (tx, netmap) = (c.tx.clone(), c.netmap.clone());
-                    (*k, c.generation, c.since, c.allowed.clone(), tx, netmap)
+                    let queue = (c.tx.clone(), c.queued.clone());
+                    let (allowed, netmap) = (c.allowed.clone(), c.netmap.clone());
+                    (*k, c.generation, c.since, allowed, queue, netmap)
                 })
                 .collect(),
         )
@@ -2123,7 +2221,7 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             .collect();
         let of = |key: &PublicKey| accounts.get(key).copied();
         let mut updates = Vec::with_capacity(conn_count);
-        for (key, generation, since, allowed, tx, sent) in conns {
+        for (key, generation, since, allowed, (tx, queued), sent) in conns {
             let Some(node) = nodes.get(&key) else {
                 continue;
             };
@@ -2163,7 +2261,9 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
                 Owner::Static => false,
             };
             let sent = sent.as_deref();
-            update(Ok(deliver_netmap(relay, &tx, sent, map, peers, shared)));
+            update(Ok(deliver_netmap(
+                relay, &tx, &queued, sent, map, peers, shared,
+            )));
         }
         let (mut deferred, mut held) = (0u64, 0u64);
         let mut newly_deferred = false;
@@ -3093,10 +3193,10 @@ async fn session(
     let allowed: Arc<RwLock<HashSet<PublicKey>>> = Arc::default();
     let conn = Conn {
         token_sha256: joining.token_sha256.clone(),
+        queued: Queued::new(&mesh.queued),
         ..Conn::new(tx.clone(), owner.clone(), generation, allowed.clone())
     };
     let ended = conn.ended.clone();
-    let queued = conn.queued.clone();
     let old = match go_live(&relay, &joining, node_key, conn) {
         Ok(old) => old,
         Err(refusal) => {
@@ -3126,14 +3226,9 @@ async fn session(
     let mut writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             let close = matches!(m, Message::Close(_));
-            let packet = match &m {
-                Message::Binary(b) => b.len(),
-                _ => 0,
-            };
             if sink.send(m).await.is_err() || close {
                 return;
             }
-            queued.fetch_sub(packet, Ordering::AcqRel);
         }
     });
 
@@ -3415,31 +3510,24 @@ fn relay_packet(
         return;
     };
     // Room at the destination first: a packet it cannot take costs nothing.
-    let bytes = 33 + packet.len();
+    let bytes = FRAME_HEAD + packet.len();
     let Ok(slot) = t.try_reserve() else {
         mesh.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let fits = queued
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-            held.checked_add(bytes).filter(|n| *n <= QUEUE_BYTES)
-        })
-        .is_ok();
-    if !fits {
+    let Some(waiting) = queued.packet(bytes) else {
         mesh.dropped.fetch_add(1, Ordering::Relaxed);
         return;
-    }
+    };
     let paid = match class {
         Class::Discovery => pay_for_discovery(relay, sender.account, bytes),
         class => relay.budget.reserve(class, bytes),
     };
     if let Err(refusal) = paid {
-        queued.fetch_sub(bytes, Ordering::AcqRel);
         return refuse(sender, refusal);
     }
-    slot.send(Message::Binary(
-        proto::frame(proto::FRAME_RECV, &sender.key, packet).into(),
-    ));
+    let frame = proto::frame(proto::FRAME_RECV, &sender.key, packet);
+    slot.send(Message::Binary(waiting.with(frame)));
     mesh.relayed_bytes
         .fetch_add(packet.len() as u64, Ordering::Relaxed);
     // WireGuard traffic of the pair crossed the relay (disco pings only look
@@ -6410,5 +6498,76 @@ mod tests {
         c.relay.mesh.conns.lock().unwrap().insert(c.dst, conn);
         assert!(!c.passes(&[4; 100]));
         assert_eq!(c.relay.budget.snapshot().used_bytes, 0);
+    }
+
+    /// The largest packet, as it is queued.
+    const LARGEST: usize = proto::MAX_RELAY_PACKET + FRAME_HEAD;
+
+    #[test]
+    fn nodes_that_do_not_read_share_one_limit_and_spare_those_that_do() {
+        let all = Arc::default();
+        let held = || Arc::<AtomicUsize>::clone(&all).load(Ordering::Relaxed);
+        let stalled: Vec<_> = (0..QUEUES_BYTES / QUEUE_BYTES + 8)
+            .map(|_| {
+                let queued = Queued::new(&all);
+                std::iter::from_fn(|| queued.packet(LARGEST)).collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(held() <= QUEUES_BYTES + stalled.len() * QUEUE_SHARE_BYTES);
+        assert!(held() + LARGEST > QUEUES_BYTES);
+        // A node that takes its packets goes on as before, also with the
+        // largest ones.
+        let reads = Queued::new(&all);
+        for _ in 0..1000 {
+            let packet = reads.packet(LARGEST).expect("room for a node that reads");
+            drop(packet.with(vec![0; LARGEST]));
+        }
+        assert_eq!(reads.packets.load(Ordering::Relaxed), 0);
+        // Connections that end give back what they never sent.
+        drop(stalled);
+        assert_eq!(held(), 0);
+    }
+
+    /// Every change in an account makes a new map for each of its nodes: one
+    /// that stopped reading used to be queued all of them.
+    #[tokio::test]
+    async fn a_node_that_stops_reading_is_queued_one_network_map() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let client = node(NodeKind::Client, client_of("ada", None));
+        let key = client.node_key;
+        relay.mesh.nodes.lock().unwrap().insert(key, client);
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        let conn = test_conn(tx, 1, Arc::default());
+        relay.mesh.conns.lock().unwrap().insert(key, conn);
+        let another_machine = |n: usize| {
+            let id = format!("m-ada-{n}");
+            let record = machine_record(&id, "ada", true, None, &[], &[]);
+            relay.directory.insert_for_test(record);
+            let registrant = "account:ada".into();
+            let machine = node(NodeKind::Machine, Owner::Machine { id, registrant });
+            let mut nodes = relay.mesh.nodes.lock().unwrap();
+            nodes.insert(machine.node_key, machine);
+        };
+        let peers = |message: &Message| {
+            let Message::Text(json) = message else {
+                panic!("not a map");
+            };
+            match serde_json::from_str(json.as_str()).unwrap() {
+                ServerMsg::Netmap { peers } => peers.len(),
+                other => panic!("{other:?}"),
+            }
+        };
+        recompute(&relay);
+        for n in 1..=5 {
+            another_machine(n);
+            recompute(&relay);
+        }
+        let first = rx.try_recv().unwrap();
+        assert_eq!(peers(&first), 0);
+        assert!(rx.try_recv().is_err(), "only one was queued");
+        // Once it is sent, the newest goes out.
+        drop(first);
+        recompute(&relay);
+        assert_eq!(peers(&rx.try_recv().unwrap()), 5);
     }
 }

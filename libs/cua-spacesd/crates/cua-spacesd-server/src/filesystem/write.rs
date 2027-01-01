@@ -17,6 +17,7 @@ use crate::util::{hex_digest, random_id};
 
 use super::offworker::OffWorker;
 use super::paths::{entry_info, open_no_pipe};
+use super::rename_new;
 use super::xattr::{self, Attributes};
 
 /// Parameters of one write.
@@ -74,15 +75,12 @@ struct PartFile(Option<PathBuf>);
 impl PartFile {
     /// Gives the file its final name.
     fn publish(&mut self, dest: &Path, mode: WriteMode) -> std::io::Result<()> {
+        if mode == WriteMode::CreateNew {
+            return self.publish_new(dest, |from, to| std::fs::hard_link(from, to));
+        }
         let Some(path) = self.0.as_deref() else {
             return Err(ErrorKind::NotFound.into());
         };
-        if mode == WriteMode::CreateNew {
-            // link(2) fails if the destination appeared meanwhile.
-            let linked = std::fs::hard_link(path, dest);
-            self.remove();
-            return linked;
-        }
         let renamed = std::fs::rename(path, dest);
         if renamed.is_ok() {
             self.0 = None;
@@ -90,6 +88,35 @@ impl PartFile {
             self.remove();
         }
         renamed
+    }
+
+    /// Gives the file its final name, failing if `dest` appeared meanwhile.
+    ///
+    /// link(2) does that atomically, but not every file system has hard links:
+    /// the Cua Volume and FAT do not. What they answer differs, so after any
+    /// other error the file is renamed without replacing, which fails again
+    /// where the link failed for a reason of its own.
+    fn publish_new(
+        &mut self,
+        dest: &Path,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let Some(path) = self.0.as_deref() else {
+            return Err(ErrorKind::NotFound.into());
+        };
+        let published = match link(path, dest) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+                let renamed = rename_new(path, dest);
+                if renamed.is_ok() {
+                    // Nothing is left under the temporary name.
+                    self.0 = None;
+                }
+                renamed
+            }
+            linked => linked,
+        };
+        self.remove();
+        published
     }
 
     fn remove(&mut self) {
@@ -918,6 +945,107 @@ mod tests {
             assert!(dest.is_dir());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn create_new_without_hard_links_publishes_but_never_replaces() {
+        for kind in [
+            ErrorKind::Unsupported,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (tmp, dest) = (dir.path().join("tmp"), dir.path().join("f"));
+            let publish = |content: &str| {
+                std::fs::write(&tmp, content).unwrap();
+                PartFile(Some(tmp.clone())).publish_new(&dest, |_, _| Err(kind.into()))
+            };
+            publish("first").unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+            assert!(!tmp.exists());
+
+            let error = publish("second").unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{kind}: {error}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+            assert!(!tmp.exists());
+        }
+    }
+
+    /// A mounted FAT disk image: a file system without hard links.
+    #[cfg(target_os = "macos")]
+    struct FatVolume {
+        mount: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl FatVolume {
+        fn mount() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (image, mount) = (dir.path().join("fat.dmg"), dir.path().join("mnt"));
+            std::fs::create_dir(&mount).unwrap();
+            let hdiutil = |args: &[&str], path: &Path| {
+                let out = std::process::Command::new("hdiutil")
+                    .args(args)
+                    .arg(path)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "hdiutil {args:?}: {out:?}");
+            };
+            hdiutil(
+                &["create", "-size", "4m", "-fs", "MS-DOS", "-volname", "FAT"],
+                &image,
+            );
+            let at = mount.to_str().unwrap();
+            hdiutil(&["attach", "-nobrowse", "-mountpoint", at], &image);
+            Self { mount, _dir: dir }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for FatVolume {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.mount)
+                .output();
+        }
+    }
+
+    /// Like the Cua Volume, which has no hard links either.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn create_new_works_on_a_file_system_without_hard_links() {
+        let volume = FatVolume::mount();
+        let dest = volume.mount.join("new.txt");
+        std::fs::write(volume.mount.join("a"), b"x").unwrap();
+        assert!(
+            std::fs::hard_link(volume.mount.join("a"), volume.mount.join("b")).is_err(),
+            "the volume has hard links, so this test shows nothing"
+        );
+
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::CreateNew))
+            .await
+            .unwrap();
+        let tmp = w.open_path().to_path_buf();
+        w.write(b"content").await.unwrap();
+        let (entry, _) = w.finish(0, "").await.unwrap();
+        assert_eq!(entry.size, 7);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"content");
+        assert!(!tmp.exists());
+
+        // A file that appears during the upload is still never replaced.
+        let dest = volume.mount.join("raced.txt");
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::CreateNew))
+            .await
+            .unwrap();
+        let tmp = w.open_path().to_path_buf();
+        w.write(b"late").await.unwrap();
+        std::fs::write(&dest, b"first").unwrap();
+        let error = w.finish(0, "").await.unwrap_err();
+        assert_eq!(error.code(), Code::AlreadyExists, "{error}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        assert!(!tmp.exists());
     }
 
     #[tokio::test]

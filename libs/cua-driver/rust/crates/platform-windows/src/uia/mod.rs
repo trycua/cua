@@ -547,6 +547,9 @@ struct Place {
     depth: usize,
     raw_depth: usize,
     logical_depth: usize,
+    /// Extra ancestors absent from the control view. Cap their exemption
+    /// so they can add at most DEFAULT_MAX_DEPTH recursive calls per path.
+    boxes: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
     in_chromium_document: bool,
@@ -611,7 +614,7 @@ impl Walker<'_> {
         place: Place,
         state: &mut WalkState<'_>,
     ) -> bool {
-        if !state.enter(place.raw_depth, place.logical_depth) {
+        if !state.enter(place.raw_depth - place.boxes, place.logical_depth) {
             return false;
         }
         let emitted = emit_cached_node(
@@ -625,10 +628,12 @@ impl Walker<'_> {
         if !state.can_fetch() {
             return false;
         }
+        let exempt =
+            emitted.non_control_box != NonControlBox::None && place.boxes < DEFAULT_MAX_DEPTH;
         let (raw_depth, logical_depth) = child_depths(
             place.raw_depth,
             place.logical_depth,
-            emitted.anonymous_wrapper,
+            emitted.anonymous_wrapper || exempt,
         );
         let depth = place.depth + usize::from(emitted.non_control_box != NonControlBox::Skipped);
         let in_web_content = place.in_web_content || emitted.document;
@@ -646,6 +651,7 @@ impl Walker<'_> {
                     depth,
                     raw_depth,
                     logical_depth,
+                    boxes: place.boxes + usize::from(exempt),
                     parent_index: emitted.parent,
                     in_web_content,
                     in_chromium_document,

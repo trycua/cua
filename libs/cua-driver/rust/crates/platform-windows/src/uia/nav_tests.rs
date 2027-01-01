@@ -504,6 +504,101 @@ fn chromium_chrome_stays_in_the_control_view() {
     with_tree(PLAIN, CHROMIUM, tree, 0, assert_control_view_only);
 }
 
+/// Without any layers, Submit sits at depth three under an indexed control.
+fn with_chain(
+    max_depth: usize,
+    layers: impl IntoIterator<Item = &'static str>,
+    check: impl FnOnce(&WalkNodes, bool),
+) {
+    let mut tree = vec![
+        (0, UIA_WindowControlTypeId, "window"),
+        (0, UIA_DocumentControlTypeId, "page"),
+        (1, UIA_PaneControlTypeId, "scroll control"),
+    ];
+    for name in layers {
+        tree.push((tree.len() as u32 - 1, UIA_PaneControlTypeId, name));
+    }
+    tree.push((tree.len() as u32 - 1, UIA_ButtonControlTypeId, "Submit"));
+    with_tree(PLAIN, CHROMIUM, tree, 0, |shared| {
+        let mut budget = WalkBudget::nodes_only(200);
+        let result = walk_tree_budgeted(shared.hwnd as u64, None, max_depth, &mut budget);
+        check(&WalkNodes(result.nodes), result.elements_complete);
+    });
+}
+
+#[test]
+fn chromium_boxes_preserve_a_button_at_the_control_view_depth_limit() {
+    for (name, extra_depth) in [("scrolls down", 2), ("cannot move", 0)] {
+        let layers = std::iter::repeat_n("layer", DEFAULT_MAX_DEPTH - 3).chain([name; 2]);
+        with_chain(DEFAULT_MAX_DEPTH, layers, |nodes, complete| {
+            let button = nodes
+                .iter()
+                .find(|n| n.name.as_deref() == Some("Submit"))
+                .unwrap();
+            assert!(complete, "{name}");
+            assert_eq!(button.depth, DEFAULT_MAX_DEPTH + extra_depth);
+            let boxes: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.name.as_deref() == Some(name))
+                .collect();
+            assert_eq!(boxes.len(), extra_depth);
+            let control = nodes
+                .iter()
+                .find(|n| n.name.as_deref() == Some("scroll control"))
+                .unwrap();
+            let mut parent = control.element_index;
+            for pane in boxes {
+                assert_eq!(pane.parent_element_index, parent);
+                assert_ne!(pane.element_index, parent);
+                parent = pane.element_index;
+            }
+            assert_eq!(button.parent_element_index, parent);
+        });
+    }
+}
+
+#[test]
+fn chromium_box_exemptions_are_bounded_even_for_skipped_boxes() {
+    for name in ["scrolls down", "cannot move"] {
+        // At a small caller limit, the first box over the allowance must
+        // spend logical depth even though raw depth still has room.
+        for (count, fits) in [(DEFAULT_MAX_DEPTH, true), (DEFAULT_MAX_DEPTH + 1, false)] {
+            with_chain(3, std::iter::repeat_n(name, count), |nodes, complete| {
+                assert_eq!(complete, fits, "{count} boxes, {name}");
+                assert_eq!(
+                    nodes.iter().any(|n| n.name.as_deref() == Some("Submit")),
+                    fits
+                );
+            });
+        }
+        let layers = std::iter::repeat_n(name, 2 * DEFAULT_MAX_DEPTH);
+        with_chain(DEFAULT_MAX_DEPTH, layers, |nodes, complete| {
+            assert!(!complete, "{name}");
+            assert!(!nodes.iter().any(|n| n.name.as_deref() == Some("Submit")));
+            if name == "scrolls down" {
+                assert_eq!(
+                    nodes.iter().map(|n| n.depth).max(),
+                    Some(2 * DEFAULT_MAX_DEPTH)
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn anonymous_wrappers_still_stop_at_the_raw_depth_limit() {
+    for (layers, fits) in [
+        (DEFAULT_MAX_DEPTH - 3, true),
+        (DEFAULT_MAX_DEPTH - 2, false),
+    ] {
+        with_chain(3, std::iter::repeat_n("", layers), |nodes, complete| {
+            assert_eq!(complete, fits);
+            let button = nodes.iter().find(|n| n.name.as_deref() == Some("Submit"));
+            assert_eq!(button.map(|n| n.depth), fits.then_some(DEFAULT_MAX_DEPTH));
+        });
+    }
+}
+
 /// A DirectUI row reads the same as any other toolkit's, but arrives whole: a
 /// walk that stops inside it was already given every cell.
 #[test]

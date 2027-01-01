@@ -1160,7 +1160,7 @@ mod permission_gate_tests {
         use cua_driver_sdk::{CuaDriver, DriverError};
         use std::{fs, sync::Arc, time::Duration};
 
-        const ALLOW: &str = r#"{"rules":[{"tool":"*","decision":"allow"}]}"#;
+        const ALLOW: &str = r#"{"version":3,"rules":[{"tool":"*","decision":"allow"}]}"#;
         const DENY: &str = r#"{"rules":[]}"#;
         let _guard = crate::test_runtime_lock().lock().await;
         let (host, sdk, calls) = crate::probe_sdk().await;
@@ -1214,10 +1214,16 @@ mod permission_gate_tests {
         let status = operator_status().await.result.unwrap();
         assert_eq!(status["permissions_pending"], false);
         assert_eq!(status["grant_count"], 0);
-        assert!(matches!(
-            first.set_policy("{}".into()).await,
-            Err(DriverError::Configuration { .. })
-        ));
+        for invalid in [
+            "{}",
+            r#"{"version":4,"rules":[]}"#,
+            r#"{"rules":[],"idle_timout":1}"#,
+        ] {
+            assert!(matches!(
+                first.set_policy(invalid.into()).await,
+                Err(DriverError::Configuration { .. })
+            ));
+        }
         assert_eq!(first.daemon_status().await.unwrap().grant_count, 1);
         first.set_policy(DENY.into()).await.unwrap();
         assert_eq!(first.daemon_status().await.unwrap().grant_count, 0);

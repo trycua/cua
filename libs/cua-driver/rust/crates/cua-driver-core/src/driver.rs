@@ -923,11 +923,45 @@ impl<O: Os> Session<O> {
             .ok_or_else(invalid)
     }
 
+    fn identities(&self, cmd: &Command<O>, process: Option<&ProcessFingerprint>) -> Value {
+        if cmd.target.scope == crate::screen_lock::LockScope::DesktopInput {
+            return serde_json::json!(["display"]);
+        }
+        policy::identities(
+            process.map(|p| p.pid as u64),
+            cmd.window(),
+            process
+                .and_then(|p| self.os.app_bundle(p.pid as u32).bundle_id)
+                .as_deref(),
+            process.and_then(|p| p.executable.as_deref()),
+        )
+    }
+
+    // The policy can be unchanged while the filesystem or app identity
+    // changes. Reapply the same rules before caching an approval and again
+    // after queuing. Bound CDP calls recheck their live origin separately.
+    fn recheck(
+        &self,
+        cmd: &Command<O>,
+        policies: &Policies,
+        process: Option<&ProcessFingerprint>,
+        approved: Decision,
+    ) -> Result<(), Refusal> {
+        let name = cmd.name.as_str();
+        if cmd.browser_tab().is_none() && policies.dynamic(name, cmd.arguments()) {
+            let target = self.identities(cmd, process);
+            if policies.evaluate(name, cmd.arguments(), Some(&target)) > approved {
+                return Err(Refusal::Denied(policy::denial_message(name)));
+            }
+        }
+        Ok(())
+    }
+
     async fn authorize(
         &self,
         cmd: &mut Command<O>,
         policies: &Policies,
-    ) -> Result<(Option<ProcessFingerprint>, Option<Instant>), Refusal> {
+    ) -> Result<(Option<ProcessFingerprint>, Option<Instant>, Decision), Refusal> {
         let name = cmd.name.as_str();
         let pid = cmd.resolved_pid().map(i64::from);
         let attach = cmd.existing_profile();
@@ -945,7 +979,14 @@ impl<O: Os> Session<O> {
             .into());
         }
         let denied = || Refusal::Denied(policy::denial_message(name));
-        let mut decision = policies.evaluate(name, cmd.arguments());
+        let scoped = policies.uses(name, "@target");
+        let mut process = if scoped {
+            self.recipient(cmd).await?
+        } else {
+            None
+        };
+        let target = scoped.then(|| self.identities(cmd, process.as_ref()));
+        let mut decision = policies.evaluate(name, cmd.arguments(), target.as_ref());
         let mut origins = None;
         if let Some(tab) = cmd.browser_tab().filter(|_| policies.uses_origin()) {
             // Origin-scoped sessions can run the pinned browser view but never
@@ -988,7 +1029,12 @@ impl<O: Os> Session<O> {
             if input.call.delivery.allows_escalation() {
                 let mut retry = cmd.source.wire().clone();
                 retry["delivery_mode"] = Value::String("foreground".into());
-                if policies.decision(name, &retry) != Decision::Allow {
+                if policies.evaluate(
+                    name,
+                    Arguments::Wire(&retry, Some(RequestedDelivery::Foreground)),
+                    target.as_ref(),
+                ) != Decision::Allow
+                {
                     input.call.delivery = crate::command::DeliveryMode::BackgroundStrict;
                 }
             }
@@ -1006,8 +1052,11 @@ impl<O: Os> Session<O> {
                 let mut resolved = cmd.arguments().json().into_owned();
                 resolved["bundle_id"] = Value::String(app.identifier.clone());
                 resolved["name"] = Value::String(app.name.clone());
-                decision = decision
-                    .max(policies.evaluate(name, Arguments::Wire(&resolved, cmd.target.delivery)));
+                decision = decision.max(policies.evaluate(
+                    name,
+                    Arguments::Wire(&resolved, cmd.target.delivery),
+                    target.as_ref(),
+                ));
                 if decision == Decision::Deny {
                     return Err(denied());
                 }
@@ -1040,11 +1089,9 @@ impl<O: Os> Session<O> {
                 decision = Decision::Ask;
             }
         }
-        let process = if name == "kill_app" || decision == Decision::Ask && services.ui.is_some() {
-            self.recipient(cmd).await?
-        } else {
-            None
-        };
+        if !scoped && (name == "kill_app" || decision == Decision::Ask && services.ui.is_some()) {
+            process = self.recipient(cmd).await?;
+        }
         if name == "kill_app"
             && !process.as_ref().is_some_and(|p| {
                 p.start_time.is_some()
@@ -1065,7 +1112,7 @@ impl<O: Os> Session<O> {
             .into());
         }
         if decision == Decision::Allow {
-            return Ok((process, None));
+            return Ok((process, None, decision));
         }
 
         let refused = || {
@@ -1176,13 +1223,14 @@ impl<O: Os> Session<O> {
                     return Err(denied());
                 }
             }
+            self.recheck(cmd, policies, process.as_ref(), decision)?;
             self.confirm(policies, end.map(|until| (key, until)))?;
             end
         };
         if let Body::Browser(browser) = &mut cmd.body {
             browser.approved(until, origins.map(|o| o.0));
         }
-        Ok((process, until))
+        Ok((process, until, decision))
     }
 
     /// Admission and end linearize on the same lock. No lock is held while
@@ -1205,7 +1253,7 @@ impl<O: Os> Session<O> {
             policy.admit(&self.os, &command).map_err(ToolResult::from)?;
             policy.bind(&mut command);
         }
-        let (process, until) = self.authorize(&mut command, &policies).await?;
+        let (process, until, decision) = self.authorize(&mut command, &policies).await?;
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
         // A queued action can outlive the policy file or a native window.
@@ -1272,6 +1320,7 @@ impl<O: Os> Session<O> {
         if until.is_some_and(|t| t <= Instant::now()) {
             return Err(Refusal::Denied("grant expired while queued".into()));
         }
+        self.recheck(&command, &policies, process.as_ref(), decision)?;
         self.confirm(&policies, None)?;
         let name = &command.name;
         if name != "end_session" && (name != "check_permissions" || command.prompts_os_permission) {

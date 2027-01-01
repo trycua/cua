@@ -4,6 +4,11 @@
 //! The first matching rule decides within one document. Independent documents
 //! can only narrow one another. No rule ever fills a hole in another file.
 mod admission;
+mod input;
+mod path;
+#[cfg(test)]
+mod tests;
+use self::path::PathScope;
 
 use crate::browser::BrowserProduct;
 use crate::{
@@ -13,7 +18,7 @@ use crate::{
     CaptureFilter,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -40,6 +45,9 @@ pub enum Delivery {
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub rules: Vec<Rule>,
+    // Forwarding metadata only. The rule language is the same with or without it.
+    #[serde(default, rename = "version", deserialize_with = "input::version")]
+    _version: (),
     #[serde(default, deserialize_with = "excluded_apps")]
     pub excluded_apps: CaptureFilter,
     /// Seconds since this policy took effect, and seconds of session inactivity.
@@ -83,6 +91,10 @@ impl Rule {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Constraint {
+    /// Negate the check for a present value. Absence still follows optional.
+    #[serde(default)]
+    not: bool,
+    path: Option<PathScope>,
     #[serde(default)]
     optional: bool,
     min: Option<f64>,
@@ -100,7 +112,8 @@ fn pattern<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<regex::Regex
 }
 impl Constraint {
     fn valid(&self) -> bool {
-        (self.min.is_some()
+        (self.path.is_some()
+            || self.min.is_some()
             || self.max.is_some()
             || self.max_length.is_some()
             || self.pattern.is_some()
@@ -108,10 +121,17 @@ impl Constraint {
             || self.items.is_some())
             && self.min.zip(self.max).is_none_or(|(a, b)| a <= b)
             && self.items.as_deref().is_none_or(Self::valid)
+            && self.path.as_ref().is_none_or(PathScope::valid)
     }
     fn matches(&self, v: Option<&Value>) -> bool {
         let Some(v) = v else { return self.optional };
-        self.min.is_none_or(|x| v.as_f64().is_some_and(|n| n >= x))
+        self.not != self.accepts(v)
+    }
+    fn accepts(&self, v: &Value) -> bool {
+        self.path
+            .as_ref()
+            .is_none_or(|roots| v.as_str().is_some_and(|p| roots.contains(Path::new(p))))
+            && self.min.is_none_or(|x| v.as_f64().is_some_and(|n| n >= x))
             && self.max.is_none_or(|x| v.as_f64().is_some_and(|n| n <= x))
             && self.max_length.is_none_or(|x| {
                 v.as_str()
@@ -147,7 +167,6 @@ impl<'a> Arguments<'a> {
     }
 
     pub(crate) fn json(self) -> std::borrow::Cow<'a, Value> {
-        use serde_json::json;
         use std::borrow::Cow::{Borrowed, Owned};
         match self {
             Self::Wire(args, _) => Borrowed(args),
@@ -165,13 +184,62 @@ impl<'a> Arguments<'a> {
             })),
         }
     }
-    fn satisfies(self, tool: &str, constraints: &BTreeMap<String, Constraint>) -> bool {
+    fn satisfies(
+        self,
+        tool: &str,
+        constraints: &BTreeMap<String, Constraint>,
+        target: Option<&Value>,
+    ) -> bool {
         if constraints.is_empty() {
             return true;
         }
         let args = self.json();
         constraints.iter().all(|(key, c)| {
-            let value = args.get(key);
+            // Derived attributes are never accepted from the caller.
+            let projected;
+            let value = match key.as_str() {
+                "@target" => {
+                    if let Some(target) = target {
+                        return c.matches(Some(target));
+                    }
+                    projected =
+                        identities(args["pid"].as_u64(), args["window_id"].as_u64(), None, None);
+                    Some(&projected)
+                }
+                "@profile" => {
+                    projected = json!("isolated_new");
+                    args.pointer("/profile/mode")
+                        .or_else(|| (args["allow_launch"] == true).then_some(&projected))
+                }
+                "@content_kind" => {
+                    projected = json!(if args["image_path"].is_string() {
+                        "image"
+                    } else if args["file_path"].is_string() {
+                        "file_url"
+                    } else if tool == "clipboard_read" && args["include_text"] != true {
+                        "types"
+                    } else {
+                        "text"
+                    });
+                    Some(&projected)
+                }
+                "@changes" => {
+                    let Some(map) = args.as_object() else {
+                        return c.matches(None);
+                    };
+                    projected = Value::Array(
+                        map.iter()
+                            .filter(|(k, _)| k.as_str() != "session")
+                            .map(|(k, v)| json!({"key":k,"value":v}))
+                            .collect(),
+                    );
+                    Some(&projected)
+                }
+                _ => args.get(key),
+            };
+            if c.not && tool != "set_config" && value.is_some_and(Value::is_null) {
+                return c.optional;
+            }
             c.matches(value) || c.optional && value.is_some_and(|v| self.leaves_out(tool, v))
         })
     }
@@ -185,6 +253,28 @@ impl<'a> Arguments<'a> {
             || matches!(self, Self::Launch(_))
                 && (value == &Value::Bool(false) || value.as_array().is_some_and(Vec::is_empty))
     }
+}
+
+pub(crate) fn identities(
+    pid: Option<u64>,
+    window: Option<u64>,
+    bundle: Option<&str>,
+    executable: Option<&str>,
+) -> Value {
+    let Some(pid) = pid else {
+        return json!(["display"]);
+    };
+    let mut ids = vec![json!({"pid":pid})];
+    if let Some(window_id) = window {
+        ids.push(json!({"pid":pid,"window_id":window_id}));
+    }
+    if let Some(id) = bundle {
+        ids.push(json!({"bundle_id":id}));
+    }
+    if let Some(path) = executable {
+        ids.push(json!({"executable":path}));
+    }
+    Value::Array(ids)
 }
 
 impl Arguments<'_> {
@@ -208,6 +298,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             rules: vec![],
+            _version: (),
             excluded_apps: CaptureFilter::default(),
             ttl: None,
             idle_timeout: None,
@@ -229,53 +320,34 @@ impl Policy {
         }
     }
     pub fn parse(source: &str) -> Result<Self, String> {
-        let policy: Self = serde_json::from_str(source).map_err(|e| e.to_string())?;
-        if policy.ttl == Some(0)
-            || policy.idle_timeout == Some(0)
-            || policy.rules.iter().any(|r| {
+        serde_json::from_str::<Self>(source)
+            .map_err(|e| e.to_string())?
+            .validate()
+    }
+    fn validate(self) -> Result<Self, String> {
+        if self.ttl == Some(0)
+            || self.idle_timeout == Some(0)
+            || self.rules.iter().any(|r| {
                 r.when.tool.trim().is_empty() || !r.when.constraints.values().all(Constraint::valid)
             })
         {
             return Err("invalid policy rule, constraint or timeout".into());
         }
-        Ok(policy)
-    }
-    pub fn from_file(path: &Path) -> Result<Self, String> {
-        Self::read(path, None).map(Arc::unwrap_or_clone)
-    }
-
-    /// Preserve the revision (and its expiry) across reads of the same bytes.
-    /// Atomic editor replacements can have identical timestamps and sizes.
-    pub fn read(path: &Path, previous: Option<&Arc<Self>>) -> Result<Arc<Self>, String> {
-        let source =
-            read_document(path).map_err(|e| format!("read policy {}: {e}", path.display()))?;
-        if let Some(policy) = previous {
-            if policy
-                .source
-                .as_ref()
-                .is_some_and(|(p, old)| p == path && old.as_ref() == source)
-            {
-                return Ok(policy.clone());
-            }
-        }
-        let mut policy =
-            Self::parse(&source).map_err(|e| format!("invalid policy {}: {e}", path.display()))?;
-        policy.source = Some((path.to_owned(), source.into()));
-        Ok(Arc::new(policy))
+        Ok(self)
     }
     pub fn expired(&self) -> bool {
         self.ttl
             .is_some_and(|ttl| self.installed.elapsed().as_secs() >= ttl)
     }
     pub fn decision(&self, tool: &str, args: &Value) -> Decision {
-        self.evaluate(tool, Arguments::wire(args))
+        self.evaluate(tool, Arguments::wire(args), None)
     }
-    fn evaluate(&self, tool: &str, args: Arguments<'_>) -> Decision {
-        self.first(tool, args)
+    fn evaluate(&self, tool: &str, args: Arguments<'_>, target: Option<&Value>) -> Decision {
+        self.first(tool, args, target)
             .map_or(Decision::Deny, |rule| rule.decision)
     }
 
-    fn first(&self, tool: &str, args: Arguments<'_>) -> Option<&Rule> {
+    fn first(&self, tool: &str, args: Arguments<'_>, target: Option<&Value>) -> Option<&Rule> {
         if self.expired() {
             return None;
         }
@@ -283,7 +355,7 @@ impl Policy {
             let m = &r.when;
             (m.tool == tool || m.tool == "*")
                 && m.delivery.is_none_or(|d| args.delivery(tool) == Some(d))
-                && args.satisfies(tool, &m.constraints)
+                && args.satisfies(tool, &m.constraints, target)
         })
     }
     pub fn listable(&self, tool: &str) -> bool {
@@ -317,14 +389,19 @@ pub struct Policies {
 }
 impl Policies {
     pub fn decision(&self, tool: &str, args: &Value) -> Decision {
-        self.evaluate(tool, Arguments::wire(args))
+        self.evaluate(tool, Arguments::wire(args), None)
     }
-    pub(crate) fn evaluate(&self, tool: &str, args: Arguments<'_>) -> Decision {
+    pub(crate) fn evaluate(
+        &self,
+        tool: &str,
+        args: Arguments<'_>,
+        target: Option<&Value>,
+    ) -> Decision {
         // Extensions need a named host rule. Registration and client input
         // alone must never confer authority.
         if crate::wire::reviewed_class(tool).is_none()
             && !self.documents[..2].iter().any(|p| {
-                p.first(tool, args)
+                p.first(tool, args, target)
                     .is_some_and(|r| r.when.tool == tool && r.decision == Decision::Allow)
             })
         {
@@ -332,19 +409,33 @@ impl Policies {
         }
         self.documents
             .iter()
-            .map(|p| p.evaluate(tool, args))
+            .map(|p| p.evaluate(tool, args, target))
             .max()
             .unwrap_or(Decision::Deny)
     }
     pub fn listable(&self, tool: &str) -> bool {
         self.documents.iter().all(|p| p.listable(tool))
     }
-    pub(crate) fn uses_origin(&self) -> bool {
+    pub(crate) fn uses(&self, tool: &str, key: &str) -> bool {
         self.documents.iter().any(|p| {
-            p.rules
-                .iter()
-                .any(|r| r.when.constraints.contains_key("origin"))
+            p.rules.iter().any(|r| {
+                (r.when.tool == tool || r.when.tool == "*") && r.when.constraints.contains_key(key)
+            })
         })
+    }
+    pub(crate) fn dynamic(&self, tool: &str, args: Arguments<'_>) -> bool {
+        self.documents.iter().any(|p| {
+            p.rules.iter().any(|r| {
+                (r.when.tool == tool || r.when.tool == "*")
+                    && r.when.constraints.iter().any(|(k, c)| {
+                        k == "@target"
+                            || c.path.is_some() && args.json().get(k).is_some_and(|v| !v.is_null())
+                    })
+            })
+        })
+    }
+    pub(crate) fn uses_origin(&self) -> bool {
+        self.uses("browser_cdp", "origin")
     }
     pub fn is_current(&self, active: &Self) -> bool {
         !self.expired()
@@ -449,6 +540,7 @@ fn excluded_apps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CaptureFilter
     #[serde(default, deny_unknown_fields)]
     struct Fields {
         password_managers: bool,
+        #[serde(alias = "excluded_bundle_ids", alias = "excludedBundleIds")]
         exclude_bundle_ids: Vec<String>,
         exclude_pids: Vec<u32>,
     }

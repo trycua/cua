@@ -5,7 +5,7 @@ description: Restrict tools, delivery and apps with a JSON policy. Review reques
 
 ## Set the limits
 
-The driver checks each call against three independent JSON documents. The
+The driver checks each call against three independent policies. The
 administrator supplies `CUA_DRIVER_MANAGED_POLICY_FILE` at launch. The user
 can edit `CUA_DRIVER_POLICY_FILE` while the daemon runs. The SDK can change
 its own client policy with `set_policy`. A missing setting adds no limit.
@@ -41,7 +41,11 @@ shortest applicable limits apply. `delivery` can be `background` or
 `foreground`. Omit it to match either. For tools that take a nested `target`,
 match that argument as a complete JSON value. A rule can also check
 `min`, `max`, `max_length`, `pattern` or array `items`. An argument must be
-present unless its constraint has `"optional": true`.
+present unless its constraint has `"optional": true`. Set `"not": true` to
+invert the checks for a present value. For a file argument, a `path`
+constraint can specify `allowed` files or directories, `deny` prefixes and
+`write` to permit a new file in an existing directory. The driver checks
+both the requested path and its real location.
 
 Use `"tool": "*"` for a catch-all. Put it last. An empty `rules` array
 denies every tool. Only include a final allow if you intend to allow all
@@ -184,11 +188,21 @@ request is refused. You can't combine `include_menu_bar` with
 
 ## Update older launchers
 
-The CLI still accepts `--permission-mode`, `--capability-manifest`,
-`--approve-capability-manifest` and `--dangerously-bypass-approvals`.
-It converts approved tool lists and lifetime limits into the managed policy
-at startup. A bounded launch requires both time limits. Convert resource
-selectors to explicit JSON argument constraints before upgrading. The CLI
-rejects unsupported fields so a conversion cannot silently drop restrictions.
-Use JSON for both policy file variables. Replace older YAML or Rego policies
-before starting the new daemon.
+You can keep using the 0.91.1 YAML policy format in `CUA_DRIVER_POLICY_FILE`
+and `CUA_DRIVER_MANAGED_POLICY_FILE`. Both also accept flat JSON and version
+3 capability manifests. The driver converts older lists to rules in
+`deny`, `ask`, then `allow` order. Resource restrictions take precedence
+over every matching tool entry, including `*`. A missing resource grant
+stays denied. Unknown fields and malformed restrictions fail loading.
+Convert Rego policies before upgrading.
+
+Launchers can keep passing `--capability-manifest` with
+`--approve-capability-manifest`. The approved file limits even an
+`unrestricted` launch with `--dangerously-bypass-approvals`. A bounded
+launch requires both time limits. A manifest uses durations such as
+`expires_after: 1h` and `idle_timeout: 10m`. A flat policy uses `ttl` and
+`idle_timeout` in seconds.
+
+For launchers that only forward version 3 documents in unrestricted mode,
+including Hermes, add `"version": 3` to the top level of the flat JSON
+policy. This optional field leaves first-match rule order unchanged.

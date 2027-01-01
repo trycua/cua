@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use cua_driver_testkit::RawDriver;
+use cua_driver_testkit::{Driver, McpDriver, RawDriver, ToolResponse};
 use serde_json::json;
 
 #[test]
@@ -166,5 +166,113 @@ fn damaged_exclusion_document_stops_pixels_and_input_on_an_open_mcp_connection()
         }
         // A read-only recovery signal remains available.
         assert!(call("screen_lock", json!({}))["structuredContent"]["state"].is_string());
+    }
+}
+
+fn denied(reply: ToolResponse) {
+    assert!(reply.is_error(), "{}", reply.raw);
+    let data = reply.structured();
+    assert_eq!(
+        data.get("refusal").unwrap_or(data)["code"],
+        "permission_denied",
+        "{}",
+        reply.raw
+    );
+}
+
+#[test]
+fn approved_files_remain_ceilings_on_both_launch_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("launch.yaml");
+    let session = json!({"session":"upgrade"});
+    let start = |mode, source: &str| {
+        std::fs::write(&path, source).unwrap();
+        let mut driver = McpDriver::spawn_with_env(&[
+            ("CUA_DRIVER_PERMISSION_MODE", mode),
+            (
+                "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS",
+                if mode == "unrestricted" { "1" } else { "0" },
+            ),
+            (
+                "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
+                path.to_str().unwrap(),
+            ),
+            ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
+        ])
+        .expect("start isolated daemon with approved file");
+        let reply = driver.call("start_session", session.clone());
+        assert!(!reply.is_error(), "{mode}: {}", reply.raw);
+        driver
+    };
+    for mode in ["bounded", "unrestricted"] {
+        // The two resource examples from the 0.91.1 permissions guide.
+        for source in [
+            include_str!("fixtures/permissions/editor.yaml"),
+            include_str!("fixtures/permissions/browser.yaml"),
+            r#"{"version":3,"ttl":60,"idle_timeout":30,"rules":[{"tool":"start_session","decision":"allow"}]}"#,
+        ] {
+            let mut driver = start(
+                mode,
+                &source.replace("/data/", if cfg!(windows) { "C:/data/" } else { "/data/" }),
+            );
+            denied(driver.call("get_config", session.clone()));
+            denied(driver.call(
+                "launch_app",
+                json!({"session":"upgrade","bundle_id":"org.example.Unlisted"}),
+            ));
+            denied(driver.call(
+                "get_desktop_state",
+                json!({"session":"upgrade","metadata_only":"display"}),
+            ));
+        }
+        let mut driver = start(
+            mode,
+            r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+resources: {desktop: {display: false}}
+allow:
+  tools: [{tool: start_session, constraints: {session: {allowed: [upgrade]}}}]
+  rules: [{tool: '*', constraints: {session: {pattern: '^upgrade$'}}}]
+deny:
+  rules: [{tool: list_sessions, constraints: {session: {allowed: [upgrade]}}}]
+"#,
+        );
+        let ok = driver.call("get_config", session.clone());
+        assert!(!ok.is_error(), "{}", ok.raw);
+        denied(driver.call("start_session", json!({"session":"other"})));
+        denied(driver.call("get_config", json!({"session":"other"})));
+        denied(driver.call("list_sessions", session.clone()));
+        denied(driver.call(
+            "get_desktop_state",
+            json!({"session":"upgrade","metadata_only":"display"}),
+        ));
+    }
+}
+
+#[test]
+fn legacy_yaml_floors_apply_immediately_to_the_same_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.yaml");
+    for key in ["CUA_DRIVER_POLICY_FILE", "CUA_DRIVER_MANAGED_POLICY_FILE"] {
+        std::fs::write(&path, include_str!("fixtures/permissions/policy.yaml")).unwrap();
+        let mut driver = McpDriver::spawn_with_env(&[(key, path.to_str().unwrap())]).unwrap();
+        let call = |driver: &mut McpDriver| driver.call("get_config", json!({}));
+        let denied_launch = |driver: &mut McpDriver| {
+            denied(driver.call("launch_app", json!({"bundle_id":"org.example.Unlisted"})))
+        };
+        denied_launch(&mut driver);
+        denied(call(&mut driver));
+        std::fs::write(&path, "allow: [get_config]\ndeny: [launch_app]").unwrap();
+        let reply = call(&mut driver);
+        if key == "CUA_DRIVER_POLICY_FILE" {
+            assert!(!reply.is_error(), "{}", reply.raw);
+            std::fs::write(&path, "allow: ['*']\ndeny: [get_config, launch_app]").unwrap();
+            denied(call(&mut driver));
+        } else {
+            denied(reply);
+        }
+        denied_launch(&mut driver);
     }
 }

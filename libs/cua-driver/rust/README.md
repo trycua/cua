@@ -210,22 +210,15 @@ again before retrying. A native reference cannot be used as a CDP target.
 
 ## Permission Policies
 
-Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce restrictions on all
-tool calls from MCP and CLI clients. An allowlist denies unlisted tools.
-Supported paths include the following.
+Set `CUA_DRIVER_POLICY_FILE` to a flat JSON policy or an existing YAML
+policy. The daemon reloads this file before each call. Set
+`CUA_DRIVER_MANAGED_POLICY_FILE` for limits fixed at startup. A configured
+file that is missing or invalid blocks startup. An invalid edit to the user
+file blocks calls until it is repaired.
 
-- `.yaml` / `.yml` / `.json` for a single policy document.
-- `.rego`: a single Rego policy file.
-- A directory: all top-level `.rego` files are loaded in sorted order.
-
-If `CUA_DRIVER_POLICY_FILE` is **unset**, the driver keeps its
-backward-compatible behavior with no policy enforcement. If it is **set to a
-path that does not exist, or that fails to load**, startup is a hard error: the
-daemon refuses to expose an action endpoint rather than silently running
-unconstrained.
-
-YAML policies allow unconstrained tools through `allow.tools`, constrained
-calls through `allow.rules`, and explicit overrides through `deny.tools`:
+An existing YAML allowlist denies unlisted tools. The example below checks
+`deny.tools` first, allows names in `allow.tools`, then checks the argument
+constraints in `allow.rules`.
 
 ```yaml
 allow:
@@ -245,7 +238,3 @@ allow:
 deny:
   tools: [kill_app, browser_cdp]
 ```
-
-Rego policies must expose a boolean rule at `data.cua.policy.allow`. The input
-shape is `{ "server": "cua-driver", "tool": <name>, "arguments": <object> }`.
-Regorus evaluates policies inside the daemon; no OPA service is required.

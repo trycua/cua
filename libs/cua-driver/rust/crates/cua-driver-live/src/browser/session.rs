@@ -450,8 +450,9 @@ impl Live {
     ) -> Value {
         let here = |page: &&Attached| Some(page.window_id) == window && page.is(pid);
         let attached = self.browser.attached.as_ref().filter(here);
-        let anchor =
-            json!({"pid":pid, "window_id":window, "session":self.driver.transport.as_deref()});
+        let profile = profile.filter(|path| path.to_str().is_some());
+        let anchor = json!({"pid":pid, "window_id":window,
+            "session":self.driver.transport.as_deref(), "profile_dir":profile});
         let status = match attached {
             Some(_) => "attached",
             None => access.status(class, anchor, self.driver.foreground),
@@ -896,6 +897,38 @@ mod tests {
         access.prepare = false;
         assert!(!access.can_launch_isolated());
         assert_eq!(status(&access, "/opt/google/chrome"), "unavailable");
+    }
+
+    #[test]
+    fn excluded_profiles_are_never_marked_for_endpoint_discovery() {
+        let access = Access::new(Arc::default(), "client", true);
+        let dir = tempfile::tempdir().unwrap();
+        let excluded = dir.path().join("private");
+        let allowed = dir.path().join("public");
+        for profile in [&allowed, &excluded] {
+            std::fs::create_dir(profile).unwrap();
+        }
+        let policy = dir.path().join("manifest");
+        let manifest = json!({"version":3,"allow":["*"],"resources":{
+            "browser":{"existing_profiles":[{"pid":42,"window_id":7}]},
+            "files":{"deny":[excluded]}}});
+        std::fs::write(&policy, manifest.to_string()).unwrap();
+        access
+            .client
+            .set_policy(Policy::from_file(&policy).unwrap());
+        access
+            .client
+            .grant(GrantScope::All, None, GrantSource::Startup)
+            .unwrap();
+        let status = |profile: &Path| {
+            access.status(
+                &class("/opt/google/chrome"),
+                json!({"pid":42,"window_id":7,"profile_dir":profile}),
+                false,
+            )
+        };
+        assert_eq!(status(&allowed), "endpoint_required");
+        assert_eq!(status(&excluded), "unavailable");
     }
 
     #[test]

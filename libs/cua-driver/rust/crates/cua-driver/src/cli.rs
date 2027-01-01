@@ -724,7 +724,7 @@ mod tests {
                 p.unwrap()
             })
         };
-        let lists = "expires_after: 1h\nidle_timeout: 10m\nresources: {}\ndeny: [click]\nask: [hover]\nallow:\n  tools: [click, hover, list_apps]\n";
+        let lists = "expires_after: 1h\nidle_timeout: 10m\nresources: {desktop: {display: true}}\ndeny: [click]\nask: [hover]\nallow:\n  tools: [click, hover, list_apps]\n";
         for version in [
             "version: 1\nmode: bounded",
             "version: 2\nmode: bounded",

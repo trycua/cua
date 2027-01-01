@@ -10,7 +10,7 @@ use clap::error::{ContextKind, ContextValue};
 use clap::{value_parser, Args, Parser, Subcommand};
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
 use cua_driver_core::ipc::lanes::LiveGrant as Grant;
-use cua_driver_core::policy::{self, Decision, Policy, Rule};
+use cua_driver_core::policy::{self, Policy};
 use cursor_overlay::CursorConfig;
 use std::path::PathBuf;
 
@@ -648,7 +648,7 @@ pub struct ServeOptions {
     /// Acknowledge an older unrestricted launch. Managed and user policy still apply.
     #[arg(long)]
     pub dangerously_bypass_approvals: bool,
-    /// Path to a flat policy or a legacy tool list. Required for bounded launches.
+    /// Path to a flat policy or a legacy capability manifest. Required for bounded launches.
     #[arg(long, value_name = "PATH")]
     pub capability_manifest: Option<String>,
     /// Trusted-launcher confirmation that the exact capability manifest was
@@ -708,7 +708,16 @@ impl ServeOptions {
             _ => bail!("unknown permission mode {mode}"),
         }
         let policy = match (path.as_deref(), approved) {
-            (Some(path), true) => Some(read_policy(path, mode)?),
+            (Some(path), true) => {
+                let bounded = mode == "bounded";
+                let p = Policy::from_approved_file(path.as_ref(), bounded)
+                    .map_err(anyhow::Error::msg)?;
+                ensure!(
+                    !bounded || p.ttl.is_some() && p.idle_timeout.is_some(),
+                    "bounded requires capability manifest expires_after and idle_timeout"
+                );
+                Some(p)
+            }
             (None, false) if mode != "bounded" => None,
             (Some(_), false) => bail!("this launch requires --approve-capability-manifest"),
             _ => bail!("this launch requires --capability-manifest"),
@@ -719,74 +728,6 @@ impl ServeOptions {
         policy::validate_configured_policy()?;
         Ok((policy, bypass || !self.grants.is_empty()))
     }
-}
-
-/// Only plain tool lists have a lossless translation. Never discard a
-/// resource restriction from an older document.
-fn read_policy(path: &str, mode: &str) -> anyhow::Result<Policy> {
-    use anyhow::{ensure, Context, Error};
-    let text = std::fs::read_to_string(path)?;
-    // YAML mappings reject duplicate keys before conversion to JSON.
-    let mut doc = serde_json::to_value(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text)?)?;
-    let map = doc.as_object_mut().context("expected a policy document")?;
-    let mut policy = Policy::default();
-    if map.contains_key("rules") {
-        policy = Policy::parse(&text).map_err(Error::msg)?;
-    } else {
-        let version = map.remove("version").and_then(|v| v.as_u64());
-        match (version, map.remove("mode")) {
-            (Some(1 | 2), Some(v)) if mode == "bounded" && v == mode => {}
-            (Some(3), None) => {}
-            _ => anyhow::bail!("unsupported capability manifest version or mode"),
-        }
-        ensure!(
-            map.remove("resources")
-                .is_none_or(|v| v == serde_json::json!({})),
-            "translate resource selectors to flat policy constraints"
-        );
-        for (key, decision) in [
-            ("deny", Decision::Deny),
-            ("ask", Decision::Ask),
-            ("allow", Decision::Allow),
-        ] {
-            let Some(mut list) = map.remove(key) else {
-                continue;
-            };
-            if let Some(section) = list.as_object_mut() {
-                ensure!(section.len() == 1, "expected only tools in {key}");
-                list = section.remove("tools").context("expected a tools list")?;
-            }
-            for tool in serde_json::from_value::<Vec<String>>(list)? {
-                ensure!(
-                    !tool.trim().is_empty() && tool != "*",
-                    "expected a tool name"
-                );
-                policy.rules.push(Rule::new(tool, decision));
-            }
-        }
-        let mut seconds = |key| -> anyhow::Result<_> {
-            map.remove(key)
-                .map(|v| {
-                    let raw = v.as_str().context("expected a duration")?;
-                    Ok(policy::parse_grant_ttl(raw).map_err(Error::msg)?.as_secs())
-                })
-                .transpose()
-        };
-        policy.ttl = seconds("expires_after")?;
-        policy.idle_timeout = seconds("idle_timeout")?;
-        ensure!(map.is_empty(), "unsupported capability manifest fields");
-        ensure!(
-            policy
-                .idle_timeout
-                .zip(policy.ttl)
-                .is_none_or(|(i, t)| i <= t),
-            "invalid manifest lifetime"
-        );
-    }
-    if mode == "bounded" && (policy.ttl.is_none() || policy.idle_timeout.is_none()) {
-        anyhow::bail!("bounded requires capability manifest expires_after and idle_timeout")
-    }
-    Ok(policy)
 }
 
 /// Where a `serve` authorization option passed to `mcp` belongs. `mcp` cannot

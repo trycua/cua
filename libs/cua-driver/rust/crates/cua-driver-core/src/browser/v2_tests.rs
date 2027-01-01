@@ -1149,6 +1149,52 @@ async fn a_policy_confines_the_window_and_the_origins() {
     assert_eq!(f.calls("Accessibility.getFullAXTree"), 1);
 }
 
+#[tokio::test]
+async fn translated_origins_check_the_live_tab_and_destination() {
+    let nested = r#"
+version: 3
+allow: [browser_prepare, get_browser_state, browser_cdp]
+resources:
+  browser:
+    existing_profiles: [{pid: 41, window_id: 7}]
+    origins: [https://a.test]
+  desktop: {display: false}
+"#;
+    for source in [
+        nested.to_owned(),
+        nested.replace("    origins:", "  origins:"),
+    ] {
+        let f = fixture(CHROME, |_, _| {}).await;
+        let scoped = Scoped::new(&f);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), source).unwrap();
+        scoped
+            .registry
+            .set_policy(Policy::from_file(file.path()).unwrap());
+        scoped
+            .registry
+            .permissions
+            .local
+            .grant(GrantScope::All, None, GrantSource::Live)
+            .unwrap();
+        let refused = scoped.prepare(8).await;
+        assert_eq!(refused["refusal"]["code"], "permission_denied", "{refused}");
+        let read = scoped.read().await;
+        let ok = scoped.call("browser_cdp", read.clone()).await;
+        assert_eq!(ok["status"], "ok", "{ok}");
+        let mut navigate = read.clone();
+        navigate["method"] = json!("Page.navigate");
+        navigate["params"] = json!({"url":"https://a.test.evil.example/"});
+        let refused = scoped.call("browser_cdp", navigate).await;
+        assert_eq!(refused["refusal"]["code"], "permission_denied", "{refused}");
+        assert_eq!(f.calls("Page.navigate"), 0);
+        f.browser.lock().unwrap().url = "https://outside.test/".into();
+        let refused = scoped.call("browser_cdp", read).await;
+        assert_eq!(refused["refusal"]["code"], "permission_denied", "{refused}");
+        assert_eq!(f.calls("Accessibility.getFullAXTree"), 1);
+    }
+}
+
 /// The dispatcher approves a command before the command's turn comes.
 #[tokio::test]
 async fn a_tab_that_left_its_origins_while_a_command_waited_is_refused() {

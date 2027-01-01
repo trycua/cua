@@ -44,6 +44,7 @@ type CaptureRecordingHook = Arc<dyn Fn(&ShotRecorder) -> ShotRead + Send + Sync>
 
 pub(crate) struct Desktop {
     browser: Option<native_browser::Fixture>,
+    pub executable: Option<&'static str>,
     pub generation: std::sync::atomic::AtomicU64,
     pub displays: Mutex<Display>,
     locked: bool,
@@ -70,6 +71,7 @@ impl Default for Desktop {
     fn default() -> Self {
         Self {
             browser: None,
+            executable: None,
             generation: Default::default(),
             displays: Mutex::new(Display {
                 width: 8,
@@ -297,11 +299,14 @@ impl<const OS: char> Os for Fake<OS> {
         Some(crate::browser::ProcessFingerprint {
             pid,
             start_time: Some(self.0.generation.load(std::sync::atomic::Ordering::Acquire)),
-            executable: None,
+            executable: self.0.executable.map(str::to_owned),
         })
     }
     fn applications(&self) -> AppList {
-        assert!(self.0.browser.is_some(), "unexpected inventory read");
+        assert!(
+            self.0.browser.is_some() || self.0.executable.is_some(),
+            "unexpected inventory read"
+        );
         Vec::new()
     }
     fn browser_tabs(

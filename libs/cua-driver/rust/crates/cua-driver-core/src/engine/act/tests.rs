@@ -1259,6 +1259,157 @@ pub(crate) async fn button(
 }
 
 #[tokio::test]
+async fn approved_app_rules_bind_the_resolved_recipient() {
+    let mut screen = Screen::default();
+    screen.executable = Some("/usr/bin/example-editor");
+    let desk = Fake::on(screen);
+    let driver = with_tools(&desk, &[Operation::Click, Operation::Launch]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("policy.yaml");
+    let policy = |exe| {
+        let doc = json!({
+            "version":3, "expires_after":"8h", "idle_timeout":"30m",
+            "allow":{"tools":["click","launch_app"]},
+            "resources":{
+                "apps":[{"executable":exe,"launch":true,"windows":"all","terminate":"driver_launched"}],
+                "desktop":{"display":false}
+            }
+        });
+        std::fs::write(&file, doc.to_string()).unwrap();
+        crate::Policy::from_file(&file).unwrap()
+    };
+    let session = driver.session(policy("/usr/bin/example-editor"));
+    let click = json!({"pid":4,"window_id":9,"x":2,"y":3});
+    let launch = json!({"launch_path":"/usr/bin/example-editor"});
+    for (tool, args) in [("launch_app", launch.clone()), ("click", click.clone())] {
+        let ok = call(&session, tool, args).await;
+        assert_ne!(ok.is_error, Some(true), "{ok:?}");
+    }
+    assert!(!steps(&desk).is_empty());
+    let fail = |reply: crate::protocol::ToolResult| {
+        assert_eq!(
+            reply.structured_content.as_ref().unwrap()["refusal"]["code"],
+            "permission_denied",
+            "{reply:?}"
+        );
+    };
+    for extra in [
+        json!({"bundle_id":"org.example.Other"}),
+        json!({"launch_path":"/other"}),
+        json!({"additional_arguments":["--other"]}),
+    ] {
+        let mut bad = launch.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        fail(call(&session, "launch_app", bad).await);
+    }
+    session.set_policy(policy("/some/other/app"));
+    fail(call(&session, "click", click).await);
+    assert!(steps(&desk).is_empty());
+}
+
+#[tokio::test]
+async fn approved_paths_check_both_the_request_and_the_filesystem() {
+    let (_, driver) = monitor_desktop();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let output = root.join("images");
+    std::fs::create_dir(&output).unwrap();
+    let file = root.join("policy.yaml");
+    let denied = output.join("private");
+    let files =
+        json!({"write":[{"dir":output,"recursive":true}],"read":[{"dir":output}],"deny":[denied]});
+    let bad = vec![
+        denied.clone(),
+        output.join("../escape.png"),
+        root.join("outside.png"),
+    ];
+    #[cfg(unix)]
+    let (files, bad) = {
+        use std::os::unix::fs::symlink;
+        let (mut files, mut bad) = (files, bad);
+        symlink(&root, output.join("link")).unwrap();
+        symlink(root.join("missing.png"), output.join("broken")).unwrap();
+        symlink(&output, root.join("alias")).unwrap();
+        files["deny"] = json!([root.join("alias/private")]);
+        bad.extend([output.join("link/escape.png"), output.join("broken")]);
+        (files, bad)
+    };
+    for alias in ["files", "paths"] {
+        let doc = json!({"version":3,"allow":["get_desktop_state", "clipboard_write"],
+            "resources":{"desktop":{"display":true},(alias):files,
+              "clipboard":{"system_clipboard":{"content_kind":["file_url"]}}}});
+        std::fs::write(&file, doc.to_string()).unwrap();
+        let policy = crate::Policy::from_file(&file).unwrap();
+        let session = driver.session(policy.clone());
+        let shot = |path: &std::path::Path| {
+            call(
+                &session,
+                "get_desktop_state",
+                json!({"screenshot_out_file":path}),
+            )
+        };
+        let path = output.join(format!("{alias}.png"));
+        let ok = shot(&path).await;
+        assert_ne!(ok.is_error, Some(true), "{ok:?}");
+        assert!(path.is_file());
+        let read = |file| policy.decision("clipboard_write", &json!({"file_path":file}));
+        assert_eq!(read(&path), crate::Decision::Allow);
+        assert_eq!(read(&file), crate::Decision::Deny);
+        for path in &bad {
+            let reply = shot(path).await;
+            assert_eq!(
+                reply.structured_content.as_ref().unwrap()["refusal"]["code"],
+                "permission_denied",
+                "{path:?}: {reply:?}"
+            );
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approval_cannot_follow_a_redirected_output_directory() {
+    use crate::driver::{AskReply, AskRequest, PermissionUI};
+    use std::{os::unix::fs::symlink, path::PathBuf};
+    struct Redirect(PathBuf);
+    #[async_trait::async_trait]
+    impl PermissionUI for Redirect {
+        async fn show_prompt(&self, _: AskRequest) -> AskReply {
+            std::fs::remove_dir(&self.0).unwrap();
+            symlink(self.0.parent().unwrap().parent().unwrap(), &self.0).unwrap();
+            AskReply::AllowFor { ttl_ms: 60_000 }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let output = root.join("images");
+    let child = output.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let doc = json!({"version":3, "ask":["get_desktop_state"],
+        "resources":{"desktop":{"display":true}, "files":{"write":[{"dir":output,"recursive":true}]}}});
+    let file = root.join("policy.json");
+    std::fs::write(&file, doc.to_string()).unwrap();
+    let (_, mut driver) = monitor_desktop();
+    Arc::get_mut(&mut driver).unwrap().services.ui = Some(Arc::new(Redirect(child.clone())));
+    let session = driver.session(crate::Policy::from_file(&file).unwrap());
+    let reply = call(
+        &session,
+        "get_desktop_state",
+        json!({"screenshot_out_file":child.join("redirected.png")}),
+    )
+    .await;
+    assert!(child.is_symlink());
+    assert_eq!(
+        reply.structured_content.unwrap()["refusal"]["code"],
+        "permission_denied"
+    );
+    assert!(!root.join("redirected.png").exists());
+}
+
+#[tokio::test]
 async fn denied_click_coordinates_take_precedence_over_missing_scope() {
     let desk = os(Acts::default());
     let policy = crate::Policy::parse(

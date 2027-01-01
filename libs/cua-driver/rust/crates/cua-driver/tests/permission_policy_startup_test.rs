@@ -177,7 +177,7 @@ fn serve_refuses_invalid_authorization_before_bind() {
                 "--approve-capability-manifest",
             ],
             &[],
-            "translate resource selectors to flat policy constraints",
+            "expected a list for files.deny",
         ),
         (
             &[

@@ -425,7 +425,7 @@
     },
     {
      "default_value": null,
-     "help": "Path to a flat policy or a legacy tool list. Required for bounded launches",
+     "help": "Path to a flat policy or a legacy capability manifest. Required for bounded launches",
      "hidden": false,
      "is_optional": true,
      "name": "capability-manifest",

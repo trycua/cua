@@ -536,7 +536,9 @@ class EnvTransport(Transport):
         return self._native_sandbox
 
     async def native_service(self, name: str) -> Any:
-        if self._delegate is not None:
+        # Ports and services are the SDK's, with or without cua-spacesd; the
+        # fallback has them only when there is no SDK handle.
+        if self._delegate is not None and self._native_sandbox is None:
             return await self._delegate.native_service(name)
         if self._native_sandbox is None and self._factory is None and self._url:
             self._native_sandbox = await _connect_url(self._url, self._token)
@@ -545,9 +547,10 @@ class EnvTransport(Transport):
         return self._native_sandbox.service(name)
 
     async def forward_tunnel(self, sandbox_port: int | str) -> "TunnelInfo":
-        if self._delegate is not None:
+        is_port = isinstance(sandbox_port, int)
+        if self._delegate is not None and (self._native_sandbox is None or not is_port):
             return await self._delegate.forward_tunnel(sandbox_port)
-        if not isinstance(sandbox_port, int):
+        if not is_port:
             raise ValueError("only numeric TCP ports can be forwarded")
         if self._native_sandbox is None and self._factory is None and self._url:
             # A url= sandbox: the SDK forwards over the spacesd's /tunnel
@@ -585,12 +588,12 @@ class EnvTransport(Transport):
         return info
 
     async def close_tunnel(self, info: "TunnelInfo") -> None:
-        if self._delegate is not None:
-            await self._delegate.close_tunnel(info)
-            return
+        # By who opened it: the fallback may have taken over since.
         _info, forward = self._forwards.pop(id(info), (None, None))
         if forward is not None:
             await forward.close()
+        elif self._delegate is not None:
+            await self._delegate.close_tunnel(info)
 
     # ── PTY sessions (ProcessService) ────────────────────────────────────
 

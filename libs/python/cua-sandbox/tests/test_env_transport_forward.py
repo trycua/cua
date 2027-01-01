@@ -8,9 +8,14 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from cua_sandbox._sdk import SpacesdNotAvailable
+from cua_sandbox.interfaces.tunnel import TunnelInfo
+from cua_sandbox.sandbox import Sandbox
 from cua_sandbox.transport import env as env_module
+from cua_sandbox.transport.base import Transport
 from cua_sandbox.transport.env import EnvTransport
 
 
@@ -126,8 +131,6 @@ async def test_a_terminal_that_opens_during_a_disconnect_is_detached():
 
 
 async def test_a_url_sandbox_answers_service_requests(monkeypatch):
-    from types import SimpleNamespace
-
     class Service:
         async def request(self, method, path, body, timeout_ms, headers=None):
             return SimpleNamespace(status=204, headers=[], body=b"")
@@ -139,3 +142,112 @@ async def test_a_url_sandbox_answers_service_requests(monkeypatch):
     transport = EnvTransport(url="http://10.0.0.5:3211")
     response = await transport.request_service("web", method="GET", path="/")
     assert response.status_code == 204
+
+
+class _AgentlessFallback(Transport):
+    """Shell and screen only, like the QMP, VNC and Lume fallbacks."""
+
+    async def connect(self):
+        pass
+
+    async def disconnect(self):
+        pass
+
+    async def send(self, action, **params):
+        return {"stdout": "", "stderr": "", "returncode": 0}
+
+    async def screenshot(self, format="png", quality=95):
+        return b"\x89PNG"
+
+    async def get_screen_size(self):
+        return {"width": 800, "height": 600}
+
+    async def get_environment(self):
+        return "linux"
+
+
+class _SdkHandle:
+    """A local SDK sandbox without cua-spacesd, serving a web page and noVNC."""
+
+    def __init__(self):
+        self.forwards = []
+
+    def info(self):
+        return SimpleNamespace(endpoints={}, services={"web": 8000, "novnc": 6080})
+
+    async def forward(self, port):
+        self.forwards.append(_Forward(f"127.0.0.1:{40000 + len(self.forwards)}"))
+        return self.forwards[-1]
+
+    def service(self, name):
+        async def request(method, path, body, timeout_ms, headers=None):
+            return SimpleNamespace(status=200, headers=[], body=name.encode())
+
+        async def url():
+            return f"http://127.0.0.1:50000/{name}"
+
+        async def mcp_config(path):
+            return SimpleNamespace(url=f"http://127.0.0.1:50000{path}", headers=[])
+
+        return SimpleNamespace(request=request, url=url, mcp_config=mcp_config)
+
+
+def _sandbox_without_spacesd(fallback=None, handle=None):
+    async def no_spacesd():
+        raise SpacesdNotAvailable("no driver")
+
+    transport = EnvTransport(
+        env_factory=no_spacesd,
+        fallback=fallback or _AgentlessFallback(),
+        native_sandbox=handle,
+    )
+    return Sandbox(transport, name="plain", _telemetry_enabled=False)
+
+
+async def test_tunnels_still_open_once_the_fallback_drives_the_sandbox():
+    handle = _SdkHandle()
+    sb = _sandbox_without_spacesd(handle=handle)
+    await sb.shell.run("python3 -m http.server 8000 &")
+
+    async with sb.tunnel.forward(8000) as tunnel:
+        assert (tunnel.host, tunnel.port, tunnel.sandbox_port) == ("127.0.0.1", 40000, 8000)
+        assert not handle.forwards[0].closed
+    assert handle.forwards[0].closed
+
+
+async def test_a_tunnel_opened_before_the_fallback_took_over_is_closed():
+    handle = _SdkHandle()
+    sb = _sandbox_without_spacesd(handle=handle)
+
+    async with sb.tunnel.forward(8000):
+        await sb.screenshot()
+    assert handle.forwards[0].closed
+    assert not sb._transport._forwards
+
+
+async def test_services_still_answer_once_the_fallback_drives_the_sandbox():
+    sb = _sandbox_without_spacesd(handle=_SdkHandle())
+    await sb.screenshot()
+
+    response = await sb.services.request("web", method="GET", path="/")
+    assert (response.status_code, response.content) == (200, b"web")
+    assert await sb.mcp_config("web") == {"url": "http://127.0.0.1:50000/mcp", "headers": {}}
+    assert (await sb.get_display_url()).startswith("http://127.0.0.1:50000/novnc/vnc.html")
+
+
+@pytest.mark.parametrize("handle, port", [(None, 8000), (_SdkHandle(), "devtools_remote")])
+async def test_what_the_sdk_cannot_forward_goes_to_the_fallback(handle, port):
+    closed = []
+
+    class Forwards(_AgentlessFallback):
+        async def forward_tunnel(self, sandbox_port):
+            return TunnelInfo("localhost", 41000, sandbox_port)
+
+        async def close_tunnel(self, info):
+            closed.append(info.sandbox_port)
+
+    sb = _sandbox_without_spacesd(Forwards(), handle)
+    await sb.screenshot()
+    async with sb.tunnel.forward(port) as tunnel:
+        assert tunnel.port == 41000
+    assert closed == [port]

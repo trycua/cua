@@ -2859,6 +2859,11 @@ uint64_t uniffi_cua_sdk_fn_method_spacesdclient_download(uint64_t ptr, RustBuffe
 uint64_t uniffi_cua_sdk_fn_method_spacesdclient_download_file(uint64_t ptr, RustBuffer path, RustBuffer local_path, RustBuffer user
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CUA_SDK_FN_METHOD_SPACESDCLIENT_DOWNLOAD_RANGE
+#define UNIFFI_FFIDEF_UNIFFI_CUA_SDK_FN_METHOD_SPACESDCLIENT_DOWNLOAD_RANGE
+uint64_t uniffi_cua_sdk_fn_method_spacesdclient_download_range(uint64_t ptr, RustBuffer path, uint64_t offset, RustBuffer length, RustBuffer user
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CUA_SDK_FN_METHOD_SPACESDCLIENT_DRAG
 #define UNIFFI_FFIDEF_UNIFFI_CUA_SDK_FN_METHOD_SPACESDCLIENT_DRAG
 uint64_t uniffi_cua_sdk_fn_method_spacesdclient_drag(uint64_t ptr, double from_x, double from_y, double to_x, double to_y
@@ -6539,6 +6544,12 @@ uint16_t uniffi_cua_sdk_checksum_method_spacesdclient_download(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CUA_SDK_CHECKSUM_METHOD_SPACESDCLIENT_DOWNLOAD_FILE
 #define UNIFFI_FFIDEF_UNIFFI_CUA_SDK_CHECKSUM_METHOD_SPACESDCLIENT_DOWNLOAD_FILE
 uint16_t uniffi_cua_sdk_checksum_method_spacesdclient_download_file(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CUA_SDK_CHECKSUM_METHOD_SPACESDCLIENT_DOWNLOAD_RANGE
+#define UNIFFI_FFIDEF_UNIFFI_CUA_SDK_CHECKSUM_METHOD_SPACESDCLIENT_DOWNLOAD_RANGE
+uint16_t uniffi_cua_sdk_checksum_method_spacesdclient_download_range(void
 
 );
 #endif

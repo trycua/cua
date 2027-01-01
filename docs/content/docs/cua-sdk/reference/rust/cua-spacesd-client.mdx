@@ -1202,6 +1202,8 @@ impl SpacesdClient {
   async fn upload(&self, path: &str, source: impl Into<UploadSource>, options: UploadOptions) -> Result<UploadResult>;
   async fn download(&self, path: &str) -> Result<Bytes>;
   async fn download_vec(&self, path: &str) -> Result<Vec<u8>>;
+  async fn download_vec_with(&self, path: &str, options: DownloadOptions) -> Result<Vec<u8>>;
+  async fn download_range(&self, path: &str, offset: u64, length: Option<u64>, run_as: Option<&str>) -> Result<Vec<u8>>;
   async fn download_to_file(&self, path: &str, local: &Path, options: DownloadOptions) -> Result<DownloadResult>;
   async fn download_under(&self, path: &str, root: &Path, rel: &str, options: DownloadOptions) -> Result<DownloadResult>;
   async fn download_with<S: DownloadSink>(&self, path: &str, options: DownloadOptions, sink: &mut S) -> Result<DownloadResult>;

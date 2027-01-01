@@ -145,9 +145,21 @@ class FakeEnv:
         return SimpleNamespace(size=len(data), sha256="", resumes=0)
 
     async def download(self, path: str) -> bytes:
+        self._record("download", path)
         if path not in self.files:
             raise FileNotFoundError(path)
         return self.files[path]
+
+    async def download_range(
+        self, path: str, offset: int, length: Optional[int] = None, user: Optional[str] = None
+    ) -> bytes:
+        for bound in (offset, length or 0, offset + (length or 0)):
+            if not 0 <= bound < 2**64:  # the binding refuses it, or it would wrap
+                raise ValueError(f"u64 requires 0 <= value < {2**64}")
+        self._record("download_range", path, offset, length)
+        if path not in self.files:
+            raise FileNotFoundError(path)
+        return self.files[path][offset : None if length is None else offset + length]
 
     async def stat(self, path: str) -> Any:
         if path in self.files:
@@ -172,6 +184,12 @@ class FakeEnv:
         self._record("remove", path, recursive)
         self.files.pop(path, None)
         self.dirs.discard(path)
+
+
+class OlderFakeEnv(FakeEnv):
+    """The client of a ``cua`` release that predates ``download_range``."""
+
+    download_range = None  # type: ignore[assignment]
 
 
 def _not_found(path: str) -> Exception:

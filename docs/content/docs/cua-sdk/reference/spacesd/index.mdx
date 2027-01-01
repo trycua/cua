@@ -92,6 +92,7 @@ Returned by [`Cua.spacesd`](/cua-sdk/reference/cua#cuaspacesd), [`Relay.connect`
 | [`double_click`](/cua-sdk/reference/spacesd/computer#spacesdclientdouble_click) | Double click. |
 | [`download`](/cua-sdk/reference/spacesd/files#spacesdclientdownload) | Downloads `path` into memory. |
 | [`download_file`](/cua-sdk/reference/spacesd/files#spacesdclientdownload_file) | Downloads `path` to a local file. |
+| [`download_range`](/cua-sdk/reference/spacesd/files#spacesdclientdownload_range) | Downloads `length` bytes of `path` from byte `offset` into memory (`None`: to the end), and only those: a range past the end of the file is cut short there, or empty. |
 | [`drag`](/cua-sdk/reference/spacesd/computer#spacesdclientdrag) | Drags with the left button. |
 | [`get_clipboard`](/cua-sdk/reference/spacesd/computer#spacesdclientget_clipboard) | Clipboard text. |
 | [`hotkey`](/cua-sdk/reference/spacesd/computer#spacesdclienthotkey) | Presses a chord (`["ctrl", "c"]`). |

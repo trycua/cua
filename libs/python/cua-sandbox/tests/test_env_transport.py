@@ -18,7 +18,7 @@ from cua_sandbox import Sandbox, SpacesdNotAvailable
 from cua_sandbox.transport.base import Transport
 from cua_sandbox.transport.env import EnvTransport, env_url, key_input
 
-from tests._fake_env import FakeEnv
+from tests._fake_env import FakeEnv, OlderFakeEnv
 
 
 def sandbox_with(env: FakeEnv, **kwargs) -> Sandbox:
@@ -262,6 +262,58 @@ async def test_file_contents_reach_the_sdk_without_base64(tmp_path, monkeypatch)
         with pytest.raises(TypeError):
             await sb.files.write_bytes("/tmp/blob", not_bytes)
     assert env.files["/tmp/blob"] == payload
+
+
+OFFSETS = (0, 1, 250, 256, 300, 2**64, -1, -6, -256, -300)
+LENGTHS = (None, 0, 1, 5, 256, 2**64, -1, -6, -300)
+
+
+@pytest.mark.parametrize("env_type", [FakeEnv, OlderFakeEnv])
+async def test_a_range_is_the_slice_of_the_file(env_type):
+    env = env_type()
+    sb = sandbox_with(env)
+    payload = bytes(range(256))
+    env.files["/tmp/blob"] = payload
+
+    for offset in OFFSETS:
+        for length in LENGTHS:
+            want = payload[offset : None if length is None else offset + length]
+            got = await sb.files.read_bytes("/tmp/blob", offset, length)
+            assert got == want, (offset, length)
+            with pytest.raises(FileNotFoundError):
+                await sb.files.read_bytes("/tmp/missing", offset, length)
+    with pytest.raises(TypeError):
+        await sb.files.read_bytes("/tmp/blob", "1")
+
+
+async def test_only_the_range_asked_for_is_downloaded():
+    env = FakeEnv()
+    sb = sandbox_with(env)
+    env.files["/tmp/blob"] = bytes(range(256))
+
+    await sb.files.read_bytes("/tmp/blob", 10, 5)
+    await sb.files.read_bytes("/tmp/blob", 10)
+    await sb._transport.send("read_bytes", path="/tmp/blob", offset=10, length=5)
+    assert env.calls == [
+        ("download_range", "/tmp/blob", 10, 5),
+        ("download_range", "/tmp/blob", 10, None),
+        ("download_range", "/tmp/blob", 10, 5),
+    ]
+    env.calls.clear()
+
+    # No range ends past the largest offset.
+    await sb.files.read_bytes("/tmp/blob", 10, 2**64 - 1)
+    await sb.files.read_bytes("/tmp/blob", 2**70, 5)
+    assert env.calls == [
+        ("download_range", "/tmp/blob", 10, 2**64 - 11),
+        ("download_range", "/tmp/blob", 2**64 - 1, 0),
+    ]
+    env.calls.clear()
+
+    # The whole file, and ranges that depend on its size: one read each.
+    for offset, length in ((0, None), (-6, None), (-6, 2), (10, -1)):
+        await sb.files.read_bytes("/tmp/blob", offset, length)
+    assert env.calls == [("download", "/tmp/blob")] * 4
 
 
 async def test_send_still_takes_and_returns_base64():

@@ -13,7 +13,14 @@ use cua_spacesd_client::{
     error::status_with_reason,
     pb::{self, process_data::Output, process_event::Event, read_file_response::Message as Read},
 };
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::net::TcpListener;
 
 /// How an answer goes on after its messages.
@@ -539,6 +546,225 @@ async fn a_download_kept_in_memory_is_bounded() {
     .await;
     let e = error(env.download("/x")).await;
     assert!(matches!(e, Error::LimitExceeded(_)), "{e:?}");
+}
+
+/// A guest whose `/x` answers each `ReadFile` with `reads` (given the offset
+/// and length asked for) and each `Stat` with `size`. The counter is of the
+/// calls made, reads in the low half and stats in the high one.
+async fn ranged(
+    size: u64,
+    reads: impl Fn(u64, u64) -> Answer + Send + Sync + 'static,
+    options: impl FnOnce(ConnectOptions) -> ConnectOptions,
+) -> (SpacesdClient, Arc<AtomicU64>) {
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = calls.clone();
+    let env = guest(
+        move |method, body| match method {
+            "ReadFile" => {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let r: pb::ReadFileRequest = prost::Message::decode(body).unwrap();
+                reads(r.offset, r.length)
+            }
+            "Stat" => {
+                seen.fetch_add(1 << 32, Ordering::SeqCst);
+                let Read::Entry(entry) = file(size, 1) else {
+                    unreachable!()
+                };
+                answer(&pb::StatResponse { entry: Some(entry) })
+            }
+            other => panic!("unexpected {other}"),
+        },
+        options,
+    )
+    .await;
+    (env, calls)
+}
+
+/// A whole `ReadFile` answer carrying `data`.
+fn sends(offset: u64, data: &[u8]) -> Answer {
+    let mut messages = Vec::new();
+    if !data.is_empty() {
+        messages.push(chunk(offset, data));
+    }
+    messages.push(read(Read::End(pb::ReadFileEnd::default())));
+    Answer {
+        messages,
+        again: 0,
+        then: Then::End,
+    }
+}
+
+fn internal() -> tonic::Status {
+    status_with_reason(
+        tonic::Code::Internal,
+        pb::ErrorReason::Internal,
+        "Input/output error (os error 5)",
+        [],
+    )
+}
+
+#[tokio::test]
+async fn a_range_kept_in_memory_is_bounded() {
+    for length in [None, Some(0xffff_ffff), Some(u64::MAX)] {
+        // From the offset, and from the start of a file that cannot seek.
+        for seeks in [true, false] {
+            let (env, _) = ranged(
+                0,
+                move |offset, _| {
+                    if offset > 0 && !seeks {
+                        return fail(internal());
+                    }
+                    Answer {
+                        messages: (0..64u64)
+                            .map(|i| chunk(offset + (i << 16), &[b'x'; 1 << 16]))
+                            .collect(),
+                        again: 0,
+                        then: Then::Hang,
+                    }
+                },
+                |o| brief(o).max_collected_bytes(1 << 20),
+            )
+            .await;
+            let e = error(env.download_range("/x", 7, length, None)).await;
+            assert!(matches!(e, Error::LimitExceeded(_)), "{length:?}: {e:?}");
+        }
+    }
+}
+
+/// A file without a size is read from its start, but never past the range.
+#[tokio::test]
+async fn a_file_that_cannot_seek_is_read_up_to_the_range_only() {
+    const FILE: &[u8] = b"0123456789abcdefghij";
+    for refuses in [true, false] {
+        let (env, calls) = ranged(
+            0,
+            move |offset, length| match offset {
+                0 => {
+                    assert_eq!(length, 15);
+                    sends(0, &FILE[..15])
+                }
+                _ if refuses => fail(internal()),
+                _ => sends(offset, b""),
+            },
+            same,
+        )
+        .await;
+        let got = env.download_range("/x", 10, Some(5), None).await.unwrap();
+        assert_eq!(got, b"abcde");
+        assert_eq!(calls.load(Ordering::SeqCst), (1 << 32) + 2);
+    }
+}
+
+#[tokio::test]
+async fn a_range_keeps_the_error_of_its_read() {
+    let invalid = || tonic::Status::invalid_argument("not a regular file");
+    // From the start there is nothing else to try; a length of 0 reads there.
+    for (offset, length) in [(0, None), (0, Some(4)), (9, Some(0)), (u64::MAX, None)] {
+        for status in [internal(), invalid()] {
+            let code = status.code();
+            let (env, calls) = ranged(0, move |_, _| fail(status.clone()), same).await;
+            let e = error(env.download_range("/x", offset, length, None)).await;
+            assert_eq!(e.code(), Some(code), "{offset} {length:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{offset} {length:?}");
+        }
+    }
+    // The file is shorter than the offset by the time it is looked at, or
+    // empty: the failed read still failed.
+    for size in [3, 0] {
+        let (env, _) = ranged(
+            size,
+            move |offset, _| match offset {
+                0 => sends(0, &b"abc"[..size as usize]),
+                _ => fail(internal()),
+            },
+            same,
+        )
+        .await;
+        let e = error(env.download_range("/x", 9, None, None)).await;
+        assert!(matches!(e, Error::Internal(_)), "{size}: {e:?}");
+    }
+    // Nothing of the file can be read: not the end of it.
+    let (env, _) = ranged(3, move |_, _| fail(invalid()), same).await;
+    let e = error(env.download_range("/x", 9, None, None)).await;
+    assert_eq!(e.code(), Some(tonic::Code::InvalidArgument));
+}
+
+/// A filesystem refuses to seek past its largest file: past the end of this
+/// one, so nothing. Within it, the error stands.
+#[tokio::test]
+async fn a_refused_seek_is_the_end_only_past_the_file() {
+    let reads = |offset, _| match offset {
+        0 => sends(0, b"a"),
+        _ => fail(tonic::Status::invalid_argument("os error 22")),
+    };
+    let (env, _) = ranged(1 << 20, reads, same).await;
+    let past = env.download_range("/x", 1 << 50, None, None).await;
+    assert_eq!(past.unwrap(), b"");
+    let empty = |offset, _| match offset {
+        0 => sends(0, b""),
+        _ => fail(tonic::Status::invalid_argument("os error 22")),
+    };
+    let (empty, _) = ranged(0, empty, same).await;
+    let past = empty.download_range("/x", 1 << 50, None, None).await;
+    assert_eq!(past.unwrap(), b"");
+    let e = error(env.download_range("/x", 1 << 10, None, None)).await;
+    assert_eq!(e.code(), Some(tonic::Code::InvalidArgument));
+}
+
+/// Every call of a range is made as the user asked for.
+#[tokio::test]
+async fn a_range_is_read_as_its_user_throughout() {
+    let env = guest(
+        |method, body| match method {
+            "GetCapabilities" => answer(&pb::GetCapabilitiesResponse {
+                features: vec![pb::Feature {
+                    name: cua_spacesd_client::RUN_AS_FEATURE.into(),
+                    supported: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            "ReadFile" => {
+                let r: pb::ReadFileRequest = prost::Message::decode(body).unwrap();
+                assert_eq!(r.run_as, "ana");
+                sends(r.offset, if r.offset == 0 { b"abc" } else { b"" })
+            }
+            _ => {
+                let r: pb::StatRequest = prost::Message::decode(body).unwrap();
+                assert_eq!(r.run_as, "ana");
+                answer(&pb::StatResponse {
+                    entry: Some(Default::default()),
+                })
+            }
+        },
+        same,
+    )
+    .await;
+    let got = env.download_range("/x", 1, None, Some("ana")).await;
+    assert_eq!(got.unwrap(), b"bc");
+}
+
+/// Offsets that would pass the largest one there is are refused, not wrapped.
+#[tokio::test]
+async fn a_download_past_the_largest_offset_is_refused() {
+    for at in [u64::MAX, u64::MAX - 3] {
+        let env = guest(
+            move |_, _| Answer {
+                messages: vec![chunk(at, b"12345678")],
+                again: 0,
+                then: Then::Fail(tonic::Status::unavailable("gone")),
+            },
+            same,
+        )
+        .await;
+        let options = DownloadOptions {
+            offset: at,
+            ..Default::default()
+        };
+        let mut got = Vec::new();
+        is_protocol(&error(env.download_with("/x", options, &mut got)).await);
+        assert!(got.is_empty());
+    }
 }
 
 /// A sink whose first write fails in a way that looks like a dropped

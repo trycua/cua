@@ -17,6 +17,7 @@ from e2b import (
     PtySize,
     Sandbox,
     SandboxException,
+    TimeoutException,
 )
 from e2b._backend import set_backend
 from e2b.sandbox.filesystem.filesystem import FileStreamReader
@@ -143,6 +144,23 @@ def test_a_failing_input_iterable_leaves_no_open_stream(backend, kind):
         getattr(sb, kind).stream_input(h.pid, chunks())
     assert Loop.run(streams()) == before
     h.kill()
+
+
+@pytest.mark.parametrize("read", [lambda h: h.wait(), list], ids=["wait", "iterate"])
+@pytest.mark.parametrize("kind", ["commands", "pty"])
+def test_connect_timeout_ends_the_stream_but_not_the_command(backend, kind, read):
+    sb = Sandbox.create(template="w")
+    h = _input_target(sb, kind)
+    connected = getattr(sb, kind).connect(h.pid, timeout=0.3)
+    # Without the timeout the read would never return: fail instead of hanging.
+    guard = threading.Timer(5, connected.disconnect)
+    guard.start()
+    try:
+        with pytest.raises(TimeoutException):
+            read(connected)
+    finally:
+        guard.cancel()
+    assert getattr(sb, kind).kill(h.pid) is True  # still running
 
 
 def test_pty_output_through_the_handle(backend):

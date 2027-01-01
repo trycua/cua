@@ -46,8 +46,10 @@ class CommandHandle:
         process: Awaitable[Any],
         on_stdout: Optional[Callable[[Stdout], None]] = None,
         on_stderr: Optional[Callable[[Stderr], None]] = None,
+        timeout: Optional[float] = None,
     ) -> "CommandHandle":
-        """The handle on the process that `process` starts or finds."""
+        """The handle on the process that `process` starts or finds. `timeout`
+        limits the connection, not the process."""
         q: "queue.Queue" = queue.Queue()
 
         async def build() -> AsyncCommandHandle:
@@ -58,6 +60,7 @@ class CommandHandle:
                 on_stdout=lambda text: q.put((text, None, None)),
                 on_stderr=lambda text: q.put((None, text, None)),
                 on_pty=lambda data: q.put((None, None, data)),
+                timeout=timeout,
             )
             h._wait.add_done_callback(lambda _t: q.put(_END))
             return h

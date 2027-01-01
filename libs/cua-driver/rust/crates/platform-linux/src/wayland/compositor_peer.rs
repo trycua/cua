@@ -124,8 +124,6 @@ pub(super) struct Session {
     pub shell: bool,
     pub kwin_helper: bool,
     pub foreign_toplevel: bool,
-    /// The registry answered and identified neither KWin nor Mutter.
-    pub no_logical_layout: bool,
     /// Last delivered virtual motion, in layout coordinates. This is only
     /// metadata and cannot establish the user's actual pointer position.
     pub last_motion: Option<(i32, i32)>,

@@ -39,7 +39,8 @@ use std::sync::{Arc, Weak};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use futures_util::FutureExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
@@ -89,9 +90,18 @@ async fn end_when_gone(tcp: Weak<TcpStream>, every: Duration, gone: Cancellation
     }
 }
 
-/// Reset by the client, or given up by the system.
+/// Reset by the client, or given up by the system. Asks without reading: an
+/// error may wait behind bytes nobody reads.
 fn is_gone(tcp: &TcpStream) -> bool {
-    matches!(tcp.take_error(), Ok(Some(_)))
+    if cfg!(windows) {
+        // Winsock does not keep a reset in `SO_ERROR`: it tells whoever reads
+        // or writes next, or polls. tokio always polls for it, and remembers
+        // it as the end of writing, which the client's own end is not.
+        let ready = tcp.ready(Interest::WRITABLE).now_or_never();
+        matches!(ready, Some(Ok(ready)) if ready.is_write_closed())
+    } else {
+        matches!(tcp.take_error(), Ok(Some(_)))
+    }
 }
 
 /// Best effort: a connection without an option works.

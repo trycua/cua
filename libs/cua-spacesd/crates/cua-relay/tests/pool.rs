@@ -689,6 +689,35 @@ async fn a_body_past_the_limit_is_too_large_and_not_busy() {
     assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+/// This client reads only once it has sent everything, long after the refusal.
+/// The connection used to be reset under it, and the answer lost.
+#[tokio::test]
+async fn a_client_still_sending_a_body_past_the_limit_gets_the_answer() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let holder = device(&issuer, &base, "ada").await;
+    let host = base.strip_prefix("http://").unwrap();
+    let mut client = tokio::net::TcpStream::connect(host).await.unwrap();
+    let head = format!(
+        "POST /v1/pool/log HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {}\r\n\
+         x-cua-device-session: {}\r\ncontent-type: application/json\r\n\
+         connection: close\r\ntransfer-encoding: chunked\r\n\r\n",
+        holder.token, holder.session
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    let mut chunk = format!("{:x}\r\n", 1 << 20).into_bytes();
+    chunk.resize(chunk.len() + (1 << 20), b' ');
+    chunk.extend_from_slice(b"\r\n");
+    for _ in 0..100 {
+        client.write_all(&chunk).await.expect("still read");
+    }
+    client.write_all(b"0\r\n\r\n").await.unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+}
+
 /// What one computer sends another through the pool spends the relay's
 /// monthly budget, and stops at it with the reason; the lease and the log's
 /// writes, which are passed on to nobody, go on.

@@ -183,6 +183,9 @@ const _: () = assert!(BODIES_RELAY_BYTES >= BODIES_ACCOUNT_BYTES);
 /// is opened again when asked for. Longer than any lease.
 const IDLE_MAX: Duration = Duration::from_secs(600);
 const _: () = assert!(IDLE_MAX.as_secs() > TTL_MAX.as_secs());
+/// How long the rest of a refused body is read for, and no more of it than
+/// [`BODY_LIMIT`].
+const REFUSED_BODY_TIME: Duration = Duration::from_secs(30);
 /// How often idle pools are looked for.
 const IDLE_SWEEP: Duration = Duration::from_secs(60);
 /// Mailbox bytes are handed to the connection in pieces of this size, so
@@ -476,9 +479,35 @@ impl BodyBytes {
 }
 
 /// A request body counted in `bytes`.
+///
+/// One that is refused while its client still sends is read to its end, and
+/// thrown away. An HTTP/1 connection is closed otherwise, and closing one with
+/// bytes unread resets it: the client may lose the answer that says why
+/// (Windows drops what it has received), and sends it all again.
 struct CountedBody {
     body: Body,
     bytes: Arc<BodyBytes>,
+    /// HTTP/2 ends one stream without the connection.
+    http1: bool,
+    /// Some of it has arrived, and not all.
+    partly: bool,
+}
+
+impl Drop for CountedBody {
+    fn drop(&mut self) {
+        if !(self.http1 && self.partly) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let rest = http_body_util::Limited::new(std::mem::take(&mut self.body), BODY_LIMIT);
+        runtime.spawn(tokio::time::timeout(REFUSED_BODY_TIME, async move {
+            use http_body_util::BodyExt as _;
+            let mut rest = std::pin::pin!(rest);
+            while let Some(Ok(_)) = rest.frame().await {}
+        }));
+    }
 }
 
 impl http_body::Body for CountedBody {
@@ -490,6 +519,7 @@ impl http_body::Body for CountedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
         let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        self.partly = matches!(frame, Some(Ok(_))) && !self.body.is_end_stream();
         if let Some(Ok(data)) = frame.as_ref().map(|f| f.as_ref().map(|f| f.data_ref())) {
             if self.bytes.add(data.map_or(0, Bytes::len)).is_err() {
                 return Poll::Ready(Some(Err(axum::Error::new("no room for the body"))));
@@ -523,10 +553,13 @@ impl<T: serde::de::DeserializeOwned> FromRequest<Relay> for PoolJson<T> {
             budgets: relay.pool.bodies(&account),
             held: Mutex::default(),
         });
+        let http1 = request.version() < axum::http::Version::HTTP_2;
         let counted = request.map(|body| {
             Body::new(CountedBody {
                 body,
                 bytes: bytes.clone(),
+                http1,
+                partly: false,
             })
         });
         match Json::<T>::from_request(counted, relay).await {

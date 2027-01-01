@@ -960,12 +960,14 @@ uninstall_driver() {
     fi
 
     # --- Agent skill symlinks ---
-    # Only remove when the link is a symlink — never clobber a real
-    # directory (a dev user with a hand-managed skills dir is safe).
-    # We don't check the target here because `cua-driver skills install`
-    # writes platform-dependent targets (the local copy under $HOME_DIR/
-    # skills/cua-driver-rs/). The [[ -L ]] check is the load-bearing
-    # safety bar.
+    # Only remove when the link is a symlink whose target resolves into the
+    # driver's package home (current or legacy). `cua-driver skills install`
+    # writes absolute targets under `$HOME_DIR/skills/<pack>` (see
+    # `make_dir_symlink` in rust/crates/cua-driver/src/skills.rs), so a
+    # hand-managed link that happens to share the name (the user's own
+    # `~/.claude/skills/cua-driver` pointing elsewhere) is left alone —
+    # matching PR #11839's target check in the Rust uninstaller. A real
+    # directory at the same path is never clobbered.
     if [[ "$RUST_INSTALL_PRESENT" == "1" ]]; then
         for SKILL_LINK in \
             "$HOME/.claude/skills/$SKILL_PACK_NAME" \
@@ -974,30 +976,20 @@ uninstall_driver() {
             "$HOME/.config/opencode/skills/$SKILL_PACK_NAME" \
             "$HOME/.gemini/skills/$SKILL_PACK_NAME" \
             "$HOME/.hermes/skills/$SKILL_PACK_NAME" \
+            "$HOME/.gemini/config/skills/$SKILL_PACK_NAME" \
+            "$HOME/.gemini/antigravity/skills/$SKILL_PACK_NAME" \
+            "$HOME/.gemini/antigravity-cli/skills/$SKILL_PACK_NAME" \
             "$HOME/.claude/skills/$LEGACY_SKILL_PACK_NAME" \
             "$HOME/.agents/skills/$LEGACY_SKILL_PACK_NAME" \
             "$HOME/.openclaw/skills/$LEGACY_SKILL_PACK_NAME" \
             "$HOME/.config/opencode/skills/$LEGACY_SKILL_PACK_NAME" \
             "$HOME/.gemini/skills/$LEGACY_SKILL_PACK_NAME" \
-            "$HOME/.hermes/skills/$LEGACY_SKILL_PACK_NAME"; do
-            if [[ -L "$SKILL_LINK" ]]; then
-                rm -f "$SKILL_LINK"
-                log "removed skill symlink $SKILL_LINK"
-            elif [[ -d "$SKILL_LINK" ]]; then
-                log "$SKILL_LINK is a real directory, not a symlink (skipping)"
-            else
-                log "no skill symlink at $SKILL_LINK (skipping)"
-            fi
-        done
-        for SKILL_LINK in \
-            "$HOME/.gemini/config/skills/$SKILL_PACK_NAME" \
-            "$HOME/.gemini/antigravity/skills/$SKILL_PACK_NAME" \
-            "$HOME/.gemini/antigravity-cli/skills/$SKILL_PACK_NAME" \
+            "$HOME/.hermes/skills/$LEGACY_SKILL_PACK_NAME" \
             "$HOME/.gemini/config/skills/$LEGACY_SKILL_PACK_NAME" \
             "$HOME/.gemini/antigravity/skills/$LEGACY_SKILL_PACK_NAME" \
             "$HOME/.gemini/antigravity-cli/skills/$LEGACY_SKILL_PACK_NAME"; do
             if [[ -L "$SKILL_LINK" ]]; then
-                SKILL_LINK_TARGET="$(readlink "$SKILL_LINK")"
+                SKILL_LINK_TARGET="$(readlink "$SKILL_LINK" 2>/dev/null || true)"
                 case "$SKILL_LINK_TARGET" in
                     "$HOME_DIR"/*|"$LEGACY_HOME_DIR"/*)
                         rm -f "$SKILL_LINK"
@@ -1005,6 +997,8 @@ uninstall_driver() {
                     *)
                         log "$SKILL_LINK points outside the driver home (skipping)" ;;
                 esac
+            elif [[ -d "$SKILL_LINK" ]]; then
+                log "$SKILL_LINK is a real directory, not a symlink (skipping)"
             else
                 log "no skill symlink at $SKILL_LINK (skipping)"
             fi

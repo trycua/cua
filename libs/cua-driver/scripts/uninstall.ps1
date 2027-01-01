@@ -180,7 +180,11 @@ $CurrentDir   = Join-Path $PackagesDir "current"
 # libs/cua-driver/rust/crates/cua-driver/src/skills.rs (the verb that
 # creates them) so we remove from the same paths. Both the current
 # `cua-driver` name and the pre-rename `cua-driver-rs` name are swept
-# so a user who installed before the rename ends up clean.
+# so a user who installed before the rename ends up clean. Every entry
+# is gated below on the reparse point's target naming the driver home
+# (current or legacy) — a hand-managed junction that happens to share the
+# name but points elsewhere is left alone, matching the target check
+# added to the Rust uninstaller in PR #11839.
 $SkillJunctions = @(
     (Join-Path $env:USERPROFILE ".claude\skills\cua-driver"),
     (Join-Path $env:USERPROFILE ".agents\skills\cua-driver"),
@@ -188,18 +192,15 @@ $SkillJunctions = @(
     (Join-Path $env:APPDATA      "opencode\skills\cua-driver"),
     (Join-Path $env:USERPROFILE ".gemini\skills\cua-driver"),
     (Join-Path $env:USERPROFILE ".hermes\skills\cua-driver"),
+    (Join-Path $env:USERPROFILE ".gemini\config\skills\cua-driver"),
+    (Join-Path $env:USERPROFILE ".gemini\antigravity\skills\cua-driver"),
+    (Join-Path $env:USERPROFILE ".gemini\antigravity-cli\skills\cua-driver"),
     (Join-Path $env:USERPROFILE ".claude\skills\cua-driver-rs"),
     (Join-Path $env:USERPROFILE ".agents\skills\cua-driver-rs"),
     (Join-Path $env:USERPROFILE ".openclaw\skills\cua-driver-rs"),
     (Join-Path $env:APPDATA      "opencode\skills\cua-driver-rs"),
     (Join-Path $env:USERPROFILE ".gemini\skills\cua-driver-rs"),
-    (Join-Path $env:USERPROFILE ".hermes\skills\cua-driver-rs")
-)
-
-$OwnedSkillJunctions = @(
-    (Join-Path $env:USERPROFILE ".gemini\config\skills\cua-driver"),
-    (Join-Path $env:USERPROFILE ".gemini\antigravity\skills\cua-driver"),
-    (Join-Path $env:USERPROFILE ".gemini\antigravity-cli\skills\cua-driver"),
+    (Join-Path $env:USERPROFILE ".hermes\skills\cua-driver-rs"),
     (Join-Path $env:USERPROFILE ".gemini\config\skills\cua-driver-rs"),
     (Join-Path $env:USERPROFILE ".gemini\antigravity\skills\cua-driver-rs"),
     (Join-Path $env:USERPROFILE ".gemini\antigravity-cli\skills\cua-driver-rs")
@@ -455,22 +456,13 @@ if (Test-Path -LiteralPath $LegacyHomeDir) {
     }
 }
 
-# 7. Skill junctions. Only remove reparse points — leave a real dir
-#    in place (a user with a hand-managed cua-driver-rs skill dir
-#    gets to keep it). Same defensive shape as Linux/macOS.
+# 7. Skill junctions. Only remove a reparse point whose target names the
+#    driver home (current or legacy): a hand-managed junction with the
+#    same name but a different target is left alone. A real directory
+#    is also never clobbered (a user with a hand-managed
+#    cua-driver/cua-driver-rs skill dir keeps it). Mirrors the target
+#    check in the POSIX uninstall.sh and the Rust uninstaller (PR #11839).
 foreach ($skillLink in $SkillJunctions) {
-    if (Test-Path -LiteralPath $skillLink) {
-        if (Test-IsReparsePoint $skillLink) {
-            Remove-Item -LiteralPath $skillLink -Force -Recurse -ErrorAction SilentlyContinue
-            Write-Step "removed skill junction $skillLink"
-        } else {
-            Write-Step "$skillLink is a real directory (not a reparse point) - skipping"
-        }
-    } else {
-        Write-Step "no skill junction at $skillLink (skipping)"
-    }
-}
-foreach ($skillLink in $OwnedSkillJunctions) {
     if (-not (Test-Path -LiteralPath $skillLink)) {
         Write-Step "no skill junction at $skillLink (skipping)"
         continue

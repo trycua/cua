@@ -295,28 +295,47 @@ impl<'q> Projection<'q> {
     }
 }
 
-/// Resolve a menu target in one pre-order pass. Each entry supplies its
+/// Resolve a menu target among rows in pre-order. Each entry supplies its
 /// parent's row position, its menu label (other roles are transparent), and
 /// its enabled state. Return every match so native invocation can refuse
-/// ambiguity. A repeated container label contributes only one path segment.
+/// ambiguity.
+///
+/// A container that repeats the label of the menu it belongs to (Qt's popup)
+/// takes no path segment and is never the target. An item that merely shares
+/// its menu's name (Help > Help) does take one: it is not the lone child that
+/// holds the menu's other rows.
 pub fn menu_matches<'a>(
     path: &[String],
     rows: impl IntoIterator<Item = (Option<usize>, Option<&'a str>, Option<bool>)>,
 ) -> Vec<usize> {
-    let mut prefixes: Vec<Option<usize>> = Vec::new();
+    let rows: Vec<_> = rows.into_iter().collect();
+    let mut children = vec![0usize; rows.len()];
+    for parent in rows.iter().filter_map(|(parent, ..)| *parent) {
+        if let Some(count) = children.get_mut(parent) {
+            *count += 1;
+        }
+    }
+    let mut prefixes: Vec<Option<usize>> = Vec::with_capacity(rows.len());
     let mut matches = Vec::new();
-    for (parent, label, enabled) in rows {
+    for (at, &(parent, label, enabled)) in rows.iter().enumerate() {
         let prefix = parent.map_or(Some(0), |p| prefixes.get(p).copied().flatten());
         let label = label.map(str::trim).filter(|s| !s.is_empty());
-        let prefix = prefix.and_then(|len| match label {
-            None => Some(len),
-            Some(name) if len > 0 && path[len - 1] == name => Some(len),
-            Some(name) if path.get(len).is_some_and(|next| next == name) => Some(len + 1),
-            _ => None,
+        let wraps = || children[at] > 0 && parent.is_some_and(|p| children.get(p) == Some(&1));
+        let prefix = prefix.and_then(|len| {
+            let Some(name) = label else {
+                return Some(len);
+            };
+            let repeats = len > 0 && path[len - 1] == name;
+            let advances = path.get(len).is_some_and(|next| next == name);
+            if advances && !(repeats && wraps()) {
+                if len + 1 == path.len() && enabled != Some(false) {
+                    matches.push(at);
+                }
+                Some(len + 1)
+            } else {
+                repeats.then_some(len)
+            }
         });
-        if label.is_some() && prefix == Some(path.len()) && enabled != Some(false) {
-            matches.push(prefixes.len());
-        }
         prefixes.push(prefix);
     }
     matches
@@ -341,6 +360,58 @@ mod tests {
         assert_eq!(menu_matches(&["File".into(), "Open".into()], rows), [4, 7]);
         assert_eq!(menu_matches(&["Edit".into(), "Open".into()], rows), [6]);
         assert!(menu_matches(&["Open".into()], rows).is_empty());
+    }
+
+    fn path(segments: &[&str]) -> Vec<String> {
+        segments.iter().map(|&segment| segment.into()).collect()
+    }
+
+    #[test]
+    fn a_menu_item_named_like_its_menu_can_be_reached() {
+        // GTK and WPF put the items right under the menu that holds them.
+        let rows = [
+            (None, Some("Edit"), Some(true)),
+            (Some(0), Some("Find"), Some(true)),
+            (Some(1), Some("Find"), Some(true)),
+            (Some(1), Some("Replace"), Some(true)),
+            (None, Some("Help"), Some(true)),
+            (Some(4), Some("Help"), Some(true)),
+            (Some(4), Some("About"), Some(true)),
+        ];
+        assert_eq!(menu_matches(&path(&["Help", "Help"]), rows), [5]);
+        assert_eq!(menu_matches(&path(&["Edit", "Find", "Find"]), rows), [2]);
+        assert_eq!(menu_matches(&path(&["Help", "About"]), rows), [6]);
+        // The shorter path names the menu, not the item inside it.
+        assert_eq!(menu_matches(&path(&["Help"]), rows), [4]);
+        assert_eq!(menu_matches(&path(&["Edit", "Find"]), rows), [1]);
+        assert!(menu_matches(&path(&["Help", "Help", "Help"]), rows).is_empty());
+    }
+
+    #[test]
+    fn a_popup_named_like_its_menu_is_not_the_item_of_that_name() {
+        // Qt puts a popup of the same name between a menu and its items.
+        let rows = [
+            (None, Some("Help"), Some(true)),
+            (Some(0), Some("Help"), Some(true)),
+            (Some(1), Some("Help"), Some(true)),
+            (Some(1), Some("About"), Some(true)),
+            (None, Some("Run"), Some(true)),
+            (Some(4), Some("Run"), Some(true)),
+            (Some(5), Some("Run"), Some(true)),
+        ];
+        assert_eq!(menu_matches(&path(&["Help"]), rows), [0]);
+        assert_eq!(menu_matches(&path(&["Help", "Help"]), rows), [2]);
+        assert_eq!(menu_matches(&path(&["Help", "About"]), rows), [3]);
+        assert_eq!(menu_matches(&path(&["Run", "Run"]), rows), [6]);
+    }
+
+    #[test]
+    fn a_disabled_menu_does_not_hand_its_path_to_the_item_inside_it() {
+        let rows = [
+            (None, Some("Help"), Some(false)),
+            (Some(0), Some("Help"), Some(true)),
+        ];
+        assert!(menu_matches(&path(&["Help"]), rows).is_empty());
     }
 
     #[test]

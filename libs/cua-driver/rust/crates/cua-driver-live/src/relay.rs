@@ -217,9 +217,6 @@ pub async fn proxy(
                 continue;
             }
         };
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
         let Ok(req) = serde_json::from_slice::<Request>(&line) else {
             error(Response::parse_error())?;
             continue;
@@ -287,45 +284,26 @@ pub async fn proxy(
             continue;
         }
         if let Some(c) = &mut client {
-            let framed = encode_daemon_jsonl_frame(&line)?;
-            c.writer.write_all(&framed).await?;
-            c.writer.flush().await?;
+            c.writer.write_all(&daemon_line(line)).await?;
         }
     }
     drop((client, output));
     tokio::time::timeout(std::time::Duration::from_secs(2), drained).await??
 }
 
-fn trim_trailing_line_endings(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&last) = bytes.last() {
-        if last == b'\n' || last == b'\r' {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
+// In a validated request, raw CR and LF can only be JSON whitespace.
+// Preserve every other byte, including escaped newlines inside strings.
+fn daemon_line(mut line: Vec<u8>) -> Vec<u8> {
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
+    }
+    for byte in &mut line {
+        if matches!(*byte, b'\r' | b'\n') {
+            *byte = b' ';
         }
     }
-    bytes
-}
-
-/// Format an inbound MCP frame as a single newline-terminated JSONL line for
-/// the daemon socket. Multi-line `Content-Length` JSON payloads are compacted
-/// so the daemon's line reader never splits one request across lines.
-fn encode_daemon_jsonl_frame(frame: &[u8]) -> Result<Vec<u8>> {
-    let trimmed = trim_trailing_line_endings(frame);
-    let mut out = if trimmed.iter().any(|&b| b == b'\n' || b == b'\r') {
-        match serde_json::from_slice::<Value>(trimmed) {
-            Ok(value) => serde_json::to_vec(&value)?,
-            Err(_) => trimmed
-                .iter()
-                .copied()
-                .filter(|&b| b != b'\n' && b != b'\r')
-                .collect(),
-        }
-    } else {
-        trimmed.to_vec()
-    };
-    out.push(b'\n');
-    Ok(out)
+    line.push(b'\n');
+    line
 }
 
 #[cfg(test)]
@@ -333,41 +311,28 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn multiline_content_length_json_compacts_to_single_daemon_jsonl_line() {
-        let pretty = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 42,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"type_text\",\n    \"arguments\": {\n      \"text\": \"line1\\nline2\"\n    }\n  }\n}";
-        let encoded = encode_daemon_jsonl_frame(pretty.as_bytes()).unwrap();
-        assert!(encoded.ends_with(b"\n"));
-        let body = &encoded[..encoded.len() - 1];
-        assert!(!body.contains(&b'\n'));
-        assert!(!body.contains(&b'\r'));
-
-        // Daemon side reads with strict `lanes::Lines::new` and expects exactly one frame.
-        let mut daemon_lines = lanes::Lines::new(encoded.as_slice(), lanes::MAX_COMMAND);
-        let received = daemon_lines.next().await.unwrap().unwrap();
-        assert!(daemon_lines.next().await.unwrap().is_none());
+    async fn multiline_requests_reach_the_daemon_as_one_jsonl_line() {
+        let pretty = "{\r\n  \"jsonrpc\": \"2.0\",\n  \"id\": 42,\r  \"method\": \"tools/call\",\n  \"params\": {\"text\": \"line1\\r\\nline2\"}\n}\r\n";
+        let encoded = daemon_line(pretty.into());
+        assert_eq!(encoded.len(), pretty.len() - 1);
+        assert!(!encoded.contains(&b'\r'));
+        let mut daemon = lanes::Lines::new(encoded.as_slice(), lanes::MAX_COMMAND);
+        let received = daemon.next().await.unwrap().unwrap();
+        assert!(daemon.next().await.unwrap().is_none());
         let parsed: Value = serde_json::from_slice(&received).unwrap();
         assert_eq!(parsed["id"], 42);
-        assert_eq!(parsed["params"]["arguments"]["text"], "line1\nline2");
+        assert_eq!(parsed["params"]["text"], "line1\r\nline2");
     }
 
     #[test]
-    fn single_line_and_malformed_frames_stay_single_jsonl_line() {
-        let no_nl = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        assert_eq!(
-            encode_daemon_jsonl_frame(no_nl).unwrap(),
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
-        );
-
-        let crlf = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n";
-        assert_eq!(
-            encode_daemon_jsonl_frame(crlf).unwrap(),
-            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
-        );
-
-        let broken_multiline = b"{not-json\r\nstill-broken\n}";
-        let encoded = encode_daemon_jsonl_frame(broken_multiline).unwrap();
-        assert!(encoded.ends_with(b"\n"));
-        assert!(!encoded[..encoded.len() - 1].contains(&b'\n'));
-        assert!(!encoded[..encoded.len() - 1].contains(&b'\r'));
+    fn daemon_line_keeps_exactly_one_trailing_newline() {
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        for suffix in ["", "\n", "\r\n", "\r\n\r\n"] {
+            let encoded = daemon_line(format!("{ping}{suffix}").into_bytes());
+            assert_eq!(encoded, format!("{ping}\n").as_bytes());
+        }
+        let mut max = ping.as_bytes().to_vec();
+        max.resize(lanes::MAX_COMMAND - 1, b' ');
+        assert_eq!(daemon_line(max).len(), lanes::MAX_COMMAND);
     }
 }

@@ -30,9 +30,15 @@ pub async fn serve_registry(
     driver: Arc<cua_driver_sdk::CuaDriver>,
     text_only: bool,
 ) -> anyhow::Result<()> {
-    let mut writer = tokio::io::BufWriter::new(crate::stdio_guard::async_protocol_stdout()?);
     let direct = DirectTransport::open(driver).await?;
     let sdk = direct.sdk.clone();
+    let result = serve_requests(direct, text_only).await;
+    let shutdown = sdk.shutdown().await.map_err(anyhow::Error::msg);
+    result.and(shutdown)
+}
+
+async fn serve_requests(direct: DirectTransport, text_only: bool) -> anyhow::Result<()> {
+    let mut writer = tokio::io::BufWriter::new(crate::stdio_guard::async_protocol_stdout()?);
     let mut lines = Lines::new_stdio(BufReader::new(tokio::io::stdin()), MAX_COMMAND);
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
@@ -70,7 +76,7 @@ pub async fn serve_registry(
         write_response(&mut writer, &response).await?;
     }
 
-    sdk.shutdown().await.map_err(anyhow::Error::msg)
+    Ok(())
 }
 
 fn serialize(response: &Response) -> String {

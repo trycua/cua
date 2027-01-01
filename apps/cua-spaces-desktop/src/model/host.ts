@@ -68,6 +68,9 @@ export class HostModel {
   private accountCheckedAt: number | null = null;
   private reconciling = false;
   private reconcileAgain = false;
+  /** Status reads overlap the changes made here (the app's poll, one after a change): one asked before the newest answer is dropped. */
+  private readsAsked = 0;
+  private readShown = 0;
 
   static readonly signInProgress = "Sign in to Cua in your browser to continue. Setup finishes on its own after that.";
 
@@ -84,7 +87,13 @@ export class HostModel {
     return this.state ? this.native.appHostSummaryInput(this.state) : undefined;
   }
 
+  /** Takes a change's own answer: newer than every read asked until now, which may have looked before the change. */
   apply(status: HostStatus): void {
+    this.readShown = ++this.readsAsked;
+    this.show(status);
+  }
+
+  private show(status: HostStatus): void {
     const next = this.native.appHostState(status);
     next.account = this.account ?? undefined;
     this.state = next;
@@ -105,10 +114,14 @@ export class HostModel {
 
   async refresh(): Promise<void> {
     if (!this.host) return;
+    const read = ++this.readsAsked;
     try {
-      this.apply(await this.host.status());
+      const status = await this.host.status();
+      if (read < this.readShown) return;
+      this.readShown = read;
+      this.show(status);
     } catch (error) {
-      this.error = words(error);
+      if (read >= this.readShown) this.error = words(error);
     }
   }
 

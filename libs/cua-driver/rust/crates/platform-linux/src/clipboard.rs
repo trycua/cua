@@ -91,11 +91,7 @@ impl LinuxClipboard {
         let Ready(ctx) = &state.context else {
             return Err("Wayland clipboard initialization timed out".into());
         };
-        let result = op(ctx);
-        if result.is_err() && matches!(ctx, ClipboardContext::Wayland(_)) {
-            state.context = Empty;
-        }
-        result.map_err(|e| e.to_string())
+        op(ctx).map_err(|e| e.to_string())
     }
 }
 
@@ -315,15 +311,16 @@ mod tests {
                 .unwrap_err(),
             "operation failed"
         );
-        assert_empty(&backend);
+        assert!(matches!(
+            backend.shared.0.lock().unwrap().context,
+            ContextState::Ready(ClipboardContext::Wayland(_))
+        ));
         assert_no_more_connections(&listener);
         drop(listener);
-        let error = backend.with_context(|_| Ok(())).unwrap_err();
-        assert_empty(&backend);
-        assert_eq!(
-            backend.shared.0.lock().unwrap().last_error,
-            Some((2, error))
-        );
+        let fresh = LinuxClipboard::new();
+        let error = fresh.with_context(|_| Ok(())).unwrap_err();
+        assert_empty(&fresh);
+        assert_eq!(fresh.shared.0.lock().unwrap().last_error, Some((1, error)));
     }
 
     #[test]

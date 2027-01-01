@@ -23,6 +23,7 @@ import { Timeline } from "@/components/agents/timeline";
 import { Button } from "@/components/ui/button";
 import { toastError } from "@/components/ui/toast";
 import { HOST_NOT_SHARED, hostSpaceId, updateAskTask, type AskTask } from "@/lib/ask-first";
+import { isImeKey } from "@/lib/ime";
 import { chatComputers } from "@/lib/machines";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -191,7 +192,7 @@ export function ImportedTaskView({ task }: { task: AskTask & { imported: NonNull
                 disabled={starting}
                 onChange={(e) => setReply(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (e.key === "Enter" && !e.shiftKey && !isImeKey(e.nativeEvent)) {
                     e.preventDefault();
                     void send(reply);
                   }

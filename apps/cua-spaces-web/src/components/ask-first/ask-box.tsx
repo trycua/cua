@@ -11,6 +11,7 @@ import { OsIcon } from "@/components/os-icon";
 import type { NewKind, TaskWhere } from "@/lib/ask-first";
 import type { AgentSelection } from "@/lib/ask-first-model";
 import type { AskRepo } from "@/lib/ask-first-repo";
+import { isImeKey } from "@/lib/ime";
 import { useT, t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
@@ -237,7 +238,8 @@ export function AskBox({
         }}
         onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
         onKeyDown={(e) => {
-          if (shown && mention && !e.nativeEvent.isComposing) {
+          if (isImeKey(e.nativeEvent)) return;
+          if (shown && mention) {
             const n = shown.length;
             if (e.key === "ArrowDown" || e.key === "ArrowUp") {
               e.preventDefault();
@@ -255,7 +257,7 @@ export function AskBox({
               return;
             }
           }
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+          if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             if (ready) onSubmit();
           }

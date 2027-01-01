@@ -11,6 +11,7 @@ import { GroupedRow } from "@/components/ui/grouped";
 import { Input } from "@/components/ui/input";
 import { useT } from "@/i18n";
 import type { Connectors } from "@/hooks/use-connectors";
+import { isImeKey } from "@/lib/ime";
 
 /** What the list can do with an app's sign-ins: the calls it makes against the host. */
 export interface AccountActions {
@@ -96,6 +97,7 @@ export function SignInList({ group, actions }: { group: AgentGroup; actions: Acc
               className="min-w-0 flex-1"
               onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKey(e.nativeEvent)) return;
                 if (e.key === "Enter" && name.trim()) {
                   actions.onRename(group, a, name.trim());
                   setRenaming(null);

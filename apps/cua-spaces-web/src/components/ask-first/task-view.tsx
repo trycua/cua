@@ -58,6 +58,7 @@ import {
   type TaskWhere,
 } from "@/lib/ask-first";
 import { t as tr, useT } from "@/i18n";
+import { isImeKey } from "@/lib/ime";
 import { createLine, createProgress, spaceState } from "@/lib/spaces";
 import { cn } from "@/lib/utils";
 
@@ -245,7 +246,7 @@ function TaskView({ task }: { task: AskTask }) {
                   rows={1}
                   onChange={(e) => setReply(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    if (e.key === "Enter" && !e.shiftKey && !isImeKey(e.nativeEvent)) {
                       e.preventDefault();
                       void send(reply);
                     }

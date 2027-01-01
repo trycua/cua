@@ -28,6 +28,7 @@ import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { useOpenLink } from "@/hooks/use-open-link";
 import { useConnectors } from "@/hooks/use-connectors";
+import { isImeKey } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 
 import { useJoinCode, type JoinSettings } from "./use-join-code";
@@ -308,7 +309,7 @@ function StartAgent({ space, taken, title, onDone }: { space: AddAgentSpace; tak
             setError(null);
             setName(e.target.value);
           }}
-          onKeyDown={(e) => e.key === "Enter" && start()}
+          onKeyDown={(e) => e.key === "Enter" && !isImeKey(e.nativeEvent) && start()}
           className="h-7 w-40 border-0 bg-muted text-[12.5px] shadow-none dark:bg-muted"
         />
       </Setting>

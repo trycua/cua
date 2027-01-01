@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use cua_image::digest::sha256_bytes;
 use cua_image::{ImageError, RegistryClient, auth};
+use oci_client::secrets::RegistryAuth;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -142,7 +143,7 @@ impl Drop for Registry {
 /// A docker config with `credsStore: r7fake` (or `inline` credentials for
 /// the registry) and a fake `docker-credential-r7fake` first on `PATH`.
 struct Env {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     log: PathBuf,
 }
 
@@ -189,7 +190,7 @@ impl Env {
                 std::env::remove_var(k);
             }
         }
-        Self { _dir: dir, log }
+        Self { dir, log }
     }
 
     /// The registries the helper was asked for, one per call.
@@ -274,6 +275,46 @@ async fn a_private_image_asks_the_helper_once_after_anonymous_access_is_refused(
     client.manifest(&reg.reference(PUBLIC)).await.unwrap();
     assert_eq!(env.helper_calls().len(), 1);
     assert_eq!(reg.manifest_requests(), (4, 3));
+}
+
+/// `docker login` stores a Docker Hub login under `https://index.docker.io/v1/`,
+/// and helpers such as `pass` find it under that exact name only. Asked for
+/// the host, they have nothing, and a private Hub image could not be pulled.
+#[tokio::test]
+async fn a_docker_hub_login_is_found_under_the_name_docker_stores_it() {
+    let _guard = ENV.lock().await;
+    const HUB: &str = "https://index.docker.io/v1/";
+    let reference = cua_image::registry::parse_ref("team/app:1").unwrap();
+    for (helper, cfg) in [
+        ("r7store", json!({"credsStore": "r7store"})),
+        ("r7hub", json!({"credHelpers": {HUB: "r7hub"}})),
+        (
+            "r7short",
+            json!({"credsStore": "r7none", "credHelpers": {"docker.io": "r7short"}}),
+        ),
+    ] {
+        let env = Env::new(None);
+        let bin = env.dir.path().join("bin");
+        let script = format!(
+            "#!/bin/sh\nserver=$(cat)\necho \"$1 $server\" >> \"$R7_HELPER_LOG\"\n\
+             [ \"$server\" = {HUB} ] || {{ echo 'credentials not found'; exit 1; }}\n\
+             printf '{{\"ServerURL\":\"x\",\"Username\":\"bot\",\"Secret\":\"s3cret\"}}'\n"
+        );
+        // Over the fake that is there, which is executable already.
+        let fake = bin.join("docker-credential-r7fake");
+        std::fs::write(&fake, script).unwrap();
+        std::fs::rename(&fake, bin.join(format!("docker-credential-{helper}"))).unwrap();
+        std::fs::write(env.dir.path().join("config.json"), cfg.to_string()).unwrap();
+
+        let login = auth::resolve_helper(reference.resolve_registry()).await;
+        assert_eq!(env.helper_calls(), vec![format!("get {HUB}")], "{cfg}");
+        let (got, source) = login.unwrap_or_else(|| panic!("{cfg}: no login"));
+        assert_eq!(source, auth::AuthSource::CredentialHelper(helper.into()));
+        assert!(
+            matches!(&got, RegistryAuth::Basic(u, p) if u == "bot" && p == "s3cret"),
+            "{cfg}"
+        );
+    }
 }
 
 #[tokio::test]

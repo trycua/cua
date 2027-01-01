@@ -16,7 +16,7 @@ import type {
   PresenceIdentity,
   TeleportLike,
 } from "../native/generated/index";
-import type { LiveSpacesBackend, ShareSettingsRow, SpacesBackend, TcpShareOptions } from "./backend";
+import type { LiveSpacesBackend, ShareSettingsRow, SpacesBackend, TcpShareOptions, TreeBudgetLimitsJson } from "./backend";
 import type { AgentSetupRunning } from "./agents";
 import type { AccountProfile, AccountRunning, SignInAttempt, SignInOptions } from "./services";
 
@@ -67,8 +67,12 @@ export interface LiveServices {
   daemonError: string | null;
 }
 
-/** The Spaces backend until the SDK is in. */
-export class PendingSpacesBackend implements SpacesBackend {
+/**
+ * The Spaces backend until the SDK is in, and the one the app keeps after:
+ * the bridge only ever sees this class. `Required`: an optional method left
+ * out here reads as "not in this build" however well the live backend has it.
+ */
+export class PendingSpacesBackend implements Required<SpacesBackend> {
   private replaced: SpacesBackend | null = null;
 
   constructor(readonly gate: LiveGate<LiveServices>) {}
@@ -142,6 +146,34 @@ export class PendingSpacesBackend implements SpacesBackend {
     const b = await this.b();
     if (!b.setClipboard) throw new Error("clipboard sync is not available in this build");
     await b.setClipboard(id, text);
+  };
+  spaceTree = async () => {
+    const b = await this.b();
+    return b.spaceTree ? b.spaceTree() : [];
+  };
+  setChildren = async (id: string, enabled: boolean) => {
+    const b = await this.b();
+    if (!b.setChildren) throw new Error("child Spaces are not available in this build");
+    await b.setChildren(id, enabled);
+  };
+  treeBudget = async (id: string) => {
+    const b = await this.b();
+    if (!b.treeBudget) throw new Error("child Spaces are not available in this build");
+    return b.treeBudget(id);
+  };
+  setTreeBudget = async (id: string, limits: TreeBudgetLimitsJson) => {
+    const b = await this.b();
+    if (!b.setTreeBudget) throw new Error("child Spaces are not available in this build");
+    return b.setTreeBudget(id, limits);
+  };
+  services = async (id: string) => {
+    const b = await this.b();
+    return b.services ? b.services(id) : [];
+  };
+  controlService = async (id: string, name: string, action: string) => {
+    const b = await this.b();
+    if (!b.controlService) throw new Error("services are not available in this build");
+    await b.controlService(id, name, action);
   };
   machineHealth = async (machine: string | null) => (await this.b()).machineHealth(machine);
   setPower = async (id: string, on: boolean) => (await this.b()).setPower(id, on);

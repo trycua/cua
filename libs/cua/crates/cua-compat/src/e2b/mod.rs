@@ -465,13 +465,17 @@ impl E2b {
 }
 
 /// The user an envd request runs as: `Authorization: Basic base64(user:)`,
-/// else the default user.
+/// else the default user. The scheme name is matched case-insensitively
+/// (RFC 7617 §2), as Go's `net/http.Request.BasicAuth` does in envd.
 pub fn request_user(headers: &HeaderMap, default_user: &str) -> String {
     use base64::Engine;
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("Basic").then_some(rest)
+        })
         .and_then(|b| {
             base64::engine::general_purpose::STANDARD
                 .decode(b.trim())
@@ -621,5 +625,25 @@ mod tests {
             format!("Basic {basic}").parse().unwrap(),
         );
         assert_eq!(request_user(&h, "user"), "root");
+    }
+
+    /// RFC 7617 §2: the "Basic" scheme name is case-insensitive. envd reads
+    /// it with Go's `net/http`, whose `Request.BasicAuth` accepts any casing
+    /// (`strings.EqualFold`). A client or proxy that normalises the scheme to
+    /// a different casing must still reach its own sandbox user, not the
+    /// default one, otherwise file and process calls would silently land in
+    /// the wrong home and as the wrong identity.
+    #[test]
+    fn basic_auth_scheme_is_case_insensitive() {
+        use base64::Engine;
+        let basic = base64::engine::general_purpose::STANDARD.encode("root:");
+        for scheme in ["Basic", "basic", "BASIC", "BaSiC"] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                format!("{scheme} {basic}").parse().unwrap(),
+            );
+            assert_eq!(request_user(&h, "user"), "root", "scheme {scheme:?}");
+        }
     }
 }

@@ -14,7 +14,24 @@ import { Segmented } from "@/components/ui/segmented";
 import { Select } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 
-import { EXTRAS, PRESETS, alwaysBlocked, exceeds, exitDescription, extrasOf, isInternetBase, presetWith, validEntry, validProxy } from "./presets";
+import {
+  EXTRAS,
+  PRESETS,
+  alwaysBlocked,
+  canAddEntry,
+  exceeds,
+  exitDescription,
+  extrasOf,
+  isInternetBase,
+  networkToSave,
+  presetWith,
+  proxyReady,
+  validEntry,
+  validPort,
+  withEntry,
+  withPort,
+  type SheetFields,
+} from "./presets";
 import { closeNetworkSheet, useNetworkPreview, useNetworkSheetFor } from "./use-network";
 
 /**
@@ -78,6 +95,13 @@ function NetworkSheetBody({
   error: string | null;
 }) {
   const [n, setN] = useState<SpaceNetwork>(() => ({ ...initial, base: initial.base ?? "internet", localhostPorts: initial.localhostPorts ?? [5432, 3000] }));
+  // What is typed and not added yet: Save takes it too, or waits until it can be used.
+  const [fields, setFields] = useState<SheetFields>(() => {
+    const proxy = initial.via?.startsWith("socks5") ? initial.via : "";
+    return { port: "", entry: "", list: "allow", useProxy: proxy !== "", proxy };
+  });
+  const edit = (f: Partial<SheetFields>) => setFields((x) => ({ ...x, ...f }));
+  const toSave = networkToSave(n, fields);
   const [widen, setWiden] = useState(false);
   const pick = (preset: NetworkPreset) => setN((x) => ({ ...x, preset }));
   // A child Space: nothing looser than its parent, unless widened here on purpose.
@@ -151,9 +175,7 @@ function NetworkSheetBody({
                             <TriangleAlertIcon className="mt-px size-3.5 shrink-0 text-warning" />
                             {x.warning}
                           </p>
-                          {x.id === "localhost" ? (
-                            <Ports ports={n.localhostPorts ?? []} onChange={(localhostPorts) => setN((y) => ({ ...y, localhostPorts }))} />
-                          ) : null}
+                          {x.id === "localhost" ? <Ports n={n} text={fields.port} onText={(port) => edit({ port })} onChange={setN} /> : null}
                         </div>
                       ) : null}
                     </div>
@@ -172,15 +194,22 @@ function NetworkSheetBody({
               Allow more for this Space only…
             </button>
           ) : null}
-          {n.preset === "custom" ? <CustomEditor n={n} onChange={setN} /> : null}
+          {n.preset === "custom" ? <CustomEditor n={n} entry={fields.entry} list={fields.list} onField={edit} onChange={setN} /> : null}
           {n.preset !== "none" ? (
             <ExitThrough
               via={n.via}
+              useProxy={fields.useProxy}
+              proxy={fields.proxy}
+              ready={proxyReady(n, fields.proxy)}
               members={topology?.members ?? []}
               parent={parent}
               locked={Boolean(parent) && Boolean(initial.via)}
               exit={topology?.exit}
-              onChange={(via) => setN((x) => ({ ...x, via }))}
+              onChange={(via) => {
+                edit({ useProxy: false });
+                setN((x) => ({ ...x, via }));
+              }}
+              onProxy={(proxy) => edit({ useProxy: true, proxy })}
             />
           ) : null}
           {topology ? <Reachable topology={topology} /> : null}
@@ -204,7 +233,7 @@ function NetworkSheetBody({
           <Button variant="secondary" onClick={closeNetworkSheet}>
             Cancel
           </Button>
-          <Button data-network-save="" onClick={() => onSave(n, widen)}>
+          <Button data-network-save="" disabled={!toSave} onClick={() => toSave && onSave(toSave, widen)}>
             Save
           </Button>
         </div>
@@ -216,25 +245,34 @@ function NetworkSheetBody({
 /** "Exit through": where the Space's internet traffic leaves. A child keeps its parent's. */
 function ExitThrough({
   via,
+  useProxy,
+  proxy,
+  ready,
   members,
   parent,
   locked,
   exit,
   onChange,
+  onProxy,
 }: {
   via: string | undefined;
+  /** The exit is a proxy: the one in the field, not `via`. */
+  useProxy: boolean;
+  /** The proxy field's text, and whether it is an address to save. */
+  proxy: string;
+  ready: boolean;
   members: SpaceTopology["members"];
   parent: string | null;
   /** A child Space whose parent exits somewhere: it can't leave it. */
   locked: boolean;
   exit: SpaceTopology["exit"];
+  /** An exit that is not a proxy. */
   onChange: (via: string | undefined) => void;
+  onProxy: (text: string) => void;
 }) {
-  const proxy = via?.startsWith("socks5") ? via : undefined;
-  const [proxyText, setProxyText] = useState(proxy ?? "");
-  const [choosingProxy, setChoosingProxy] = useState(Boolean(proxy));
   const others = members.filter((m) => m.relation !== "self");
-  const value = choosingProxy ? "proxy" : (via ?? "internet");
+  const exitVia = useProxy ? proxy || "socks5://" : via;
+  const value = useProxy ? "proxy" : (via ?? "internet");
   const options = [
     { value: "internet", label: "Its own network" },
     { value: "this-machine", label: "This computer" },
@@ -242,11 +280,11 @@ function ExitThrough({
     { value: "proxy", label: "SOCKS5 proxy" },
   ];
   return (
-    <div data-network-exit={via ?? "internet"} className="mt-5">
+    <div data-network-exit={exitVia ?? "internet"} className="mt-5">
       <SectionHeading>Exit through</SectionHeading>
       <GroupedSection className="mt-2">
         <GroupedRow className="min-h-10 justify-between gap-6 py-1.5">
-          <span className="min-w-0 text-xs text-muted-foreground">{exitDescription(choosingProxy ? "socks5://" : via)}</span>
+          <span className="min-w-0 text-xs text-muted-foreground">{exitDescription(useProxy ? "socks5://" : via)}</span>
           <Select
             aria-label="Exit through"
             className="h-7 min-w-44"
@@ -254,34 +292,31 @@ function ExitThrough({
             value={value}
             options={options}
             onValueChange={(v) => {
-              if (v === "proxy") {
-                setChoosingProxy(true);
-                onChange(validProxy(proxyText) ? proxyText.trim() : undefined);
-                return;
-              }
-              setChoosingProxy(false);
-              onChange(v === "internet" ? undefined : v);
+              if (v === "proxy") onProxy(proxy);
+              else onChange(v === "internet" ? undefined : v);
             }}
           />
         </GroupedRow>
-        {choosingProxy ? (
+        {useProxy ? (
           <GroupedRow className="min-h-10 gap-3 py-1.5">
             <Input
               data-network-proxy=""
               aria-label="Proxy address"
               placeholder="socks5://proxy.example.com:1080"
-              value={proxyText}
+              value={proxy}
               spellCheck={false}
               autoComplete="off"
-              onChange={(e) => {
-                setProxyText(e.target.value);
-                if (validProxy(e.target.value)) onChange(e.target.value.trim());
-              }}
+              onChange={(e) => onProxy(e.target.value)}
               className="font-mono text-xs"
             />
           </GroupedRow>
         ) : null}
       </GroupedSection>
+      {useProxy && !ready ? (
+        <p data-network-proxy-hint="" className="mt-1.5 px-1 text-xs text-muted-foreground">
+          Enter the proxy's address and port, like socks5://proxy.example.com:1080.
+        </p>
+      ) : null}
       {locked ? (
         <p className="mt-1.5 flex items-center gap-1.5 px-1 text-xs text-muted-foreground">
           <CornerDownRightIcon className="size-3 shrink-0" />
@@ -293,7 +328,7 @@ function ExitThrough({
           <TriangleAlertIcon className="mt-px size-3.5 shrink-0 text-warning" />
           {exit.label} isn't reachable, so this Space has no internet until it's back.{exit.note ? ` ${exit.note}` : ""}
         </p>
-      ) : via ? (
+      ) : exitVia ? (
         <p className="mt-1.5 px-1 text-xs text-muted-foreground">
           If the exit stops answering, this Space's internet stops. It never falls back to its own network.
         </p>
@@ -367,20 +402,31 @@ function Chip({ children, onRemove }: { children: string; onRemove: () => void }
   );
 }
 
-function Ports({ ports, onChange }: { ports: number[]; onChange: (p: number[]) => void }) {
-  const [text, setText] = useState("");
+function Ports({
+  n,
+  text,
+  onText,
+  onChange,
+}: {
+  n: SpaceNetwork;
+  /** What is typed and not added yet. */
+  text: string;
+  onText: (text: string) => void;
+  onChange: (n: SpaceNetwork) => void;
+}) {
+  const ports = n.localhostPorts ?? [];
   const add = () => {
-    const p = Number(text.trim());
-    if (Number.isInteger(p) && p > 0 && p < 65536 && !ports.includes(p)) onChange([...ports, p]);
-    setText("");
+    if (!validPort(text)) return;
+    onChange(withPort(n, text));
+    onText("");
   };
   return (
-    <div data-network-ports="" className="mt-3 flex items-center gap-3">
+    <div data-network-ports="" className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5">
       <span className="shrink-0 text-[13px]">Only these ports</span>
       {/* design-ok: a form field's outline, as Input's */}
       <div className="flex min-h-8 min-w-0 flex-1 flex-wrap items-center gap-1.5 rounded-lg border border-input bg-card px-1.5 py-1 shadow-xs dark:bg-input/30">
         {ports.map((p) => (
-          <Chip key={p} onRemove={() => onChange(ports.filter((x) => x !== p))}>
+          <Chip key={p} onRemove={() => onChange({ ...n, localhostPorts: ports.filter((x) => x !== p) })}>
             {String(p)}
           </Chip>
         ))}
@@ -388,7 +434,7 @@ function Ports({ ports, onChange }: { ports: number[]; onChange: (p: number[]) =
           aria-label="Add a port"
           value={text}
           placeholder={ports.length ? "" : "Every port"}
-          onChange={(e) => setText(e.target.value.replace(/\D/g, ""))}
+          onChange={(e) => onText(e.target.value.replace(/\D/g, ""))}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === ",") {
               e.preventDefault();
@@ -398,21 +444,36 @@ function Ports({ ports, onChange }: { ports: number[]; onChange: (p: number[]) =
           className="h-6 min-w-12 flex-1 bg-transparent px-1 text-[13px] outline-none placeholder:text-muted-foreground"
         />
       </div>
+      {text && !validPort(text) ? (
+        <p data-network-port-hint="" className="w-full text-xs text-muted-foreground">
+          A port is a number from 1 to 65535.
+        </p>
+      ) : null}
     </div>
   );
 }
 
-function CustomEditor({ n, onChange }: { n: SpaceNetwork; onChange: (n: SpaceNetwork) => void }) {
-  const [entry, setEntry] = useState("");
-  const [list, setList] = useState<"allow" | "deny">("allow");
+function CustomEditor({
+  n,
+  entry,
+  list,
+  onField,
+  onChange,
+}: {
+  n: SpaceNetwork;
+  /** What is typed and not added yet, and the list it goes to. */
+  entry: string;
+  list: "allow" | "deny";
+  onField: (f: Partial<SheetFields>) => void;
+  onChange: (n: SpaceNetwork) => void;
+}) {
   const always = alwaysBlocked(entry);
   const valid = validEntry(entry);
-  const canAdd = valid && !(list === "allow" && always);
+  const canAdd = canAddEntry(entry, list);
   const add = () => {
     if (!canAdd) return;
-    const e = entry.trim().toLowerCase();
-    onChange({ ...n, [list]: [...n[list].filter((x) => x !== e), e] });
-    setEntry("");
+    onChange(withEntry(n, entry, list));
+    onField({ entry: "" });
   };
   const remove = (which: "allow" | "deny", e: string) => onChange({ ...n, [which]: n[which].filter((x) => x !== e) });
   return (
@@ -450,7 +511,7 @@ function CustomEditor({ n, onChange }: { n: SpaceNetwork; onChange: (n: SpaceNet
           value={entry}
           spellCheck={false}
           autoComplete="off"
-          onChange={(e) => setEntry(e.target.value)}
+          onChange={(e) => onField({ entry: e.target.value })}
           className="font-mono text-xs"
         />
         <Segmented
@@ -460,7 +521,7 @@ function CustomEditor({ n, onChange }: { n: SpaceNetwork; onChange: (n: SpaceNet
             { value: "allow", label: "Allow" },
             { value: "deny", label: "Block" },
           ]}
-          onValueChange={setList}
+          onValueChange={(to) => onField({ list: to })}
         />
         <Button type="submit" variant="secondary" disabled={!canAdd} data-network-add="">
           Add

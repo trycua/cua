@@ -249,9 +249,22 @@ pub(in crate::wayland) fn modifier_keys(
     group: u32,
     exclude: u32,
 ) -> Vec<(u32, u32)> {
+    modifier_keys_except(map, group, exclude, None)
+}
+
+fn modifier_keys_except(
+    map: &xkb::Keymap,
+    group: u32,
+    exclude: u32,
+    skip_evdev: Option<u32>,
+) -> Vec<(u32, u32)> {
     let mut state = state_in_group(map, group, 0);
     let mut found = Vec::new();
     for code in chromium_keycodes(map) {
+        let evdev = code.raw() - EVDEV_OFFSET;
+        if skip_evdev == Some(evdev) {
+            continue;
+        }
         let changed = state.update_key(code, xkb::KeyDirection::Down);
         if changed == 0 {
             continue;
@@ -262,7 +275,7 @@ pub(in crate::wayland) fn modifier_keys(
         let layout = state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
         if sticky == 0 && layout == group {
             if held != 0 && held & exclude == 0 {
-                found.push((code.raw() - EVDEV_OFFSET, held));
+                found.push((evdev, held));
             }
             // LatchMods can leave a modifier latched only on release. Reuse
             // the state only when the next probe will start clean.
@@ -290,8 +303,12 @@ pub(in crate::wayland) fn modifier_keys(
 /// Ways to hold typing modifiers, fewest keys first, including none. Leave
 /// out modifiers apps read as commands and bound the number of subsets.
 pub(in crate::wayland) fn modifier_chords(map: &xkb::Keymap, group: u32) -> Vec<Vec<u32>> {
+    modifier_chords_except(map, group, None)
+}
+
+fn modifier_chords_except(map: &xkb::Keymap, group: u32, skip_evdev: Option<u32>) -> Vec<Vec<u32>> {
     const MOST_MODIFIER_KEYS: usize = 5;
-    let mut keys = modifier_keys(map, group, command_modifiers(map));
+    let mut keys = modifier_keys_except(map, group, command_modifiers(map), skip_evdev);
     keys.truncate(MOST_MODIFIER_KEYS);
     let mut chords: Vec<Vec<u32>> = (0..1_u32 << keys.len())
         .map(|subset| {
@@ -340,7 +357,9 @@ pub(in crate::wayland) fn modifier_order(
 }
 
 /// The shortest chord that types `sym` on `code` with the given locks.
-/// Rejects chords that hold `code` itself so one key never transitions twice.
+/// Rejects chords that hold `code` itself so one key never transitions twice,
+/// and falls back to rediscovering modifier keys without `code` when a
+/// preferred key collides with the target.
 pub(in crate::wayland) fn typing_modifiers(
     map: &xkb::Keymap,
     group: u32,
@@ -350,16 +369,39 @@ pub(in crate::wayland) fn typing_modifiers(
     sym: xkb::Keysym,
 ) -> Option<(Vec<u32>, u32)> {
     let target = code.raw().checked_sub(EVDEV_OFFSET);
-    chords.iter().find_map(|chord| {
-        if target.is_some_and(|evdev| chord.contains(&evdev)) {
-            return None;
+    let try_chords = |chords: &[Vec<u32>]| {
+        let mut collided_len = None;
+        let found = chords.iter().find_map(|chord| {
+            if target.is_some_and(|evdev| chord.contains(&evdev)) {
+                collided_len.get_or_insert(chord.len());
+                return None;
+            }
+            let mut order = chord.clone();
+            let depressed = modifier_order(map, group, locked, &mut order, |state, _| {
+                state.key_get_one_sym(code) == sym
+            })?;
+            Some((order, depressed))
+        });
+        (found, collided_len)
+    };
+    let (found, collided_len) = try_chords(chords);
+    if let Some(min_collided) = collided_len {
+        if found
+            .as_ref()
+            .is_none_or(|(order, _)| order.len() > min_collided)
+        {
+            let alt = modifier_chords_except(map, group, target);
+            if let (Some(better), _) = try_chords(&alt) {
+                if found
+                    .as_ref()
+                    .is_none_or(|(order, _)| better.0.len() < order.len())
+                {
+                    return Some(better);
+                }
+            }
         }
-        let mut order = chord.clone();
-        let depressed = modifier_order(map, group, locked, &mut order, |state, _| {
-            state.key_get_one_sym(code) == sym
-        })?;
-        Some((order, depressed))
-    })
+    }
+    found
 }
 
 /// A modifier a chord can hold, and what each keyboard route calls it.
@@ -639,19 +681,12 @@ mod tests {
         .unwrap();
         let f_code = xkb::Keycode::new(41);
         let mod5 = 1_u32 << map.mod_get_index("Mod5");
+        // Generated chords pick <AC04> (33) over <RALT> (100) because 33 is on
+        // the main typing block; typing_modifiers rediscovers <RALT> (100) on collision.
+        let generated = modifier_chords(&map, 0);
+        assert_eq!(generated, [vec![], vec![33]]);
         assert_eq!(
-            typing_modifiers(&map, 0, 0, &[vec![], vec![33]], f_code, xkb::Keysym::f),
-            None
-        );
-        assert_eq!(
-            typing_modifiers(
-                &map,
-                0,
-                0,
-                &[vec![], vec![33], vec![100]],
-                f_code,
-                xkb::Keysym::f
-            ),
+            typing_modifiers(&map, 0, 0, &generated, f_code, xkb::Keysym::f),
             Some((vec![100], mod5))
         );
     }

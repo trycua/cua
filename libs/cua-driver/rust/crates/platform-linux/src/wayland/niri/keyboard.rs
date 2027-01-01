@@ -1439,22 +1439,42 @@ mod tests {
     }
 
     #[test]
-    fn text_symbol_on_its_own_modifier_key_uses_a_spare_key_instead_of_duplicate_transitions() {
-        // Like Latvian lv(fkey): `<AC04>` (evdev 33) latches Mod5 on level 1 and types `f` on level 3.
-        let map = remap(
+    fn text_symbol_on_its_own_modifier_key_uses_alternate_modifier_or_spare_key() {
+        // Without another Mod5 key in group 0, `<AC04>` (evdev 33) latching Mod5
+        // and typing `f` on level 3 spills `f` onto a spare key instead of
+        // pressing 33 twice.
+        let solo = remap(
             r#"replace key <AC04> {
-                type = "THREE_LEVEL",
-                symbols[Group1] = [ ISO_Level3_Latch, ISO_Level3_Latch, f ],
-                actions[Group1] = [ LatchMods(modifiers = Mod5), LatchMods(modifiers = Mod5), NoAction() ]
+                type = "FOUR_LEVEL",
+                symbols[Group1] = [ ISO_Level3_Latch, ISO_Level3_Latch, f, F ],
+                actions[Group1] = [ LatchMods(modifiers = Mod5), LatchMods(modifiers = Mod5), NoAction(), NoAction() ]
             };"#,
         );
         let [part] =
-            <[Part; 1]>::try_from(plan_text(xkb1().unwrap(), &map, 0, "fo").unwrap()).unwrap();
+            <[Part; 1]>::try_from(plan_text(xkb1().unwrap(), &solo, 0, "fo").unwrap()).unwrap();
         assert!(part.extended.is_some());
         let f_key = part.keys[0];
         assert!(f_key.modifier_codes().is_empty());
         assert_ne!(f_key.code, 33);
         assert_pressed_once(f_key);
+
+        // With `<RALT>` (evdev 100) also depressing Mod5 in German (group 1),
+        // like `de` with `lv3:9_switch_isolated`, `]` on `<AE09>` (evdev 10)
+        // uses `<RALT>` (100) without duplicating key 10 or extending the map.
+        let shared = remap(
+            r#"replace key <AE09> {
+                type = "FOUR_LEVEL",
+                symbols[Group2] = [ ISO_Level3_Shift, parenright, bracketright, plusminus ],
+                actions[Group2] = [ SetMods(modifiers = Mod5), NoAction(), NoAction(), NoAction() ]
+            };"#,
+        );
+        let [part] =
+            <[Part; 1]>::try_from(plan_text(xkb1().unwrap(), &shared, 1, "a]b").unwrap()).unwrap();
+        assert!(part.extended.is_none());
+        let bracket = part.keys[1];
+        assert_eq!(bracket.code, 10);
+        assert_eq!(bracket.modifier_codes(), [100]);
+        assert_pressed_once(bracket);
     }
 
     #[test]

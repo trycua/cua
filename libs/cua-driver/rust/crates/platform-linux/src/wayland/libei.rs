@@ -3037,4 +3037,44 @@ mod key_plan_tests {
              on the element, or clipboard_write and then hotkey ctrl+v; nothing was typed"
         );
     }
+
+    #[test]
+    fn a_character_on_a_modifier_key_uses_an_alternate_key_for_that_modifier() {
+        // Like German `lv3:9_switch_isolated`: `<AE09>` (evdev 10) is both
+        // ISO_Level3_Shift on level 1 and `]` on level 3, while `<RALT>` (100)
+        // also depresses Mod5.
+        let map = xkb::Keymap::compile(
+            r#"xkb_keymap {
+                xkb_keycodes { <AE09> = 18; <AC01> = 38; <AB05> = 56; <RALT> = 108; };
+                xkb_types {
+                    type "ONE_LEVEL" { modifiers = none; };
+                    type "THREE_LEVEL" {
+                        modifiers = Shift+Mod5;
+                        map[Shift] = Level2;
+                        map[Mod5] = Level3;
+                    };
+                };
+                xkb_compatibility {
+                    interpret Any+AnyOf(all) { action = SetMods(modifiers = modMapMods); };
+                };
+                xkb_symbols {
+                    key <AC01> { [ a ] };
+                    key <AB05> { [ b ] };
+                    key <AE09> {
+                        type = "THREE_LEVEL",
+                        [ ISO_Level3_Shift, parenright, bracketright ],
+                        actions[Group1] = [ SetMods(modifiers = Mod5), NoAction(), NoAction() ]
+                    };
+                    key <RALT> { [ ISO_Level3_Shift ] };
+                    modifier_map Mod5 { <AE09>, <RALT> };
+                };
+            };"#,
+        )
+        .unwrap();
+        assert_eq!(modifier_chords(&map, 0), [vec![], vec![10]]);
+        assert_eq!(
+            plan_keys(xkb1().unwrap(), "a]b", &map, KeyboardState::default()).unwrap(),
+            [key(30, &[]), key(10, &[RIGHT_ALT]), key(48, &[])]
+        );
+    }
 }

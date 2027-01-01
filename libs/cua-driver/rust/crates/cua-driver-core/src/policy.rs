@@ -421,6 +421,11 @@ pub(crate) fn exclusion_documents() -> Result<Vec<String>, String> {
         })
         .collect())
 }
+
+pub(crate) fn denial_message(tool: &str) -> String {
+    format!("Permission denied: tool '{tool}' denied by policy")
+}
+
 pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), String> {
     if args["pid"].as_u64() == Some(std::process::id() as u64) {
         return Err(
@@ -434,7 +439,7 @@ pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), String> {
         revocations: 0,
     };
     if policies.decision(tool, args) != Decision::Allow {
-        return Err(format!("Permission denied: tool '{tool}' denied by policy"));
+        return Err(denial_message(tool));
     }
     Ok(())
 }

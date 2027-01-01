@@ -944,8 +944,7 @@ impl<O: Os> Session<O> {
             )
             .into());
         }
-        let denied =
-            || Refusal::Denied(format!("Permission denied: tool '{name}' denied by policy"));
+        let denied = || Refusal::Denied(policy::denial_message(name));
         let mut decision = policies.evaluate(name, cmd.arguments());
         let mut origins = None;
         if let Some(tab) = cmd.browser_tab().filter(|_| policies.uses_origin()) {

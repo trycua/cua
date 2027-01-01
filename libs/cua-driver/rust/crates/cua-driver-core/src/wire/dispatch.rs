@@ -6,6 +6,7 @@ use crate::{
     command::{Call, Pixels, Target},
     driver::{Body, Command, Life, Outcome, Refusal, Session, Source},
     os::Os,
+    policy::{self, Decision},
     protocol::ToolResult,
     security_prompt::PromptInput,
     session::SessionEndReason,
@@ -355,7 +356,15 @@ impl<B: Os> Session<B> {
                 internal_view: view,
             })
         };
-        let command = decode()?;
+        // Native decoding can reject a missing target before authorization.
+        // On that path, report a denial before suggesting how to retry.
+        let command = decode().map_err(|error| {
+            if operation.is_some() && policies.decision(name, &args) == Decision::Deny {
+                protected_refusal("permission_denied", &policy::denial_message(name))
+            } else {
+                error
+            }
+        })?;
         let mut result = Box::pin(self.run_with(WireRequest(command), policies))
             .await
             .map_err(|e| refusal(e, self.life.label.as_deref()))?;

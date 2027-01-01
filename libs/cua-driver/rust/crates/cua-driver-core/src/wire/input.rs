@@ -102,6 +102,39 @@ fn target_pid<B: Os>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResul
     Ok(pid)
 }
 
+/// The modifier keys a call holds, each once and by the name every route of
+/// this OS knows. An unknown name is refused: a route that skips it would type
+/// the bare key or make a plain click.
+fn held_modifiers(
+    os: &OsCapabilities,
+    args: &Value,
+    field: &str,
+) -> Result<Vec<String>, ToolResult> {
+    let mut held = Vec::new();
+    for name in args.str_array(field)? {
+        let key = match name.trim().to_lowercase().as_str() {
+            "ctrl" | "control" => "ctrl",
+            "shift" => "shift",
+            "alt" | "option" | "opt" | "menu" | "mod1" => "alt",
+            "cmd" | "command" | "super" | "meta" | "win" | "windows" | "mod4" => os.command_key,
+            "fn" | "function" if os.fn_key => "fn",
+            _ => {
+                let or_fn = if os.fn_key { ", fn" } else { "" };
+                return Err(ToolResult::error(format!(
+                    "{field}: {name:?} is not a modifier key. Use ctrl, shift, alt, {}{or_fn}. \
+                     No input was sent.",
+                    os.command_key
+                ))
+                .with_structured(json!({"code": "invalid_arguments", "field": field})));
+            }
+        };
+        if !held.iter().any(|other| other == key) {
+            held.push(key.to_owned());
+        }
+    }
+    Ok(held)
+}
+
 impl<B: Os, T> Input<B, T> {
     fn keyboard(
         os: &B,
@@ -176,12 +209,12 @@ impl<B: Os, T> Input<B, T> {
 impl<B: Os> Input<B, Key> {
     pub(crate) fn key(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         Self::keyboard(os, args, "press_key", call, |desktop, call| {
-            let (key, modifiers) = if desktop {
-                let input = parse_typed_projection::<PressKeyInput>("press_key", args)?;
-                (input.key, input.modifiers.unwrap_or_default())
+            let key = if desktop {
+                parse_typed_projection::<PressKeyInput>("press_key", args)?.key
             } else {
-                (args.require_str("key")?, args.str_array("modifiers")?)
+                args.require_str("key")?
             };
+            let modifiers = held_modifiers(&os.capabilities(), args, "modifiers")?;
             // With a point, the key follows a click there, which could land on
             // any button of a prompt.
             if args["x"].is_null() && args["y"].is_null() {
@@ -346,21 +379,16 @@ impl<B: Os> Input<B, Drag> {
         let steps = drag_steps(args);
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         let path_points = parse_drag_path(args)?;
-        let (pid, waypoints, button, modifiers) = if desktop {
+        let modifiers = held_modifiers(&os.capabilities(), args, "modifier")?;
+        let (pid, waypoints, button) = if desktop {
             if let Some(waypoints) = path_points {
-                (
-                    0,
-                    waypoints,
-                    mouse_button("drag", args)?,
-                    args.str_array("modifier")?,
-                )
+                (0, waypoints, mouse_button("drag", args)?)
             } else {
                 let drag = parse_typed_projection::<DragInput>("drag", args)?;
                 (
                     0,
                     vec![(drag.from_x, drag.from_y), (drag.to_x, drag.to_y)],
                     drag.button.unwrap_or(ClickButton::Left).as_str().to_owned(),
-                    drag.modifier.unwrap_or_default(),
                 )
             }
         } else {
@@ -388,12 +416,7 @@ impl<B: Os> Input<B, Drag> {
                     vec![from, to]
                 }
             };
-            (
-                pid,
-                waypoints,
-                mouse_button("drag", args)?,
-                args.str_array("modifier")?,
-            )
+            (pid, waypoints, mouse_button("drag", args)?)
         };
         let from = waypoints[0];
         let action = Drag {
@@ -675,7 +698,7 @@ impl<B: Os> Input<B, Click> {
             hold,
             button,
             count: click_train(count),
-            modifiers: args.str_array("modifier")?,
+            modifiers: held_modifiers(&os.capabilities(), args, "modifier")?,
             action,
             debug_image_out: args.opt_str("debug_image_out"),
             recorded: None,
@@ -692,6 +715,32 @@ impl<B: Os> Input<B, Click> {
             ));
         }
         Ok(input)
+    }
+}
+
+#[test]
+fn modifier_names_reach_each_os_as_the_ones_all_its_routes_know() {
+    let held = |os: &OsCapabilities, names: Value| {
+        held_modifiers(os, &json!({ "modifier": names }), "modifier").map_err(|refusal| {
+            let refusal = refusal.structured_content.unwrap();
+            assert_eq!(refusal["code"], "invalid_arguments");
+            assert_eq!(refusal["field"], "modifier");
+        })
+    };
+    for (os, command) in [
+        (OsCapabilities::MACOS, "cmd"),
+        (OsCapabilities::WINDOWS, "win"),
+        (OsCapabilities::LINUX, "super"),
+    ] {
+        for name in ["cmd", "Command", "super", "meta", "win", "windows"] {
+            assert_eq!(held(&os, json!([name])).unwrap(), [command], "{name}");
+        }
+        let names = json!(["Control", "ctrl", "option", "Alt", " shift "]);
+        assert_eq!(held(&os, names).unwrap(), ["ctrl", "alt", "shift"]);
+        for unknown in ["hyper", "cmdorctrl", "a", ""] {
+            assert!(held(&os, json!(["ctrl", unknown])).is_err(), "{unknown:?}");
+        }
+        assert_eq!(held(&os, json!(["fn"])).is_ok(), os.fn_key);
     }
 }
 

@@ -31,7 +31,7 @@ export function parseRepo(input: string): AskRepo | null {
   const t = input.trim();
   if (!t || /\s/.test(t)) return null;
   const short = new RegExp(`^(${NAME})/(${NAME})$`).exec(t);
-  if (short && !t.includes("..")) return repo("github.com", short[1]!, short[2]!);
+  if (short) return repo("github.com", short[1]!, short[2]!);
   const ssh = new RegExp(`^git@([A-Za-z0-9.-]+):(${NAME})/(${NAME})$`).exec(t);
   if (ssh) return repo(ssh[1]!, ssh[2]!, ssh[3]!);
   const web = new RegExp(`^(?:https?://)?([A-Za-z0-9.-]+\\.[A-Za-z]{2,})/(${NAME})/(${NAME})(?:[/?#].*)?$`).exec(t);
@@ -41,7 +41,9 @@ export function parseRepo(input: string): AskRepo | null {
 
 function repo(host: string, owner: string, name: string): AskRepo | null {
   const clean = name.replace(/\.git$/, "");
-  if (!owner || !clean || owner === "." || clean === "." || clean.startsWith("..")) return null;
+  // A `.` or `..` segment in the owner or name walks the host's path instead of naming a repo: the chip would
+  // read as a folder-walk and the clone url would point somewhere else.
+  if (!owner || !clean || owner === "." || clean === "." || owner.includes("..") || clean.includes("..")) return null;
   return { url: `https://${host}/${owner}/${clean}`, label: `${owner}/${clean}` };
 }
 

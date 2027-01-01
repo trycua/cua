@@ -26,6 +26,22 @@ describe("what a typed repo means", () => {
       expect(parseRepo(bad), bad).toBeNull();
     }
   });
+
+  it("refuses a path-traversal segment in the owner or repo name of a link", () => {
+    // The short form rejects "trycua/.." already. The web and ssh forms must match:
+    // "https://github.com/../foo" otherwise parses as owner="..", label="../foo",
+    // a chip that reads as a folder-walk and whose url would clone something else.
+    for (const bad of [
+      "https://github.com/../foo",
+      "https://github.com/.../foo",
+      "github.com/..foo/bar",
+      "https://gitlab.com/group/foo..bar",
+      "git@github.com:../foo/bar.git",
+      "git@github.com:foo/..bar.git",
+    ]) {
+      expect(parseRepo(bad), bad).toBeNull();
+    }
+  });
 });
 
 describe("the repo of the next task", () => {

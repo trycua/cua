@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.29.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.29.0...cua-spacesd-v0.29.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-relay:** bound memory held for stalled and vanished clients ([#11992](https://github.com/trycua/cua/issues/11992)) ([ea6ce36](https://github.com/trycua/cua/commit/ea6ce363c067dc1ebb0af981e00571dbf09ed2d8))
+
 ## [0.29.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.21...cua-spacesd-v0.29.0) (2027-01-01)
 
 

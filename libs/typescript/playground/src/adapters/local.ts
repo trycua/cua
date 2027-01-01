@@ -18,6 +18,7 @@ import {
   saveItemToLocalStorage,
 } from '../utils/localStorage';
 import { parseHttpUrl, requireSecureAgentUrl } from '../utils/endpointUrl';
+import { randomUuid } from '../utils/uuid';
 
 // =============================================================================
 // Storage Keys
@@ -131,7 +132,7 @@ class LocalComputerAdapter implements ComputerAdapter {
     const newComputer: ComputerInfo = {
       ...computer,
       agentUrl,
-      id: crypto.randomUUID(),
+      id: randomUuid(),
       isCustom: true,
     };
     const computers = loadItemsFromLocalStorage<ComputerInfo>({

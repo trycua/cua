@@ -15,6 +15,7 @@ import {
 } from '../../hooks/usePlayground';
 import type { Chat, Computer } from '../../types';
 import { getErrorMessage } from '../../utils/errors';
+import { randomUuid } from '../../utils/uuid';
 import { AddSandboxModal } from '../modals/AddSandboxModal';
 
 // Re-export for convenience
@@ -209,7 +210,7 @@ export function PlaygroundContent({
       };
 
       const newChat: Chat = {
-        id: crypto.randomUUID(),
+        id: randomUuid(),
         name: title,
         messages: [userMessage],
         computer,

@@ -24,9 +24,10 @@
 //!   when the pack is already installed.
 //! - `--replace-copies` (on `install` and `update`) — turn plain copies of the
 //!   pack in agent skills dirs into links, keeping each copy as a backup.
-//! - `uninstall [--all]` — remove the agent symlinks. With `--all`, also
-//!   delete the local copy under `<HomeDir>/skills/cua-driver/` (and the
-//!   pre-rename `cua-driver-rs/` location if present).
+//! - `uninstall [--all]` — remove the agent symlinks this command made; a
+//!   link to anywhere else stays. With `--all`, also delete the local copy
+//!   under `<HomeDir>/skills/cua-driver/` (and the pre-rename `cua-driver-rs/`
+//!   location if present).
 //! - `status` — print local install state + per-agent link state.
 //! - `path` — print `<HomeDir>/skills/cua-driver` (the local copy).
 //!
@@ -76,7 +77,8 @@
 //! Claude Code, Codex, Pi, Cursor and DeepSeek Harness, whose fresh installs may not create that directory,
 //! the explicit `skills install` verb also creates it when the client's own
 //! home directory proves that client is installed. Never clobbers an existing
-//! `<agent_skills>/cua-driver` link — preserves dev users' hand-rolled symlinks.
+//! `<agent_skills>/cua-driver` link, and never removes one that leads anywhere
+//! but to a skill pack it installed — preserves dev users' hand-rolled symlinks.
 //! [`classify_link`] is the one place that decides what sits at that path;
 //! `install`, `update`, `status`, `mcp-config` and `doctor` all report from it.
 
@@ -440,13 +442,14 @@ fn install(fetch: &SkillsFetchArgs, force: bool) -> Result<()> {
     // doc is kept, the other two are skipped during fetch.
     let all_platforms = fetch.all_platforms;
 
+    let local = local_skill_dir()?;
+
     // Sweep the legacy `cua-driver-rs`-named pack out FIRST so the
     // post-install state has exactly one skill pack at the new name.
     // Done before fetch so a fresh install on a previously-installed
     // machine doesn't leave orphan links pointing at a stale local dir.
-    sweep_legacy_skill_pack();
+    sweep_legacy_skill_pack(&local);
 
-    let local = local_skill_dir()?;
     let already_present = local.join("SKILL.md").exists();
 
     if already_present && force && is_symlink_or_junction(&local) {
@@ -656,6 +659,15 @@ fn is_managed_target(target: &Path, local: &Path) -> bool {
         })
 }
 
+/// Whether `link` is a link this command made, so that it may remove it: it
+/// resolves to the local pack, or names a place this command installs to. Any
+/// other link is somebody's own, or belongs to another Driver installation.
+fn is_managed_link(link: &Path, local: &Path) -> bool {
+    is_symlink_or_junction(link)
+        && (classify_link(link, local) == LinkState::Linked
+            || is_managed_target(&link_target(link), local))
+}
+
 /// Every agent skills dir on this computer, one entry per path.
 fn agent_links(local: &Path) -> Vec<AgentLink> {
     let mut links: Vec<AgentLink> = Vec::new();
@@ -791,7 +803,8 @@ fn backup_path(link: &AgentLink, local: &Path) -> Result<PathBuf> {
 /// 2. `<LegacyHomeDir>/skills/cua-driver/`    — new pack NAME under old home dir
 /// 3. `<LegacyHomeDir>/skills/cua-driver-rs/` — old pack NAME under old home dir
 ///
-/// Plus every `<agent_skills>/cua-driver-rs` symlink/junction.
+/// Plus every `<agent_skills>/cua-driver-rs` symlink/junction that leads to one
+/// of them or to the local pack.
 ///
 /// Then attempts to remove the empty `<LegacyHomeDir>/skills/` and
 /// `<LegacyHomeDir>/` themselves so the dot-folder doesn't linger.
@@ -804,7 +817,7 @@ fn backup_path(link: &AgentLink, local: &Path) -> Result<PathBuf> {
 ///
 /// Silent on failure — this is a UX nicety, not a correctness boundary.
 /// The new pack still installs even if a stale junction can't be cleaned.
-fn sweep_legacy_skill_pack() {
+fn sweep_legacy_skill_pack(local: &Path) {
     // (1) Old pack NAME under new home dir.
     if let Ok(skills_dir) = skills_dir() {
         let legacy_local = skills_dir.join(LEGACY_SKILL_PACK_NAME);
@@ -856,8 +869,9 @@ fn sweep_legacy_skill_pack() {
         if !parent.exists() || legacy_link.symlink_metadata().is_err() {
             continue;
         }
-        if !is_symlink_or_junction(&legacy_link) {
-            // Real directory — don't clobber user-managed content.
+        if !is_managed_link(&legacy_link, local) {
+            // A real directory or somebody's own link — don't clobber
+            // user-managed content.
             continue;
         }
         if let Err(e) = remove_link(&legacy_link) {
@@ -1363,6 +1377,7 @@ use std::io::Read;
 // ── uninstall ──────────────────────────────────────────────────────────────
 
 fn uninstall(remove_local: bool) -> Result<()> {
+    let pack = local_skill_dir()?;
     let mut removed_any = false;
     // Try BOTH the current name and the legacy `cua-driver-rs` name so a
     // user who installed under the old name and then `skills uninstall`s
@@ -1376,11 +1391,19 @@ fn uninstall(remove_local: bool) -> Result<()> {
             let link = parent.join(name);
             if link.symlink_metadata().is_ok() {
                 // Only remove if it's a symlink/junction we manage. If a
-                // user replaced it with a real dir, leave it alone.
-                if is_symlink_or_junction(&link) {
+                // user replaced it with a real dir or their own link, leave
+                // it alone.
+                if is_managed_link(&link, &pack) {
                     remove_link(&link)?;
                     println!("  ✅ removed {} link at {}", agent.label, link.display());
                     removed_any = true;
+                } else if is_symlink_or_junction(&link) {
+                    println!(
+                        "  {} link at {} is a custom link to {}; leaving alone",
+                        agent.label,
+                        link.display(),
+                        link_target(&link).display()
+                    );
                 } else {
                     println!(
                         "  {} link at {} is not a symlink/junction; leaving alone",
@@ -1424,7 +1447,7 @@ fn uninstall(remove_local: bool) -> Result<()> {
         }
     }
     if !removed_any {
-        println!("(no agent skill links found)");
+        println!("(no agent skill links to remove)");
     }
     Ok(())
 }

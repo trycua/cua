@@ -195,6 +195,81 @@ fn a_custom_link_is_named_with_its_target_and_kept() {
 }
 
 #[test]
+fn uninstall_keeps_links_it_did_not_make() {
+    for args in [
+        &["skills", "uninstall"][..],
+        &["skills", "uninstall", "--all"],
+    ] {
+        let sandbox = Sandbox::with_pack("0.89.0");
+        let elsewhere = sandbox.home.join("checkout");
+        write_pack(&elsewhere, "0.10.0");
+        // The pack of another Driver installation, and a folder that is gone.
+        let other = sandbox.home.join(".cua-driver-local/skills/cua-driver");
+        write_pack(&other, "0.50.0");
+        let gone = sandbox.home.join("unmounted/cua-driver");
+        for target in [&elsewhere, &other, &gone] {
+            for name in ["cua-driver", "cua-driver-rs"] {
+                let link = sandbox.claude().with_file_name(name);
+                symlink(target, &link).unwrap();
+                let output = sandbox.run(args);
+                let text = text(&output);
+                assert!(output.status.success(), "{text}");
+                assert_eq!(fs::read_link(&link).ok().as_ref(), Some(target), "{text}");
+                assert!(text.contains("custom link"), "{text}");
+                assert!(text.contains(&target.display().to_string()), "{text}");
+                fs::remove_file(&link).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn uninstall_removes_every_link_an_install_made() {
+    let sandbox = Sandbox::with_pack("0.89.0");
+    let live = sandbox.home.join(".cua-driver-rs/skills/cua-driver");
+    write_pack(&live, "0.2.0");
+    let targets = [
+        sandbox.pack(),
+        sandbox.pack().with_file_name("cua-driver-rs"),
+        sandbox.home.join(".cua-driver-rs/skills/cua-driver-rs"),
+        live,
+    ];
+    for target in &targets {
+        for name in ["cua-driver", "cua-driver-rs"] {
+            let link = sandbox.claude().with_file_name(name);
+            symlink(target, &link).unwrap();
+            let output = sandbox.run(&["skills", "uninstall"]);
+            assert!(output.status.success(), "{}", text(&output));
+            assert!(link.symlink_metadata().is_err(), "{}", text(&output));
+        }
+    }
+}
+
+#[test]
+fn install_sweeps_only_its_own_links_under_the_old_name() {
+    let sandbox = Sandbox::with_pack("0.89.0");
+    let elsewhere = sandbox.home.join("checkout");
+    write_pack(&elsewhere, "0.10.0");
+    let link = sandbox.claude().with_file_name("cua-driver-rs");
+
+    symlink(&elsewhere, &link).unwrap();
+    let output = sandbox.run(&["skills", "install"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(
+        fs::read_link(&link).ok(),
+        Some(elsewhere),
+        "{}",
+        text(&output)
+    );
+
+    fs::remove_file(&link).unwrap();
+    symlink(sandbox.pack().with_file_name("cua-driver-rs"), &link).unwrap();
+    let output = sandbox.run(&["skills", "install"]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(link.symlink_metadata().is_err(), "{}", text(&output));
+}
+
+#[test]
 fn a_dangling_link_to_the_old_pack_location_is_repaired() {
     let sandbox = Sandbox::with_pack("0.89.0");
     let link = sandbox.claude();

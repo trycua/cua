@@ -2152,7 +2152,15 @@
      "after_help": "Examples:\n  # Start the daemon at every logon\n  cua-driver autostart enable",
      "arguments": [],
      "discussion": "",
-     "flags": [],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Report a denied registration instead of elevating once more",
+       "hidden": true,
+       "name": "elevated",
+       "short_name": null
+      }
+     ],
      "hidden": false,
      "name": "enable",
      "options": [],

@@ -1189,7 +1189,11 @@ pub enum AutostartCommand {
     #[command(
         after_help = "Examples:\n  # Start the daemon at every logon\n  cua-driver autostart enable"
     )]
-    Enable,
+    Enable {
+        /// Report a denied registration instead of elevating once more.
+        #[arg(long, hide = true)]
+        elevated: bool,
+    },
     /// Remove the autostart entry.
     #[command(
         after_help = "Examples:\n  # Remove the autostart entry\n  cua-driver autostart disable"

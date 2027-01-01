@@ -201,6 +201,8 @@ export class AppModel {
   reconnect: (() => Promise<boolean>) | null = null;
   reconnecting = false;
   reconnects = 0;
+  /** Told when the live services are in, and again when a reconnect replaced them: a call on the old connection may never answer. */
+  readonly onAttached: (() => void)[] = [];
   /** How long the daemon may take to take a create (s). */
   createAcceptTimeout = 30;
   readonly maxCpus: number;
@@ -421,6 +423,7 @@ export class AppModel {
 
   /** The live services are in: read the account again and show what the backend has. */
   attachLive(): void {
+    for (const f of this.onAttached) f();
     const who = this.account?.identity() ?? null;
     if (who !== this.identity) this.setIdentity(who);
     this.listWatchedSince = Date.now();

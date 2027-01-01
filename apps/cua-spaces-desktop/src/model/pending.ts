@@ -237,7 +237,7 @@ export class PendingSpacesBackend implements Required<SpacesBackend> {
     return b.removeShareEdge();
   };
   stopLink = async (id: string) => (await this.b()).stopLink(id);
-  tool = async (tool: string, args: Record<string, unknown>) => (await this.b()).tool(tool, args);
+  tool = async (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => (await this.b()).tool(tool, args, signal);
   teleportContext = async (id: string): Promise<{ teleport: TeleportLike; space: SpaceLike } | null> => (await this.b()).teleportContext(id);
   teleportHandle = () => this.current?.teleportHandle() ?? null;
   joinPresence = async (id: string, identity: PresenceIdentity, timeoutMs: number) => (await this.b()).joinPresence(id, identity, timeoutMs);

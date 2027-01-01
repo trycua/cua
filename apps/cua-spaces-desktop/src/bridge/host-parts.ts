@@ -27,7 +27,7 @@ export interface HostParts {
   notifications: NotificationsModel;
   onboarding: OnboardingStore;
   /** The daemon's tools once the live services are in (null before). */
-  tool(): ((name: string, args?: Record<string, unknown>) => Promise<unknown>) | null;
+  tool(): ((name: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>) | null;
 }
 
 const parts = new WeakMap<AppModel, HostParts>();
@@ -91,7 +91,8 @@ export function hostParts(ctx: BridgeContext): HostParts {
   const { model, platform } = ctx;
   const native = model.native;
   const system = ctx.system ?? null;
-  const tool = () => (model.servicesIn ? (name: string, args: Record<string, unknown> = {}) => model.backend.tool(name, args) : null);
+  const tool = () =>
+    model.servicesIn ? (name: string, args: Record<string, unknown> = {}, signal?: AbortSignal) => model.backend.tool(name, args, signal) : null;
   const telemetry = model.telemetry;
 
   const updates = updatesModel(ctx);
@@ -125,6 +126,7 @@ export function hostParts(ctx: BridgeContext): HostParts {
       model.saveSettings();
     },
   });
+  model.onAttached.push(() => notifications.reconnected());
   notifications.post = (note) => system?.notify({ id: `agent-${note.id}`, title: note.title, body: note.body, route: "/notifications" });
 
   // Approving a device asks the person here first; a device asking to join is announced.

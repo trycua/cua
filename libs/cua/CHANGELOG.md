@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.37](https://github.com/trycua/cua/compare/cua-sdk-v0.36.36...cua-sdk-v0.36.37) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spaces-ext:** start a new agent home from a phone without a deleted home's access ([#11913](https://github.com/trycua/cua/issues/11913)) ([b0b0da4](https://github.com/trycua/cua/commit/b0b0da408d3d148bab2067a867ee0c5cacad5b90))
+* **cua:** hide the link of a Share when it is printed ([#11904](https://github.com/trycua/cua/issues/11904)) ([1148d39](https://github.com/trycua/cua/commit/1148d39037b2164585c5e801b002168899a8bd98))
+
 ## [0.36.36](https://github.com/trycua/cua/compare/cua-sdk-v0.36.35...cua-sdk-v0.36.36) (2027-01-01)
 
 

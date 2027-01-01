@@ -8,10 +8,20 @@ import json
 import textwrap
 
 import pytest
+from cua_bench.adapters.grounding import clicks
 from cua_bench.computers.dataset import DatasetSession
 from cua_bench.runner import AgentOptions, BatchRunner, Job
 from cua_bench.targets import Target, check_requirements, resolve_env_spec
-from cua_bench.types import ClickAction, DoneAction
+from cua_bench.types import (
+    ClickAction,
+    DoneAction,
+    DoubleClickAction,
+    DragAction,
+    MiddleClickAction,
+    MoveToAction,
+    RightClickAction,
+    ScrollAction,
+)
 
 
 def _png(w=40, h=30) -> bytes:
@@ -56,6 +66,29 @@ def test_dataset_session_records_actions():
     assert s.points == [(3, 4)] and s.infeasible
     with pytest.raises(NotImplementedError, match="no environment"):
         s.shell  # noqa: B018 - anything a live desktop has
+
+
+def test_points_are_the_clicks_only():
+    s = DatasetSession()
+
+    async def act():
+        await s.execute_action(ScrollAction(direction="down", amount=5))  # x and y are None
+        await s.execute_action(ScrollAction(direction="down", amount=5, x=90, y=91))
+        await s.execute_action(MoveToAction(x=92, y=93))
+        await s.move_to(94, 95)
+        await s.execute_action(DragAction(from_x=1, from_y=2, to_x=3, to_y=4))
+        await s.execute_action(ClickAction(x=10, y=11))
+        await s.execute_action(RightClickAction(x=12, y=13))
+        await s.execute_action(DoubleClickAction(x=14, y=15))
+        await s.execute_action(MiddleClickAction(x=16, y=17))
+        await s.click(18, 19)
+        await s.right_click(20, 21)
+        await s.double_click(22, 23)
+
+    asyncio.run(act())
+    assert len(s.actions) == 12  # every action stays recorded
+    assert s.points == [(10, 11), (12, 13), (14, 15), (16, 17), (18, 19), (20, 21), (22, 23)]
+    assert clicks(s) == s.points
 
 
 TASK = textwrap.dedent(

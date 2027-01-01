@@ -18,6 +18,10 @@ import io
 from dataclasses import asdict, is_dataclass
 from typing import Any, Optional
 
+#: Recorded action types that answer with a point. Pointer moves, scrolls and
+#: drags are not answers, even when they carry coordinates.
+POINT_TYPES = ("click", "double_click", "right_click", "middle_click")
+
 
 class NoEnvironmentError(NotImplementedError, AttributeError):
     """A live-desktop feature asked of a dataset task (also an AttributeError,
@@ -89,8 +93,8 @@ class DatasetSession:
 
     @property
     def points(self) -> list[tuple[int, int]]:
-        """The (x, y) of every recorded point action, in order."""
-        return [(a["x"], a["y"]) for a in self.actions if "x" in a and "y" in a]
+        """The (x, y) of every recorded click (:data:`POINT_TYPES`), in order."""
+        return [(a["x"], a["y"]) for a in self.actions if a.get("type") in POINT_TYPES]
 
     @property
     def infeasible(self) -> bool:

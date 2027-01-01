@@ -143,10 +143,11 @@ fn classify_task_query(success: bool, exit_code: Option<i32>) -> TaskQueryOutcom
 // ── Public API ────────────────────────────────────────────────────────────
 
 /// Register the platform-native autostart entry for `cua-driver serve`.
-/// Idempotent: any existing entry with the same name is replaced.
-pub fn enable() -> Result<()> {
+/// Idempotent: any existing entry with the same name is replaced. `elevated`
+/// says that an earlier `enable` relaunched this process as Administrator.
+pub fn enable(elevated: bool) -> Result<()> {
     let exe = current_exe_for_autostart()?;
-    platform::enable(&exe)
+    platform::enable(&exe, elevated)
 }
 
 /// Remove the autostart entry. No-op if none is registered.
@@ -235,13 +236,18 @@ fn starts_with_drive_letter(path: &str) -> bool {
 ///    `exit 0` is precisely the trap that produced the bug. It also covers a
 ///    process object that came back without an exit code.
 ///
-/// `__INNER_COMMAND__` is substituted with the single-quoted PowerShell string
-/// holding the elevated child's `-Command` argument.
+/// `__EXE__` is substituted with the executable as a PowerShell string. It is
+/// the program to start, never part of an argument: `Start-Process` joins
+/// `-ArgumentList` with spaces and adds no quotes, so an elevated shell that was
+/// given `& "C:\Users\Jane Doe\..."` ran `C:\Users\Jane` instead (#2564).
+///
+/// `--elevated` tells the child that it is the relaunched process. Environment
+/// variables are not reliably inherited across `RunAs`.
 #[cfg(any(target_os = "windows", test))]
 const ELEVATE_PS: &str = r#"
 $p = $null
 try {
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-Command',__INNER_COMMAND__) -Verb RunAs -Wait -PassThru -ErrorAction Stop
+    $p = Start-Process -FilePath __EXE__ -ArgumentList @('autostart','enable','--elevated') -Verb RunAs -Wait -PassThru -ErrorAction Stop
 } catch {
     [Console]::Error.WriteLine("cua-driver: UAC elevation for autostart registration failed: " + $_.Exception.Message)
     exit 1
@@ -252,10 +258,6 @@ if ($null -eq $p -or $null -eq $p.ExitCode) {
 }
 exit $p.ExitCode
 "#;
-
-/// Internal marker telling `enable()` it is already the relaunched process.
-#[cfg(any(target_os = "windows", test))]
-const ELEVATION_ATTEMPTED_ENV: &str = "CUA_DRIVER_AUTOSTART_ELEVATED";
 
 /// Run `elevate` unless this process is itself the result of an elevation.
 ///
@@ -279,24 +281,19 @@ fn elevate_at_most_once<T>(
 }
 
 /// Build the self-elevation script for `exe`.
-///
-/// The relaunched child runs `<exe> autostart enable` so the registration
-/// happens inside the elevated process. The command sets
-/// `ELEVATION_ATTEMPTED_ENV` itself, because environment variables are not
-/// reliably inherited across `RunAs`; if the child is still denied, the marker
-/// stops it from elevating again.
 #[cfg(any(target_os = "windows", test))]
 fn elevation_script(exe: &str) -> String {
-    // `& "<exe>" autostart enable` — PowerShell escapes `"` as `` `" `` inside
-    // a double-quoted string.
-    let inner = format!(
-        "$env:{ELEVATION_ATTEMPTED_ENV}='1'; & \"{}\" autostart enable",
-        exe.replace('"', "`\"")
-    );
-    // Embed that as a single-quoted PowerShell string (PS escapes `'` as `''`
-    // inside `'`-strings).
-    let inner_quoted = format!("'{}'", inner.replace('\'', "''"));
-    ELEVATE_PS.replace("__INNER_COMMAND__", &inner_quoted)
+    // Nothing expands inside a single-quoted PowerShell string. A quote in it
+    // is doubled, and PowerShell takes the typographic ones for quotes as well.
+    let mut literal = String::from("'");
+    for c in exe.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            literal.push(c);
+        }
+        literal.push(c);
+    }
+    literal.push('\'');
+    ELEVATE_PS.replace("__EXE__", &literal)
 }
 
 // ── Windows impl ──────────────────────────────────────────────────────────
@@ -378,7 +375,7 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
 # the authorized parent daemon rather than exposed to public clients. See #1602.
 "#;
 
-    pub fn enable(exe: &str) -> Result<()> {
+    pub fn enable(exe: &str, elevated: bool) -> Result<()> {
         // First attempt: register directly. Works when called from an
         // already-elevated context (install.ps1's self-elevated child shell,
         // or a user running cua-driver autostart enable from an admin
@@ -414,8 +411,7 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         // Self-elevate via ShellExecute "runas" verb, which normally fires the
         // UAC prompt. The relaunched child runs `<exe> autostart enable` again,
         // marked so that it cannot elevate a second time.
-        let already_attempted = std::env::var_os(ELEVATION_ATTEMPTED_ENV).is_some();
-        let elevated_status = elevate_at_most_once(already_attempted, || {
+        let elevated_status = elevate_at_most_once(elevated, || {
             eprintln!("cua-driver: registering autostart at RunLevel=Highest needs admin.");
             eprintln!("cua-driver: triggering UAC prompt — accept it to register the task.");
 
@@ -625,7 +621,7 @@ mod platform {
          LaunchAgent recipe. Linux users: same script registers a systemd \
          --user unit. A cross-platform impl is tracked as a follow-up.";
 
-    pub fn enable(_exe: &str) -> Result<()> {
+    pub fn enable(_exe: &str, _elevated: bool) -> Result<()> {
         Err(anyhow!(NOT_YET))
     }
     pub fn disable() -> Result<()> {
@@ -647,7 +643,7 @@ pub fn run_autostart_cmd(command: AutostartCommand) {
     let task = task_name();
     let result = match command {
         AutostartCommand::Status => status().map(|status| status.tag().to_owned()),
-        AutostartCommand::Enable => enable().map(|()| {
+        AutostartCommand::Enable { elevated } => enable(elevated).map(|()| {
             format!(
                 "Registered autostart entry '{task}'.\n  {} serve will start at every interactive logon.",
                 crate::bundle::cli_name()
@@ -757,14 +753,49 @@ mod tests {
 
     // ── Self-elevation exit-code semantics (#3179) ────────────────────────
 
-    #[test]
-    fn elevation_script_escapes_quotes_in_the_executable_path() {
-        let script = elevation_script("C:\\o'brien\\a\"b\\cua-driver.exe");
+    /// The program and the argument list the script hands to `Start-Process`.
+    fn elevated_command(script: &str) -> (String, Vec<String>) {
+        /// Read one single-quoted PowerShell string and return what follows it.
+        fn literal(text: &str) -> (String, &str) {
+            let is_quote = |c: char| matches!(c, '\'' | '\u{2018}'..='\u{201b}');
+            let mut value = String::new();
+            let mut chars = text.char_indices().skip(1).peekable();
+            while let Some((at, c)) = chars.next() {
+                if is_quote(c) && chars.next_if(|&(_, next)| is_quote(next)).is_none() {
+                    return (value, &text[at + c.len_utf8()..]);
+                }
+                value.push(c);
+            }
+            panic!("unterminated string: {text}");
+        }
 
-        // `'` doubled for the single-quoted PowerShell string, `"` backtick-
-        // escaped for the double-quoted call operator argument.
-        assert!(script.contains("o''brien"), "{script}");
-        assert!(script.contains("a`\"b"), "{script}");
+        let (_, program) = script.split_once("-FilePath ").unwrap();
+        let (program, _) = literal(program);
+        let (_, mut rest) = script.split_once("-ArgumentList @(").unwrap();
+        let mut arguments = Vec::new();
+        while !rest.starts_with(')') {
+            let (argument, after) = literal(rest.trim_start_matches(','));
+            arguments.push(argument);
+            rest = after;
+        }
+        (program, arguments)
+    }
+
+    #[test]
+    fn elevation_starts_the_driver_itself_whatever_its_path_contains() {
+        for exe in [
+            r"C:\Cua\cua-driver.exe",
+            r"C:\Users\Jane Doe\cua-driver.exe",
+            r"C:\Users\R&D (x86); a\cua-driver.exe",
+            r"C:\Users\$env:TEMP $(1)`n\cua-driver.exe",
+            r"C:\Users\o'brien\cua-driver.exe",
+            // PowerShell reads these as single quotes too.
+            "C:\\Users\\o\u{2018}\u{2019}\u{201a}\u{201b}brien\\cua-driver.exe",
+        ] {
+            let (program, arguments) = elevated_command(&elevation_script(exe));
+            assert_eq!(program, exe, "started with {arguments:?}");
+            assert_eq!(arguments, ["autostart", "enable", "--elevated"]);
+        }
     }
 
     /// Run the shipped elevation script against a stubbed `Start-Process`.
@@ -830,14 +861,11 @@ mod tests {
 
     // ── At most one self-elevation per chain (#10295) ─────────────────────
 
-    /// Run the command handed to the relaunched shell against a harmless stub
-    /// and check that the stub sees the marker. The marker is removed from the
-    /// inherited environment, so only the command string can supply it.
+    /// Let the real `Start-Process` start a harmless stub, without the UAC
+    /// prompt, and check what the stub receives.
     #[cfg(target_os = "windows")]
     #[test]
     fn relaunched_command_marks_the_child_as_already_elevated() {
-        use std::process::Command;
-
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("o'brien test");
         std::fs::create_dir(&dir).unwrap();
@@ -845,31 +873,19 @@ mod tests {
         std::fs::write(
             &stub,
             "@echo off\r\n\
-             > \"%~dp0seen.txt\" echo %*[%CUA_DRIVER_AUTOSTART_ELEVATED%]\r\n",
+             > \"%~dp0seen.txt\" echo [%*]\r\n",
         )
         .unwrap();
 
-        // Capture the child's -Command argument instead of launching anything.
-        let captured = temp.path().join("inner.txt");
-        let capture = format!(
-            "[IO.File]::WriteAllText('{}', $ArgumentList[-1])\n\
-             return [pscustomobject]@{{ ExitCode = 0 }}",
-            captured.display().to_string().replace('\'', "''")
-        );
+        let start = "return Microsoft.PowerShell.Management\\Start-Process \
+                     -FilePath $FilePath -ArgumentList $ArgumentList \
+                     -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop";
         assert_eq!(
-            stubbed_elevation_exit_code(&stub.to_string_lossy(), &capture),
+            stubbed_elevation_exit_code(&stub.to_string_lossy(), start),
             0
         );
-        let inner = std::fs::read_to_string(&captured).unwrap();
-
-        let status = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &inner])
-            .env_remove(ELEVATION_ATTEMPTED_ENV)
-            .status()
-            .unwrap();
-        assert!(status.success(), "{inner}");
         let seen = std::fs::read_to_string(dir.join("seen.txt")).unwrap();
-        assert_eq!(seen.trim(), "autostart enable[1]", "{inner}");
+        assert_eq!(seen.trim(), "[autostart enable --elevated]");
     }
 
     #[test]

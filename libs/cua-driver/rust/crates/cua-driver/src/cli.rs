@@ -417,6 +417,8 @@ mod tests {
             "perception parse --image a.png --capture c.json --json",
             "kwin-capture on --override-portal-deny",
             "autostart kick",
+            // What the UAC relaunch in autostart.rs runs.
+            "autostart enable --elevated",
             "telemetry install-event",
             "dump-docs --type cli -p",
             "call click {} --socket /s --screenshot-out-file a.png",

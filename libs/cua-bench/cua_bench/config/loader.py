@@ -176,7 +176,14 @@ class ConfigLoader:
                 env_overrides = config.agent.environments.get(env_type, {})
 
         # 3. Resolve the selected agent before applying its defaults.
-        agent_name = cli_args.get("agent") or env_overrides.get("agent") or effective.get("agent")
+        agent_name = cli_args.get("agent")
+        if not agent_name and cli_args.get("agent_import_path"):
+            # The import path is the agent: the project's own one does not run, so
+            # neither its name nor its defaults apply.
+            effective.pop("agent", None)
+            env_overrides = {k: v for k, v in env_overrides.items() if k != "agent"}
+        elif not agent_name:
+            agent_name = env_overrides.get("agent") or effective.get("agent")
         if agent_name != effective.get("agent"):
             effective.pop("agent_import_path", None)
         if agent_name:

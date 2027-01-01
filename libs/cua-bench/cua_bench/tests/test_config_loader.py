@@ -167,3 +167,62 @@ def test_cli_applies_the_selected_custom_agent(agent_project):
     assert args.agent == "second"
     assert args.agent_import_path == "agents.second:Agent"
     assert args.model == "environment-model"
+
+
+def _agent_options(project, *flags):
+    """What ``cb run <project> <flags>`` runs, from the command line to AgentOptions."""
+    from cua_bench.cli.commands.run import _apply_config_defaults_for_task, agent_options
+    from cua_bench.cli.main import build_parser
+
+    args = build_parser().parse_args(["run", "task", str(project), *flags])
+    return agent_options(_apply_config_defaults_for_task(args))
+
+
+def test_import_path_flag_runs_that_agent_and_not_the_projects(agent_project):
+    opts = _agent_options(agent_project, "--agent-import-path", "mine.agent:Agent")
+    assert opts.agent_import_path == "mine.agent:Agent"
+    # Results are filed under the label: not the name of an agent that did not run.
+    assert opts.agent is None
+    assert opts.label == "mine.agent:Agent"
+
+
+@pytest.mark.parametrize("name", ["first", "second", "docker-only"])
+def test_import_path_flag_wins_over_the_named_agents_entry(agent_project, name):
+    opts = _agent_options(agent_project, "--agent", name, "--agent-import-path", "mine.agent:Agent")
+    assert (opts.agent, opts.agent_import_path) == (name, "mine.agent:Agent")
+
+
+def test_import_path_flag_does_not_take_another_agents_defaults(agent_project):
+    flags = {"agent_import_path": "mine.agent:Agent"}
+    effective = ConfigLoader(agent_project).get_effective_config(flags)
+    # config.yaml's settings are the project's; agents.yaml's are the agent's own.
+    assert (effective["model"], effective["max_steps"]) == ("config-model", 12)
+
+
+def test_import_path_flag_wins_over_an_environments_agent(agent_project):
+    _write(
+        agent_project / ".cua" / "config.yaml",
+        "agent:\n  name: first\n  environments:\n    webtop:\n      agent: second\n"
+        "      max_steps: 25\n",
+    )
+    opts = _agent_options(agent_project, "--agent-import-path", "mine.agent:Agent")
+    assert (opts.agent, opts.agent_import_path) == (None, "mine.agent:Agent")
+    assert opts.max_steps == 25
+
+
+@pytest.mark.parametrize(
+    ("flags", "agent", "import_path"),
+    [
+        ((), "first", "agents.first:Agent"),
+        (("--agent", "second"), "second", "agents.second:Agent"),
+        (("--agent", "cua-agent"), "cua-agent", None),
+    ],
+)
+def test_without_the_flag_the_entrys_import_path_is_used(agent_project, flags, agent, import_path):
+    opts = _agent_options(agent_project, *flags)
+    assert (opts.agent, opts.agent_import_path) == (agent, import_path)
+
+
+def test_a_docker_agent_without_an_import_path_is_refused(agent_project):
+    with pytest.raises(ValueError, match="Docker image agent"):
+        _agent_options(agent_project, "--agent", "docker-only")

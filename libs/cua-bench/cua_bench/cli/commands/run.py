@@ -345,14 +345,13 @@ def agent_options(args):
     config_loader = getattr(args, "_config_loader", None)
     if agent_name and config_loader:
         entry = config_loader.get_agent_by_name(agent_name)
-        if entry is not None:
-            if entry.is_docker_agent():
-                raise ValueError(
-                    f"agent {agent_name!r} is a Docker image agent; cb run executes agents "
-                    "in-process now. Give it an import_path in .cua/agents.yaml instead."
-                )
-            if entry.import_path:
-                import_path = entry.import_path
+        # An import path, the flag's or the entry's, is already in args
+        # (ConfigLoader.get_effective_config).
+        if entry is not None and entry.is_docker_agent() and not import_path:
+            raise ValueError(
+                f"agent {agent_name!r} is a Docker image agent; cb run executes agents "
+                "in-process now. Give it an import_path in .cua/agents.yaml instead."
+            )
     if getattr(args, "noop", False):
         if agent_name or import_path or getattr(args, "oracle", False):
             raise ValueError("--noop runs no solver: drop --agent/--agent-import-path/--oracle")

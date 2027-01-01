@@ -115,6 +115,7 @@ pub(crate) fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::R
     else {
         return Ok(false);
     };
-    std::fs::File::from(master).write_all(text.as_bytes())?;
+    let input = crate::terminal::pty_input(text);
+    std::fs::File::from(master).write_all(input.as_bytes())?;
     Ok(true)
 }

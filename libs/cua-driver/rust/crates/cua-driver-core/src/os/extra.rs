@@ -66,6 +66,7 @@ pub enum DisplayAnswer {
 /// Drags that run at the same time, each with a pointer of its own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParallelDrag {
+    pub caller_session: Option<String>,
     pub drags: Vec<PointerDrag>,
 }
 

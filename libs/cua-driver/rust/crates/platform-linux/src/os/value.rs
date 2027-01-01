@@ -193,10 +193,8 @@ impl Native {
         if !token.observed.role.eq_ignore_ascii_case("combo box") {
             return Ok(Written::NeedsTyping);
         }
-        let (cursor_id, budget) = (
-            cursor::mpx_key(&act.input.call),
-            foreground_budget(value.len()),
-        );
+        let cursor_id = cursor::mpx_key(&act.input.call);
+        let budget = foreground_budget(value.len());
         let (target, option) = (token.clone(), value.clone());
         let entered = spawn_blocking_bounded("set_value popup", budget, move |req| {
             let hold = KeyHold {

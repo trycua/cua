@@ -227,6 +227,9 @@ pub(crate) fn send_gtk3_drag(
     drag: &VirtualPointerDrag,
 ) -> Result<PointerEffect> {
     let mut pool = mpx();
+    if req.abandoned().is_some() {
+        return Err(action::out_of_time());
+    }
     let x = focus_guard::X::open()?;
     let target = drag.target_window;
     if drag.path.len() < 2
@@ -256,6 +259,9 @@ pub(crate) fn send_gtk3_drag(
     let event_base = button_base(&x.conn)?;
     let display = open_display()?;
     require_xi2(display.0)?;
+    if req.abandoned().is_some() {
+        return Err(action::out_of_time());
+    }
     let pair = MasterEvents::XiOnly.take(
         pool.mode,
         display.0,
@@ -313,6 +319,31 @@ pub(crate) fn send_gtk3_drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandoned_gtk3_drag_returns_before_opening_x11() {
+        let _display = crate::test_env::unreachable_x11_display();
+        let action = action::Action::new(Duration::from_secs(30));
+        let request = action.clone();
+        let pool = mpx();
+        let (ready, started) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let drag = VirtualPointerDrag {
+                target_window: 1,
+                button: 1,
+                path: vec![(1, 1), (2, 2)],
+                duration_ms: 0,
+                steps: 1,
+            };
+            ready.send(()).unwrap();
+            send_gtk3_drag(Request::new(&request), 1, "cancelled", &drag)
+        });
+        started.recv().unwrap();
+        action.abandon();
+        drop(pool);
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), action::out_of_time().to_string());
+    }
 
     fn devices() -> (ClaimedPair, Vec<XIDeviceInfo>) {
         let pair = ClaimedPair {

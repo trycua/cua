@@ -14,7 +14,7 @@ use std::{fs, io};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Owner {
-    domain: [u8; 16],
+    pub(super) domain: [u8; 16],
     pid: u32,
     start_ticks: u64,
 }
@@ -124,10 +124,6 @@ impl Owner {
         })
     }
 
-    pub(super) fn same_domain(&self, other: &Self) -> bool {
-        self.domain == other.domain
-    }
-
     #[cfg(test)]
     pub(super) fn for_test(domain: [u8; 16], pid: u32, start_ticks: u64) -> Self {
         Self {
@@ -152,7 +148,7 @@ impl Owner {
         read: impl FnOnce(u32) -> io::Result<u64>,
         absent: impl FnOnce(u32) -> bool,
     ) -> bool {
-        if !self.same_domain(current) {
+        if self.domain != current.domain {
             return false;
         }
         match read(self.pid) {

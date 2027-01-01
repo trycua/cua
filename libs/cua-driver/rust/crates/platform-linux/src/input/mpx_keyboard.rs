@@ -227,7 +227,7 @@ fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
 }
 
 struct Session {
-    pool: MpxGuard,
+    pool: MpxOpGuard,
     id: String,
 }
 

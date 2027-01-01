@@ -27,14 +27,10 @@ pub(crate) fn key(call: &Call) -> String {
 
 /// A session owns its X11 devices even when the host suppresses its cursor.
 pub(crate) fn mpx_key(call: &Call) -> String {
-    if let Some(session) = call.session().filter(|id| !id.is_empty()) {
-        return session.to_owned();
-    }
-    let id = key(call);
-    if id.is_empty() {
-        "default".into()
-    } else {
-        id
+    match call.session() {
+        Some(id) if !id.is_empty() => id.to_owned(),
+        _ if Dispatch::draw_cursor() => key(call),
+        _ => "default".into(),
     }
 }
 

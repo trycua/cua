@@ -110,13 +110,11 @@ pub(super) fn parse(args: &Value, session: Option<&str>) -> Result<ParallelDrag,
         .filter(|id| id.starts_with("__cua_runtime_"))
         .and_then(|id| id.find(':').map(|end| &id[..=end]))
         .unwrap_or_default();
-    let drags = drags
-        .iter()
-        .map(|item| pointer_drag(item, prefix))
-        .collect::<Result<_, _>>();
-    drags
-        .map(|drags| ParallelDrag { drags })
-        .map_err(ToolResult::error)
+    let drags = drags.iter().map(|item| pointer_drag(item, prefix));
+    Ok(ParallelDrag {
+        caller_session: session.map(str::to_owned),
+        drags: drags.collect::<Result<_, _>>().map_err(ToolResult::error)?,
+    })
 }
 
 pub(super) fn answered(count: usize, transport: ActionTransport) -> ToolResult {
@@ -159,6 +157,10 @@ mod tests {
         let args = json!({"drags": [drag("left"), drag("__cua_runtime_b:right"), drag("")]});
         let batch = parse(&args, Some("__cua_runtime_a:caller:tab")).unwrap();
         assert_eq!(
+            batch.caller_session.as_deref(),
+            Some("__cua_runtime_a:caller:tab")
+        );
+        assert_eq!(
             batch.drags[0].session.as_deref(),
             Some("__cua_runtime_a:left")
         );
@@ -170,6 +172,7 @@ mod tests {
 
         for session in [None, Some("caller:tab"), Some("__cua_runtime_a")] {
             let batch = parse(&args, session).unwrap();
+            assert_eq!(batch.caller_session.as_deref(), session);
             assert_eq!(batch.drags[0].session.as_deref(), Some("left"));
             assert_eq!(
                 batch.drags[1].session.as_deref(),

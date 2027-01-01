@@ -615,27 +615,18 @@ fn point_in_rect_half_open((x, y): (i32, i32), rect: RECT) -> bool {
     (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
 }
 
-// Qt's QWidgetPrivate::pointInsideRectAndMask shrinks logical bounds by 1 px on
-// right/bottom, rejecting 1-logical-px widgets and the trailing scaled edge.
-fn point_in_qt_hit_rect((x, y): (i32, i32), rect: RECT, dpi: Option<(u32, bool)>) -> bool {
-    let Some((dpi, mixed)) = dpi.filter(|&(d, _)| d >= 96) else {
-        return false;
-    };
+// Qt rounds widget origins to integer logical pixels before scaling UIA bounds
+// and shrinks QWidgetPrivate::pointInsideRectAndMask by 1 logical pixel on
+// right/bottom. Return (sibling_pad, lead, trail, min_span) for safe posting.
+fn qt_hit_padding(dpi: Option<(u32, bool)>) -> Option<(i64, i64, i64, i64)> {
+    let (dpi, mixed) = dpi.filter(|&(d, _)| d >= 96)?;
     let scale = i64::from(dpi.div_ceil(96));
-    let fractional = mixed || dpi % 96 != 0;
-    let lead = i64::from(fractional);
-    let trail = if fractional { scale } else { scale - 1 };
-    let min_span = 2 * scale + lead;
-    let (l, t, r, b) = (
-        i64::from(rect.left),
-        i64::from(rect.top),
-        i64::from(rect.right),
-        i64::from(rect.bottom),
-    );
-    r - l >= min_span
-        && b - t >= min_span
-        && (l + lead..r - trail).contains(&i64::from(x))
-        && (t + lead..b - trail).contains(&i64::from(y))
+    if !mixed && dpi == 96 {
+        return Some((0, 0, 0, 2));
+    }
+    let fractional = i64::from(mixed || dpi % 96 != 0);
+    let shift = scale + fractional;
+    Some((shift, shift, shift + scale - 1, 2 * scale + fractional))
 }
 
 #[derive(Clone, Default)]
@@ -692,7 +683,26 @@ fn evaluate_qt_cached_chain(
     }) else {
         return Unreadable;
     };
-    let hit = |r| point_in_qt_hit_rect(pt, r, dpi);
+    let Some((pad, lead, trail, min_span)) = qt_hit_padding(dpi) else {
+        return OffscreenOrClipped;
+    };
+    let (px, py) = (i64::from(pt.0), i64::from(pt.1));
+    let hit = |r: RECT| {
+        let (l, t, right, b) = (
+            i64::from(r.left),
+            i64::from(r.top),
+            i64::from(r.right),
+            i64::from(r.bottom),
+        );
+        right - l >= min_span
+            && b - t >= min_span
+            && (l + lead..right - trail).contains(&px)
+            && (t + lead..b - trail).contains(&py)
+    };
+    let overlaps = |r: RECT| {
+        (i64::from(r.left) - pad..i64::from(r.right) + pad).contains(&px)
+            && (i64::from(r.top) - pad..i64::from(r.bottom) + pad).contains(&py)
+    };
 
     // QWidget containers can expose Invoke even when they have no primary action.
     let plain = |n: &QtCachedNode| {
@@ -705,7 +715,7 @@ fn evaluate_qt_cached_chain(
     let clear = |child: &QtCachedNode| {
         child.rect.is_some_and(|r| {
             child.offscreen == Some(true)
-                || (!point_in_rect_half_open(pt, r)
+                || (!overlaps(r)
                     && child.role.is_some_and(|role| {
                         !matches!(
                             role,
@@ -2273,7 +2283,7 @@ mod tests {
         }
 
         #[test]
-        fn scaled_edges_and_one_logical_pixel_buttons_keep_semantic_delivery() {
+        fn scaled_edges_origin_rounding_and_thin_buttons_keep_semantic_delivery() {
             let mut levels = chain();
             let view = rect(0, 0, 500, 400);
             let button = rect(224, 224, 304, 272);
@@ -2283,46 +2293,75 @@ mod tests {
             levels[1].children[0].rect = Some(button);
             levels[2].node.rect = Some(button);
 
-            // 200% DPI (192): trailing 1 px inside right/bottom edges misses in Qt.
+            // 200% DPI (192): lead=2, trail=3 protects odd-origin rounding.
+            for safe in [(226, 226), (264, 248), (300, 248), (264, 268)] {
+                assert_eq!(
+                    evaluate_at_dpi(&levels, Some(safe), Some((192, false))),
+                    Onscreen(safe),
+                    "safe {safe:?}"
+                );
+            }
+            for edge in [
+                (224, 248),
+                (225, 248),
+                (301, 248),
+                (302, 248),
+                (303, 248),
+                (264, 269),
+                (264, 270),
+                (264, 271),
+            ] {
+                assert_eq!(
+                    evaluate_at_dpi(&levels, Some(edge), Some((192, false))),
+                    OffscreenOrClipped,
+                    "edge {edge:?}"
+                );
+            }
+
+            // 200% DPI sibling exclusion pads by 2 px for odd-origin shift.
+            let mut overlap = chain();
+            let a = rect(224, 224, 306, 272);
+            overlap[0].node.rect = Some(view);
+            overlap[0].children[0].rect = Some(view);
+            overlap[1].node.rect = Some(view);
+            overlap[1].children[0].rect = Some(a);
+            overlap[2].node.rect = Some(a);
+            overlap[1].children.push(QtCachedNode {
+                runtime_id: Some(vec![42, 99]),
+                rect: Some(rect(266, 224, 306, 272)),
+                offscreen: Some(false),
+                role: Some(UIA_ButtonControlTypeId),
+                ..Default::default()
+            });
             assert_eq!(
-                evaluate_at_dpi(&levels, Some((302, 248)), Some((192, false))),
-                Onscreen((302, 248))
-            );
-            assert_eq!(
-                evaluate_at_dpi(&levels, Some((303, 248)), Some((192, false))),
+                evaluate_at_dpi(&overlap, None, Some((192, false))),
                 OffscreenOrClipped
             );
             assert_eq!(
-                evaluate_at_dpi(&levels, Some((264, 270)), Some((192, false))),
-                Onscreen((264, 270))
-            );
-            assert_eq!(
-                evaluate_at_dpi(&levels, Some((264, 271)), Some((192, false))),
+                evaluate_at_dpi(&overlap, Some((265, 248)), Some((192, false))),
                 OffscreenOrClipped
             );
+            // Adjacent non-overlapping toolbar sibling still allows A's center.
+            overlap[1].children[1].rect = Some(rect(306, 224, 386, 272));
             assert_eq!(
-                evaluate_at_dpi(&levels, Some((224, 224)), Some((192, false))),
-                Onscreen((224, 224))
+                evaluate_at_dpi(&overlap, None, Some((192, false))),
+                Onscreen((265, 248))
             );
 
-            // 125% / 150% DPI: fractional rounding makes lead/trail edges ambiguous.
+            // 125% / 150% DPI: fractional rounding adds 1 px (lead=3, trail=4).
             for dpi in [120, 144] {
-                assert_eq!(
-                    evaluate_at_dpi(&levels, Some((224, 248)), Some((dpi, false))),
-                    OffscreenOrClipped
-                );
-                assert_eq!(
-                    evaluate_at_dpi(&levels, Some((225, 248)), Some((dpi, false))),
-                    Onscreen((225, 248))
-                );
-                assert_eq!(
-                    evaluate_at_dpi(&levels, Some((302, 248)), Some((dpi, false))),
-                    OffscreenOrClipped
-                );
-                assert_eq!(
-                    evaluate_at_dpi(&levels, Some((301, 248)), Some((dpi, false))),
-                    Onscreen((301, 248))
-                );
+                for edge in [(226, 248), (300, 248)] {
+                    assert_eq!(
+                        evaluate_at_dpi(&levels, Some(edge), Some((dpi, false))),
+                        OffscreenOrClipped
+                    );
+                }
+                for safe in [(227, 248), (299, 248)] {
+                    assert_eq!(
+                        evaluate_at_dpi(&levels, Some(safe), Some((dpi, false))),
+                        Onscreen(safe)
+                    );
+                }
             }
 
             // Unknown/invalid DPI fails closed to semantic delivery.
@@ -2332,10 +2371,13 @@ mod tests {
                 OffscreenOrClipped
             );
 
-            // 1-logical-pixel buttons miss Qt's hit test at both 100% and 200% DPI.
+            // 1-logical-pixel buttons (and 2-logical-pixel buttons at 200% with
+            // odd-origin shift) keep semantic delivery on both routes.
             for (thin, pt, dpi) in [
                 (rect(304, 224, 306, 272), (304, 248), (192, false)),
+                (rect(224, 224, 228, 272), (226, 248), (192, false)),
                 (rect(224, 272, 304, 274), (264, 272), (192, false)),
+                (rect(224, 224, 304, 228), (264, 226), (192, false)),
                 (rect(40, 50, 41, 70), (40, 60), (96, false)),
                 (rect(40, 50, 60, 51), (50, 50), (96, false)),
             ] {

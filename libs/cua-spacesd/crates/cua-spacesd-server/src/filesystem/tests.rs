@@ -554,3 +554,55 @@ fn a_list_position_survives_its_token_and_nothing_else_is_one() {
         assert_eq!(ListPosition::parse(token), None, "{token}");
     }
 }
+
+#[cfg(unix)]
+async fn make_dir_with_parents(path: &Path, mode: u32) -> Result<MakeDirResponse, Status> {
+    service(ServerConfig::default())
+        .make_dir(Request::new(MakeDirRequest {
+            path: path.display().to_string(),
+            parents: true,
+            mode,
+            ..Default::default()
+        }))
+        .await
+        .map(Response::into_inner)
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// A private directory does not lock others out of the parents made for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_mode_of_a_new_directory_is_not_given_to_its_new_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    // What a directory made with the default mode gets under this umask.
+    let usual = dir.path().join("usual");
+    make_dir_with_parents(&usual, 0).await.unwrap();
+
+    let secrets = dir.path().join("srv/app/secrets");
+    let made = make_dir_with_parents(&secrets, 0o700).await.unwrap();
+    assert!(made.created);
+    assert_eq!(made.entry.unwrap().mode, 0o700);
+    assert_eq!(mode_of(&secrets), 0o700);
+    for parent in ["srv", "srv/app"] {
+        let parent = dir.path().join(parent);
+        assert_eq!(mode_of(&parent), mode_of(&usual), "{}", parent.display());
+    }
+}
+
+/// A mode without write permission is for the directory itself: its parents
+/// must still take the next level.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_only_directory_can_be_made_with_its_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data/v1/frozen");
+    let made = make_dir_with_parents(&path, 0o500).await.unwrap();
+    assert!(made.created);
+    assert_eq!(mode_of(&path), 0o500);
+    assert!(!make_dir_with_parents(&path, 0o500).await.unwrap().created);
+}

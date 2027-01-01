@@ -54,6 +54,8 @@ use runas::{Acting, HelperClient, RunAs};
 use write::{AtomicWriter, WriteTarget};
 use xattr::Attributes;
 
+/// Mode of a new directory when none is asked for, less the umask.
+const DEFAULT_DIR_MODE: u32 = 0o755;
 /// Default lifetime of a partial upload without progress.
 pub const UPLOAD_DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
 /// Longest partial-upload lifetime.
@@ -473,6 +475,36 @@ async fn arm_off_worker<T: Send + 'static>(
         })
 }
 
+/// Creates the directory `path` with the permission bits `mode` (0: the
+/// default). With `parents`, missing parents are created too, as `mkdir -p -m`
+/// does: `mode` is for `path` alone. A private or read-only directory would
+/// otherwise close its new parents to others, or to the next level. Blocking.
+fn create_dir(path: &Path, parents: bool, mode: u32) -> std::io::Result<()> {
+    let builder = |mode: u32| {
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        builder
+    };
+    if parents {
+        if let Some(parent) = path.parent() {
+            builder(DEFAULT_DIR_MODE).recursive(true).create(parent)?;
+        }
+    }
+    let mode = match mode {
+        0 => DEFAULT_DIR_MODE,
+        mode => remote_mode(mode),
+    };
+    match builder(mode).create(path) {
+        // Made by someone else meanwhile.
+        Err(_) if parents && path.is_dir() => Ok(()),
+        made => made,
+    }
+}
+
 async fn stat(path: &Path, follow: bool, namespace: &str) -> Result<EntryInfo, Status> {
     let meta = if follow {
         tokio::fs::metadata(path).await
@@ -722,20 +754,9 @@ impl FilesystemService for FilesystemServiceImpl {
             }
             Err(_) => {}
         }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(body.parents);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(if body.mode == 0 {
-                0o755
-            } else {
-                remote_mode(body.mode)
-            });
-        }
         // On a blocking thread: the path can be on the Cua Volume.
         let made = path.clone();
-        tokio::task::spawn_blocking(move || builder.create(&made))
+        tokio::task::spawn_blocking(move || create_dir(&made, body.parents, body.mode))
             .await
             .map_err(|e| crate::error::internal(e.to_string()))?
             .map_err(|e| io_status(&e, &path))?;

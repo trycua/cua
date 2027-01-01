@@ -23,6 +23,58 @@ fn hermes_mcp_config_snippet(binary: &str) -> String {
     )
 }
 
+/// `text` as one argument of a command the user pastes into a shell, quoted
+/// only when it needs to be. The driver's path often does: `Cua Spaces.app`
+/// has a space, and so do many Windows user names.
+fn shell_arg(text: &str, windows: bool) -> String {
+    let plain =
+        |c: char| c.is_alphanumeric() || "/._-+:".contains(c) || windows && r"\~".contains(c);
+    if text.chars().all(plain) {
+        text.to_owned()
+    } else if windows && !text.contains(['$', '`']) {
+        // The one form that PowerShell and cmd both read.
+        format!("\"{text}\"")
+    } else {
+        single_quoted(text, windows)
+    }
+}
+
+/// `text` as the command itself. PowerShell prints a quoted string instead of
+/// running it unless `&` comes first.
+fn shell_command(text: &str, windows: bool) -> String {
+    let word = shell_arg(text, windows);
+    if windows && word != text {
+        format!("& {word}")
+    } else {
+        word
+    }
+}
+
+/// `text` in single quotes, for PowerShell or a POSIX shell.
+fn single_quoted(text: &str, windows: bool) -> String {
+    let quote = if windows { "''" } else { r"'\''" };
+    format!("'{}'", text.replace('\'', quote))
+}
+
+/// Factory Droid's setup. `droid mcp add` takes the program and its arguments
+/// as one string and does not say how to quote a path inside it, so a path
+/// that needs quoting goes in Droid's config file, which keeps them apart.
+fn droid_mcp_config(binary: &str, windows: bool) -> String {
+    if shell_arg(binary, windows) == binary {
+        return format!("droid mcp add cua-driver \"{binary} mcp\"");
+    }
+    let config = serde_json::json!({
+        "mcpServers": {
+            "cua-driver": { "command": binary, "args": ["mcp"], "type": "stdio" }
+        }
+    });
+    format!(
+        "# Factory Droid: put this in ~/.factory/mcp.json, or merge it under the\n\
+         # \"mcpServers\" object that is already there.\n\
+         {config:#}"
+    )
+}
+
 /// Print client-specific connection guidance (MCP config where supported).
 ///
 /// Without a client, prints the generic JSON snippet.
@@ -40,6 +92,9 @@ pub(super) fn run(client: Option<&str>, no_skills: bool) {
         .unwrap_or_else(|| "cua-driver".to_owned());
     // Quoted and escaped: a Windows path has backslashes.
     let json_binary = serde_json::to_string(&binary).expect("a string serializes");
+    let windows = cfg!(windows);
+    let argument = shell_arg(&binary, windows);
+    let command = shell_command(&binary, windows);
 
     match client {
         None | Some("") => {
@@ -89,10 +144,11 @@ pub(super) fn run(client: Option<&str>, no_skills: bool) {
             let json = cfg.to_string();
             #[cfg(windows)]
             let json = json.replace('"', "\\\"");
-            println!("claude mcp add-json --scope user cua-driver '{}'", json);
+            let json = single_quoted(&json, windows);
+            println!("claude mcp add-json --scope user cua-driver {json}");
         }
         Some("codex") => {
-            println!("codex mcp add cua-driver -- {binary} mcp");
+            println!("codex mcp add cua-driver -- {argument} mcp");
         }
         Some("cursor") => {
             println!(
@@ -108,9 +164,9 @@ pub(super) fn run(client: Option<&str>, no_skills: bool) {
             );
         }
         Some("openclaw") => {
-            println!(
-                "openclaw mcp set cua-driver '{{\"command\":{json_binary},\"args\":[\"mcp\"]}}'"
-            );
+            let json = format!(r#"{{"command":{json_binary},"args":["mcp"]}}"#);
+            let json = single_quoted(&json, windows);
+            println!("openclaw mcp set cua-driver {json}");
         }
         Some("opencode") => {
             println!(
@@ -191,9 +247,9 @@ pub(super) fn run(client: Option<&str>, no_skills: bool) {
                 "Pi (badlogic/pi-mono) does not support MCP natively — the author\n\
                  has stated MCP support will not be added for context-budget reasons.\n\n\
                  Use cua-driver as a plain CLI from inside Pi instead:\n\n\
-                     {binary} list_apps\n\
-                     {binary} click  '{{\"pid\": 1234, \"x\": 100, \"y\": 200}}'\n\
-                     {binary} --help        # full tool catalog\n\n\
+                     {command} list_apps\n\
+                     {command} click  '{{\"pid\": 1234, \"x\": 100, \"y\": 200}}'\n\
+                     {command} --help        # full tool catalog\n\n\
                  Each call is one-shot and returns JSON / text on stdout, which is\n\
                  exactly the shape Pi is designed around."
             );
@@ -203,8 +259,8 @@ pub(super) fn run(client: Option<&str>, no_skills: bool) {
                 "Prime Agent loads Agent Skills and can call cua-driver directly from its\n\
                  persistent IPython control environment. No MCP registration is required.\n\n\
                  Install and verify the Cua Driver skill pack:\n\n\
-                     {binary} skills install\n\
-                     {binary} skills status\n\n\
+                     {command} skills install\n\
+                     {command} skills status\n\n\
                  Then run /reload in Prime Agent (or start a new session) and ask it to\n\
                  use the Cua Driver skill. Use /skill:cua-driver to invoke it explicitly.\n\
                  The skill calls the cua-driver CLI with a snapshot/action/verify workflow."
@@ -215,13 +271,13 @@ pub(super) fn run(client: Option<&str>, no_skills: bool) {
             // Config: ~/.qwen/settings.json (user) or .qwen/settings.json
             // (project), top-level "mcpServers" keyed by name. It also ships a
             // CLI: `qwen mcp add <name> <command> [args...]`.
-            println!("qwen mcp add cua-driver {binary} mcp");
+            println!("qwen mcp add cua-driver {argument} mcp");
         }
         Some("droid") | Some("factory") => {
             // Factory Droid CLI. Config: ~/.factory/mcp.json (user) or
             // .factory/mcp.json (folder/project), top-level "mcpServers" with
             // "type":"stdio". The CLI takes command+args as one quoted string.
-            println!("droid mcp add cua-driver \"{binary} mcp\"");
+            println!("{}", droid_mcp_config(&binary, windows));
         }
         Some("zcode") => {
             // ZCode by Z.ai (GLM coding harness) — a GUI app. MCP servers are
@@ -285,6 +341,60 @@ pub(super) fn run(client: Option<&str>, no_skills: bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::{droid_mcp_config, shell_arg, shell_command, single_quoted};
+
+    #[test]
+    fn a_path_is_quoted_for_the_shell_only_when_it_needs_to_be() {
+        for (path, windows, argument, command) in [
+            ("/home/zoë/bin/cua-driver", false, None, None),
+            (r"C:\Users\JOHNSM~1\cua-driver.exe", true, None, None),
+            (
+                "/Applications/Cua Spaces.app/cua-driver",
+                false,
+                Some("'/Applications/Cua Spaces.app/cua-driver'"),
+                None,
+            ),
+            (
+                "/home/o'neil/$x/cua-driver",
+                false,
+                Some(r"'/home/o'\''neil/$x/cua-driver'"),
+                None,
+            ),
+            (
+                r"C:\Users\John O'Neil\cua-driver.exe",
+                true,
+                Some(r#""C:\Users\John O'Neil\cua-driver.exe""#),
+                Some(r#"& "C:\Users\John O'Neil\cua-driver.exe""#),
+            ),
+            (
+                r"C:\Users\o'neil$\cua-driver.exe",
+                true,
+                Some(r"'C:\Users\o''neil$\cua-driver.exe'"),
+                Some(r"& 'C:\Users\o''neil$\cua-driver.exe'"),
+            ),
+        ] {
+            let argument = argument.unwrap_or(path);
+            assert_eq!(shell_arg(path, windows), argument);
+            assert_eq!(shell_command(path, windows), command.unwrap_or(argument));
+        }
+        assert_eq!(single_quoted("o'neil", true), "'o''neil'");
+    }
+
+    #[test]
+    fn droid_gets_a_config_entry_for_a_path_its_command_string_cannot_hold() {
+        assert_eq!(
+            droid_mcp_config("/usr/bin/cua-driver", false),
+            "droid mcp add cua-driver \"/usr/bin/cua-driver mcp\""
+        );
+        let path = r"C:\Users\John Smith\cua-driver.exe";
+        let setup = droid_mcp_config(path, true);
+        let json: String = setup.lines().filter(|l| !l.starts_with('#')).collect();
+        let config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let server = &config["mcpServers"]["cua-driver"];
+        assert_eq!(server["command"], path);
+        assert_eq!(server["args"], serde_json::json!(["mcp"]));
+    }
+
     /// #7285: pasting the Hermes snippet under an existing `mcp_servers`
     /// mapping must leave one valid mapping holding both servers, not a
     /// duplicate top-level key that Hermes' YAML loader rejects.

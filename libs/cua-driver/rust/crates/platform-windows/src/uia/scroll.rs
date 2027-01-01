@@ -129,6 +129,21 @@ pub unsafe fn scroll_into_view_and_recenter(
         .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable))
 }
 
+pub(super) fn can_scroll(element: &IUIAutomationElement) -> bool {
+    unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+            .is_ok_and(|pattern| {
+                pattern
+                    .CurrentVerticallyScrollable()
+                    .is_ok_and(|v| v.as_bool())
+                    || pattern
+                        .CurrentHorizontallyScrollable()
+                        .is_ok_and(|h| h.as_bool())
+            })
+    }
+}
+
 fn native_amount(amount: Amount) -> ScrollAmount {
     match amount {
         Amount::LargeDecrement => ScrollAmount_LargeDecrement,
@@ -210,7 +225,7 @@ unsafe fn scroll_ancestors_into_view(
     host_hwnd: u64,
     elem: &IUIAutomationElement,
 ) -> Option<(i32, i32)> {
-    let walker = super::nav::with_client(|client| client.walker.clone()).ok()?;
+    let walker = super::nav::with_client(|client| client.control.walker.clone()).ok()?;
 
     // Collect every vertically-scrollable ancestor. Nested controls are common:
     // a ListItem may already be visible inside its ListBox while that entire

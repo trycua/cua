@@ -17,7 +17,7 @@
 use std::sync::OnceLock;
 
 use cua_driver_core::accessibility::walk::visit_siblings;
-use windows::core::{Interface, Result, BSTR, HRESULT};
+use windows::core::{Interface, Result, HRESULT};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -43,18 +43,20 @@ const RIBBON: &str = "UIRibbonCommandBarDock";
 const DIRECT_UI: &str = "DirectUI";
 
 /// The UIA framework id of Chromium and everything built on it.
-const CHROMIUM: &str = "Chrome";
+pub(super) const CHROMIUM: &str = "Chrome";
+
+pub(super) struct View {
+    pub(super) walker: IUIAutomationTreeWalker,
+    /// Fetches one element with every property the node projection reads.
+    pub(super) one: IUIAutomationCacheRequest,
+}
 
 /// UIA client objects with nothing about any window in them.
 pub(crate) struct Client {
     pub(crate) automation: IUIAutomation,
-    pub(super) walker: IUIAutomationTreeWalker,
-    /// What the walker visits, see [`view`]. A cache request that the walker
-    /// fills needs it as its tree filter.
-    pub(super) view: IUIAutomationCondition,
-    /// Fetches one element with every property the node projection reads.
-    pub(super) one: IUIAutomationCacheRequest,
-    /// The same, for an element and everything below it.
+    pub(super) control: View,
+    chromium: View,
+    /// The control view of an element and everything below it.
     subtree: IUIAutomationCacheRequest,
     /// Every property was accepted, so a walk can be complete.
     pub(super) complete: bool,
@@ -65,34 +67,14 @@ pub(crate) struct Client {
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
 
-/// The control view, plus every Chromium element that can scroll. Chromium
-/// leaves a scroll box with no role, name, focus or click handler out of the
-/// control view, although it is the only element that scrolls its content.
-/// In other toolkits it can be a part of a control that scrolls by itself,
-/// such as the viewer inside a WPF text box.
-unsafe fn view(automation: &IUIAutomation) -> Result<IUIAutomationCondition> {
-    let can_scroll = |property| automation.CreatePropertyCondition(property, &true.into());
-    automation.CreateOrCondition(
-        &automation.ControlViewCondition()?,
-        &automation.CreateAndCondition(
-            &automation
-                .CreatePropertyCondition(UIA_FrameworkIdPropertyId, &BSTR::from(CHROMIUM).into())?,
-            &automation.CreateOrCondition(
-                &can_scroll(UIA_ScrollVerticallyScrollablePropertyId)?,
-                &can_scroll(UIA_ScrollHorizontallyScrollablePropertyId)?,
-            )?,
-        )?,
-    )
-}
-
 impl Client {
     unsafe fn new() -> Result<Self> {
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        let view = view(&automation)?;
+        let control = automation.ControlViewCondition()?;
         let one = automation.CreateCacheRequest()?;
         one.SetTreeScope(TreeScope_Element)?;
-        one.SetTreeFilter(&view)?;
+        one.SetTreeFilter(&control)?;
         let mut complete = true;
         for &property in super::NODE_PROPERTIES
             .iter()
@@ -100,27 +82,43 @@ impl Client {
         {
             complete &= one.AddProperty(property).is_ok();
         }
-        // Without it rows are read cell by cell, which changes no output.
+        // Identifies DirectUI rows and Chromium documents.
         let _ = one.AddProperty(UIA_FrameworkIdPropertyId);
         let subtree = one.Clone()?;
         subtree.SetTreeScope(TreeScope_Subtree)?;
+
+        // Chromium omits plain scroll boxes from the control view. Testing
+        // both axes in the walker slows down even pages with no such boxes.
+        // Let the walker select candidates and cache each one without a
+        // second filter. The projection checks the axes on candidates only.
+        let scroll = automation
+            .CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &true.into())?;
+        let chromium = automation.CreateOrCondition(&control, &scroll)?;
+        let chromium_one = one.Clone()?;
+        chromium_one.SetTreeFilter(&automation.RawViewCondition()?)?;
         Ok(Self {
-            walker: automation.CreateTreeWalker(&view)?,
-            view,
+            control: View {
+                walker: automation.ControlViewWalker()?,
+                one,
+            },
+            chromium: View {
+                walker: automation.CreateTreeWalker(&chromium)?,
+                one: chromium_one,
+            },
             automation,
-            one,
             subtree,
             complete,
         })
     }
 
-    /// Visit `element`'s children in the [`view`] in order until `visit` returns
+    /// Visit `element`'s children in order until `visit` returns
     /// `false`. `loaded` says `element` was fetched with its descendants, and
     /// is passed on for each child. `Err` means a sibling could not be fetched.
     pub(super) unsafe fn visit_children(
         &self,
         element: &IUIAutomationElement,
         loaded: bool,
+        in_chromium_document: bool,
         mut visit: impl FnMut(&IUIAutomationElement, bool) -> bool,
     ) -> Result<()> {
         let window = element.CachedNativeWindowHandle().unwrap_or_default();
@@ -146,9 +144,16 @@ impl Client {
             children.iter().all(|child| visit(child, true));
             return Ok(());
         }
-        self.visit_level(element, &self.one, |child| visit(child, false))
+        let view = if in_chromium_document {
+            &self.chromium
+        } else {
+            &self.control
+        };
+        view.visit_level(element, &view.one, |child| visit(child, false))
     }
+}
 
+impl View {
     /// One child per provider request. A narrow cache can omit values and
     /// text patterns entirely when all the reader needs is browser chrome.
     pub(super) unsafe fn visit_level(
@@ -158,36 +163,36 @@ impl Client {
         visit: impl FnMut(&IUIAutomationElement) -> bool,
     ) -> Result<()> {
         visit_siblings(
-            self.navigate(element, cache, |walker| {
+            navigate(&self.walker, element, cache, |walker| {
                 walker.GetFirstChildElementBuildCache
             }),
             |child| {
-                self.navigate(child, cache, |walker| {
+                navigate(&self.walker, child, cache, |walker| {
                     walker.GetNextSiblingElementBuildCache
                 })
             },
             visit,
         )
     }
+}
 
-    /// One walker step. The generated wrappers report "no such element" as an
-    /// error, which would hide a failed call.
-    unsafe fn navigate(
-        &self,
-        element: &IUIAutomationElement,
-        cache: &IUIAutomationCacheRequest,
-        step: impl FnOnce(&IUIAutomationTreeWalker_Vtbl) -> Step,
-    ) -> Result<Option<IUIAutomationElement>> {
-        let mut raw = std::ptr::null_mut();
-        step(Interface::vtable(&self.walker))(
-            Interface::as_raw(&self.walker),
-            Interface::as_raw(element),
-            Interface::as_raw(cache),
-            &mut raw,
-        )
-        .ok()?;
-        Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
-    }
+/// One walker step. The generated wrappers report "no such element" as an
+/// error, which would hide a failed call.
+unsafe fn navigate(
+    walker: &IUIAutomationTreeWalker,
+    element: &IUIAutomationElement,
+    cache: &IUIAutomationCacheRequest,
+    step: impl FnOnce(&IUIAutomationTreeWalker_Vtbl) -> Step,
+) -> Result<Option<IUIAutomationElement>> {
+    let mut raw = std::ptr::null_mut();
+    step(Interface::vtable(walker))(
+        Interface::as_raw(walker),
+        Interface::as_raw(element),
+        Interface::as_raw(cache),
+        &mut raw,
+    )
+    .ok()?;
+    Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
 }
 
 type Raw = *mut std::ffi::c_void;

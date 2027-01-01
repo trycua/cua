@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use super::super::{walk_tree_budgeted, WalkNodes, DEFAULT_MAX_DEPTH};
 use super::*;
 use cua_driver_core::walk_budget::WalkBudget;
 use windows::core::{implement, w, Error, IUnknown, BOOL, BSTR, PCWSTR};
@@ -20,9 +21,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ENDLESS: u32 = 100_000;
 
-/// `(parent, control type, name)`. The endless container is the last row, and
-/// its children are the ids after it.
-const TREE: &[(u32, UIA_CONTROLTYPE_ID, &str)] = &[
+/// (parent, control type, name)
+type Row = (u32, UIA_CONTROLTYPE_ID, &'static str);
+
+/// The endless container is the last row, and its children are the ids after it.
+const TREE: &[Row] = &[
     (0, UIA_WindowControlTypeId, "window"),
     (0, UIA_ToolBarControlTypeId, "tools"),
     (1, UIA_ButtonControlTypeId, "Cut"),
@@ -37,17 +40,24 @@ const TREE: &[(u32, UIA_CONTROLTYPE_ID, &str)] = &[
     (9, UIA_HyperlinkControlTypeId, "manual"),
     (0, UIA_StatusBarControlTypeId, "status"),
     (11, UIA_TextControlTypeId, "Ready"),
-    (0, UIA_PaneControlTypeId, "scrolls down"),
-    (13, UIA_ButtonControlTypeId, "in scrolls down"),
-    (0, UIA_PaneControlTypeId, "scrolls sideways"),
-    (15, UIA_ButtonControlTypeId, "in scrolls sideways"),
-    (0, UIA_PaneControlTypeId, "cannot move"),
-    (17, UIA_ButtonControlTypeId, "in cannot move"),
-    (0, UIA_PaneControlTypeId, "no pattern"),
-    (19, UIA_ButtonControlTypeId, "in no pattern"),
     (0, UIA_ListControlTypeId, "endless"),
 ];
-const CONTAINER: u32 = TREE.len() as u32 - 1;
+
+fn boxes_under(role: UIA_CONTROLTYPE_ID) -> Vec<Row> {
+    vec![
+        (0, UIA_WindowControlTypeId, "window"),
+        (0, role, "host"),
+        (1, UIA_PaneControlTypeId, "scroll control"),
+        (2, UIA_PaneControlTypeId, "scrolls down"),
+        (3, UIA_ButtonControlTypeId, "in scrolls down"),
+        (2, UIA_PaneControlTypeId, "scrolls sideways"),
+        (5, UIA_ButtonControlTypeId, "in scrolls sideways"),
+        (2, UIA_PaneControlTypeId, "cannot move"),
+        (7, UIA_ButtonControlTypeId, "in cannot move"),
+        (2, UIA_PaneControlTypeId, "no pattern"),
+        (9, UIA_ButtonControlTypeId, "in no pattern"),
+    ]
+}
 
 /// The panes that say they are no control, as Chromium does for a plain
 /// scrolling `<div>`, each with its scroll pattern.
@@ -127,7 +137,7 @@ impl IScrollProvider_Impl for ScrollBox_Impl {
 
 struct Shared {
     hwnd: isize,
-    container: UIA_CONTROLTYPE_ID,
+    tree: Vec<Row>,
     /// The framework id every element reports.
     framework: &'static str,
     /// How many children the container has.
@@ -147,8 +157,16 @@ struct Provider {
 }
 
 impl Provider {
+    fn container(&self) -> u32 {
+        self.shared.tree.len() as u32 - 1
+    }
+
+    fn row(&self) -> Option<&Row> {
+        self.shared.tree.get(self.id as usize)
+    }
+
     fn node(&self, id: u32) -> Result<IRawElementProviderFragment> {
-        if id > CONTAINER {
+        if id > self.container() {
             self.shared.made.fetch_add(1, Ordering::Relaxed);
         }
         let shared = self.shared.clone();
@@ -156,12 +174,12 @@ impl Provider {
     }
 
     fn parent(&self) -> u32 {
-        TREE.get(self.id as usize).map_or(CONTAINER, |row| row.0)
+        self.row().map_or(self.container(), |row| row.0)
     }
 
     /// This element's row of [`OUTSIDE_CONTROL_VIEW`].
     fn outside(&self) -> Option<&'static (&'static str, Option<ScrollBox>)> {
-        let name = TREE.get(self.id as usize)?.2;
+        let name = self.row()?.2;
         OUTSIDE_CONTROL_VIEW.iter().find(|row| row.0 == name)
     }
 }
@@ -172,16 +190,24 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
+        if pattern != UIA_ScrollPatternId {
+            return Err(Error::empty());
+        }
         match self.outside() {
-            Some((_, Some(scroll))) if pattern == UIA_ScrollPatternId => Ok((*scroll).into()),
+            Some((_, Some(scroll))) => Ok((*scroll).into()),
+            // An ordinary control keeps its scroll action even when both axes fit.
+            None if self.row().is_some_and(|row| row.2 == "scroll control") => Ok(ScrollBox {
+                sideways: false,
+                down: false,
+            }
+            .into()),
             _ => Err(Error::empty()),
         }
     }
 
     fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let row = TREE.get(self.id as usize);
+        let row = self.row();
         Ok(match property {
-            UIA_ControlTypePropertyId if self.id == CONTAINER => self.shared.container.0.into(),
             UIA_ControlTypePropertyId => {
                 row.map_or(UIA_ListItemControlTypeId, |row| row.1).0.into()
             }
@@ -206,24 +232,26 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
 
 impl IRawElementProviderFragment_Impl for Provider_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let rows = 0..TREE.len() as u32;
-        let child_of = |parent: u32| move |id: &u32| *id != 0 && TREE[*id as usize].0 == parent;
+        let tree = &self.shared.tree;
+        let rows = 0..tree.len() as u32;
+        let container = self.container();
+        let child_of = |parent: u32| move |id: &u32| *id != 0 && tree[*id as usize].0 == parent;
         let next = match direction {
             NavigateDirection_Parent if self.id != 0 => Some(self.parent()),
-            NavigateDirection_FirstChild if self.id == CONTAINER => {
-                (self.shared.children > 0).then_some(CONTAINER + 1)
+            NavigateDirection_FirstChild if self.id == container => {
+                (self.shared.children > 0).then_some(container + 1)
             }
-            NavigateDirection_LastChild if self.id == CONTAINER => {
-                (self.shared.children > 0).then_some(CONTAINER + self.shared.children)
+            NavigateDirection_LastChild if self.id == container => {
+                (self.shared.children > 0).then_some(container + self.shared.children)
             }
-            NavigateDirection_FirstChild if self.id < CONTAINER => {
+            NavigateDirection_FirstChild if self.id < container => {
                 rows.clone().find(child_of(self.id))
             }
-            NavigateDirection_LastChild if self.id < CONTAINER => {
+            NavigateDirection_LastChild if self.id < container => {
                 rows.rev().find(child_of(self.id))
             }
-            NavigateDirection_NextSibling if self.id > CONTAINER => {
-                (self.id < CONTAINER + self.shared.children).then_some(self.id + 1)
+            NavigateDirection_NextSibling if self.id > container => {
+                (self.id < container + self.shared.children).then_some(self.id + 1)
             }
             NavigateDirection_NextSibling if self.id != 0 => {
                 (self.id + 1..rows.end).find(child_of(self.parent()))
@@ -293,6 +321,18 @@ fn with_window(
     children: u32,
     read: impl FnOnce(&Shared),
 ) {
+    let mut tree = TREE.to_vec();
+    tree.last_mut().unwrap().1 = container;
+    with_tree(class, framework, tree, children, read);
+}
+
+fn with_tree(
+    class: PCWSTR,
+    framework: &'static str,
+    tree: Vec<Row>,
+    children: u32,
+    read: impl FnOnce(&Shared),
+) {
     let class = class.0 as usize;
     let (ready, window) = mpsc::channel();
     let app = std::thread::spawn(move || unsafe {
@@ -320,7 +360,7 @@ fn with_window(
         .unwrap();
         let shared = Arc::new(Shared {
             hwnd: hwnd.0 as isize,
-            container,
+            tree,
             framework,
             children,
             made: AtomicU32::new(0),
@@ -355,9 +395,8 @@ fn with_window(
 
 const PLAIN: PCWSTR = w!("CuaSyntheticUiaProvider");
 
-fn nodes(shared: &Shared, budget: &mut WalkBudget) -> super::super::WalkNodes {
-    let hwnd = shared.hwnd as u64;
-    super::super::WalkNodes(super::super::walk_tree_budgeted(hwnd, None, 25, budget).nodes)
+fn nodes(shared: &Shared, budget: &mut WalkBudget) -> WalkNodes {
+    WalkNodes(walk_tree_budgeted(shared.hwnd as u64, None, DEFAULT_MAX_DEPTH, budget).nodes)
 }
 
 /// `(depth, control type, name)` of each row.
@@ -378,7 +417,7 @@ fn rows(shared: &Shared, budget: &mut WalkBudget) -> Vec<(usize, String, String)
 #[test]
 fn chrome_reads_whole_and_in_order_with_links_under_captions() {
     for (class, children) in [(PLAIN, ENDLESS), (w!("UIRibbonCommandBarDock"), 0)] {
-        with_window(class, "Chrome", UIA_ListControlTypeId, children, |shared| {
+        with_window(class, "", UIA_ListControlTypeId, children, |shared| {
             // Room for the host window's own title bar, which comes first.
             let mut budget = WalkBudget::nodes_only(TREE.len() + 20);
             let names: Vec<_> = rows(shared, &mut budget)
@@ -406,12 +445,6 @@ fn chrome_reads_whole_and_in_order_with_links_under_captions() {
                     (2, "manual"),
                     (1, "status"),
                     (2, "Ready"),
-                    (1, "scrolls down"),
-                    (2, "in scrolls down"),
-                    (1, "scrolls sideways"),
-                    (2, "in scrolls sideways"),
-                    (1, "in cannot move"),
-                    (1, "in no pattern"),
                     (1, "endless"),
                 ]
             );
@@ -423,18 +456,37 @@ fn chrome_reads_whole_and_in_order_with_links_under_captions() {
 /// keeps out of the control view.
 #[test]
 fn a_chromium_box_that_can_scroll_has_a_row_outside_the_control_view() {
-    for (class, children) in [(PLAIN, ENDLESS), (w!("UIRibbonCommandBarDock"), 0)] {
-        with_window(class, "Chrome", UIA_ListControlTypeId, children, |shared| {
-            let nodes = nodes(shared, &mut WalkBudget::nodes_only(TREE.len() + 20));
-            let named = |name: &str| nodes.iter().find(|n| n.name.as_deref() == Some(name));
-            for name in ["scrolls down", "scrolls sideways"] {
-                let pane = named(name).unwrap_or_else(|| panic!("{name} has no row"));
-                assert_eq!(pane.actions, ["scroll"], "{name}");
-                assert!(pane.element_index.is_some(), "{name}");
-                let inner = named(&format!("in {name}")).expect("its button has a row");
-                assert_eq!(inner.parent_element_index, pane.element_index, "{name}");
-            }
-        });
+    let tree = boxes_under(UIA_DocumentControlTypeId);
+    with_tree(PLAIN, CHROMIUM, tree, 0, |shared| {
+        let nodes = nodes(shared, &mut WalkBudget::nodes_only(100));
+        let named = |name: &str| nodes.iter().find(|n| n.name.as_deref() == Some(name));
+        let control = named("scroll control").unwrap();
+        assert_eq!(control.actions, ["scroll"]);
+        assert!(control.element_index.is_some());
+        for name in ["scrolls down", "scrolls sideways"] {
+            let pane = named(name).unwrap_or_else(|| panic!("{name} has no row"));
+            assert_eq!(pane.actions, ["scroll"], "{name}");
+            assert!(pane.element_index.is_some(), "{name}");
+            assert_eq!(pane.parent_element_index, control.element_index);
+            let inner = named(&format!("in {name}")).expect("its button has a row");
+            assert_eq!(inner.parent_element_index, pane.element_index, "{name}");
+            assert_eq!(inner.depth, pane.depth + 1);
+        }
+        for name in ["cannot move", "no pattern"] {
+            assert!(named(name).is_none(), "{name} has a row");
+            let inner = named(&format!("in {name}")).expect("its button has a row");
+            assert_eq!(inner.parent_element_index, control.element_index);
+            assert_eq!(inner.depth, control.depth + 1);
+        }
+    });
+}
+
+fn assert_control_view_only(shared: &Shared) {
+    let nodes = nodes(shared, &mut WalkBudget::nodes_only(100));
+    let has = |name: &str| nodes.iter().any(|n| n.name.as_deref() == Some(name));
+    for (name, _) in OUTSIDE_CONTROL_VIEW {
+        assert!(has(&format!("in {name}")), "the button in {name} is lost");
+        assert!(!has(name), "{name} has a row");
     }
 }
 
@@ -442,14 +494,14 @@ fn a_chromium_box_that_can_scroll_has_a_row_outside_the_control_view() {
 /// control view, and a row for it would offer the same scroll twice.
 #[test]
 fn another_toolkit_gets_no_row_outside_the_control_view() {
-    with_window(PLAIN, "WPF", UIA_ListControlTypeId, 0, |shared| {
-        let nodes = nodes(shared, &mut WalkBudget::nodes_only(TREE.len() + 20));
-        let has = |name: &str| nodes.iter().any(|n| n.name.as_deref() == Some(name));
-        for (name, _) in OUTSIDE_CONTROL_VIEW {
-            assert!(has(&format!("in {name}")), "the button in {name} is lost");
-            assert!(!has(name), "{name} has a row");
-        }
-    });
+    let tree = boxes_under(UIA_DocumentControlTypeId);
+    with_tree(PLAIN, "WPF", tree, 0, assert_control_view_only);
+}
+
+#[test]
+fn chromium_chrome_stays_in_the_control_view() {
+    let tree = boxes_under(UIA_ToolBarControlTypeId);
+    with_tree(PLAIN, CHROMIUM, tree, 0, assert_control_view_only);
 }
 
 /// A DirectUI row reads the same as any other toolkit's, but arrives whole: a

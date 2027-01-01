@@ -472,7 +472,7 @@ unsafe fn read_alert_element(
 
 /// A string attribute: `Some(None)` when the element has no such value,
 /// `None` when the read failed.
-unsafe fn read_string(
+pub(crate) unsafe fn read_string(
     element: crate::ax::bindings::AXUIElementRef,
     attribute: &str,
 ) -> Option<Option<String>> {

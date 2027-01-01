@@ -474,8 +474,13 @@ pub(crate) fn is_binding_target_role(role: &str, subrole: &str) -> bool {
     role == "AXTextField" && !matches!(subrole, "AXSearchField" | "AXSecureTextField")
 }
 
+/// Whether a field hides what is typed into it. Its value never goes into a result.
+pub(super) fn is_secure_field(role: &str, subrole: &str) -> bool {
+    role == "AXSecureTextField" || subrole == "AXSecureTextField"
+}
+
 fn write_plan(role: &str, subrole: &str, advertised: &[String], value: &str) -> WritePlan {
-    if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+    if is_secure_field(role, subrole) {
         return WritePlan::ValueOnly;
     }
     let confirms = advertised.iter().any(|action| action == "AXConfirm");

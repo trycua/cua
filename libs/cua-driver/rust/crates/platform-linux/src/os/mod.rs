@@ -369,14 +369,12 @@ fn bring_to_front(pid: u32, named: Option<u64>) -> Result<Activation, Refusal> {
     done.path = "x11_net_active_window";
     let activation = crate::input::x11_activate_window_persistent(window).map_err(input_refusal)?;
     done.previous = activation.previous;
-    let still_minimized = foreground::confirm_persistent_activation(
+    done.restored = foreground::confirm_persistent_activation(
         window,
         done.previous,
         was_focused,
-        activation.was_minimized == Some(true),
+        activation.was_minimized,
     )
     .map_err(input_refusal)?;
-    done.restored =
-        crate::input::focus_guard::compute_unminimized(activation.was_minimized, still_minimized);
     Ok(done)
 }

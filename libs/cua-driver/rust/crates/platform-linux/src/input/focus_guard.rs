@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus,
-    KeyButMask, MapState, PropMode, Window, WindowClass,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply,
+    InputFocus, KeyButMask, MapState, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -39,13 +39,6 @@ use x11rb::COPY_DEPTH_FROM_PARENT;
 /// Bound on the ancestor / transient walk when attributing a window to a pid.
 const OWNER_WALK_LIMIT: usize = 16;
 
-/// ICCCM §4.1.3.1 `WM_STATE` value for an iconified (minimized) window.
-const WM_STATE_ICONIC: u32 = 3;
-#[cfg(test)]
-const WM_STATE_WITHDRAWN: u32 = 0;
-#[cfg(test)]
-const WM_STATE_NORMAL: u32 = 1;
-
 pub(super) struct Atoms {
     pub(super) net_active_window: u32,
     net_client_list: u32,
@@ -53,8 +46,6 @@ pub(super) struct Atoms {
     pub(super) net_wm_pid: u32,
     net_wm_name: u32,
     net_wm_state: u32,
-    net_wm_state_hidden: u32,
-    wm_state: u32,
 }
 
 pub struct X {
@@ -84,8 +75,6 @@ impl X {
         let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
         let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
         let state = conn.intern_atom(false, b"_NET_WM_STATE")?;
-        let state_hidden = conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN")?;
-        let wm_state = conn.intern_atom(false, b"WM_STATE")?;
         let atoms = Atoms {
             net_active_window: active.reply()?.atom,
             net_client_list: list.reply()?.atom,
@@ -93,8 +82,6 @@ impl X {
             net_wm_pid: pid.reply()?.atom,
             net_wm_name: name.reply()?.atom,
             net_wm_state: state.reply()?.atom,
-            net_wm_state_hidden: state_hidden.reply()?.atom,
-            wm_state: wm_state.reply()?.atom,
         };
         Ok(Self { conn, root, atoms })
     }
@@ -441,58 +428,35 @@ impl X {
         let _ = self.conn.flush();
     }
 
-    /// Persistent activation for `bring_to_front`: unminimize `target` first
-    /// when it is currently minimized, then send `_NET_ACTIVE_WINDOW`.
-    ///
-    /// Kept separate from [`Self::activate`] so [`FocusSnapshot::reassert`]
-    /// never maps or unminimizes a window the user minimized.
-    ///
-    /// Per ICCCM §4.1.4, transitioning from `IconicState` to `NormalState`
-    /// uses `MapWindow` (`map_window`), followed by EWMH `_NET_ACTIVE_WINDOW`
-    /// (`source = 2`). We intentionally omit sending a `_NET_WM_STATE` remove
-    /// client message for `_NET_WM_STATE_HIDDEN`, because EWMH defines
-    /// `_NET_WM_STATE_HIDDEN` as WM-managed read-only state derived from
-    /// minimization rather than a directly toggleable property.
-    ///
-    /// Returns the pre-activation minimized state (`None` on X11 query error).
-    pub(super) fn activate_for_bring_to_front(
-        &self,
-        target: Window,
-        current: Window,
-    ) -> Option<bool> {
-        let was_minimized = self.is_minimized(target);
-        if was_minimized == Some(true) {
+    /// Pipeline the prior active window and the target's minimized state in one
+    /// round trip. Map a minimized target (ICCCM §4.1.4) before requesting
+    /// `_NET_ACTIVE_WINDOW`, then return both pre-activation observations.
+    pub(super) fn activate_for_bring_to_front(&self, target: Window) -> (Option<Window>, bool) {
+        let active = self.conn.get_property(
+            false,
+            self.root,
+            self.atoms.net_active_window,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        );
+        let was_minimized = self.is_minimized(target) == Some(true);
+        let prior = active
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32()?.next())
+            .filter(|v| *v != 0);
+        if was_minimized {
             let _ = self.conn.map_window(target);
         }
-        self.activate(target, current);
-        was_minimized
+        self.activate(target, prior.unwrap_or_default());
+        (prior, was_minimized)
     }
 
-    /// Whether `window` is currently minimized.
-    ///
-    /// Checks ICCCM `WM_STATE` first: `IconicState` (3) is minimized, while
-    /// `NormalState` (1) and `WithdrawnState` (0) are not (avoiding false
-    /// positives from `_NET_WM_STATE_HIDDEN` on shaded or other-workspace
-    /// windows). When `WM_STATE` is absent, falls back to requiring both
-    /// `_NET_WM_STATE_HIDDEN` and a non-viewable `MapState`.
-    ///
-    /// Returns `None` on X11 connection or protocol errors so callers never
-    /// conflate a query failure with a non-minimized state.
+    /// `IconicState` can also mean shaded or on another desktop, and Mutter
+    /// can keep minimized windows viewable. Use the WM's EWMH flags instead.
     pub(super) fn is_minimized(&self, window: Window) -> Option<bool> {
-        let wm_reply = self
-            .conn
-            .get_property(false, window, self.atoms.wm_state, AtomEnum::ANY, 0, 2)
-            .ok()?
-            .reply()
-            .ok()?;
-        let wm_state = (wm_reply.type_ != x11rb::NONE)
-            .then(|| wm_reply.value32().and_then(|mut values| values.next()))
-            .flatten();
-        if wm_state.is_some() {
-            return classify_minimized(wm_state, None, None);
-        }
-
-        let state_cookie = self
+        let state = self
             .conn
             .get_property(
                 false,
@@ -503,13 +467,13 @@ impl X {
                 1024,
             )
             .ok()?;
-        let attrs_cookie = self.conn.get_window_attributes(window).ok()?;
-        let state_reply = state_cookie.reply().ok()?;
-        let attrs_reply = attrs_cookie.reply().ok()?;
-        let has_hidden = state_reply
-            .value32()
-            .is_some_and(|mut atoms| atoms.any(|atom| atom == self.atoms.net_wm_state_hidden));
-        classify_minimized(None, Some(has_hidden), Some(attrs_reply.map_state))
+        let hidden = self.conn.intern_atom(true, b"_NET_WM_STATE_HIDDEN").ok()?;
+        let shaded = self.conn.intern_atom(true, b"_NET_WM_STATE_SHADED").ok()?;
+        minimized_from_net_wm_state(
+            &state.reply().ok()?,
+            hidden.reply().ok()?.atom,
+            shaded.reply().ok()?.atom,
+        )
     }
 
     pub(super) fn set_focus(&self, window: Window, revert_to: InputFocus) {
@@ -525,37 +489,32 @@ impl X {
     }
 }
 
-/// Classify whether an X11 window is minimized from its ICCCM `WM_STATE`
-/// property (preferred) or EWMH `_NET_WM_STATE_HIDDEN` + `MapState` fallback.
-///
-/// When `WM_STATE` is present it is authoritative: `IconicState` (3) is
-/// minimized, while `NormalState` (1) and `WithdrawnState` (0) are not,
-/// preventing false positives from `_NET_WM_STATE_HIDDEN` on shaded or
-/// other-workspace windows. When `WM_STATE` is absent, a window counts as
-/// minimized only when it carries `_NET_WM_STATE_HIDDEN` and is not viewable.
-/// Returns `None` if the fallback inputs are incomplete due to an X11 error.
-fn classify_minimized(
-    wm_state: Option<u32>,
-    has_hidden: Option<bool>,
-    map_state: Option<MapState>,
-) -> Option<bool> {
-    if let Some(state) = wm_state {
-        return Some(state == WM_STATE_ICONIC);
-    }
-    match (has_hidden, map_state) {
-        (Some(hidden), Some(state)) => Some(hidden && state != MapState::VIEWABLE),
-        _ => None,
+/// Mutter and Metacity can set HIDDEN for shading alone, so seeing both
+/// flags proves neither minimization nor restoration.
+fn classify_minimized(hidden: bool, shaded: bool) -> Option<bool> {
+    match (hidden, shaded) {
+        (true, true) => None,
+        (hidden, _) => Some(hidden),
     }
 }
 
-/// Whether a `bring_to_front` transition proved that a minimized window was
-/// restored. Only `(Some(true), Some(false))` counts; any X11 query error
-/// (`None`) on either side returns `false` rather than inverting into `true`.
-pub(crate) fn compute_unminimized(
-    was_minimized: Option<bool>,
-    still_minimized: Option<bool>,
-) -> bool {
-    matches!((was_minimized, still_minimized), (Some(true), Some(false)))
+fn minimized_from_net_wm_state(
+    reply: &GetPropertyReply,
+    hidden_atom: u32,
+    shaded_atom: u32,
+) -> Option<bool> {
+    if reply.type_ == x11rb::NONE {
+        return Some(false);
+    }
+    if reply.type_ != u32::from(AtomEnum::ATOM) {
+        return None;
+    }
+    let (mut hidden, mut shaded) = (false, false);
+    for atom in reply.value32()? {
+        hidden |= hidden_atom != x11rb::NONE && atom == hidden_atom;
+        shaded |= shaded_atom != x11rb::NONE && atom == shaded_atom;
+    }
+    classify_minimized(hidden, shaded)
 }
 
 /// X timestamps come from PropertyNotify. Checking the request is a
@@ -1632,91 +1591,63 @@ mod grab_tests {
 mod minimize_tests {
     use super::*;
 
-    #[test]
-    fn wm_state_iconic_normal_and_withdrawn_are_authoritative() {
-        // IconicState (3) is minimized regardless of EWMH/MapState fallback inputs.
-        assert_eq!(
-            classify_minimized(Some(WM_STATE_ICONIC), None, None),
-            Some(true)
-        );
-        assert_eq!(
-            classify_minimized(Some(WM_STATE_ICONIC), Some(false), Some(MapState::VIEWABLE)),
-            Some(true)
-        );
+    const HIDDEN: u32 = 100;
+    const SHADED: u32 = 101;
+    const OTHER: u32 = 102;
 
-        // NormalState (1) is never minimized even if _NET_WM_STATE_HIDDEN is
-        // set (e.g. shaded windows or windows on another workspace).
-        assert_eq!(
-            classify_minimized(Some(WM_STATE_NORMAL), None, None),
-            Some(false)
-        );
-        assert_eq!(
-            classify_minimized(Some(WM_STATE_NORMAL), Some(true), Some(MapState::UNMAPPED)),
-            Some(false)
-        );
-
-        // WithdrawnState (0) is not minimized so bring_to_front never sends a
-        // spurious MapRequest for a withdrawn window.
-        assert_eq!(
-            classify_minimized(Some(WM_STATE_WITHDRAWN), None, None),
-            Some(false)
-        );
-        assert_eq!(
-            classify_minimized(
-                Some(WM_STATE_WITHDRAWN),
-                Some(true),
-                Some(MapState::UNMAPPED),
-            ),
-            Some(false)
-        );
+    fn state(atoms: &[u32]) -> GetPropertyReply {
+        GetPropertyReply {
+            type_: AtomEnum::ATOM.into(),
+            format: 32,
+            value_len: atoms.len() as u32,
+            value: atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect(),
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn fallback_uses_hidden_and_non_viewable_map_state_when_wm_state_is_absent() {
-        assert_eq!(
-            classify_minimized(None, Some(true), Some(MapState::UNMAPPED)),
-            Some(true)
-        );
-        assert_eq!(
-            classify_minimized(None, Some(true), Some(MapState::UNVIEWABLE)),
-            Some(true)
-        );
-        assert_eq!(
-            classify_minimized(None, Some(true), Some(MapState::VIEWABLE)),
-            Some(false)
-        );
-        assert_eq!(
-            classify_minimized(None, Some(false), Some(MapState::UNMAPPED)),
-            Some(false)
-        );
-        assert_eq!(
-            classify_minimized(None, Some(false), Some(MapState::VIEWABLE)),
-            Some(false)
-        );
-
-        // X11 query failures in the fallback must propagate as None.
-        assert_eq!(
-            classify_minimized(None, None, Some(MapState::UNMAPPED)),
-            None
-        );
-        assert_eq!(classify_minimized(None, Some(true), None), None);
-        assert_eq!(classify_minimized(None, None, None), None);
+    fn only_hidden_without_shading_proves_minimization() {
+        assert_eq!(classify_minimized(false, false), Some(false));
+        assert_eq!(classify_minimized(true, false), Some(true));
+        assert_eq!(classify_minimized(false, true), Some(false));
+        assert_eq!(classify_minimized(true, true), None);
     }
 
     #[test]
-    fn compute_unminimized_never_inverts_x11_errors_into_true() {
-        assert!(compute_unminimized(Some(true), Some(false)));
+    fn net_wm_state_distinguishes_minimization_across_window_managers() {
+        let read = |atoms: &[u32]| minimized_from_net_wm_state(&state(atoms), HIDDEN, SHADED);
+        assert_eq!(read(&[OTHER]), Some(false), "normal window");
+        assert_eq!(read(&[]), Some(false), "other desktop, even when Iconic");
+        // Openbox, Metacity and Xfwm4 unmap minimized clients. Mutter can
+        // leave them viewable. All four set HIDDEN.
+        assert_eq!(read(&[HIDDEN]), Some(true));
+        assert_eq!(read(&[OTHER, HIDDEN]), Some(true));
+        // Shaded on Openbox and Xfwm4, then on Mutter and Metacity.
+        assert_eq!(read(&[SHADED]), Some(false));
+        assert_eq!(read(&[SHADED, HIDDEN]), None);
+        assert_eq!(read(&[HIDDEN, OTHER, SHADED]), None);
+    }
 
-        // X11 query errors (None) on either side must never become true.
-        assert!(!compute_unminimized(Some(true), None));
-        assert!(!compute_unminimized(None, Some(false)));
-        assert!(!compute_unminimized(None, None));
-        assert!(!compute_unminimized(Some(false), None));
-        assert!(!compute_unminimized(None, Some(true)));
+    #[test]
+    fn absent_state_is_empty_but_malformed_state_is_unknown() {
+        let read = |reply: &GetPropertyReply| minimized_from_net_wm_state(reply, HIDDEN, SHADED);
+        assert_eq!(read(&GetPropertyReply::default()), Some(false));
+        let mut wrong_type = state(&[HIDDEN]);
+        wrong_type.type_ = AtomEnum::CARDINAL.into();
+        assert_eq!(read(&wrong_type), None);
+        let mut wrong_format = state(&[HIDDEN]);
+        wrong_format.format = 8;
+        assert_eq!(read(&wrong_format), None);
+    }
 
-        // Still minimized or was never minimized.
-        assert!(!compute_unminimized(Some(true), Some(true)));
-        assert!(!compute_unminimized(Some(false), Some(false)));
-        assert!(!compute_unminimized(Some(false), Some(true)));
+    #[test]
+    fn nonexistent_atoms_do_not_match_zero_entries() {
+        let none = x11rb::NONE;
+        let read = |atoms: &[u32], hidden, shaded| {
+            minimized_from_net_wm_state(&state(atoms), hidden, shaded)
+        };
+        assert_eq!(read(&[none], none, none), Some(false));
+        assert_eq!(read(&[none, SHADED], none, SHADED), Some(false));
+        assert_eq!(read(&[HIDDEN, none], HIDDEN, none), Some(true));
     }
 }

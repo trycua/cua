@@ -1763,7 +1763,7 @@ fn thaw_device(display: *mut x11::xlib::Display, device_id: i32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PersistentActivation {
     pub previous: Option<u64>,
-    pub was_minimized: Option<bool>,
+    pub was_minimized: bool,
 }
 
 /// Persistent activation for `bring_to_front`. Like restoration, this uses
@@ -1771,8 +1771,7 @@ pub struct PersistentActivation {
 pub fn x11_activate_window_persistent(xid: u64) -> Result<PersistentActivation> {
     let x = focus_guard::X::open()?;
     let target = Window::try_from(xid)?;
-    let prior = x.active_window();
-    let was_minimized = x.activate_for_bring_to_front(target, prior.unwrap_or_default());
+    let (prior, was_minimized) = x.activate_for_bring_to_front(target);
     x.set_focus(target, InputFocus::PARENT);
     Ok(PersistentActivation {
         previous: prior.map(u64::from),

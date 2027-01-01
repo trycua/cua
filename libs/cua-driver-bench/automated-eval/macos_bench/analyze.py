@@ -908,7 +908,9 @@ def _disturbance(trials: list[Trial], arms: Sequence[str]) -> dict[str, Any]:
         }
         for key in HID_KEYS:
             fields[f"hid_events_{key}"] = series(
-                lambda d, key=key: d.get("hid_events", {})[key] if d.get("hid_events") is not None else None
+                lambda d, key=key: d.get("hid_events", {})[key]
+                if d.get("hid_events") is not None
+                else None
             )
         if all(_is_num(t.disturbance.get("scrolls_leaked")) for t in used) and used:
             fields["scrolls_leaked"] = series(lambda d: d["scrolls_leaked"])

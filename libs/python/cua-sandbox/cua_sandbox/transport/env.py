@@ -70,22 +70,27 @@ def novnc_page_url(base: str) -> str:
     """For a legacy image serving noVNC: the noVNC client page under a
     service URL, connecting at once and
     scaled to the window. A path prefix (a gateway route) and any query
-    (a signed URL) are kept, and noVNC's websocket follows the same route."""
+    (a signed URL) are kept, and noVNC's websocket follows the same route.
+
+    A ``path`` in the caller's query is dropped: noVNC reserves that name
+    for its websocket endpoint, and ``URLSearchParams.get`` returns the
+    first value, so a stale one would shadow the websocket path this sets
+    and the display would never connect."""
     from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
     parts = urlsplit(base)
     prefix = parts.path.rstrip("/")
     if prefix.endswith("/vnc.html"):
         return base
-    query = parse_qsl(parts.query, keep_blank_values=True)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "path"]
     params = list(query) + [("autoconnect", "1"), ("resize", "scale")]
     # noVNC's default websocket path is "websockify" (relative to vnc.html), so
     # it inherits neither a gateway prefix nor a signed-URL query token from the
     # page. Pin it down whenever either is present.
-    if prefix or parts.query:
+    if prefix or query:
         ws_path = f"{prefix.lstrip('/')}/websockify" if prefix else "websockify"
-        if parts.query:
-            ws_path += f"?{parts.query}"
+        if query:
+            ws_path += f"?{urlencode(query)}"
         params.append(("path", ws_path))
     return urlunsplit((parts.scheme, parts.netloc, f"{prefix}/vnc.html", urlencode(params), ""))
 

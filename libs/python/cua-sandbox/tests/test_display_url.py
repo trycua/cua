@@ -96,6 +96,40 @@ def test_novnc_page_url_carries_a_signed_query_into_the_websocket(base):
     assert "path=websockify%3Ft%3Dabc" in url
 
 
+@pytest.mark.parametrize(
+    ("base", "expected_path", "expected_token"),
+    [
+        # Only a path= query: it shadows noVNC's own, so no extra path= is added.
+        ("http://share.example:40123/?path=evil", None, None),
+        # path= alongside a real signed-URL token: the token is preserved, path= isn't.
+        ("http://share.example:40123/?path=evil&t=abc", "websockify?t=abc", ("t", "abc")),
+        # A gateway prefix and a stale path= together.
+        (
+            "https://gw.example/api/svc/ns/box/novnc/?path=evil&sig=xyz",
+            "api/svc/ns/box/novnc/websockify?sig=xyz",
+            ("sig", "xyz"),
+        ),
+    ],
+)
+def test_novnc_page_url_drops_a_stale_path_query_param(base, expected_path, expected_token):
+    # noVNC reserves ``path`` for its websocket endpoint; URLSearchParams.get
+    # returns the first value. A caller's ``path=...`` left on the page URL
+    # would shadow the websocket path this function sets, leaving the display
+    # unable to connect.
+    from urllib.parse import parse_qs, urlsplit
+
+    url = novnc_page_url(base)
+    assert "evil" not in url
+    params = parse_qs(urlsplit(url).query)
+    if expected_path is None:
+        assert "path" not in params
+    else:
+        assert params["path"] == [expected_path]
+    if expected_token is not None:
+        key, value = expected_token
+        assert params[key] == [value]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("share", [False, True])
 async def test_spacesd_sandbox_returns_the_viewer_link(share):

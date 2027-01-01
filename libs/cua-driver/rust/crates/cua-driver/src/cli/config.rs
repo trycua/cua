@@ -58,10 +58,10 @@ pub(super) fn run(socket_path: &str, command: ConfigCommand) {
         }
         ConfigCommand::Reset => {
             // An absent key keeps its value, so every default is sent.
-            set(socket_path, json!({ "max_image_dimension": 0 }));
             set(
                 socket_path,
                 json!({
+                    "max_image_dimension": "default",
                     "image.format": "default",
                     "image.quality": "default",
                     "cursor.badges": "default",

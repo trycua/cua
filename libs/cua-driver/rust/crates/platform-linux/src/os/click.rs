@@ -421,11 +421,10 @@ impl Native {
             return Err(BackgroundUnavailable::SyntheticPointerDropped.refusal());
         }
         if act.aim.seat.is_some() || inject {
+            let place = move || aim.aim.local(pid, false);
             let (x, y) = match act.aim.target {
                 Target::Pixel { local, .. } => local,
-                Target::Element { .. } => {
-                    worked(spawn_blocking(move || aim.aim.local(pid, false)).await)?
-                }
+                Target::Element { .. } => worked(spawn_blocking(place).await)?,
             };
             let Some(route) = act.aim.seat else {
                 let click =

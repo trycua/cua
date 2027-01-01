@@ -261,14 +261,13 @@ pub(super) mod tests {
         assert_eq!((raw[0].x, raw[0].y), (2020, -670));
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
 
-        let (aimed, frame) =
-            wayland::window_local_to_output_with_frame(window.id.0, 10, 20).unwrap();
+        let (aimed, frame) = wayland::aim_window(window.id.0, (10, 20), true).unwrap();
         assert_eq!(aimed.point, (2030, -650));
         assert_eq!(frame, error.is_none().then_some((110, 80)));
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
 
         wayland::remember_foreign_handle(998, "Editor", "app");
-        let foreign = wayland::window_local_to_output_with_frame(998, 10, 20);
+        let foreign = wayland::aim_window(998, (10, 20), true);
         if backend == IpcCompositor::Umbriel {
             assert_eq!(foreign.unwrap(), (aimed, frame));
         } else {
@@ -279,7 +278,7 @@ pub(super) mod tests {
         }
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
 
-        let missing = wayland::window_local_to_output_with_frame(999, 10, 20).unwrap_err();
+        let missing = wayland::aim_window(999, (10, 20), true).unwrap_err();
         assert_eq!(
             missing.to_string(),
             "foreground_unavailable: window 999 has no on-screen geometry"
@@ -365,7 +364,7 @@ pub(super) mod tests {
                 (r#"{"cmd":"outputs"}"#, json!({"ok":[]})),
             ],
         );
-        let error = wayland::window_local_to_output_with_frame(7, 10, 20).unwrap_err();
+        let error = wayland::aim_window(7, (10, 20), true).unwrap_err();
         assert_eq!(
             error.to_string(),
             "foreground_unavailable: could not read geometry for window 7: Umbriel window enumeration unavailable: Umbriel IPC error: unavailable"

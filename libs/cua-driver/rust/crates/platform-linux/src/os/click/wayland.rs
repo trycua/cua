@@ -8,8 +8,7 @@ use crate::{
     input::delivery::{BackgroundUnavailable, DeliveryMode},
     os::element::{checked_local_center, element_local_center, element_screen_center},
     wayland::{
-        compositor, element_pointer_gap, is_inject_mode, window_local_to_output_with_frame,
-        window_origins, AimedPoint,
+        aim_window, compositor, element_pointer_gap, is_inject_mode, window_origins, AimedPoint,
     },
 };
 use anyhow::{Error, Result};
@@ -22,8 +21,7 @@ type Point = (f64, f64);
 type Placement = (Option<Point>, Option<Point>, Option<AimedPoint>);
 
 pub(super) fn aim(xid: u64, local: Point) -> Result<Placement> {
-    let (x, y) = super::rounded(local);
-    let (aim, frame) = window_local_to_output_with_frame(xid, x, y)?;
+    let (aim, frame) = aim_window(xid, super::rounded(local), true)?;
     let point = |(x, y)| (f64::from(x), f64::from(y));
     Ok((Some(point(aim.point)), frame.map(point), Some(aim)))
 }

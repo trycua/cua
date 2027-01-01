@@ -29,19 +29,15 @@ use std::collections::HashSet;
 /// carries the rectangle used, so the pointer gate refuses if the window moved
 /// before the input is sent.
 pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
-    aim_window(window_id, x, y, false).map(|(point, _)| point)
+    aim_window(window_id, (x, y), false).map(|(point, _)| point)
 }
 
-pub(crate) fn window_local_to_output_with_frame(id: u64, x: i32, y: i32) -> Result<FramedPoint> {
-    aim_window(id, x, y, true)
-}
-
-fn aim_window(window_id: u64, x: i32, y: i32, report: bool) -> Result<FramedPoint> {
+pub(crate) fn aim_window(window_id: u64, (x, y): (i32, i32), report: bool) -> Result<FramedPoint> {
     let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
         owner.aim(window_id, Some((x, y)))
     });
     match aimed {
-        Outcome::Done(points) => Ok(points),
+        Outcome::Done(point) => Ok(point),
         Outcome::Refused(error) => Err(error),
         Outcome::NotApplicable => {
             let ((left, top), origin) = window_origins(window_id, report)?;

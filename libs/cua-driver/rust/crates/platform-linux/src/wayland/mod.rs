@@ -107,8 +107,8 @@ pub(crate) use text_keys::NOTHING_TYPED;
 #[cfg(test)]
 pub(crate) use windows::tests::remember_foreign_handle;
 pub(crate) use windows::{
-    focused_pid, list_windows_checked_with_note, window_for_recording,
-    window_local_to_output_with_frame, window_origins, window_pid,
+    aim_window, focused_pid, list_windows_checked_with_note, window_for_recording, window_origins,
+    window_pid,
 };
 pub use windows::{
     list_windows_checked, list_windows_dispatch, window_geometry, window_local_to_output,

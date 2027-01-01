@@ -614,23 +614,27 @@ starts.
   `503`, `x-cua-relay-error: relay_monthly_limit_reached` and `Retry-After`
   (gRPC: `RESOURCE_EXHAUSTED`), and drops mesh packets, telling each node why.
   Computers stay registered, and peers with a direct path are not affected.
-  A pool keeps its coordinator, which can still write its log.
+  A pool keeps its coordinator, which can still write its log. Its answers are
+  paid for before they start, so one that does not fit is refused, not cut.
   The last 1% of the cap is kept for the small packets that find direct
   paths, so the total never passes the cap.
 - **The count is an estimate of the bill.** Each chunk is charged its size plus
   80 bytes per 1,400 for TCP/IP, TLS and WebSocket framing. STUN, the relay's
   own API answers (sign-in, devices, leases), mesh control messages and TCP
-  retransmissions are not counted: leave some headroom.
+  retransmissions are not counted: leave some headroom. What a node says about
+  itself in those messages is small, and it changes its endpoints for its peers
+  at most 20 times a minute.
 - **It is per relay instance.** Relays do not share a count. With several,
   divide the budget between them.
 - **It fails closed.** The relay claims budget on disk before it spends it (1%
   of the cap at a time, 16 to 256 MiB), so a crash costs at most one claim and
   never forgets traffic. A cap without a count file, or with one it cannot
-  read, is a startup error before the relay takes over from a running one; a
-  volume it cannot write is one too. Later, streams wait for a slow disk once
-  the claim is used up; if the write fails or takes 30 s, relaying stops
-  (`relay_usage_unsaved`) and goes on when writes work again. To start a month
-  over, stop the relay and delete the file.
+  read, is a startup error before the relay takes over from a running one, and
+  so is a `CUA_RELAY_EGRESS_FILE` that names no file; a volume it cannot write
+  is one too. Later, streams wait for a slow disk once the claim is used up;
+  if the write fails or takes 30 s, relaying stops (`relay_usage_unsaved`) and
+  goes on when writes work again. To start a month over, stop the relay and
+  delete the file.
 
 `/metrics` has `cua_relay_egress_month_bytes`,
 `cua_relay_egress_month_cap_bytes`, `cua_relay_egress_cap_reached` and

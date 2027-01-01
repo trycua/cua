@@ -58,6 +58,21 @@ async fn connect_raw_node(
     disco: &SecretKey,
     headers: &[(&str, &str)],
 ) -> WsStream {
+    match say_hello(base, kind, key, disco, headers, &"0".repeat(64)).await {
+        (ws, ServerMsg::Welcome { .. }) => ws,
+        (_, other) => panic!("expected welcome, got {other:?}"),
+    }
+}
+
+/// Connects as `key` with `quic_pin`, and returns what the relay says to it.
+async fn say_hello(
+    base: &str,
+    kind: NodeKind,
+    key: &SecretKey,
+    disco: &SecretKey,
+    headers: &[(&str, &str)],
+    quic_pin: &str,
+) -> (WsStream, ServerMsg) {
     let url = format!(
         "{}{}",
         base.replace("http://", "ws://"),
@@ -85,7 +100,7 @@ async fn connect_raw_node(
         kind,
         node_key: key.public(),
         disco_key: disco.public(),
-        quic_pin: "pin".into(),
+        quic_pin: quic_pin.into(),
         name: "node".into(),
         endpoints: Vec::new(),
         proof: proto::hello_proof(key, &server_key, &nonce),
@@ -95,13 +110,42 @@ async fn connect_raw_node(
         .await
         .unwrap();
     match tokio::time::timeout(WAIT, ws.next()).await {
-        Ok(Some(Ok(WsMessage::Text(t)))) => match serde_json::from_str::<ServerMsg>(&t).unwrap() {
-            ServerMsg::Welcome { .. } => {}
-            other => panic!("expected welcome, got {other:?}"),
-        },
-        other => panic!("expected welcome frame, got {other:?}"),
+        Ok(Some(Ok(WsMessage::Text(t)))) => (ws, serde_json::from_str(&t).unwrap()),
+        other => panic!("expected an answer to the hello, got {other:?}"),
     }
-    ws
+}
+
+/// Every peer gets a node's pin in its network map, uncounted: it is a
+/// SHA-256 in hex, as real nodes send, or the node is turned away.
+#[tokio::test]
+async fn a_pin_that_is_no_hash_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = relay_at(dir.path(), &Clock::default());
+    let (base, _stop, _task) = serve_relay(&relay).await;
+    let hello = |pin: String| {
+        let base = base.clone();
+        async move {
+            let (key, disco) = (SecretKey::generate(), SecretKey::generate());
+            say_hello(&base, NodeKind::Client, &key, &disco, &[], &pin)
+                .await
+                .1
+        }
+    };
+    for bad in [
+        String::new(),
+        "0".repeat(63),
+        "0".repeat(65),
+        "g".repeat(64),
+        "x".repeat(60_000),
+    ] {
+        match hello(bad).await {
+            ServerMsg::Error { message } => assert!(message.contains("pin"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let real = cua_mesh::NodeIdentity::generate().unwrap().cert_pin();
+    let answer = hello(real).await;
+    assert!(matches!(answer, ServerMsg::Welcome { .. }), "{answer:?}");
 }
 
 /// Pairs `client` with `machine` over their raw coordinator sockets and waits
@@ -641,6 +685,17 @@ mod binary {
             &[devices, (CAP_VAR, "1000000000"), (FILE_VAR, "bad.json")],
         )
         .await;
+        // Nothing, a directory and one that does not exist yet are no file to
+        // keep it in, with a cap or without one.
+        for (cap, file) in [
+            ("1000000000", ""),
+            ("0", ""),
+            ("0", "."),
+            ("1000000000", "new/"),
+            ("0", "new/"),
+        ] {
+            refuses_to_start(dir.path(), &[devices, (CAP_VAR, cap), (FILE_VAR, file)]).await;
+        }
         assert!(running.0.try_wait().unwrap().is_none());
         let r = reqwest::get(format!("{base}/v1/info")).await.unwrap();
         assert!(r.status().is_success());

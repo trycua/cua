@@ -737,13 +737,15 @@ async fn the_pool_spends_the_monthly_budget_and_stops_at_it() {
         assert!(used() - before > MIB as u64, "{path}");
     }
 
-    // Read until the month is used up, which is never passed.
+    // Read until what is left is too little. Every answer is whole, or a
+    // refusal: none breaks off where the budget ends.
     let mut reads = 0;
     let refusal = loop {
         let (s, v) = client.get(&base, "/v1/pool/log").await;
         if s != StatusCode::OK {
             break (s, v);
         }
+        assert!(v["entries"].is_array(), "read {reads} breaks off");
         reads += 1;
         assert!(reads < 40, "no limit");
     };
@@ -754,6 +756,55 @@ async fn the_pool_spends_the_monthly_budget_and_stops_at_it() {
         assert!(v["retry_after_ms"].as_u64().unwrap() > 0, "{what}");
     };
     refused(refusal, "log");
+    // A request too large for what is left is refused as well, at once; a
+    // small one is not.
+    assert!(!budget.snapshot().exhausted);
+    let ask = json!({"method": "submit", "params": {"sealed": large()}});
+    let answer = client.post(&base, "/v1/pool/rpc", ask);
+    let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;
+    refused(answer.expect("waits for the holder"), "large rpc");
+    assert_eq!(client.get(&base, "/v1/pool/keys").await.0, StatusCode::OK);
+
+    // Two requests wait, and there is budget for one: the holder gets that
+    // one whole, and the other stays in the mailbox.
+    let mut half = sealed(1);
+    let left = CAP - CAP / 100 - used();
+    half["c"] = json!("A".repeat(left as usize * 6 / 10));
+    let ask = json!({"method": "submit", "params": {"sealed": half}});
+    let take = || {
+        let body = json!({"epoch": e, "wait_ms": 0});
+        holder.post(&base, "/v1/pool/rpc/take", body)
+    };
+    let holder_side = async {
+        for _ in 0..200 {
+            if holder.get(&base, "/v1/pool").await.1["waiting_requests"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (s, v) = take().await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["requests"].as_array().unwrap().len(), 1);
+        refused(take().await, "take");
+        let (_, v) = holder.get(&base, "/v1/pool").await;
+        assert_eq!(v["waiting_requests"], 1);
+    };
+    tokio::select! {
+        r = client.post(&base, "/v1/pool/rpc", ask.clone()) => panic!("{r:?}"),
+        r = client.post(&base, "/v1/pool/rpc", ask) => panic!("{r:?}"),
+        () = holder_side => {}
+    }
+
+    // The rest of the month.
+    loop {
+        use cua_relay::egress::{Class, Refusal, MAX_CHUNK};
+        match budget.reserve(Class::Data, MAX_CHUNK) {
+            Ok(_) => {}
+            Err(Refusal::Claiming) => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(_) => break,
+        }
+    }
+    assert!(used() <= CAP);
     for path in ["/v1/pool/snapshot", "/v1/pool/keys"] {
         refused(client.get(&base, path).await, path);
     }

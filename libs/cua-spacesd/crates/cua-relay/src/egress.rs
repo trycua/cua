@@ -8,7 +8,7 @@
 //! packets ([`crate::mesh`]), the streams of a computer's tunnel (`/m/<id>`,
 //! host mode, share links, TCP shares), which clients fall back to when the
 //! mesh does not answer, and what the account's pool passes on
-//! ([`crate::pool`], through [`Metered`]). A cap on one of them alone would
+//! ([`crate::pool`], through [`Prepaid`]). A cap on one of them alone would
 //! only move the traffic to the others.
 //!
 //! - **What counts.** Each forwarded chunk plus an estimate of its framing
@@ -30,14 +30,13 @@
 //!   spend a budget each.
 
 use std::future::Future as _;
-use std::path::{Path, PathBuf};
+use std::path::{is_separator, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{ready, Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -45,8 +44,9 @@ use crate::clock::{format_period_key, next_period_start, parse_period, period_ke
 use crate::persist::{Durable, StateFile};
 use crate::storage::{store, Storage};
 
-/// The most payload one reservation covers: the largest relayed mesh packet
-/// with its frame header. Tunnel streams move at most this much at a time.
+/// The most payload a mesh packet (the largest one with its frame header) or
+/// a read of a tunnel stream reserves at a time. What is known to be larger
+/// and may not be cut, a pool answer, reserves all of it ([`Prepaid`]).
 pub const MAX_CHUNK: usize = cua_mesh::proto::MAX_RELAY_PACKET + 33;
 
 /// Framing per network packet: TCP/IP headers (40 to 60 bytes), a TLS record
@@ -58,7 +58,7 @@ const PACKET_PAYLOAD: u64 = 1400;
 /// What forwarding `payload` bytes is charged as.
 pub fn wire_bytes(payload: usize) -> u64 {
     let n = payload as u64;
-    n + n.div_ceil(PACKET_PAYLOAD) * PACKET_OVERHEAD
+    n.saturating_add(n.div_ceil(PACKET_PAYLOAD).saturating_mul(PACKET_OVERHEAD))
 }
 
 /// The share of the cap kept for discovery: one part in this many.
@@ -303,10 +303,24 @@ pub fn count_file(egress_file: Option<&Path>, state_file: Option<&Path>) -> Opti
         .or_else(|| state_file.map(|p| p.with_extension("egress.json")))
 }
 
-/// Refuses a cap that has no readable count at `path`, without writing
-/// anything: for a relay that must not take over from a running one only to
-/// find that it cannot start.
+/// Refuses a `path` that names no file, and a cap that has no readable count
+/// there, without writing anything: for a relay that must not take over from a
+/// running one only to find that it cannot start.
 pub fn preflight(path: Option<&Path>, cap: u64) -> std::io::Result<()> {
+    // Also without a cap, which still writes the count. An empty path reads
+    // like a file that does not exist yet.
+    if let Some(path) = path {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if path.file_name().is_none() || bytes.last().is_some_and(|b| is_separator(*b as char)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the monthly relay usage file {path:?} is not a file name: \
+                     check CUA_RELAY_EGRESS_FILE and CUA_RELAY_STATE_FILE"
+                ),
+            ));
+        }
+    }
     if cap == 0 {
         return Ok(());
     }
@@ -466,6 +480,11 @@ impl Budget {
         }
     }
 
+    /// [`Budget::poll_reserve`], awaited.
+    pub async fn reserve_when_claimed(&self, payload: usize) -> Result<Reservation, Refusal> {
+        std::future::poll_fn(|cx| self.poll_reserve(cx, payload)).await
+    }
+
     /// Takes the budget without the lock, while the month goes on and there
     /// is plenty claimed. `None`: [`Budget::take`] decides.
     fn take_open(&self, payload: usize) -> Option<Reservation> {
@@ -572,19 +591,26 @@ impl Budget {
     /// the first time it is, and waits; while one that failed is tried again
     /// it is not, until the disk has taken one.
     pub fn check(&self) -> Result<(), Refusal> {
+        self.check_for(0)
+    }
+
+    /// [`Budget::check`] for `payload` bytes that are passed on whole or not
+    /// at all.
+    pub fn check_for(&self, payload: usize) -> Result<(), Refusal> {
+        let bytes = wire_bytes(payload.max(MAX_CHUNK));
         // No look at the clock: a month that ended only makes more room.
         let (used, open_to) = (Tally::load(&self.used), Tally::load(&self.open_to));
         if self.cap == 0
             || (used.generation == open_to.generation
-                && used.amount.saturating_add(wire_bytes(MAX_CHUNK)) <= open_to.amount)
+                && used.amount.saturating_add(bytes) <= open_to.amount)
         {
             return Ok(());
         }
         let mut s = self.current();
-        let refusal = if self.exhausted(self.used()) {
+        let refusal = if self.used().saturating_add(bytes) > self.data_limit() {
             self.limit_reached(&mut s)
         } else {
-            match self.claimed_for(&mut s, wire_bytes(MAX_CHUNK)) {
+            match self.claimed_for(&mut s, bytes) {
                 Ok(()) => return Ok(()),
                 Err(Refusal::Claiming) if !s.claim_failed => return Ok(()),
                 Err(Refusal::Claiming) => Refusal::Unsaved,
@@ -772,7 +798,7 @@ impl Budget {
             self.resets_at
                 .store(next_period_start(period), Ordering::Release);
             if self.cap > 0 {
-                self.claim(&mut s);
+                self.claim(&mut s, 0);
             } else {
                 self.write(&mut s, 0).detach();
             }
@@ -780,22 +806,27 @@ impl Budget {
         s
     }
 
+    /// What has to be claimed for `bytes` more to leave half a block.
+    fn needed(&self, bytes: u64) -> u64 {
+        self.used()
+            .saturating_add(bytes)
+            .saturating_add(self.block / 2)
+            .min(self.cap)
+    }
+
     /// Notes a finished claim, and queues the next once less than half a
     /// block is left after `bytes` more.
     fn top_up(&self, s: &mut State, bytes: u64) {
-        let need = self
-            .used()
-            .saturating_add(bytes)
-            .saturating_add(self.block / 2);
-        if s.claimed >= need.min(self.cap) {
+        let need = self.needed(bytes);
+        if s.claimed >= need {
             return;
         }
         if let Some(result) = s.claim.as_mut().and_then(|c| c.durable.try_result()) {
             self.claim_done(s, result.is_ok());
         }
         let due = s.claim_after.is_none_or(|at| self.clock.now() >= at);
-        if s.claim.is_none() && due && s.claimed < need.min(self.cap) {
-            self.claim(s);
+        if s.claim.is_none() && due && s.claimed < need {
+            self.claim(s, bytes);
         }
     }
 
@@ -811,8 +842,11 @@ impl Budget {
         }
     }
 
-    fn claim(&self, s: &mut State) {
-        let upto = self.used().saturating_add(self.block).min(self.cap);
+    /// Claims a block, or more when the `bytes` waiting for it are more: with
+    /// less they would wait for one claim after another and never fit.
+    fn claim(&self, s: &mut State, bytes: u64) {
+        let block = self.used().saturating_add(self.block).min(self.cap);
+        let upto = block.max(self.needed(bytes));
         s.claim_after = None;
         s.claim = Some(Claim {
             durable: self.queue(s.period, upto),
@@ -838,73 +872,59 @@ impl Budget {
     }
 }
 
-/// A response body the relay passes on from another device, spending the
-/// budget frame by frame as it leaves. Like a tunnel stream it waits while a
-/// claim is written, and is cut with an error once the budget refuses.
-pub struct Metered {
-    inner: Body,
-    /// A frame that waits for its claim.
-    held: Option<http_body::Frame<Bytes>>,
+/// A body the relay passes on from another device, with the budget for all of
+/// it taken before its first byte leaves: at the limit, or when the disk takes
+/// no claims, the request is refused and no body breaks off. What was not sent
+/// when it is dropped is given back.
+pub struct Prepaid<B> {
+    inner: B,
+    sent: usize,
+    /// Taken when this is dropped.
+    reserved: Option<Reservation>,
     budget: Arc<Budget>,
 }
 
-impl Metered {
-    /// Meters `inner`.
-    pub fn new(inner: Body, budget: Arc<Budget>) -> Self {
+impl<B> Prepaid<B> {
+    /// Passes on `inner`, for which `reserved` was taken from `budget`.
+    pub fn new(inner: B, reserved: Reservation, budget: Arc<Budget>) -> Self {
         Self {
             inner,
-            held: None,
+            sent: 0,
+            reserved: Some(reserved),
             budget,
         }
     }
 }
 
-fn data_len(frame: &http_body::Frame<Bytes>) -> usize {
-    frame.data_ref().map_or(0, Bytes::len)
+impl<B> Drop for Prepaid<B> {
+    fn drop(&mut self) {
+        if let Some(reserved) = self.reserved.take() {
+            self.budget.settle(reserved, self.sent);
+        }
+    }
 }
 
-impl http_body::Body for Metered {
+impl<B: http_body::Body<Data = Bytes> + Unpin> http_body::Body for Prepaid<B> {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = B::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        let this = &mut *self;
-        let frame = match this.held.take() {
-            Some(frame) => frame,
-            None => match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
-                Some(Ok(frame)) => frame,
-                end => return Poll::Ready(end),
-            },
-        };
-        match this.budget.poll_reserve(cx, data_len(&frame)) {
-            Poll::Ready(Ok(_all_of_it)) => Poll::Ready(Some(Ok(frame))),
-            Poll::Ready(Err(refusal)) => {
-                this.inner = Body::empty();
-                Poll::Ready(Some(Err(axum::Error::new(refusal))))
-            }
-            Poll::Pending => {
-                this.held = Some(frame);
-                Poll::Pending
-            }
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            self.sent += frame.data_ref().map_or(0, Bytes::len);
         }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
-        self.held.is_none() && self.inner.is_end_stream()
+        self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        let held = self.held.as_ref().map_or(0, data_len) as u64;
-        let inner = self.inner.size_hint();
-        let mut hint = http_body::SizeHint::new();
-        hint.set_lower(inner.lower() + held);
-        if let Some(upper) = inner.upper() {
-            hint.set_upper(upper + held);
-        }
-        hint
+        self.inner.size_hint()
     }
 }
 
@@ -992,6 +1012,7 @@ mod tests {
         assert_eq!(wire_bytes(1), 81);
         assert_eq!(wire_bytes(1400), 1480);
         assert_eq!(wire_bytes(1401), 1401 + 160);
+        assert_eq!(wire_bytes(usize::MAX), u64::MAX);
     }
 
     #[test]
@@ -1227,37 +1248,58 @@ mod tests {
         assert_eq!(b.check(), Ok(()));
     }
 
-    /// A body that is passed on waits for the disk, is charged for what left,
-    /// and breaks off at the limit instead of looking complete.
+    /// A body is charged for what left of it, whoever stops reading.
     #[tokio::test]
-    async fn a_metered_body_is_charged_waits_and_is_cut() {
+    async fn a_prepaid_body_is_charged_for_what_was_sent() {
         use http_body_util::BodyExt as _;
         let f = Fixture::new();
         let b = Arc::new(f.open(CAP).unwrap());
-        let body = |n: usize| Metered::new(Body::from(vec![7u8; n]), b.clone());
-        let whole = body(100_000);
-        assert_eq!(http_body::Body::size_hint(&whole).exact(), Some(100_000));
-        assert_eq!(whole.collect().await.unwrap().to_bytes().len(), 100_000);
-        assert_eq!(b.snapshot().used_bytes, wire_bytes(100_000));
-
-        let stall = b.file.stall();
-        while b.reserve(Class::Data, MAX_CHUNK).is_ok() {}
-        let mut waiting = body(MAX_CHUNK);
-        assert!(futures_util::poll!(std::pin::pin!(waiting.frame())).is_pending());
-        // Nothing of it is lost, or announced wrongly, meanwhile.
-        assert!(!http_body::Body::is_end_stream(&waiting));
+        let chunks: [&[u8]; 2] = [&[7; 1000], &[7; 50_000]];
+        let body = || {
+            let all = chunks.map(|c| Ok::<_, std::io::Error>(Bytes::from_static(c)));
+            let inner = axum::body::Body::from_stream(futures_util::stream::iter(all));
+            let reserved = b.reserve(Class::Data, 51_000).unwrap();
+            Prepaid::new(inner, reserved, b.clone())
+        };
+        drop(body());
+        assert_eq!(b.snapshot().used_bytes, 0);
+        let mut cut = body();
+        assert!(cut.frame().await.unwrap().is_ok());
+        assert_eq!(b.snapshot().used_bytes, wire_bytes(51_000));
+        drop(cut);
+        assert_eq!(b.snapshot().used_bytes, wire_bytes(1000));
+        assert_eq!(body().collect().await.unwrap().to_bytes().len(), 51_000);
         assert_eq!(
-            http_body::Body::size_hint(&waiting).exact(),
-            Some(MAX_CHUNK as u64)
+            b.snapshot().used_bytes,
+            wire_bytes(1000) + wire_bytes(51_000)
         );
-        drop(stall);
-        let got = tokio::time::timeout(Duration::from_secs(10), waiting.collect()).await;
-        assert_eq!(got.expect("woken").unwrap().to_bytes().len(), MAX_CHUNK);
+    }
 
-        spend_all(&b);
-        let mut cut = body(MAX_CHUNK);
-        assert!(cut.frame().await.unwrap().is_err());
-        assert!(cut.frame().await.is_none());
+    /// Claims of one block never make room for more than a block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reservation_larger_than_a_block_is_claimed_at_once() {
+        const LARGE: usize = 5 * BLOCK_MIN as usize;
+        let f = Fixture::new();
+        let b = Arc::new(f.open(1024 * MIB).unwrap());
+        assert_eq!(b.block, BLOCK_MIN);
+        for _ in 0..2 {
+            let b = b.clone();
+            let large = tokio::spawn(async move { b.reserve_when_claimed(LARGE).await.is_ok() });
+            let done = tokio::time::timeout(Duration::from_secs(10), large).await;
+            assert!(done.expect("waits for ever").unwrap());
+        }
+        assert_eq!(b.snapshot().used_bytes, 2 * wire_bytes(LARGE));
+        assert!(f.saved().relayed_bytes >= b.snapshot().used_bytes);
+        // And where nothing waits for the claim, trying again is enough.
+        assert_eq!(b.reserve(Class::Data, LARGE).err(), Some(Refusal::Claiming));
+        flush(&b);
+        assert!(b.reserve(Class::Data, LARGE).is_ok());
+        // More than the month has left is refused, with room for less.
+        let left = (b.data_limit() - b.used()) as usize;
+        for refused in [b.check_for(left), b.reserve(Class::Data, left).map(drop)] {
+            assert_eq!(refused.unwrap_err().code(), LIMIT_REACHED);
+        }
+        assert!(b.check().is_ok());
     }
 
     #[test]
@@ -1286,6 +1328,20 @@ mod tests {
         std::fs::write(&blocked, "").unwrap();
         let path = Some(blocked.join("egress.json"));
         assert!(Budget::open(path, CAP, f.clock.clone(), Arc::default()).is_err());
+    }
+
+    /// None of these is a count that does not exist yet.
+    #[test]
+    fn a_path_that_names_no_file_is_refused_before_anything_is_locked() {
+        for cap in [0, CAP] {
+            for bad in ["", "/", ".", "..", "state/"] {
+                let e = preflight(Some(Path::new(bad)), cap).unwrap_err();
+                assert!(e.to_string().contains("CUA_RELAY_EGRESS_FILE"), "{e}");
+            }
+            for good in ["no-such-count.json", "no-such-dir/count.json"] {
+                assert!(preflight(Some(Path::new(good)), cap).is_ok(), "{good}");
+            }
+        }
     }
 
     #[test]

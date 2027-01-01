@@ -197,6 +197,22 @@ enum LimitedLog {
 /// not matter; a clean shutdown writes it anyway.
 pub const LAST_SEEN_SAVE_EVERY: Duration = Duration::from_secs(300);
 
+/// What a node says about itself goes into the network map of every peer, and
+/// the maps do not count as relayed traffic. So each field has a fixed form
+/// or a small size (the keys are fixed by their type), and may change only so
+/// often: too little to carry traffic around the cap.
+///
+/// Hex digits of a [`ClientMsg::Hello`]'s `quic_pin`, a SHA-256.
+const QUIC_PIN_LEN: usize = 64;
+/// Characters of a display name that are passed on.
+const NAME_MAX: usize = 64;
+/// Endpoints of a node that are passed on.
+const MAX_ENDPOINTS: usize = 32;
+/// Times a node may change its endpoints per [`CONNECT_WINDOW`], over all its
+/// connections. A node looks for changes every 2 seconds and rarely finds
+/// one; past this the latest ones wait for their turn.
+const MAX_ENDPOINT_CHANGES_PER_WINDOW: usize = 20;
+
 /// Least time between two [`ServerMsg::RelayUnavailable`] notices to a node.
 const UNAVAILABLE_NOTICE_EVERY: Duration = Duration::from_secs(30);
 /// Discovery packets one node may send each peer through the relay past its
@@ -496,6 +512,16 @@ impl Node {
     }
 }
 
+/// Whether `pin` has the form of a [`ClientMsg::Hello`]'s `quic_pin`.
+fn is_quic_pin(pin: &str) -> bool {
+    pin.len() == QUIC_PIN_LEN && pin.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The part of a display name that is passed on.
+fn short_name(name: &str) -> String {
+    name.chars().take(NAME_MAX).collect()
+}
+
 /// Whether `MeshState::encode` persists a node with these attributes.
 fn is_stored(ephemeral: bool, owner: &Owner, paired: bool) -> bool {
     !ephemeral && (*owner != Owner::Static || paired)
@@ -662,6 +688,8 @@ pub struct MeshState {
     /// When each registrant ([`Owner::registrant`]) lately added a node to the
     /// registry.
     new_nodes: Mutex<Recent<String>>,
+    /// When each node changed its endpoints lately.
+    endpoint_changes: Mutex<Recent<PublicKey>>,
     /// Connects turned away for coming too often since start.
     reconnects_limited: AtomicU64,
     /// Duration of the most recent network map recomputation in microseconds.
@@ -716,6 +744,9 @@ impl MeshState {
             .nodes
             .into_iter()
             .filter(|n| !n.ephemeral && n.last_seen + FORGET_AFTER_SECS > now)
+            // Registered before pins were checked. No peer can connect to it,
+            // and it is known again once it says a real one.
+            .filter(|n| is_quic_pin(&n.quic_pin))
             .map(|mut n| {
                 // Registries written before endpoints stopped being
                 // persisted still carry them.
@@ -746,6 +777,7 @@ impl MeshState {
             connects: Mutex::default(),
             account_connects: Mutex::default(),
             new_nodes: Mutex::default(),
+            endpoint_changes: Mutex::default(),
             reconnects_limited: AtomicU64::new(0),
             recompute_last_us: AtomicU64::new(0),
             netmap_deferred: AtomicU64::new(0),
@@ -1701,7 +1733,7 @@ fn peers_for(
                                     user: who.user,
                                     account: who.account,
                                     email: who.email,
-                                    name: who.name,
+                                    name: who.name.as_deref().map(short_name),
                                     role: role.as_str().to_owned(),
                                     device: device.map(str::to_owned),
                                 }),
@@ -2775,6 +2807,12 @@ async fn session(
             .await;
         return;
     }
+    if !is_quic_pin(&quic_pin) {
+        let _ = sink
+            .send(error("the QUIC certificate pin is malformed"))
+            .await;
+        return;
+    }
     let mesh = &relay.mesh;
     // The key is proven, so this counts one node, not whoever claims it.
     if let Err(wait) = mesh.admit(&node_key, Instant::now()) {
@@ -2813,8 +2851,8 @@ async fn session(
             quic_pin,
             kind,
             owner: owner.clone(),
-            name: name.chars().take(64).collect(),
-            endpoints: endpoints.into_iter().take(32).collect(),
+            name: short_name(&name),
+            endpoints: endpoints.into_iter().take(MAX_ENDPOINTS).collect(),
             version,
             last_seen: crate::assertion::now_secs(),
             ephemeral,
@@ -2938,6 +2976,7 @@ async fn session(
     if let Err(refusal) = relay.budget.check() {
         sender.notice(&refusal, relay.budget.clock().now());
     }
+    let mut later: Option<LaterEndpoints> = None;
     let mut attribute = tokio::time::interval(ATTRIBUTE_EVERY);
     attribute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = tokio::time::Instant::now();
@@ -2949,6 +2988,12 @@ async fn session(
             _ = attribute.tick(), if metering => {
                 if let Some(u) = &usage {
                     u.attribute(&relay, &node_key);
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(later.as_ref().map_or(heard, |l| l.at.into())), if later.is_some() => {
+                if let Some(l) = later.take() {
+                    later = change_endpoints(&relay, &node_key, l.endpoints, Instant::now());
                 }
                 continue;
             }
@@ -2979,6 +3024,11 @@ async fn session(
                             }
                         }
                     }
+                    continue;
+                }
+                if let ClientMsg::Endpoints { endpoints } = msg {
+                    // In place of any that still wait.
+                    later = change_endpoints(&relay, &node_key, endpoints, Instant::now());
                     continue;
                 }
                 control(&relay, &node_key, &owner, &source, &mut pairing, &tx, msg);
@@ -3196,6 +3246,61 @@ fn relay_packet(
     }
 }
 
+/// Endpoints a node changed to too soon after others, and when they are due.
+struct LaterEndpoints {
+    endpoints: Vec<SocketAddr>,
+    at: Instant,
+}
+
+/// Node `me` can now be reached at `endpoints`: its peers are told, unless it
+/// changed them too often lately. Then they are returned, to try again later.
+#[must_use]
+fn change_endpoints(
+    relay: &Relay,
+    me: &PublicKey,
+    mut endpoints: Vec<SocketAddr>,
+    now: Instant,
+) -> Option<LaterEndpoints> {
+    let mesh = &relay.mesh;
+    endpoints.truncate(MAX_ENDPOINTS);
+    let (changed, stored) = {
+        let mut nodes = mesh.nodes.lock().expect("nodes");
+        let n = nodes.get_mut(me)?;
+        let changed = n.endpoints != endpoints;
+        if changed {
+            let admitted = mesh
+                .endpoint_changes
+                .lock()
+                .expect("endpoint changes")
+                .admit(me, MAX_ENDPOINT_CHANGES_PER_WINDOW, now);
+            if let Err(wait) = admitted {
+                let at = now + Duration::from_secs(wait);
+                return Some(LaterEndpoints { endpoints, at });
+            }
+            n.endpoints = endpoints;
+        }
+        n.last_seen = crate::assertion::now_secs();
+        let paired = !n.ephemeral
+            && n.owner == Owner::Static
+            && mesh
+                .pairs
+                .lock()
+                .expect("pairs")
+                .iter()
+                .any(|(_, c)| c == me);
+        (changed, is_stored(n.ephemeral, &n.owner, paired))
+    };
+    // Endpoints are never written: only `last_seen` changes on disk, and only
+    // for nodes `encode()` persists.
+    if stored {
+        mesh.touched();
+    }
+    if changed {
+        mesh.changed();
+    }
+    None
+}
+
 fn control(
     relay: &Relay,
     me: &PublicKey,
@@ -3208,32 +3313,6 @@ fn control(
     let mesh = &relay.mesh;
     match msg {
         ClientMsg::Ping => send(tx, &ServerMsg::Pong),
-        ClientMsg::Endpoints { endpoints } => {
-            let stored = {
-                let mut nodes = mesh.nodes.lock().expect("nodes");
-                if let Some(n) = nodes.get_mut(me) {
-                    n.endpoints = endpoints.into_iter().take(32).collect();
-                    n.last_seen = crate::assertion::now_secs();
-                    let paired = !n.ephemeral
-                        && n.owner == Owner::Static
-                        && mesh
-                            .pairs
-                            .lock()
-                            .expect("pairs")
-                            .iter()
-                            .any(|(_, c)| c == me);
-                    is_stored(n.ephemeral, &n.owner, paired)
-                } else {
-                    false
-                }
-            };
-            // Endpoints are never written: only `last_seen` changes on disk,
-            // and only for nodes `encode()` persists.
-            if stored {
-                mesh.touched();
-            }
-            mesh.changed();
-        }
         ClientMsg::Pair {
             machine_id,
             ts,
@@ -3411,7 +3490,8 @@ fn control(
                 );
             }
         }
-        ClientMsg::Hello { .. } | ClientMsg::Usage { .. } => {}
+        // The session itself handles these.
+        ClientMsg::Hello { .. } | ClientMsg::Usage { .. } | ClientMsg::Endpoints { .. } => {}
     }
 }
 
@@ -3601,7 +3681,7 @@ mod tests {
             Node {
                 node_key: key,
                 disco_key: SecretKey::generate().public(),
-                quic_pin: "pin".into(),
+                quic_pin: "0".repeat(QUIC_PIN_LEN),
                 kind: NodeKind::Machine,
                 owner: Owner::Machine {
                     id: "machine-0001".into(),
@@ -3641,7 +3721,7 @@ mod tests {
                 Node {
                     node_key: key,
                     disco_key: SecretKey::generate().public(),
-                    quic_pin: "pin".into(),
+                    quic_pin: "0".repeat(QUIC_PIN_LEN),
                     kind: NodeKind::Machine,
                     owner: Owner::Machine {
                         id: format!("machine-{name}"),
@@ -3712,7 +3792,7 @@ mod tests {
             Node {
                 node_key: key,
                 disco_key: SecretKey::generate().public(),
-                quic_pin: "pin".into(),
+                quic_pin: "0".repeat(QUIC_PIN_LEN),
                 kind: NodeKind::Machine,
                 owner: Owner::Machine {
                     id: "machine-0001".into(),
@@ -3765,7 +3845,7 @@ mod tests {
         Node {
             node_key: SecretKey::generate().public(),
             disco_key: SecretKey::generate().public(),
-            quic_pin: "pin".into(),
+            quic_pin: "0".repeat(QUIC_PIN_LEN),
             kind,
             owner,
             name: "n".into(),
@@ -4721,7 +4801,6 @@ mod tests {
     fn endpoints_only_mark_stale_for_persisted_nodes() {
         let relay = Relay::new(crate::server::RelayConfig::default());
         let mesh = relay.mesh.clone();
-        let (tx, _rx) = mpsc::channel(4);
         let ep: SocketAddr = "203.0.113.10:41641".parse().unwrap();
         let acct = Owner::Account {
             user: "ada".into(),
@@ -4753,17 +4832,7 @@ mod tests {
                 mesh.pairs.lock().unwrap().insert(("m-1".into(), key));
             }
             mesh.stale.store(false, Ordering::Relaxed);
-            control(
-                &relay,
-                &key,
-                &owner,
-                &PairSource::Node(key),
-                &mut Bucket::full(PAIRING_BURST, Instant::now()),
-                &tx,
-                ClientMsg::Endpoints {
-                    endpoints: vec![ep],
-                },
-            );
+            assert!(change_endpoints(&relay, &key, vec![ep], Instant::now()).is_none());
             assert_eq!(mesh.nodes.lock().unwrap()[&key].endpoints, vec![ep]);
             assert_eq!(
                 mesh.stale.load(Ordering::Relaxed),
@@ -4775,18 +4844,107 @@ mod tests {
         // Missing node does not mark stale either.
         let ghost = SecretKey::generate().public();
         mesh.stale.store(false, Ordering::Relaxed);
-        control(
-            &relay,
-            &ghost,
-            &Owner::Static,
-            &PairSource::Node(ghost),
-            &mut Bucket::full(PAIRING_BURST, Instant::now()),
-            &tx,
-            ClientMsg::Endpoints {
-                endpoints: vec![ep],
-            },
-        );
+        assert!(change_endpoints(&relay, &ghost, vec![ep], Instant::now()).is_none());
         assert!(!mesh.stale.load(Ordering::Relaxed));
+    }
+
+    /// Every change goes to all peers: past the limit the latest endpoints
+    /// wait, on this connection or the next, and none is lost.
+    #[tokio::test]
+    async fn endpoints_change_only_so_often_and_the_last_ones_arrive() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let n = node(NodeKind::Client, Owner::Static);
+        let key = n.node_key;
+        relay.mesh.nodes.lock().unwrap().insert(key, n);
+        let told = || relay.mesh.nodes.lock().unwrap()[&key].endpoints.clone();
+        let at = |port: usize| vec![SocketAddr::from(([203, 0, 113, 10], port as u16))];
+        let t0 = Instant::now();
+        let many = at(1).repeat(MAX_ENDPOINTS + 1);
+        assert!(change_endpoints(&relay, &key, many, t0).is_none());
+        assert_eq!(told().len(), MAX_ENDPOINTS);
+        for port in 2..=MAX_ENDPOINT_CHANGES_PER_WINDOW {
+            assert!(change_endpoints(&relay, &key, at(port), t0).is_none());
+            // The same again is no change: peers hear nothing, and it is free.
+            relay.mesh.kick.notified().await;
+            assert!(change_endpoints(&relay, &key, at(port), t0).is_none());
+            let kicked = futures_util::poll!(std::pin::pin!(relay.mesh.kick.notified()));
+            assert!(kicked.is_pending());
+        }
+        let last = told();
+        let later = change_endpoints(&relay, &key, at(1000), t0).expect("one too many");
+        assert_eq!(told(), last);
+        assert!(later.at > t0 && later.at <= t0 + CONNECT_WINDOW + Duration::from_secs(1));
+        assert!(change_endpoints(&relay, &key, later.endpoints, later.at).is_none());
+        assert_eq!(told(), at(1000));
+    }
+
+    /// The identity provider lets its users choose their display name: in a
+    /// network map it is cut like a node's own.
+    #[test]
+    fn a_long_account_name_is_cut_in_the_network_map() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let record = machine_record("m-ada", "ada", true, None, &[], &[]);
+        relay.directory.insert_for_test(record);
+        let machine = Owner::Machine {
+            id: "m-ada".into(),
+            registrant: "account:ada".into(),
+        };
+        let client = Owner::Account {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: Some("\u{1F980}".repeat(5000)),
+            device: None,
+        };
+        let (machine, client) = (
+            node(NodeKind::Machine, machine),
+            node(NodeKind::Client, client),
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        let conn = test_conn(tx, 1, Arc::default());
+        relay
+            .mesh
+            .conns
+            .lock()
+            .unwrap()
+            .insert(machine.node_key, conn);
+        for n in [machine, client] {
+            relay.mesh.nodes.lock().unwrap().insert(n.node_key, n);
+        }
+        recompute(&relay);
+        let Ok(Message::Text(map)) = rx.try_recv() else {
+            panic!("no map");
+        };
+        let ServerMsg::Netmap { peers } = serde_json::from_str(map.as_str()).unwrap() else {
+            panic!("{map}");
+        };
+        let name = peers[0].grant.as_ref().unwrap().name.as_deref().unwrap();
+        assert_eq!(name.chars().count(), NAME_MAX);
+    }
+
+    /// A registry written before pins were checked may hold anything.
+    #[test]
+    fn a_stored_node_without_a_real_pin_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.mesh.json");
+        let mesh = MeshState::open(Some(path.clone())).unwrap();
+        let owner = Owner::Machine {
+            id: "machine-0001".into(),
+            registrant: "account:ada".into(),
+        };
+        let (good, mut bad) = (
+            node(NodeKind::Machine, owner.clone()),
+            node(NodeKind::Machine, owner),
+        );
+        bad.quic_pin = "x".repeat(60_000);
+        let kept = good.node_key;
+        for n in [good, bad] {
+            mesh.nodes.lock().unwrap().insert(n.node_key, n);
+        }
+        mesh.save_now().unwrap();
+        let again = MeshState::open(Some(path)).unwrap();
+        let nodes = again.nodes.lock().unwrap();
+        assert_eq!(nodes.keys().collect::<Vec<_>>(), [&kept]);
     }
 
     /// A client pairs again (it reinstalled, or lost the answer) while the

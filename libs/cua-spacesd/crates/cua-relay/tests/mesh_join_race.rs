@@ -195,7 +195,7 @@ impl Challenged {
             kind,
             node_key: key.public(),
             disco_key: SecretKey::generate().public(),
-            quic_pin: "pin".into(),
+            quic_pin: "0".repeat(64),
             name: "node".into(),
             endpoints: Vec::new(),
             proof: proto::hello_proof(key, &self.server_key, &self.nonce),

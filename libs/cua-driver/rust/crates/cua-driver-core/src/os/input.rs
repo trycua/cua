@@ -172,7 +172,9 @@ pub struct Hover {
 /// The native receiver is pinned at press time. Cleanup never re-resolves a
 /// token, reads a screenshot or needs to acquire foreground authority.
 pub struct Button {
-    pub gesture: i64,
+    /// When the press started, in the platform's own event time, for a backend
+    /// whose release has to carry the same time. 0 when it needs none.
+    pub gesture_time: i64,
     pub target: super::WindowTarget,
     pub receiver: u64,
     pub name: String,
@@ -192,15 +194,13 @@ impl Button {
         screen: (f64, f64),
         local: (f64, f64),
     ) -> Self {
-        use std::sync::atomic::{AtomicI64, Ordering};
-        static NEXT: AtomicI64 = AtomicI64::new(1);
         Self {
             target,
             receiver,
             name,
             screen,
             local,
-            gesture: NEXT.fetch_add(1, Ordering::Relaxed),
+            gesture_time: 0,
         }
     }
 }

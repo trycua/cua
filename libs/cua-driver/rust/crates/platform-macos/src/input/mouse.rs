@@ -502,6 +502,9 @@ extern "C" {
 
     fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
 
+    /// `<time.h>`, macOS 10.12+; the `libc` crate does not declare it.
+    fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+
     /// Quartz mouse constructor with a null source, matching established
     /// foreground controller libraries and the global scroll path above.
     fn CGEventCreateMouseEvent(
@@ -599,9 +602,10 @@ pub(super) struct WindowStamp {
     pub(super) wid: u32,
     /// The `CGEventSetWindowLocation` point.
     pub(super) location: (f64, f64),
-    /// Field 58: one ID across a gesture, so WindowServer and Chromium
-    /// coalesce its events.
-    pub(super) gesture: i64,
+    /// Field 58, the event's timestamp: [`gesture_time`] of the gesture's
+    /// start, shared by all its events so WindowServer and Chromium coalesce
+    /// them.
+    pub(super) gesture_time: i64,
     /// Field 1, `kCGMouseEventClickState`.
     pub(super) click_state: i64,
     /// Field 3, `kCGMouseEventButtonNumber`.
@@ -631,7 +635,7 @@ fn post_stamped(route: PostRoute, pid: i32, event: &CGEvent, stamp: Option<Windo
         set(1, stamp.click_state);
         set(3, stamp.button);
         set(7, stamp.subtype);
-        set(58, stamp.gesture);
+        set(58, stamp.gesture_time);
     }
     // Chromium's synthetic-event filter checks for the target pid here.
     set(40, pid.into());
@@ -644,13 +648,14 @@ pub(super) fn post_mouse_event(pid: i32, event: &CGEvent, stamp: WindowStamp) {
     post_stamped(PostRoute::SkyLightAndPublic, pid, event, Some(stamp));
 }
 
-/// An ID for one gesture's events (see [`WindowStamp::gesture`]).
-fn gesture_id() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos()
-        .into()
+/// Now, as an event timestamp: nanoseconds of uptime, the unit and clock of
+/// `CGEventTimestamp`, which AppKit divides by 1e9 into `NSEvent.timestamp`.
+/// Take it once per gesture (see [`WindowStamp::gesture_time`]). It has to be a
+/// real time: a click that looks older than its page crashes Chromium's
+/// renderer on a same-document navigation (#7292).
+pub(crate) fn gesture_time() -> i64 {
+    // SAFETY: takes a clock ID by value and has no other preconditions.
+    unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) as i64 }
 }
 
 /// One event of a PID-routed gesture.
@@ -817,7 +822,8 @@ struct Gesture {
     wid: Option<u32>,
     button: PointerButton,
     flags: CGEventFlags,
-    id: i64,
+    /// See [`WindowStamp::gesture_time`].
+    time: i64,
 }
 
 impl Gesture {
@@ -843,7 +849,7 @@ impl Gesture {
         let stamp = self.wid.map(|wid| WindowStamp {
             wid,
             location: step.local,
-            gesture: self.id,
+            gesture_time: self.time,
             click_state: step.click_state,
             button: button_number(button),
             subtype: step.subtype,
@@ -872,7 +878,7 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> a
         wid: Some(wid),
         button: button_named(&button.name).ok_or_else(|| anyhow::anyhow!("Invalid button"))?,
         flags: CGEventFlags::CGEventFlagNull,
-        id: button.gesture,
+        time: button.gesture_time,
     };
     if down {
         Dispatch::current().admit()?;
@@ -966,7 +972,7 @@ pub fn click_pid(
         wid,
         button,
         flags: CGEventFlags::CGEventFlagNull,
-        id: gesture_id(),
+        time: gesture_time(),
     };
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     for (index, step) in steps.iter().enumerate() {
@@ -1112,7 +1118,7 @@ pub fn drag_background(
         wid: Some(wid),
         button: drag.button,
         flags: modifier_flags(drag.modifiers),
-        id: gesture_id(),
+        time: gesture_time(),
     };
     let screen_points: Vec<(f64, f64)> = drag.waypoints.iter().map(|aim| aim.screen).collect();
     let plan = background_drag_plan(&screen_points, drag.steps, drag.duration_ms, window_origin);
@@ -1372,7 +1378,7 @@ pub fn scroll_wheel_at(
     let stamp = aim.window.map(|(wid, location)| WindowStamp {
         wid,
         location,
-        gesture: gesture_id(),
+        gesture_time: gesture_time(),
         click_state: 0,
         button: 0,
         subtype: 3,
@@ -1735,7 +1741,7 @@ mod tests {
         assert_eq!(routing.len(), 3);
         for fields in &routing {
             assert_eq!(&fields[..3], &[7, 7, 7]);
-            assert_ne!(fields[3], 0, "window stamps require a click-group ID");
+            assert_ne!(fields[3], 0, "window stamps require a gesture time");
         }
         assert_eq!(routing[0][3], routing[1][3]);
         assert_eq!(routing[1][3], routing[2][3]);
@@ -1746,6 +1752,63 @@ mod tests {
                 Posted::new("OtherMouseDown", PostRoute::SkyLight, 2),
                 Posted::new("OtherMouseUp", PostRoute::SkyLight, 2),
             ]
+        );
+    }
+
+    /// Field 58 is the event's timestamp, so the value a gesture's events share
+    /// has to be a real uptime: Chromium's renderer crashes on a click that
+    /// looks older than its page (#7292).
+    #[test]
+    fn a_gestures_events_share_its_start_as_their_uptime_timestamp() {
+        extern "C" {
+            fn CGEventGetTimestamp(event: core_graphics::sys::CGEventRef) -> u64;
+        }
+        // Read apart from `gesture_time`, so a wrong clock or unit there fails.
+        let uptime = || {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) },
+                0
+            );
+            now.tv_sec * 1_000_000_000 + now.tv_nsec
+        };
+        let capture = Capture::start(true);
+        let before = uptime();
+        let double = click_pid(
+            1,
+            in_window(),
+            PointerButton::Left,
+            2,
+            PidClick::Background,
+            &|| true,
+        );
+        assert!(double.unwrap());
+        let after = uptime();
+        let times: Vec<_> = capture
+            .window_routing()
+            .iter()
+            .map(|fields| fields[3])
+            .collect();
+        assert_eq!(times.len(), 7, "the primer's three events and two pairs");
+        assert!(
+            times.iter().all(|time| *time == times[0]),
+            "one gesture, one timestamp: {times:?}"
+        );
+        assert!(
+            (before..=after).contains(&times[0]),
+            "{} is not an uptime in {before}..={after}",
+            times[0]
+        );
+
+        let event = CGEvent::new(agent_event_source().unwrap()).unwrap();
+        event.set_integer_value_field(58, times[0]);
+        assert_eq!(
+            unsafe { CGEventGetTimestamp(event.as_ptr()) },
+            times[0] as u64,
+            "field 58 is the event's timestamp"
         );
     }
 
@@ -2406,7 +2469,7 @@ mod tests {
                 &[7, 7, 7],
                 "every event names the exact window"
             );
-            assert_eq!(fields[3], gesture, "every event carries one gesture ID");
+            assert_eq!(fields[3], gesture, "every event carries one gesture time");
         }
         assert!(capture
             .modifiers()

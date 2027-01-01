@@ -83,6 +83,19 @@ def test_novnc_page_url_shapes():
     assert novnc_page_url(page) == page
 
 
+@pytest.mark.parametrize(
+    "base", ["http://share.example:40123/?t=abc", "http://share.example:40123?t=abc"]
+)
+def test_novnc_page_url_carries_a_signed_query_into_the_websocket(base):
+    # A public share link at the root carries its token in the query. The page
+    # gets it (noVNC loads), and the websocket must inherit it or the signed
+    # URL refuses the connection and the display never comes up.
+    url = novnc_page_url(base)
+    assert url.startswith("http://share.example:40123/vnc.html?t=abc&")
+    assert "autoconnect=1" in url and "resize=scale" in url
+    assert "path=websockify%3Ft%3Dabc" in url
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("share", [False, True])
 async def test_spacesd_sandbox_returns_the_viewer_link(share):

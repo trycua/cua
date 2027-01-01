@@ -71,7 +71,7 @@ pub(super) const BACKEND_NAME: &str = "shared_display";
 const MAX_DISPLAY_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Required owner UID for a staged display-frame file and its intermediate
 /// directories beneath the daemon socket directory.
-const REQUIRED_OWNER_UID: u32 = 0;
+pub(super) const REQUIRED_OWNER_UID: u32 = 0;
 /// Canonical executable path of macOS's Dock process.
 const DOCK_EXECUTABLE_PATH: &str = "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock";
 /// `kCGWindowOwnerName` and `kCGWindowName` of macOS's full-display Dock
@@ -540,6 +540,7 @@ pub(super) fn try_crop_window(
                 deadline,
                 effective_now,
                 tracker,
+                sources.verify_before_crop,
                 sources.displays,
                 |window, d| parent::query_window_parent_cached_within(window, Some(d)),
                 || {
@@ -663,6 +664,9 @@ struct CropSources<D, W> {
     on_screen: W,
     /// Whether on-screen windows carry WindowServer's owner and title names.
     names_listed: bool,
+    /// Whether `on_screen` comes from the caller's capture-time window list
+    /// rather than a live WindowServer scan.
+    verify_before_crop: bool,
 }
 
 #[allow(clippy::type_complexity)]
@@ -680,6 +684,7 @@ fn crop_sources(
     };
     CropSources {
         names_listed: windows.is_none(),
+        verify_before_crop: windows.is_some(),
         displays: move |deadline| match display {
             Some(display) => Bounded::Ready(vec![display]),
             None => live_displays(deadline),
@@ -692,7 +697,7 @@ fn crop_sources(
 }
 
 /// Width and height from a PNG's `IHDR` chunk, without decoding the image.
-fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+pub(super) fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if png.get(..8)? != SIGNATURE || png.get(12..16)? != b"IHDR" {
         return None;
@@ -719,6 +724,12 @@ fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
 ///    cached or read the full window list; the panel check lists only the
 ///    windows of the running panel service processes.
 ///
+/// When `verify_before_crop` is `true` (the caller supplied the on-screen
+/// window list captured with the frame, so it does not need to bracket a live
+/// read), `winlist`, `verify`, and occlusion run before `parent` and
+/// `read_crop` so occluded or stale targets are refused without querying
+/// window parents or decoding the PNG.
+///
 /// Every check still fails closed: a missing, moved, covered, off-screen,
 /// parented or panel window is refused, and a timed-out lookup is refused.
 #[allow(clippy::too_many_arguments)]
@@ -728,6 +739,7 @@ fn try_crop_window_with<FDisplays, FParent, FRead, FOnScreen, FCheck, FPanel>(
     deadline: Instant,
     now: impl Fn() -> Instant,
     tracker: &StepTracker,
+    verify_before_crop: bool,
     active_displays: FDisplays,
     window_parent: FParent,
     read_png: FRead,
@@ -760,45 +772,59 @@ where
     if !display.main {
         return Err(SkipReason::NotMainDisplay);
     }
-    check_deadline(now(), deadline)?;
-    let Bounded::Ready(parent_id) = time_step(tracker, CropStep::Parent, &now, || {
-        window_parent(seen, deadline)
-    }) else {
-        return Err(SkipReason::TimedOut);
-    };
-    if parent_id != Some(None) {
-        return Err(SkipReason::HasParent);
-    }
-    check_deadline(now(), deadline)?;
-    let png =
-        time_step(tracker, CropStep::ReadCrop, &now, read_png).ok_or(SkipReason::InvalidFrame)?;
-    check_deadline(now(), deadline)?;
-    let raw = time_step(tracker, CropStep::ReadCrop, &now, || {
-        crop_window_from_png(&png, &display.frame, display.scale, &local)
-    })?;
-    check_deadline(now(), deadline)?;
-    let Bounded::Ready(front_to_back) =
-        time_step(tracker, CropStep::Winlist, &now, || on_screen(deadline))
-    else {
-        return Err(SkipReason::TimedOut);
-    };
-    check_deadline(now(), deadline)?;
-    let current = time_step(tracker, CropStep::Verify, &now, || {
-        let current = verify_unchanged(
-            seen,
-            front_to_back
-                .iter()
-                .find(|w| w.window_id == seen.window_id)
-                .cloned(),
-        )?;
-        // The snapshot is newer than `seen`: re-apply the candidate rules to
-        // it (a window that became transparent is refused too).
-        check_crop_candidate(&current, false)?;
+    let verify_and_check_occlusion = || -> Result<WindowDescription, SkipReason> {
+        check_deadline(now(), deadline)?;
+        let Bounded::Ready(front_to_back) =
+            time_step(tracker, CropStep::Winlist, &now, || on_screen(deadline))
+        else {
+            return Err(SkipReason::TimedOut);
+        };
+        check_deadline(now(), deadline)?;
+        let current = time_step(tracker, CropStep::Verify, &now, || {
+            let current = verify_unchanged(
+                seen,
+                front_to_back
+                    .iter()
+                    .find(|w| w.window_id == seen.window_id)
+                    .cloned(),
+            )?;
+            // The snapshot is newer than `seen`: re-apply the candidate rules to
+            // it (a window that became transparent is refused too).
+            check_crop_candidate(&current, false)?;
+            Ok(current)
+        })?;
+        time_step(tracker, CropStep::Dock, &now, || {
+            check_occlusion(seen, &display.frame, &front_to_back, deadline)
+        })?;
         Ok(current)
-    })?;
-    time_step(tracker, CropStep::Dock, &now, || {
-        check_occlusion(seen, &display.frame, &front_to_back, deadline)
-    })?;
+    };
+    let read_and_crop = || -> Result<RawCapture, SkipReason> {
+        check_deadline(now(), deadline)?;
+        let Bounded::Ready(parent_id) = time_step(tracker, CropStep::Parent, &now, || {
+            window_parent(seen, deadline)
+        }) else {
+            return Err(SkipReason::TimedOut);
+        };
+        if parent_id != Some(None) {
+            return Err(SkipReason::HasParent);
+        }
+        check_deadline(now(), deadline)?;
+        let png = time_step(tracker, CropStep::ReadCrop, &now, read_png)
+            .ok_or(SkipReason::InvalidFrame)?;
+        check_deadline(now(), deadline)?;
+        time_step(tracker, CropStep::ReadCrop, &now, || {
+            crop_window_from_png(&png, &display.frame, display.scale, &local)
+        })
+    };
+    let (raw, current) = if verify_before_crop {
+        let current = verify_and_check_occlusion()?;
+        let raw = read_and_crop()?;
+        (raw, current)
+    } else {
+        let raw = read_and_crop()?;
+        let current = verify_and_check_occlusion()?;
+        (raw, current)
+    };
     let panel_started = now();
     check_deadline(panel_started, deadline)?;
     let panel_deadline = panel_started
@@ -1499,7 +1525,7 @@ fn check_unoccluded_bounded(
 /// any component beneath `root`. Requires at least one intermediate directory
 /// and verifies every traversed subdirectory plus the final regular file are
 /// owned by `required_owner` and not writable by group or other.
-fn read_verified_png(root: &Path, path: &Path, required_owner: u32) -> Option<Vec<u8>> {
+pub(super) fn read_verified_png(root: &Path, path: &Path, required_owner: u32) -> Option<Vec<u8>> {
     if !root.is_absolute() || !path.is_absolute() {
         return None;
     }
@@ -3395,6 +3421,7 @@ mod tests {
                 deadline,
                 || deadline,
                 &tracker,
+                false,
                 |_| panic!("must not query displays after deadline"),
                 |_, _| panic!("must not query parent after deadline"),
                 || panic!("must not read PNG after deadline"),
@@ -3416,6 +3443,7 @@ mod tests {
                 deadline,
                 || clock.get(),
                 &tracker,
+                false,
                 |_| {
                     if expire_stage == 1 {
                         clock.set(deadline);
@@ -3534,6 +3562,7 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             Instant::now,
             &StepTracker::new(),
+            false,
             |_| Bounded::Ready(vec![secondary]),
             |_, _| unreachable!(),
             || unreachable!(),
@@ -3579,6 +3608,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &tracker,
+                false,
                 |_| Bounded::Ready(vec![main_display.clone()]),
                 |_, _| {
                     let value = *parent_cache.get_or_insert_with(|| {
@@ -3640,6 +3670,7 @@ mod tests {
                     deadline,
                     Instant::now,
                     &StepTracker::new(),
+                    false,
                     |_| Bounded::Ready(vec![main_display.clone()]),
                     |_, _| Bounded::Ready(Some(None)),
                     || Some(png.clone()),
@@ -3662,6 +3693,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &StepTracker::new(),
+                false,
                 |_| Bounded::Ready(vec![main_display.clone()]),
                 |_, _| Bounded::Ready(Some(None)),
                 || Some(png.clone()),
@@ -3688,6 +3720,7 @@ mod tests {
                     deadline,
                     Instant::now,
                     &StepTracker::new(),
+                    false,
                     |_| Bounded::Ready(vec![main_display.clone()]),
                     |_, _| Bounded::Ready(Some(None)),
                     || Some(png.clone()),
@@ -3708,6 +3741,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &StepTracker::new(),
+                false,
                 |_| Bounded::Ready(vec![main_display.clone()]),
                 |_, _| Bounded::Ready(Some(None)),
                 || Some(png.clone()),
@@ -3728,6 +3762,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &StepTracker::new(),
+                false,
                 |_| Bounded::Ready(vec![main_display.clone()]),
                 |_, _| Bounded::Ready(Some(None)),
                 || Some(png.clone()),
@@ -3747,6 +3782,7 @@ mod tests {
                 Instant::now() + PANEL_CHECK_MAX_WAIT / 2,
                 Instant::now,
                 &StepTracker::new(),
+                false,
                 |_| Bounded::Ready(vec![main_display.clone()]),
                 |_, _| Bounded::Ready(Some(None)),
                 || Some(png.clone()),
@@ -3772,6 +3808,7 @@ mod tests {
                     deadline,
                     Instant::now,
                     &StepTracker::new(),
+                    false,
                     |_| Bounded::Ready(vec![main_display.clone()]),
                     |_, _| parent,
                     || panic!("must not read PNG"),
@@ -3794,6 +3831,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &StepTracker::new(),
+                false,
                 |_| Bounded::Ready(vec![secondary]),
                 |_, _| panic!("must not query parent"),
                 || panic!("must not read PNG"),
@@ -3813,6 +3851,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &StepTracker::new(),
+                false,
                 |_| Bounded::Ready(vec![main_display.clone()]),
                 |_, _| Bounded::Ready(Some(None)),
                 || Some(png.clone()),
@@ -3842,6 +3881,7 @@ mod tests {
                     deadline,
                     Instant::now,
                     &StepTracker::new(),
+                    false,
                     |_| panic!("must not query displays"),
                     |_, _| panic!("must not query parent"),
                     || panic!("must not read PNG"),
@@ -3939,6 +3979,7 @@ mod tests {
             outer,
             || clock.get(),
             &tracker,
+            false,
             |_| Bounded::Ready(vec![main_display.clone()]),
             |_, _| Bounded::Ready(Some(None)),
             || Some(png.clone()),
@@ -3982,6 +4023,7 @@ mod tests {
             outer,
             || clock.get(),
             &StepTracker::new(),
+            false,
             |_| Bounded::Ready(vec![main_display.clone()]),
             |_, _| Bounded::Ready(Some(None)),
             || Some(png.clone()),
@@ -4005,6 +4047,7 @@ mod tests {
             outer,
             || clock.get(),
             &StepTracker::new(),
+            false,
             |_| Bounded::Ready(vec![main_display.clone()]),
             |_, _| Bounded::Ready(Some(None)),
             || Some(png.clone()),
@@ -4029,6 +4072,7 @@ mod tests {
             outer,
             || clock.get(),
             &StepTracker::new(),
+            false,
             |_| Bounded::Ready(vec![main_display.clone()]),
             |_, _| Bounded::Ready(Some(None)),
             || Some(png.clone()),
@@ -4053,6 +4097,7 @@ mod tests {
             outer,
             || clock.get(),
             &tracker,
+            false,
             |_| Bounded::Ready(vec![main_display]),
             |_, _| Bounded::Ready(Some(None)),
             || Some(png),
@@ -4170,6 +4215,7 @@ mod tests {
             deadline,
             || clock.get(),
             &tracker,
+            false,
             |_| {
                 advance(11);
                 Bounded::Ready(vec![main_display.clone()])
@@ -4699,6 +4745,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &StepTracker::new(),
+                false,
                 |_| Bounded::Ready(vec![live_display.clone()]),
                 |_, _| Bounded::Ready(Some(None)),
                 || Some(png.clone()),
@@ -4724,6 +4771,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &StepTracker::new(),
+                sources.verify_before_crop,
                 sources.displays,
                 |_, _| Bounded::Ready(Some(None)),
                 || Some(png.clone()),
@@ -4761,6 +4809,7 @@ mod tests {
                 deadline,
                 Instant::now,
                 &StepTracker::new(),
+                sources.verify_before_crop,
                 sources.displays,
                 |_, _| Bounded::Ready(Some(None)),
                 || Some(png.clone()),
@@ -4815,6 +4864,59 @@ mod tests {
         // Behind-the-target windows never matter.
         let behind = listed(7, 300, (0.0, 0.0, 100.0, 80.0), 0, None);
         assert_eq!(run(vec![far, target, behind], true), Ok(seen.clone()));
+    }
+
+    #[test]
+    fn caller_window_list_refuses_occluded_and_stale_targets_before_parent_and_png_decode() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let target = listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, Some(1.0));
+        let cover = listed(5, 200, (20.0, 25.0, 10.0, 10.0), 0, None);
+        let moved = listed(10, 100, (12.0, 20.0, 30.0, 25.0), 0, Some(1.0));
+
+        for (windows, expected) in [
+            (
+                vec![cover, target],
+                SkipReason::Occluded(OcclusionReason::Window { layer: 0 }),
+            ),
+            (vec![moved], SkipReason::Stale),
+        ] {
+            let sources = crop_sources(
+                caller_metadata(&frame_info(MAIN_2X, Some(windows), false), &seen),
+                |_| panic!("live display lookup must not run"),
+                |_| panic!("live window scan must not run"),
+            );
+            assert!(sources.verify_before_crop);
+            let names_listed = sources.names_listed;
+            let err = try_crop_window_with(
+                &seen,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                sources.verify_before_crop,
+                sources.displays,
+                |_, _| panic!("parent lookup must not run when caller window list refuses target"),
+                || panic!("PNG read/decode must not run when caller window list refuses target"),
+                sources.on_screen,
+                |target, display_frame, front_to_back, _| {
+                    check_unoccluded_bounded(
+                        target,
+                        display_frame,
+                        front_to_back,
+                        names_listed,
+                        |_| false,
+                        |_| panic!("no Dock window here"),
+                        |_| Bounded::Ready(None),
+                        |_| HashSet::new(),
+                        || Bounded::Ready(HashSet::new()),
+                    )
+                },
+                |_, _| panic!("panel check must not run when caller window list refuses target"),
+            )
+            .err();
+            assert_eq!(err, Some(expected));
+        }
     }
 
     #[test]

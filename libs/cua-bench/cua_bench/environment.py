@@ -162,8 +162,10 @@ class Environment:
         (:func:`cua_bench.sandboxes.open_sandbox`) on ``self.target``
         (default: ``--on local``, or ``CUA_BENCH_*``); :meth:`close` releases
         it. ``provider_config={"api_url": ...}`` attaches to an existing
-        machine instead. The retired ``simulated`` provider runs on the Linux
-        container (see :func:`cua_bench.targets.resolve_env_spec`).
+        machine instead. The ``dataset`` provider starts nothing: the session is
+        a :class:`~cua_bench.computers.dataset.DatasetSession`. The retired
+        ``simulated`` provider runs on the Linux container (see
+        :func:`cua_bench.targets.resolve_env_spec`).
         """
         from .targets import resolve_env_spec, resolve_target
 
@@ -174,7 +176,13 @@ class Environment:
         await self._release_sandbox()
         target = self.target if self.target is not None else resolve_target()
         spec = resolve_env_spec({"provider": provider, "setup_config": self.setup_config}, target)
-        if not self.session_config.get("api_url"):
+        api_url = self.session_config.get("api_url")
+        if not api_url and not spec.needs_sandbox:
+            from .computers.dataset import DatasetSession
+
+            self.session = DatasetSession(width=spec.width, height=spec.height)
+            self.session.env = self
+        elif not api_url:
             from contextlib import AsyncExitStack
 
             from .computers.remote import RemoteDesktopSession
@@ -196,7 +204,8 @@ class Environment:
             self.session = SessionCls(**self.session_config)
             self.session.env = self
             await self.session.start(config=self.setup_config, headless=self.headless)
-        self.page = self.session.page
+        # A DatasetSession has no page.
+        self.page = getattr(self.session, "page", None)
 
         self.bot = Bot(self)
 

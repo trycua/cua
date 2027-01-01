@@ -20,8 +20,10 @@ pub fn split(s: &str) -> (String, String) {
     if trimmed.is_empty() {
         return (String::new(), String::new());
     }
-    // AUMID / shell launch tokens go through unchanged.
-    if trimmed.starts_with("shell:") || trimmed.contains('!') {
+    // Shell launch tokens go through unchanged. A bare AUMID needs no check of
+    // its own: it has no spaces, so it comes back whole below. A `!` alone does
+    // not make one, since paths and arguments can contain it too.
+    if trimmed.starts_with("shell:") {
         return (trimmed.to_owned(), String::new());
     }
     if let Some(rest) = trimmed.strip_prefix('"') {
@@ -173,6 +175,47 @@ mod tests {
         assert!(is_chromium(
             r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 2""#
         ));
+    }
+
+    #[test]
+    fn splits_launch_paths_whose_path_or_arguments_contain_an_exclamation_mark() {
+        for (target, file, arguments) in [
+            (
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Work!""#,
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r#"--profile-directory="Work!""#,
+            ),
+            (
+                r#""C:\Program Files\Yahoo!\app.exe" --foo"#,
+                r"C:\Program Files\Yahoo!\app.exe",
+                "--foo",
+            ),
+            (
+                r"C:\Windows\notepad.exe C:\todo!.txt",
+                r"C:\Windows\notepad.exe",
+                r"C:\todo!.txt",
+            ),
+        ] {
+            assert_eq!(
+                split(target),
+                (file.to_owned(), arguments.to_owned()),
+                "{target}"
+            );
+        }
+        assert!(is_chromium(
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Work!""#
+        ));
+    }
+
+    #[test]
+    fn packaged_app_tokens_and_bare_paths_stay_whole() {
+        for target in [
+            r"shell:appsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            r"C:\Program Files\Yahoo!\app.exe",
+        ] {
+            assert_eq!(split(target), (target.to_owned(), String::new()));
+        }
     }
 
     #[test]

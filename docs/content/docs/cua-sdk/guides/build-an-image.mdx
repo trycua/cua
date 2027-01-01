@@ -37,6 +37,9 @@ Identical builds running at the same time share one run.
 line continuations, and `$VAR`, `${VAR:-x}` and `${VAR:+x}` expansion. `.dockerignore` in the context
 applies.
 
+Directories that `WORKDIR` creates belong to the `USER` in force. `--chown` covers what a step copies or
+unpacks and the directories it creates. Directories the image already has keep their owner and mode.
+
 These are refused, with the line named: a second `FROM` (multi-stage), `COPY --from`,
 `RUN --mount`, `--network` and `--security`, heredocs, `ONBUILD`, and `ADD` of a URL.
 

@@ -181,6 +181,58 @@ const TAIL_LINES: usize = 40;
 const WITHOUT_EXISTING_DIRS: &str =
     r#"for p; do case $p in */) [ -d "$p" ] && continue;; esac; printf "%s\0" "${p%/}"; done"#;
 
+/// Defines `make_dir <path> <owner>`, which makes a directory and the ones on
+/// the way to it. Those it makes get the owner (empty: root); one the image
+/// has, such as `/etc`, keeps its own.
+const MAKE_DIR: &str = r#"set -e
+umask 022
+make_dir() {
+  if [ -d "$1" ]; then return 0; fi
+  make_dir "$(dirname -- "$1")" "$2"
+  mkdir -- "$1"
+  if [ -n "$2" ]; then chown -h -- "$2" "$1"; fi
+}
+"#;
+
+/// A `user[:group]` for `chown`. Without a group, as in Docker: the user's
+/// own, or for a number the group of the same number.
+fn chown_spec(owner: &str) -> String {
+    let owner = owner.strip_suffix(':').unwrap_or(owner);
+    if owner.is_empty() || owner.contains(':') {
+        owner.to_string()
+    } else if owner.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{owner}:{owner}")
+    } else {
+        format!("{owner}:")
+    }
+}
+
+/// Unpacks the archive `tar` into `dest` and deletes it. With an owner, what
+/// the archive holds gets it: the files go through the directory `work`, as
+/// only there are they apart from what `dest` has already.
+fn unpack_script(tar: &str, work: &str, dest: &str, owner: Option<&str>) -> String {
+    let d = sh_quote(dest);
+    let o = sh_quote(&owner.map(chown_spec).unwrap_or_default());
+    let make = format!("{MAKE_DIR}make_dir {d} {o}\n");
+    if owner.is_none() {
+        return format!("{make}tar -xf {tar} -C {d}\nrm -f {tar}");
+    }
+    // The second tar sets the owner before the mode, so setuid bits stay.
+    format!(
+        r#"{make}mkdir -m 700 {work} {work}/files
+: > {work}/owner
+chown -h -- {o} {work}/owner
+uid=$(stat -c %u {work}/owner)
+gid=$(stat -c %g {work}/owner)
+tar -xpf {tar} -C {work}/files --no-same-owner
+rm -f {tar}
+{{ tar -cf - -C {work}/files --numeric-owner --owner="$uid" --group="$gid" . || : > {work}/failed; }} |
+  tar -xpf - -C {d} --numeric-owner --no-overwrite-dir --keep-directory-symlink
+[ ! -e {work}/failed ]
+rm -rf {work}"#
+    )
+}
+
 fn emit(sink: &Option<BuildSink>, e: BuildEvent) {
     if let Some(s) = sink {
         s(&e);
@@ -368,8 +420,9 @@ impl Runner<'_> {
                 self.run_as(text, argv.clone(), env.clone(), Some(workdir.clone()), user)
                     .await
             }
-            Action::Mkdir { path } => {
-                self.root(text, format!("mkdir -p -- {}", sh_quote(path)))
+            Action::Mkdir { path, user } => {
+                let (path, owner) = (sh_quote(path), sh_quote(&chown_spec(user)));
+                self.root(text, format!("{MAKE_DIR}make_dir {path} {owner}"))
                     .await
             }
             Action::Copy {
@@ -383,15 +436,9 @@ impl Runner<'_> {
                     if let EntryKind::Archive { host, .. } = &e.kind {
                         let tmp = format!("/tmp/.cua-build-{n}.archive");
                         self.host.put_file(&self.builder, &tmp, host).await?;
-                        self.root(
-                            text,
-                            format!(
-                                "set -e; mkdir -p -- {d}; tar -xf {t} -C {d}; rm -f {t}",
-                                d = sh_quote(&e.dest),
-                                t = sh_quote(&tmp)
-                            ),
-                        )
-                        .await?;
+                        let work = format!("/tmp/.cua-build-{n}.unpack");
+                        let script = unpack_script(&tmp, &work, &e.dest, owner.as_deref());
+                        self.root(text, script).await?;
                     }
                 }
                 let packed = pack(entries)?;
@@ -404,7 +451,7 @@ impl Runner<'_> {
                     .await?;
                 // What to run on which paths. Symlinks keep their own mode.
                 let chown = owner.as_ref().map(|o| {
-                    let run = format!("xargs -r -0 chown -h -- {}", sh_quote(o));
+                    let run = format!("xargs -r -0 chown -h -- {}", sh_quote(&chown_spec(o)));
                     ("owner", packed.owned, run)
                 });
                 let chmod = mode.as_ref().map(|m| {

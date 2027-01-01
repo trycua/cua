@@ -173,8 +173,7 @@ fn preferred_output_from(
     let enabled = |o: &IpcOutput| o.logical.is_some() && !o.name.trim().is_empty();
     workspaces
         .iter()
-        .enumerate()
-        .filter_map(|(i, ws)| {
+        .filter_map(|ws| {
             let tier = if ws.is_focused {
                 0
             } else if ws.is_active {
@@ -183,9 +182,9 @@ fn preferred_output_from(
                 return None;
             };
             let out = outputs.get(ws.output.as_deref()?)?;
-            enabled(out).then_some(((tier, i), &out.name))
+            enabled(out).then_some((tier, &out.name))
         })
-        .min_by_key(|&(k, _)| k)
+        .min_by_key(|&(tier, _)| tier)
         .map(|(_, name)| name)
         .or_else(|| outputs.values().find(|o| enabled(o)).map(|o| &o.name))
         .cloned()

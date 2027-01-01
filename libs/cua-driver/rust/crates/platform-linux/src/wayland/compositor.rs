@@ -545,9 +545,7 @@ fn preferred_output_with(
 
 /// Preferred enabled output name from the session's compositor IPC, if any.
 pub(crate) fn preferred_output() -> Option<String> {
-    super::is_wayland()
-        .then(|| preferred_output_with(owner(), Backend::Sway.compositor()))
-        .flatten()
+    preferred_output_with(owner(), Backend::Sway.compositor())
 }
 
 /// See [`WaylandCompositor::records_desktop`].

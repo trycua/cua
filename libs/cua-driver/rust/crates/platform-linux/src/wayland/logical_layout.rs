@@ -511,19 +511,14 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
     Ok(Some(frame.screen_report()))
 }
 
-fn preferred_output_from_rects(outputs: &[OutputRect]) -> Option<String> {
+fn preferred_output_from_rects<'a>(
+    outputs: impl IntoIterator<Item = &'a OutputRect>,
+) -> Option<String> {
     outputs
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, o)| {
-            let name = o.name.trim();
-            (!name.is_empty()).then_some((
-                (!(o.mode_width > 0 && o.mode_height > 0), !o.has_mode, idx),
-                name,
-            ))
-        })
-        .min_by_key(|&(key, _)| key)
-        .map(|(_, name)| name.to_owned())
+        .into_iter()
+        .filter(|o| !o.name.trim().is_empty())
+        .min_by_key(|o| (!(o.mode_width > 0 && o.mode_height > 0), !o.has_mode))
+        .map(|o| o.name.trim().to_owned())
 }
 
 fn preferred_output_on(
@@ -534,24 +529,16 @@ fn preferred_output_on(
     let qh = client.qh();
     client.state.outputs.ask_logical(&qh);
     client.roundtrip(deadline).ok()?;
-    let outputs: Vec<_> = client
-        .state
-        .outputs
-        .all
-        .into_iter()
-        .map(|o| o.rect)
-        .collect();
-    preferred_output_from_rects(&outputs)
+    preferred_output_from_rects(client.state.outputs.all.iter().map(|o| &o.rect))
 }
 
 /// Probe advertised `wl_output`s and return the first enabled output's name.
 pub(crate) fn preferred_output_name() -> Option<String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let timeout = std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + timeout;
     let conn = match super::connection::attested() {
         Some(c) => c.connect(),
-        None => super::compositor_peer::wayland_connection_with_timeout(
-            deadline.saturating_duration_since(std::time::Instant::now()),
-        ),
+        None => super::compositor_peer::wayland_connection_with_timeout(timeout),
     }
     .ok()?;
     preferred_output_on(conn, Some(deadline))

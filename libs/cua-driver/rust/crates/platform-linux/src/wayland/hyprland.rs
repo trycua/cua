@@ -598,10 +598,9 @@ pub fn preferred_output_name() -> Option<String> {
 fn preferred_output_from_monitors(monitors: &[DisplayMonitor]) -> Option<String> {
     monitors
         .iter()
-        .enumerate()
-        .filter(|(_, m)| m.in_layout() && !m.name.trim().is_empty())
-        .min_by_key(|&(idx, m)| (!m.dpms_status, !m.focused, idx))
-        .map(|(_, m)| m.name.clone())
+        .filter(|m| m.in_layout() && !m.name.trim().is_empty())
+        .min_by_key(|m| (!m.dpms_status, !m.focused))
+        .map(|m| m.name.clone())
 }
 
 /// Current desktop frame spanning every powered output. A single output's

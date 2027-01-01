@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.88](https://github.com/trycua/cua/compare/bench-v0.4.87...bench-v0.4.88) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** score a malformed KiCad reference netlist as 0.0 ([#11930](https://github.com/trycua/cua/issues/11930)) ([ea95d24](https://github.com/trycua/cua/commit/ea95d24ea12d9ff5050a6f5351c5344c85364bf3))
+
 ## [0.4.87](https://github.com/trycua/cua/compare/bench-v0.4.86...bench-v0.4.87) (2027-01-01)
 
 

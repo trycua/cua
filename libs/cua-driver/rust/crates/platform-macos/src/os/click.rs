@@ -207,7 +207,13 @@ impl Native {
                 InvalidateWindowCacheGuard::new()
             };
         let mut steps = Steps::start("click", (input.pid, input.window_id), foreground);
-        let to = self.aim_click(input, &mut steps).await?;
+        let to = match self.aim_click(input, &mut steps).await {
+            Ok(to) => to,
+            Err(refusal) => {
+                steps.set_stop(gate::refusal_stop(&refusal));
+                return Err(refusal);
+            }
+        };
         steps.add("aim_ms", steps.started());
         Ok(ClickAim {
             steps,
@@ -823,6 +829,7 @@ pub(super) async fn resolve_and_admit_window_pixel(
                     ] {
                         steps.put(step, value);
                     }
+                    steps.set_stop(timeout.stop);
                     tracing::debug!(
                         window_id = wid,
                         px_desc_source = "observer_cache",
@@ -863,13 +870,23 @@ pub(super) async fn resolve_and_admit_window_pixel(
                 recorded
             },
         );
-        let (found, early) = result?;
+        let (found, early) = match result {
+            Ok(pair) => pair,
+            Err(refusal) => {
+                steps.set_stop(gate::refusal_stop(&refusal));
+                return Err(refusal);
+            }
+        };
         (found, Some(early))
     } else {
-        let started = Instant::now();
-        let resolved = px_frame::resolve_or_refuse(pid, wid).await;
-        steps.add("aim_px_frame_ms", started);
-        (resolved?, None)
+        return admit_foreground_window_pixel_with(
+            wid,
+            px_frame::resolve_or_refuse(pid, wid),
+            project,
+            snapshot,
+            steps,
+        )
+        .await;
     };
     snapshot.seed_window_description(description);
     let (screen, local) = project(&frame)?;
@@ -877,6 +894,31 @@ pub(super) async fn resolve_and_admit_window_pixel(
         px_frame::refuse_outside(wid, local, &frame.bounds)?;
         asked.admit_from(snapshot, None, early, steps).await?;
     }
+    Ok(Aim::in_window(wid, screen, local))
+}
+
+#[allow(clippy::type_complexity)]
+async fn admit_foreground_window_pixel_with(
+    wid: u32,
+    resolve_frame: impl std::future::Future<
+        Output = Result<(px_frame::WindowPxFrame, crate::windows::WindowDescription), Refusal>,
+    >,
+    project: impl Fn(&px_frame::WindowPxFrame) -> Result<((f64, f64), (f64, f64)), Refusal>,
+    snapshot: &mut ActionWindowSnapshot,
+    steps: &mut Steps,
+) -> Result<Aim, Refusal> {
+    let started = Instant::now();
+    let resolved = resolve_frame.await;
+    steps.add("aim_px_frame_ms", started);
+    let (frame, description) = match resolved {
+        Ok(pair) => pair,
+        Err(refusal) => {
+            steps.set_stop(gate::refusal_stop(&refusal));
+            return Err(refusal);
+        }
+    };
+    snapshot.seed_window_description(description);
+    let (screen, local) = project(&frame)?;
     Ok(Aim::in_window(wid, screen, local))
 }
 

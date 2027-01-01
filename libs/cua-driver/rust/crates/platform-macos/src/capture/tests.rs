@@ -1968,5 +1968,8 @@ fn a_panel_check_without_an_answer_does_not_ask_for_a_capture() {
         not_a_panel(Ok(true)),
         Err(SizeUnknown::NeedsCapture(_))
     ));
-    assert_eq!(not_a_panel(Err(GaveUp)), Err(SizeUnknown::NoAnswer));
+    assert_eq!(
+        not_a_panel(Err(GaveUp)),
+        Err(SizeUnknown::PanelServiceTimedOut)
+    );
 }

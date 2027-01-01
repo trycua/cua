@@ -32,7 +32,7 @@ pub(crate) use covering::{
 #[cfg(test)]
 pub(crate) use services::{
     has_cached_panel_negative_for_test, has_cached_panel_service_windows_for_test,
-    seed_panel_negative_for_test, seed_panel_service_windows_for_test,
+    seed_panel_negative_for_test, seed_panel_service_windows_for_test, TestPanelServiceGate,
 };
 pub(crate) use services::{
     invalidate_panel_negative_cache, invalidate_panel_negative_for_pid,

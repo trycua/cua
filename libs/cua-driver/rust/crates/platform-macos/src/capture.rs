@@ -48,6 +48,7 @@ pub fn prewarm_visible_frame() {
 }
 
 use crate::{
+    ax::exact_target::{GATE_PHASE_PANEL_SERVICE, GATE_PHASE_WINDOWSERVER},
     capture_consent,
     event_cache::{Bounded, GaveUp},
     windows::{self, WindowDescription},
@@ -73,7 +74,7 @@ use cursor_overlay::capture_exclusion::{
 use objc2::rc::autoreleasepool;
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, LazyLock,
     },
     time::{Duration, Instant},
@@ -715,24 +716,28 @@ pub(crate) struct KnownSize {
 pub(crate) enum SizeUnknown {
     /// The size is not certain, or a capture would be refused: take one.
     NeedsCapture(&'static str),
-    /// WindowServer did not answer. A capture would wait on it again.
-    NoAnswer,
+    /// The Open/Save panel-service check did not answer in time (either its
+    /// own limit elapsed or a caller deadline expired during the panel check).
+    /// A capture would wait on it again.
+    PanelServiceTimedOut,
 }
 
-fn not_a_panel(is_panel: Result<bool, GaveUp>) -> Result<(), SizeUnknown> {
+pub(crate) fn not_a_panel(is_panel: Result<bool, GaveUp>) -> Result<(), SizeUnknown> {
     match is_panel {
         Ok(false) => Ok(()),
         Ok(true) => Err(SizeUnknown::NeedsCapture("it is an Open or Save panel")),
-        Err(GaveUp) => Err(SizeUnknown::NoAnswer),
+        Err(GaveUp) => Err(SizeUnknown::PanelServiceTimedOut),
     }
 }
 
 /// What a capture of `window` would measure, or why that is unknown. Returns
-/// [`Bounded::TimedOut`] if a single-flight display, parent, or panel lookup
-/// reaches `deadline`.
-pub(crate) fn known_window_size_within(
+/// [`Bounded::TimedOut`] if a single-flight display or parent lookup reaches
+/// `deadline`, and [`SizeUnknown::PanelServiceTimedOut`] when the Open/Save
+/// panel-service check times out or gives up.
+pub(crate) fn known_window_size_within_phase(
     window: &WindowDescription,
     deadline: Option<Instant>,
+    phase: Option<&AtomicU8>,
 ) -> Bounded<Result<KnownSize, SizeUnknown>> {
     let Bounded::Ready(displays) = displays::active_within(deadline) else {
         return Bounded::TimedOut;
@@ -766,8 +771,15 @@ pub(crate) fn known_window_size_within(
     if parent != Some(None) {
         return needs_capture("it has a parent, or none could be read");
     }
-    let Bounded::Ready(is_panel) = windows::is_open_save_panel_within(window, deadline) else {
-        return Bounded::TimedOut;
+    if let Some(phase) = phase {
+        phase.store(GATE_PHASE_PANEL_SERVICE, Ordering::Release);
+    }
+    let panel = windows::is_open_save_panel_within(window, deadline);
+    if let Some(phase) = phase {
+        phase.store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
+    }
+    let Bounded::Ready(is_panel) = panel else {
+        return Bounded::Ready(Err(SizeUnknown::PanelServiceTimedOut));
     };
     if let Err(unknown) = not_a_panel(is_panel) {
         return Bounded::Ready(Err(unknown));

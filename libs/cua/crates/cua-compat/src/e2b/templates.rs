@@ -785,15 +785,9 @@ async fn build_steps(
                 } else {
                     format!("{}/{d}", workdir.trim_end_matches('/'))
                 };
-                let o = crate::guest::run_as(
-                    &c,
-                    &driver,
-                    "root",
-                    "mkdir -p -- \"$1\" && chown \"$2\": \"$1\"",
-                    &[&abs, &user],
-                )
-                .await
-                .map_err(|err| fail(err, Some(&step)))?;
+                let o = crate::guest::run_as(&c, &driver, "root", WORKDIR_SCRIPT, &[&abs, &user])
+                    .await
+                    .map_err(|err| fail(err, Some(&step)))?;
                 if !o.success() {
                     return Err(fail(
                         String::from_utf8_lossy(&o.stderr).trim().to_string(),
@@ -1022,6 +1016,26 @@ async fn run_logged(
     }
     Ok(code)
 }
+
+/// Makes the directory of a `WORKDIR`: `$1` its path, `$2` the build user. Runs
+/// as root.
+///
+/// As in E2B and Docker, the directories this makes are the build user's, the
+/// ones on the way included. A directory that is there already keeps its owner:
+/// `WORKDIR /etc` is no reason to give `/etc` away.
+const WORKDIR_SCRIPT: &str = r#"
+set -e
+owner="$2:"
+make_dir() {
+  if [ -d "$1" ]; then return 0; fi
+  make_dir "$(dirname -- "$1")"
+  # `new/..` is there once `new` is.
+  if [ -d "$1" ]; then return 0; fi
+  mkdir -- "$1"
+  chown -h -- "$owner" "$1"
+}
+make_dir "$1"
+"#;
 
 /// Puts the files of a `COPY` in place: `$1` the uploaded tar, `$2` the source
 /// pattern, `$3` the destination, `$4` the owner, `$5` the mode (or empty),
@@ -1524,7 +1538,7 @@ pub async fn remove_tags(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::COPY_SCRIPT;
+    use super::{COPY_SCRIPT, WORKDIR_SCRIPT};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::process::{Command, Output};
@@ -1614,6 +1628,35 @@ mod tests {
         fn copy(&self, src: &str, dest: &str, owner: &str, mode: &str) -> Vec<String> {
             let out = self.run(src, dest, owner, mode);
             assert!(out.status.success(), "COPY {src} {dest}: {out:?}");
+            self.owned()
+        }
+
+        /// Runs the script of `WORKDIR dir` in `shell`, as the build user `app`.
+        fn run_workdir(&self, shell: &str, dir: &str) -> Output {
+            let _ = std::fs::remove_file(self.path("chown.log"));
+            Command::new(shell)
+                .args(["-c", WORKDIR_SCRIPT, "sh"])
+                .arg(format!("{}/{dir}", self.path("image").display()))
+                .arg("app")
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.path("bin").display()),
+                )
+                .env("CHOWN_LOG", self.path("chown.log"))
+                .output()
+                .unwrap()
+        }
+
+        /// [`Self::run_workdir`], and what it changed the owner of.
+        fn workdir(&self, shell: &str, dir: &str) -> Vec<String> {
+            let out = self.run_workdir(shell, dir);
+            assert!(out.status.success(), "{shell}: WORKDIR {dir}: {out:?}");
+            assert!(self.path("image").join(dir).is_dir(), "{shell}: {dir}");
+            self.owned()
+        }
+
+        /// What the last script changed the owner of, as `owner path`.
+        fn owned(&self) -> Vec<String> {
             let image = format!("{}/", self.path("image").display());
             std::fs::read_to_string(self.path("chown.log"))
                 .unwrap_or_default()
@@ -1633,6 +1676,72 @@ mod tests {
                 assert_eq!(self.mode(p), mode, "{case}: {p}");
             }
             assert_eq!(self.read("image/etc/shadow"), "secret", "{case}");
+        }
+    }
+
+    /// The shells a `WORKDIR` is tried in: `sh`, and `dash` where there is one,
+    /// which is the `sh` of Debian and Ubuntu images.
+    fn shells() -> impl Iterator<Item = &'static str> {
+        ["/bin/sh", "/bin/dash"]
+            .into_iter()
+            .filter(|s| std::path::Path::new(s).exists())
+    }
+
+    /// `USER app`, `WORKDIR /etc` does not make `/etc` the property of `app`.
+    #[test]
+    fn a_workdir_that_is_there_keeps_its_owner() {
+        for shell in shells() {
+            let image = Image::new();
+            symlink("etc", image.path("image/conf")).unwrap();
+            for dir in ["", "etc", "etc/", "etc/sub", "etc/sub/..", "conf"] {
+                let owned = image.workdir(shell, dir);
+                assert!(owned.is_empty(), "{shell}: WORKDIR /{dir}: {owned:?}");
+            }
+            image.assert_untouched(shell);
+        }
+    }
+
+    /// Every directory made for a `WORKDIR` is the build user's, and none above
+    /// them is, also where the way there is through a link.
+    #[test]
+    fn directories_made_for_a_workdir_are_the_build_users() {
+        for shell in shells() {
+            let image = Image::new();
+            symlink("etc", image.path("image/conf")).unwrap();
+            for (dir, made) in [
+                (
+                    "etc/myapp/sub",
+                    vec!["app: etc/myapp", "app: etc/myapp/sub"],
+                ),
+                ("etc/myapp/sub", vec![]),
+                ("etc/myapp/new", vec!["app: etc/myapp/new"]),
+                ("conf/linked", vec!["app: conf/linked"]),
+                ("etc/x/../y", vec!["app: etc/x", "app: etc/x/../y"]),
+                // Nothing in a path is for the shell to expand.
+                (
+                    "a 'b' \"c\"/$HOME $(id) *",
+                    vec!["app: a 'b' \"c\"", "app: a 'b' \"c\"/$HOME $(id) *"],
+                ),
+            ] {
+                assert_eq!(image.workdir(shell, dir), made, "{shell}: {dir}");
+            }
+            assert!(image.path("image/etc/linked").is_dir(), "{shell}");
+            image.assert_untouched(shell);
+        }
+    }
+
+    /// A file in the way fails the step, and stays as it is.
+    #[test]
+    fn a_workdir_cannot_be_a_file() {
+        for shell in shells() {
+            let image = Image::new();
+            for dir in ["etc/shadow", "etc/shadow/sub"] {
+                let out = image.run_workdir(shell, dir);
+                assert!(!out.status.success(), "{shell}: {dir}");
+                assert!(!out.stderr.is_empty(), "{shell}: {dir}");
+                assert!(image.owned().is_empty(), "{shell}: {dir}");
+            }
+            image.assert_untouched(shell);
         }
     }
 

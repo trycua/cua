@@ -934,6 +934,37 @@ class TestPostHogDelivery:
         assert b"event-under-way" in sent
         assert b"event-queued" not in sent and b"event-after" not in sent
 
+    @pytest.mark.parametrize("queued", [False, True], ids=["direct", "queued"])
+    def test_the_applications_posthog_context_is_not_sent(self, real_posthog, monkeypatch, queued):
+        """An application that uses PostHog too tags its context with the email,
+        page and session of its own user (its Django middleware does)."""
+        import json
+
+        import posthog
+        from cua_core.telemetry import record_event
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        received, _ = real_posthog
+        if queued:  # the first event is replayed when the client is created
+            monkeypatch.setenv("CUA_TELEMETRY", "0")
+            PostHogTelemetryClient.get_client()
+            monkeypatch.setenv("CUA_TELEMETRY", "1")
+        with posthog.new_context():
+            posthog.identify_context("host-user")
+            posthog.set_context_session("host-session")
+            posthog.tag("email", "host-email")
+            posthog.tag("$current_url", "https://host-url")
+            record_event("event", {"key": "value"})
+            # The application's own events keep their tags.
+            assert posthog.get_tags() == {"email": "host-email", "$current_url": "https://host-url"}
+        assert PostHogTelemetryClient.get_client().flush() is True
+
+        (event,) = [event for body in received for event in json.loads(body)["batch"]]
+        assert event["distinct_id"] == PostHogTelemetryClient.get_client().installation_id
+        assert event["properties"]["key"] == "value"
+        assert not {"email", "$current_url", "$session_id"} & set(event["properties"])
+        assert "host-" not in json.dumps(event)
+
     def test_telemetry_can_be_turned_on_again(self, real_posthog, monkeypatch):
         from cua_core.telemetry import record_event
         from cua_core.telemetry.posthog import PostHogTelemetryClient

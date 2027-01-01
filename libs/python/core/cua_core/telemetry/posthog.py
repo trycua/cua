@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import queue
@@ -116,6 +117,7 @@ class PostHogTelemetryClient:
       (``DO_NOT_TRACK``, ``CUA_TELEMETRY``, legacy switches, CI default off)
     * a dedicated ``posthog.Posthog`` client is used with GeoIP disabled; the
       global ``posthog`` module configuration is never touched
+    * the PostHog context of the host application (tags, session) is never sent
     * every event carries ``$process_person_profile: False``; no ``$identify``
     * the installation id file is only created while telemetry is enabled
     * events not sent yet when telemetry is turned off are dropped
@@ -191,12 +193,18 @@ class PostHogTelemetryClient:
         This only queues the event. The client's worker thread delivers it, and
         its exit hook sends what is left. A flush here would block the caller,
         often an event loop, for as long as the network is down.
+
+        It runs in an empty context. The tags and the session of
+        ``posthog.new_context()`` are shared by all clients in the process, so an
+        application that uses PostHog too would add the email and page of its own
+        user to our event.
         """
         client = self._client
         if client is None:  # telemetry was turned off meanwhile
             return
         try:
-            client.capture(
+            contextvars.Context().run(
+                client.capture,
                 distinct_id=self.installation_id,
                 event=event_name,
                 properties=properties,

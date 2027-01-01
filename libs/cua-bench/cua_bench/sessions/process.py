@@ -1,9 +1,14 @@
 """Which process runs a ``cb run``, and whether it is still that process.
 
 A run directory holds ``run.pid`` (the pid alone) and ``run.process.json``
-(the pid with the process's start time and command line). A pid by itself
-proves nothing: a crash leaves ``run.pid`` behind and the OS hands the number
-to an unrelated process. Only a process that matches all three is the run.
+(the pid with the process's start time, command line and run id). A pid by
+itself proves nothing: a crash leaves ``run.pid`` behind and the OS hands the
+number to an unrelated process. Only a process that matches the pid, start time
+and command line is the run.
+
+With ``--output-dir`` a later run can use the directory of an earlier one, so
+the process recorded there is not always the run being asked about:
+see :func:`runs_session`.
 
 ``cb run stop`` signals a run only when it is :attr:`State.RUNNING`.
 Everything that deletes run data keeps a run that is :func:`active`, which
@@ -17,9 +22,9 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 PID_FILE = "run.pid"
 PROCESS_FILE = "run.process.json"
@@ -48,6 +53,8 @@ class RunProcess:
     #: When the process started, in a form only compared for equality.
     started: Optional[str] = None
     command: Optional[str] = None
+    #: The ``cb run`` it executes; None in a record of cua-bench 0.4.86 or older.
+    run_id: Optional[str] = field(default=None, compare=False)
 
 
 def _signature(command: str) -> str:
@@ -157,14 +164,14 @@ def _write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def record(run_dir: Path, pid: Optional[int] = None) -> None:
-    """Record ``pid`` (default: this process) as the one running ``run_dir``."""
+def record(run_dir: Path, pid: Optional[int] = None, run_id: Optional[str] = None) -> None:
+    """Record ``pid`` (default: this process) as the one executing ``run_id`` in ``run_dir``."""
     pid = os.getpid() if pid is None else pid
     try:
         process = identify(pid)
     except CannotInspect:
         process = None
-    process = process or RunProcess(pid)
+    process = replace(process or RunProcess(pid), run_id=run_id)
     _write(Path(run_dir) / PROCESS_FILE, json.dumps(asdict(process)))
     _write(Path(run_dir) / PID_FILE, str(pid))
 
@@ -195,7 +202,13 @@ def _recorded(run_dir: Path) -> Optional[RunProcess]:
         or not isinstance(data.get("command"), str)
     ):
         return RunProcess(pid)
-    process = RunProcess(data["pid"], data["started"], data["command"])
+    run_id = data.get("run_id")
+    process = RunProcess(
+        data["pid"],
+        data["started"],
+        data["command"],
+        run_id if isinstance(run_id, str) else None,
+    )
     return process if process.pid == pid else RunProcess(pid)
 
 
@@ -227,6 +240,15 @@ def check(run_dir: Path) -> tuple[State, Optional[RunProcess]]:
     if recorded is None:
         return State.ABSENT, None
     return compare(recorded), recorded
+
+
+def runs_session(recorded: RunProcess, session: Mapping[str, Any]) -> bool:
+    """Whether ``recorded`` is the process of ``session``'s run, and not that of
+    another run in the same ``--output-dir``."""
+    if recorded.run_id is not None and session.get("run_id") is not None:
+        return recorded.run_id == session["run_id"]
+    pid = session.get("pid")  # None: the variant has not started
+    return pid is None or pid == recorded.pid
 
 
 def active(run_dir: Path) -> bool:

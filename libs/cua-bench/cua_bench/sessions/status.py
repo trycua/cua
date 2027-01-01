@@ -33,13 +33,12 @@ def _alive(session: Dict[str, Any], processes: Dict[Path, Tuple[State, Any]]) ->
     state, recorded = processes[run_dir]
     if state not in (State.RUNNING, State.UNVERIFIED):
         return False
-    # A later run in the same --output-dir has another process.
-    pid = session.get("pid")
-    return recorded is None or pid is None or pid == recorded.pid
+    return recorded is None or process.runs_session(recorded, session)
 
 
 def read_result(session: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The variant's ``result.json``; None if it is missing or damaged."""
+    """The variant's ``result.json``; None if it is missing, damaged or written
+    by another run in the same ``--output-dir``."""
     output_dir = session.get("output_dir")
     if not output_dir:
         return None
@@ -47,7 +46,11 @@ def read_result(session: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         result = json.loads((Path(output_dir) / "result.json").read_text())
     except (OSError, ValueError):
         return None
-    return result if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        return None
+    if result.get("session_id") not in (None, session.get("session_id")):
+        return None
+    return result
 
 
 def session_status(

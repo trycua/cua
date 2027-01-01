@@ -187,6 +187,46 @@ async def test_a_lifetime_extended_through_another_handle_is_not_cut_short(backe
 
 
 @pytest.mark.parametrize("daemon", [True, False])
+@pytest.mark.parametrize("by_id", [True, False])
+async def test_connecting_to_a_running_sandbox_never_shortens_its_lifetime(backend, by_id, daemon):
+    sb = await AsyncSandbox.create("w", timeout=3600)
+    m = backend.machines[sb.sandbox_id]
+    if not daemon:
+        _no_daemon(m)
+
+    async def connect(timeout):
+        target = AsyncSandbox if by_id else sb
+        return await target.connect(*([sb.sandbox_id] if by_id else []), timeout=timeout)
+
+    def left(handle):
+        return (handle._end_at - datetime.now(timezone.utc)).total_seconds()
+
+    for shorter in (0, 0.05, 60):
+        again = await connect(shorter)
+        await asyncio.sleep(0.1)
+        assert not m.deleted
+        assert m.lifetime == (pytest.approx(3600, abs=30), "delete")
+        assert left(again) == pytest.approx(3600, abs=30)
+    # A longer one extends it, and set_timeout() still shortens it.
+    again = await connect(7200)
+    assert m.lifetime == (7200, "delete")
+    assert left(again) == pytest.approx(7200, abs=30)
+    await again.set_timeout(60)
+    assert m.lifetime == (60, "delete")
+    await again.kill()
+
+
+async def test_connecting_to_a_paused_sandbox_starts_the_given_lifetime(backend):
+    sb = await AsyncSandbox.create("w", timeout=3600)
+    m = backend.machines[sb.sandbox_id]
+    for connect in (sb.connect, lambda timeout: AsyncSandbox.connect(sb.sandbox_id, timeout)):
+        await sb.pause()
+        await connect(timeout=60)
+        assert not m.suspended and m.lifetime == (60, "delete")
+    await sb.kill()
+
+
+@pytest.mark.parametrize("daemon", [True, False])
 async def test_a_paused_sandbox_is_kept_until_it_is_resumed(backend, daemon):
     sb = await AsyncSandbox.create("w")
     m = backend.machines[sb.sandbox_id]

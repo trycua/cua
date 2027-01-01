@@ -615,7 +615,9 @@ class AsyncSandbox(SandboxApi):
 
     @class_method_variant("_cls_connect")
     async def connect(self, timeout: Optional[int] = None, *, on_resume: str = "restore", **opts):
-        """Connects to the sandbox again, resuming it if it was paused.
+        """Connects to the sandbox again, resuming it if it was paused. A
+        sandbox that runs already ends `timeout` seconds from now only if that
+        is later than its current end (`set_timeout` can also shorten it).
         `on_resume="reboot"` cold-boots a paused sandbox from its disk
         instead of restoring its memory (as does a filesystem-only pause)."""
         _check_on_resume(on_resume)
@@ -636,7 +638,9 @@ class AsyncSandbox(SandboxApi):
         if timeout is None and self._ended():
             timeout = self.default_sandbox_timeout  # the pause ended the last lifetime
         if timeout is not None:
-            await self._set_lifetime(timeout)
+            # As in e2b: another user of a running sandbox may count on the time it has
+            # left. A pause ended the lifetime, so a resumed one gets `timeout`.
+            await self._set_lifetime(max(timeout, self._time_left() or 0))
         return self
 
     async def __aenter__(self):

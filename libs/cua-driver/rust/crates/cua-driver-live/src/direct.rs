@@ -16,6 +16,7 @@ use cua_driver_core::server::{
     observe_session_started, observe_tool_completed, tool_observation_timer, StdioExecutionPath,
 };
 use cua_driver_core::session::SessionTransport;
+use cua_driver_core::stdio_guard::async_protocol_stdout;
 use serde_json::{json, Value};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -38,7 +39,7 @@ pub async fn serve_registry(
 }
 
 async fn serve_requests(direct: DirectTransport, text_only: bool) -> anyhow::Result<()> {
-    let mut writer = tokio::io::BufWriter::new(crate::stdio_guard::async_protocol_stdout()?);
+    let mut writer = tokio::io::BufWriter::new(async_protocol_stdout()?);
     let mut lines = Lines::new_stdio(BufReader::new(tokio::io::stdin()), MAX_COMMAND);
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();

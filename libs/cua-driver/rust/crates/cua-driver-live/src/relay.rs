@@ -11,6 +11,7 @@ use cua_driver_core::daemon::{DaemonResponse, REPLY_DEADLINE};
 use cua_driver_core::ipc::lanes::{self, Client, FrameReader, Message, Surface};
 use cua_driver_core::policy;
 use cua_driver_core::protocol::{Request, Response};
+use cua_driver_core::stdio_guard::protocol_stdout;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -24,7 +25,7 @@ type Output = (Message, Option<Arc<FrameReader>>);
 /// Keep encoding and a stalled stdout off the command path. A reader
 /// reference stays with each queued descriptor across a reconnect.
 fn stdout() -> Result<(mpsc::Sender<Output>, oneshot::Receiver<Result<()>>)> {
-    let protocol_out = crate::stdio_guard::protocol_stdout()?;
+    let protocol_out = protocol_stdout()?;
     let (tx, mut rx) = mpsc::channel::<Output>(16);
     let (done, drained) = oneshot::channel();
     std::thread::Builder::new()

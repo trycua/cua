@@ -26,6 +26,7 @@ use cua_driver_core::{
     },
     mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
+    stdio_guard::protocol_stdout,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -394,7 +395,7 @@ pub async fn serve(
     viewer: preview::Viewer,
     desktop: Option<&Desktop>,
 ) -> Result<()> {
-    let out = Output::open(crate::stdio_guard::protocol_stdout()?)?;
+    let out = Output::open(protocol_stdout()?)?;
     serve_with(live, viewer, desktop, read_stdin(), out).await
 }
 

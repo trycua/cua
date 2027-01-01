@@ -358,6 +358,19 @@ mod tests {
         assert_eq!(fields["code"], "operation_failed");
         assert_eq!(fields["reason"], "window_fullscreen");
 
+        let maximized: ToolResult = map_wayland_frame_failure(
+            42,
+            7,
+            WindowFrameFailure::FrameNotSettable {
+                reason: "window_maximized",
+                detail: "Maximized window cannot be moved or resized; restore it first".into(),
+            },
+        )
+        .into();
+        let fields = maximized.structured_content.unwrap();
+        assert_eq!(fields["code"], "operation_failed");
+        assert_eq!(fields["reason"], "window_maximized");
+
         let fixed: ToolResult = map_wayland_frame_failure(
             42,
             7,

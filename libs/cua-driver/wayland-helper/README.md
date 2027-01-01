@@ -42,16 +42,15 @@ It exposes `org.cua.WinRects` on the session bus:
   `{ok: false, error, message}`). Atomically verifies `window.get_pid() === pid`
   when `pid > 0` (`owner_mismatch`) and refuses fullscreen or minimized windows.
   An exact frame match leaves the window untouched, including its maximized
-  state. To move a maximized window at its current size, the helper waits up
-  to 250 ms for the client to restore its saved size and revalidates window
-  state before applying the frame; if restoration times out or the window
-  closes or changes state after unmaximizing, it returns a D-Bus error so the
-  driver reports an uncertain effect.
-  Before unmaximizing, it checks `allows_move()` and the `resizeable` property
-  because Mutter's `allows_resize()` returns false while maximized. For other
-  windows it checks `allows_move()` for moves and `allows_resize()` for resizes.
-  After the write, `cua-driver` reads `GetRects` again so `FrameReadback` can
-  report a no-op or partial frame if a client ignores `xdg_toplevel.configure`.
+  state. Any other request on a maximized window refuses with `maximized`
+  without calling `unmaximize()` (matching Windows `window_maximized` and
+  avoiding pending Wayland restore configures; GNOME 45–48 `get_maximized()`
+  also refuses half-tiled windows, while GNOME 49 `is_maximized()` checks full
+  maximization). For unmaximized windows it checks `allows_move()` for moves and
+  `allows_resize()` for resizes. After the write, `cua-driver` reads `GetRects`
+  again so `FrameReadback` can report a no-op or partial frame if a client
+  ignores `xdg_toplevel.configure`. Note that Mutter does not expose pending
+  configure queues from unrelated in-flight resizes.
 - `Capture() -> png_base64`: capture the compositor stage through Shell's
   screenshot API. cua-driver crops it with the same authoritative geometry.
 - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()`: position and hide

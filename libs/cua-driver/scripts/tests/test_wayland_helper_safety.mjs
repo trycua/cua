@@ -4,8 +4,6 @@ import { readFile } from 'node:fs/promises';
 
 const extension = new URL('../../wayland-helper/winrects@cua/extension.js', import.meta.url);
 const counts = {};
-const timers = new Map();
-let nextTimer = 1;
 const bump = key => { counts[key] = (counts[key] ?? 0) + 1; return 1; };
 const stub = new Proxy(function () {}, {
   get: () => stub,
@@ -29,24 +27,8 @@ globalThis.helperMocks = {
     bus_own_name: () => bump('own'), bus_unown_name: () => bump('unown'),
   },
   GLib: {
-    PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false,
-    Variant: class {
-      constructor(type, value) {
-        this.type = type;
-        this.value = value;
-      }
-    },
     get_monotonic_time: () => (globalThis.helperClock ?? 0) * 1_000_000,
-    timeout_add(priority, delay, callback) {
-      bump('timer');
-      const id = nextTimer++;
-      timers.set(id, { priority, delay, callback });
-      return id;
-    },
-    source_remove(id) {
-      bump('remove');
-      assert.ok(timers.delete(id), 'removed a live timer');
-    },
+    timeout_add: () => bump('timer'), source_remove: () => bump('remove'),
   },
   Shell: { Screenshot: class {} },
   St: new Proxy({}, { get: () => class { constructor() { bump('actor'); return stub; } } }),
@@ -268,28 +250,11 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   delete globalThis.helperClock;
 }
 
-// API 15: MoveResize validates pid/args/capabilities before mutating and handles GNOME 45-49 maximize APIs.
+// API 15: MoveResize validates pid/args/state/capabilities before mutating and refuses maximized windows.
 {
   const { default: Extension } = await import(`${extension}?move_resize`);
   const helper = new Extension();
-  helper.enable();
-  const invoke = (...args) => {
-    const replies = [];
-    helper.MoveResizeAsync(args, {
-      return_value({ type, value }) {
-        assert.equal(type, '(s)');
-        assert.equal(value.length, 1);
-        replies.push(JSON.parse(value[0]));
-      },
-      return_dbus_error: (error, message) => replies.push({ error, message }),
-    });
-    return replies;
-  };
-  const moveResize = (...args) => {
-    const replies = invoke(...args);
-    assert.equal(replies.length, 1, 'one immediate reply');
-    return replies[0];
-  };
+  const moveResize = (...args) => JSON.parse(helper.MoveResize(...args));
   const makeWindow = (id, opts = {}) => {
     const state = {
       pid: opts.pid ?? 100,
@@ -298,27 +263,15 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
       width: opts.width ?? 640,
       height: opts.height ?? 480,
       maximized: opts.maximized ?? false,
+      legacyMaxFlags: opts.legacyMaxFlags ?? 0,
       fullscreen: opts.fullscreen ?? false,
       minimized: opts.minimized ?? false,
       movable: opts.movable ?? true,
       resizable: opts.resizable ?? true,
       calls: [],
     };
-    const signals = new Map();
-    let nextSignal = 1;
     const win = {
       state,
-      signals,
-      connect(name, callback) {
-        const signal = nextSignal++;
-        signals.set(signal, { name, callback });
-        return signal;
-      },
-      disconnect: signal => assert.ok(signals.delete(signal)),
-      emit(name) {
-        for (const signal of signals.values())
-          if (signal.name === name) signal.callback(win);
-      },
       get minimized() {
         return state.minimized;
       },
@@ -327,9 +280,6 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
       is_fullscreen: () => state.fullscreen,
       allows_move: () => state.movable,
       allows_resize: () => state.resizable && !state.maximized && !state.fullscreen,
-      get resizeable() {
-        return state.resizable;
-      },
       get_frame_rect: () => ({ x: state.x, y: state.y, width: state.width, height: state.height }),
       move_frame: (userOp, x, y) => {
         state.calls.push(['move_frame', userOp, x, y]);
@@ -342,41 +292,56 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
         state.y = y;
         state.width = width;
         state.height = height;
-        win.emit('size-changed');
       },
     };
     if (opts.legacyMaximize) {
-      win.get_maximized = () => (state.maximized ? globalThis.helperMocks.Meta.MaximizeFlags.BOTH : 0);
+      win.get_maximized = () =>
+        state.legacyMaxFlags || (state.maximized ? globalThis.helperMocks.Meta.MaximizeFlags.BOTH : 0);
+      win.unmaximize = flags => {
+        state.maximized = false;
+        state.legacyMaxFlags = 0;
+        state.calls.push(['unmaximize', flags]);
+      };
     } else {
       win.is_maximized = () => state.maximized;
+      win.unmaximize = () => {
+        state.maximized = false;
+        state.calls.push(['unmaximize']);
+      };
     }
-    win.unmaximize = (...args) => {
-      state.maximized = false;
-      state.calls.push(['unmaximize', ...args]);
-      if (opts.restoredSize) Object.assign(state, opts.restoredSize);
-    };
     return win;
   };
 
-  const maximized = { x: 0, y: 0, width: 1920, height: 1080, maximized: true };
-  const restoredSize = { width: 900, height: 600 };
-  const normal = makeWindow(11, { ...maximized, pid: 101, restoredSize });
-  const legacyMax = makeWindow(12, { ...maximized, pid: 102, legacyMaximize: true });
-  const maxFixed = makeWindow(13, { pid: 103, maximized: true, resizable: false });
-  const maxPinned = makeWindow(14, { pid: 104, maximized: true, movable: false });
+  const normal = makeWindow(11, { pid: 101, x: 10, y: 20, width: 640, height: 480 });
+  const maxModern = makeWindow(12, { pid: 102, x: 0, y: 0, width: 1920, height: 1080, maximized: true });
+  const maxLegacy = makeWindow(13, {
+    pid: 103, x: 0, y: 0, width: 1920, height: 1080, maximized: true, legacyMaximize: true,
+  });
+  const halfTiledLegacy = makeWindow(14, {
+    pid: 104,
+    x: 0,
+    y: 0,
+    width: 960,
+    height: 1080,
+    legacyMaximize: true,
+    legacyMaxFlags: globalThis.helperMocks.Meta.MaximizeFlags.VERTICAL,
+  });
   const fixed = makeWindow(15, { pid: 105, width: 400, height: 300, resizable: false });
   const full = makeWindow(16, { pid: 106, fullscreen: true });
   const pinned = makeWindow(17, { pid: 107, x: 10, y: 20, width: 640, height: 480, movable: false });
   const minimized = makeWindow(18, { pid: 108, minimized: true });
   const fixedByHints = makeWindow(19, { pid: 109 });
   fixedByHints.allows_resize = () => false; // Equal minimum and maximum size hints.
-  const windows = [normal, legacyMax, maxFixed, maxPinned, fixed, full, pinned, minimized, fixedByHints];
+  const windows = [
+    normal, maxModern, maxLegacy, halfTiledLegacy, fixed, full, pinned, minimized, fixedByHints,
+  ];
   const nodeGlobal = globalThis.global;
   globalThis.global = {
     get_window_actors: () => windows.map(meta_window => ({ meta_window })),
   };
 
-  for (const win of [normal, legacyMax]) {
+  // Exact frame match leaves maximized windows untouched.
+  for (const win of [maxModern, maxLegacy]) {
     const id = win.get_stable_sequence();
     assert.deepEqual(moveResize(id, win.get_pid(), 0, 0, 1920, 1080), {
       ok: true, id, x: 0, y: 0, w: 1920, h: 1080,
@@ -385,140 +350,36 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
     assert.equal(win.state.maximized, true);
   }
 
-  // GNOME 49+ maximized window unmaximizes and calls move_resize_frame.
-  assert.equal(normal.allows_resize(), false);
-  assert.equal(normal.resizeable, true);
+  // Maximized windows (GNOME 45-48 and 49+) refuse moves and resizes without calling unmaximize().
+  for (const [win, target] of [
+    [maxModern, [180, 90, 760, 560]],
+    [maxModern, [100, 50, 1920, 1080]],
+    [maxLegacy, [180, 90, 760, 560]],
+    [maxLegacy, [100, 50, 1920, 1080]],
+    [halfTiledLegacy, [100, 50, 800, 600]],
+  ]) {
+    const reply = moveResize(win.get_stable_sequence(), win.get_pid(), ...target);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, 'maximized');
+    assert.deepEqual(win.state.calls, []);
+  }
+  assert.equal(maxModern.state.maximized, true);
+  assert.equal(maxLegacy.state.maximized, true);
+
+  // Normal window moves and resizes cleanly, including negative multi-monitor coordinates.
   assert.deepEqual(moveResize(11, 101, 180, 90, 760, 560), {
     ok: true, id: 11, x: 180, y: 90, w: 760, h: 560,
   });
-  assert.deepEqual(normal.state.calls, [
-    ['unmaximize'],
-    ['move_resize_frame', true, 180, 90, 760, 560],
-  ]);
-
-  // Negative coordinates are valid (multi-monitor layouts to the left/above primary).
+  assert.deepEqual(normal.state.calls, [['move_resize_frame', true, 180, 90, 760, 560]]);
   assert.deepEqual(moveResize(11, 101, -120, -40, 760, 560), {
     ok: true, id: 11, x: -120, y: -40, w: 760, h: 560,
   });
   assert.deepEqual(normal.state.calls.at(-1), ['move_frame', true, -120, -40]);
-
-  // Mutter 45–48 can keep reporting the maximized size until the client
-  // commits its saved size. A same-size request before that commit is lost.
-  const unmaximize = ['unmaximize', globalThis.helperMocks.Meta.MaximizeFlags.BOTH];
-  const resize = ['move_resize_frame', true, 100, 50, 1920, 1080];
-  const moved = { ok: true, id: 12, x: 100, y: 50, w: 1920, h: 1080 };
-  const moveMax = () => {
-    Object.assign(legacyMax.state, maximized, { calls: [] });
-    return invoke(12, 102, 100, 50, 1920, 1080);
-  };
-  const restoreTimers = () => [...timers].filter(([, timer]) => timer.delay === 250);
-  const assertClean = () => {
-    assert.equal(legacyMax.signals.size, 0);
-    assert.equal(restoreTimers().length, 0);
-    assert.equal(helper._pendingMoveResizes.size, 0);
-  };
-  const fireTimeout = () => {
-    const [[id, timer]] = restoreTimers();
-    assert.equal(timer.priority, globalThis.helperMocks.GLib.PRIORITY_DEFAULT);
-    timers.delete(id);
-    assert.equal(timer.callback(), globalThis.helperMocks.GLib.SOURCE_REMOVE);
-  };
-
-  const pending = moveMax();
-  legacyMax.emit('size-changed');
-  assert.deepEqual(legacyMax.state.calls, [unmaximize]);
-  assert.deepEqual(pending, []);
-  assert.equal(restoreTimers().length, 1);
-  Object.assign(legacyMax.state, restoredSize);
-  legacyMax.emit('size-changed');
-  assert.deepEqual(legacyMax.state.calls, [unmaximize, resize]);
-  assert.deepEqual(pending, [moved]);
-  assertClean();
-
-  Object.assign(normal.state, maximized, { calls: [] });
-  assert.deepEqual(moveResize(11, 101, 100, 50, 1920, 1080), { ...moved, id: 11 });
-  assert.deepEqual(normal.state.calls, [['unmaximize'], resize]);
-  assertClean();
-
-  const delayedRestore = moveMax();
-  fireTimeout();
-  assert.deepEqual(legacyMax.state.calls, [unmaximize]);
-  assert.deepEqual(delayedRestore, [
-    {
-      error: 'org.cua.WinRects.RestorePending',
-      message: 'Window 12 did not restore before MoveResize timeout',
-    },
-  ]);
-  assertClean();
-
-  const unmanaged = moveMax();
-  legacyMax.emit('unmanaged');
-  assert.deepEqual(unmanaged, [
-    {
-      error: 'org.cua.WinRects.WindowLost',
-      message: 'Window 12 closed while restoring after unmaximize',
-    },
-  ]);
-  assert.deepEqual(legacyMax.state.calls, [unmaximize]);
-  assertClean();
-
-  const replaced = moveMax();
-  windows[1] = makeWindow(12, { pid: 102 });
-  Object.assign(legacyMax.state, restoredSize);
-  legacyMax.emit('size-changed');
-  assert.deepEqual(replaced, [
-    {
-      error: 'org.cua.WinRects.WindowLost',
-      message: 'Window 12 is no longer the verified target after unmaximize',
-    },
-  ]);
-  assert.deepEqual(windows[1].state.calls, []);
-  assert.deepEqual(legacyMax.state.calls, [unmaximize]);
-  windows[1] = legacyMax;
-  assertClean();
-
-  for (const mutate of [
-    state => { state.minimized = true; },
-    state => { state.fullscreen = true; },
-    state => { state.maximized = true; },
-    state => { state.resizable = false; },
-    state => { state.movable = false; },
-  ]) {
-    const changed = moveMax();
-    Object.assign(legacyMax.state, restoredSize);
-    mutate(legacyMax.state);
-    legacyMax.emit('size-changed');
-    assert.deepEqual(changed, [
-      {
-        error: 'org.cua.WinRects.StateChanged',
-        message: 'Window 12 changed state while restoring after unmaximize',
-      },
-    ]);
-    assert.deepEqual(legacyMax.state.calls, [unmaximize]);
-    Object.assign(legacyMax.state, {
-      minimized: false, fullscreen: false, maximized: false, resizable: true, movable: true,
-    });
-    assertClean();
-  }
-
-  const failed = moveMax();
-  const apply = legacyMax.move_resize_frame;
-  legacyMax.move_resize_frame = () => { throw new Error('move failed'); };
-  Object.assign(legacyMax.state, restoredSize);
-  legacyMax.emit('size-changed');
-  legacyMax.move_resize_frame = apply;
-  assert.deepEqual(failed, [
-    { error: 'org.cua.WinRects.MoveResizeFailed', message: 'Error: move failed' },
-  ]);
-  assertClean();
-
-  // Capability checks run BEFORE unmaximize(): neither maxFixed nor maxPinned is unmaximized.
-  assert.equal(moveResize(13, 103, 50, 60, 640, 480).error, 'not_resizable');
-  assert.equal(maxFixed.state.maximized, true);
-  assert.deepEqual(maxFixed.state.calls, []);
-  assert.equal(moveResize(14, 104, 50, 60, 640, 480).error, 'not_movable');
-  assert.equal(maxPinned.state.maximized, true);
-  assert.deepEqual(maxPinned.state.calls, []);
+  // Exact frame match on a normal window is a no-op.
+  assert.deepEqual(moveResize(11, 101, -120, -40, 760, 560), {
+    ok: true, id: 11, x: -120, y: -40, w: 760, h: 560,
+  });
+  assert.equal(normal.state.calls.length, 2);
 
   // Atomic pid mismatch refuses without mutating; pid 0 skips the owner check.
   const mismatch = moveResize(15, 999, 50, 60, 400, 300);
@@ -533,7 +394,6 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   assert.equal(moveResize(15, 105, 50, 60, 500, 300).error, 'not_resizable');
   assert.deepEqual(fixed.state.calls, [['move_frame', true, 50, 60]]);
 
-  assert.equal(fixedByHints.resizeable, true);
   assert.equal(moveResize(19, 109, 10, 20, 800, 600).error, 'not_resizable');
   assert.deepEqual(fixedByHints.state.calls, []);
 
@@ -568,13 +428,5 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
     assert.equal(reply.error, 'invalid_size', JSON.stringify(args));
   }
 
-  const disabled = moveMax();
-  helper.disable();
-  assert.deepEqual(disabled, [
-    { error: 'org.cua.WinRects.Disabled', message: 'WinRects extension disabled' },
-  ]);
-  assert.deepEqual(legacyMax.state.calls, [unmaximize]);
-  assertClean();
-  assert.equal(timers.size, 0);
   globalThis.global = nodeGlobal;
 }

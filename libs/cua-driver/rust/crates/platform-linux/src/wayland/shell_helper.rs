@@ -867,6 +867,10 @@ fn parse_move_resize_reply(raw: &str) -> Result<(), WindowFrameFailure> {
             reason: "window_fullscreen",
             detail,
         }),
+        "maximized" => Err(WindowFrameFailure::FrameNotSettable {
+            reason: "window_maximized",
+            detail,
+        }),
         "not_movable" | "not_resizable" => Err(WindowFrameFailure::FrameNotSettable {
             reason: "frame_not_settable",
             detail,
@@ -1634,6 +1638,15 @@ mod tests {
             Err(WindowFrameFailure::FrameNotSettable {
                 reason: "window_fullscreen",
                 detail: "Fullscreen window cannot be moved or resized".into(),
+            })
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"maximized","message":"Maximized window cannot be moved or resized; restore it first"}"#
+            ),
+            Err(WindowFrameFailure::FrameNotSettable {
+                reason: "window_maximized",
+                detail: "Maximized window cannot be moved or resized; restore it first".into(),
             })
         );
         assert_eq!(

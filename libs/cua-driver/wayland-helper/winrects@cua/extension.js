@@ -809,7 +809,6 @@ export default class WinRectsExtension extends Extension {
     });
   }
   disable() {
-    for (const cancel of this._pendingMoveResizes ?? []) cancel();
     for (const entry of this._captureClones.values()) {
       GLib.source_remove(entry.timeout);
       entry.clone.destroy();
@@ -1055,157 +1054,59 @@ export default class WinRectsExtension extends Extension {
     window.move_frame(true, x, y);
     return true;
   }
-  MoveResizeAsync([id, pid, x, y, width, height], invocation) {
-    const reply = payload =>
-      invocation.return_value(new GLib.Variant('(s)', [JSON.stringify(payload)]));
+  MoveResize(id, pid, x, y, width, height) {
+    const reply = payload => JSON.stringify(payload);
     const replyFrame = frame => reply({
       ok: true, id, x: frame.x, y: frame.y, w: frame.width, h: frame.height,
     });
     const refuse = (error, message) => reply({ ok: false, error, message });
-    const missing = () => refuse('window_not_found', `Window ${id} is not mapped`);
-    let cleanup;
-    const fail = error => {
-      cleanup?.();
-      invocation.return_dbus_error('org.cua.WinRects.MoveResizeFailed', String(error));
-    };
-    try {
-      if (
-        !Number.isInteger(x) ||
-        !Number.isInteger(y) ||
-        !Number.isInteger(width) ||
-        !Number.isInteger(height) ||
-        width <= 0 ||
-        height <= 0
-      ) {
-        return refuse('invalid_size',
-          'Window coordinates must be integers and width and height must be positive integers');
-      }
-      const window = this._windowForId(id);
-      if (!window) return missing();
-      if (pid > 0) {
-        const actualPid = window.get_pid();
-        if (actualPid !== pid) {
-          return reply({
-            ok: false,
-            error: 'owner_mismatch',
-            actual_pid: actualPid,
-            message: `Window ${id} belongs to pid ${actualPid}, not pid ${pid}`,
-          });
-        }
-      }
-      if (window.is_fullscreen())
-        return refuse('fullscreen', 'Fullscreen window cannot be moved or resized');
-      if (window.minimized)
-        return refuse('minimized', 'Minimized window cannot be moved or resized');
-      const before = window.get_frame_rect();
-      const sameSize = width === before.width && height === before.height;
-      const sameFrame = x === before.x && y === before.y && sameSize;
-      if (sameFrame) return replyFrame(before);
-
-      const wasMaximized =
-        typeof window.is_maximized === 'function'
-          ? Boolean(window.is_maximized())
-          : Boolean(window.get_maximized?.());
-      const wantsResize = !sameSize || wasMaximized;
-      const wantsMove = x !== before.x || y !== before.y || wasMaximized;
-      // Mutter's allows_resize() is always false while maximized.
-      const canResize = wasMaximized
-        ? window.resizeable !== false
-        : typeof window.allows_resize !== 'function' || window.allows_resize();
-      if (wantsResize && !canResize)
-        return refuse('not_resizable', 'Window does not allow resizing');
-      if (wantsMove && typeof window.allows_move === 'function' && !window.allows_move())
-        return refuse('not_movable', 'Window does not allow moving');
-
-      const apply = () => {
-        if (wantsResize) window.move_resize_frame(true, x, y, width, height);
-        else if (wantsMove) window.move_frame(true, x, y);
-        replyFrame(window.get_frame_rect());
-      };
-      if (!wasMaximized) return apply();
-      if (typeof window.is_maximized === 'function') window.unmaximize();
-      else window.unmaximize(Meta.MaximizeFlags.BOTH);
-
-      // Mutter 45–48 can skip a configure matching the still-maximized
-      // frame while the client's restore configure is in flight.
-      const restored = () => {
-        const cur = window.get_frame_rect();
-        return cur.width !== before.width || cur.height !== before.height;
-      };
-      if (!sameSize || restored()) return apply();
-
-      const pending = this._pendingMoveResizes ??= new Set();
-      let sizeId, unmanagedId, timer;
-      const cancel = () => {
-        if (cleanup())
-          invocation.return_dbus_error('org.cua.WinRects.Disabled', 'WinRects extension disabled');
-      };
-      cleanup = () => {
-        if (!pending.delete(cancel)) return false;
-        if (sizeId) window.disconnect(sizeId);
-        if (unmanagedId) window.disconnect(unmanagedId);
-        if (timer) GLib.source_remove(timer);
-        return true;
-      };
-      const stillMaximized = () =>
-        typeof window.is_maximized === 'function'
-          ? Boolean(window.is_maximized())
-          : Boolean(window.get_maximized?.());
-      const resume = () => {
-        if (!pending.has(cancel)) return;
-        try {
-          if (!restored()) return;
-          cleanup();
-          if (this._windowForId(id) !== window || (pid > 0 && window.get_pid() !== pid)) {
-            return invocation.return_dbus_error(
-              'org.cua.WinRects.WindowLost',
-              `Window ${id} is no longer the verified target after unmaximize`,
-            );
-          }
-          if (
-            window.is_fullscreen() ||
-            window.minimized ||
-            stillMaximized() ||
-            (typeof window.allows_resize === 'function' && !window.allows_resize()) ||
-            (typeof window.allows_move === 'function' && !window.allows_move())
-          ) {
-            return invocation.return_dbus_error(
-              'org.cua.WinRects.StateChanged',
-              `Window ${id} changed state while restoring after unmaximize`,
-            );
-          }
-          apply();
-        } catch (error) {
-          fail(error);
-        }
-      };
-      pending.add(cancel);
-      if (typeof window.connect === 'function') {
-        sizeId = window.connect('size-changed', () => resume());
-        unmanagedId = window.connect('unmanaged', () => {
-          if (cleanup()) {
-            invocation.return_dbus_error(
-              'org.cua.WinRects.WindowLost',
-              `Window ${id} closed while restoring after unmaximize`,
-            );
-          }
+    if (
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      return refuse('invalid_size',
+        'Window coordinates must be integers and width and height must be positive integers');
+    }
+    const window = this._windowForId(id);
+    if (!window) return refuse('window_not_found', `Window ${id} is not mapped`);
+    if (pid > 0) {
+      const actualPid = window.get_pid();
+      if (actualPid !== pid) {
+        return reply({
+          ok: false,
+          error: 'owner_mismatch',
+          actual_pid: actualPid,
+          message: `Window ${id} belongs to pid ${actualPid}, not pid ${pid}`,
         });
       }
-      // Do not apply if restoration is still unproven: a late client restore
-      // commit would otherwise shrink the window after readback confirmed it.
-      timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
-        timer = 0;
-        if (cleanup()) {
-          invocation.return_dbus_error(
-            'org.cua.WinRects.RestorePending',
-            `Window ${id} did not restore before MoveResize timeout`,
-          );
-        }
-        return GLib.SOURCE_REMOVE;
-      });
-    } catch (error) {
-      fail(error);
     }
+    if (window.is_fullscreen())
+      return refuse('fullscreen', 'Fullscreen window cannot be moved or resized');
+    if (window.minimized)
+      return refuse('minimized', 'Minimized window cannot be moved or resized');
+    const before = window.get_frame_rect();
+    const sameSize = width === before.width && height === before.height;
+    const sameFrame = x === before.x && y === before.y && sameSize;
+    if (sameFrame) return replyFrame(before);
+    const maximized =
+      typeof window.is_maximized === 'function'
+        ? Boolean(window.is_maximized())
+        : Boolean(window.get_maximized?.());
+    if (maximized)
+      return refuse('maximized', 'Maximized window cannot be moved or resized; restore it first');
+    const wantsResize = !sameSize;
+    const wantsMove = x !== before.x || y !== before.y;
+    if (wantsResize && typeof window.allows_resize === 'function' && !window.allows_resize())
+      return refuse('not_resizable', 'Window does not allow resizing');
+    if (wantsMove && typeof window.allows_move === 'function' && !window.allows_move())
+      return refuse('not_movable', 'Window does not allow moving');
+    if (wantsResize) window.move_resize_frame(true, x, y, width, height);
+    else if (wantsMove) window.move_frame(true, x, y);
+    return replyFrame(window.get_frame_rect());
   }
   MoveCursor(x, y) {
     if (!this._cursor) return;

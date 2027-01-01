@@ -600,14 +600,27 @@ fn mouse_button(b: &str) -> Result<pb::MouseButton, CuaError> {
     })
 }
 
-/// Splits `cmd+c`, `ctrl-shift-s` into keys.
+/// Splits `cmd+c`, `ctrl-shift-s` into keys. A `+` or `-` where a key belongs
+/// is that key: `cmd+-` is cmd and minus, `ctrl++` is ctrl and plus.
 pub fn split_keys(s: &str) -> Vec<String> {
-    s.replace('-', "+")
-        .split('+')
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(str::to_string)
-        .collect()
+    const SEPARATORS: [char; 2] = ['+', '-'];
+    let mut keys = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        let end = match rest.strip_prefix(SEPARATORS) {
+            // Only the end or another separator can follow a key.
+            Some(after) if after.is_empty() || after.trim_start().starts_with(SEPARATORS) => 1,
+            _ => rest.find(SEPARATORS).unwrap_or(rest.len()),
+        };
+        let (key, after) = rest.split_at(end);
+        let key = key.trim();
+        if !key.is_empty() {
+            keys.push(key.to_string());
+        }
+        let after = after.trim_start();
+        rest = after.strip_prefix(SEPARATORS).unwrap_or(after).trim_start();
+    }
+    keys
 }
 
 #[cfg(test)]
@@ -627,6 +640,41 @@ mod tests {
     fn splits_hotkeys() {
         assert_eq!(split_keys("cmd+c"), ["cmd", "c"]);
         assert_eq!(split_keys("ctrl-shift-s"), ["ctrl", "shift", "s"]);
+    }
+
+    #[test]
+    fn plus_and_minus_are_keys_where_a_key_belongs() {
+        for (spec, keys) in [
+            ("cmd+-", &["cmd", "-"][..]),
+            ("cmd--", &["cmd", "-"]),
+            ("ctrl++", &["ctrl", "+"]),
+            ("ctrl-+", &["ctrl", "+"]),
+            ("ctrl+shift++", &["ctrl", "shift", "+"]),
+            ("ctrl+-+shift", &["ctrl", "-", "shift"]),
+            (" cmd + - ", &["cmd", "-"]),
+            ("-", &["-"]),
+            ("+", &["+"]),
+        ] {
+            assert_eq!(split_keys(spec), keys, "{spec:?}");
+            for key in keys {
+                assert!(KeySpec::parse(key).is_ok(), "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stray_separators_add_no_key() {
+        for (spec, keys) in [
+            ("", &[][..]),
+            ("  ", &[]),
+            ("cmd+", &["cmd"]),
+            ("+c", &["c"]),
+            ("cmd++c", &["cmd", "c"]),
+            ("ctrl + shift - s", &["ctrl", "shift", "s"]),
+            ("cmd+é", &["cmd", "é"]),
+        ] {
+            assert_eq!(split_keys(spec), keys, "{spec:?}");
+        }
     }
 
     #[test]

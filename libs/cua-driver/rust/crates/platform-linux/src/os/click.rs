@@ -164,9 +164,8 @@ impl Aim {
     /// The pixel a pixel click was aimed at, beside its answer.
     fn located(&self, sent: Result<DeliveryOutcome, Refusal>) -> Result<DeliveryOutcome, Refusal> {
         match self.target {
-            Target::Pixel { local: (x, y), .. } => {
-                let screen = self.reported_screen.map(rounded);
-                at_pixel(sent, (x as i32, y as i32), screen)
+            Target::Pixel { local, .. } => {
+                at_pixel(sent, rounded(local), self.reported_screen.map(rounded))
             }
             Target::Element { .. } => sent,
         }
@@ -605,20 +604,25 @@ mod tests {
     }
 
     #[test]
-    fn aim_located_reports_desktop_frame_screen_point() {
-        let aim = offset_pixel_aim();
+    fn aim_located_rounds_window_and_desktop_frame_points_consistently() {
+        let mut aim = offset_pixel_aim();
+        aim.target = Target::Pixel {
+            local: (150.5, 100.5),
+            accessible_only: false,
+        };
+        aim.reported_screen = Some((170.5, 140.5));
         let ok = aim
             .located(Ok(in_front(ActionTransport::LinuxLibei)))
             .unwrap();
-        assert_eq!(ok.screen, Some((110.0, 80.0)));
+        assert_eq!(ok.screen, Some((171.0, 141.0)));
 
         let err = aim
             .located(Err(Refusal::background("blocked")))
             .unwrap_err();
         let fault = err.fault().unwrap();
         let at = fault.at.expect("pixel point attached to refusal");
-        assert_eq!(at.window, (10, 20));
-        assert_eq!(at.screen, Some((110, 80)));
+        assert_eq!(at.window, (151, 101));
+        assert_eq!(at.screen, Some((171, 141)));
     }
 
     #[tokio::test]

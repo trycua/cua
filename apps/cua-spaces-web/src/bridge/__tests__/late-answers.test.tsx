@@ -852,6 +852,16 @@ describe("who a Space is shared with", () => {
     await flush();
     expect(store.getSession()?.input.shares).toEqual([ada]);
   });
+
+  it("a list that fails after someone was removed does not hide who the removal answered", async () => {
+    const late = deferred<ShareEntry[]>();
+    const store = new ShareStore(host({ "sharing.list": () => late.promise, "sharing.unshare": async () => [ada] } as unknown as Override), sheetCore);
+    store.open(space, true);
+    await store.send({ type: "remove", who: bob.who });
+    late.reject(new Error("timed out"));
+    await flush();
+    expect(store.getSession()).toMatchObject({ people: { status: "read" }, input: { shares: [ada] } });
+  });
 });
 
 describe("the Volume page", () => {

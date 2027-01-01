@@ -41,7 +41,9 @@ export default function ShareSheet() {
   const roles = v.roles.map((r) => ({ value: r.id, label: r.label }));
   const send = sharing.send.bind(sharing);
   const shared = new Set(v.rows.map((r) => r.who));
-  const offered = choices.teams.filter((t) => !shared.has(`team:${t.id}`));
+  const { people } = session;
+  // Only once the list is read: a team that already has the Space would get the role picked here instead of its own.
+  const offered = people.status === "read" ? choices.teams.filter((t) => !shared.has(`team:${t.id}`)) : [];
   const shareWithTeam = async (id: string) => {
     await send({ type: "set-who", who: `team:${id}` });
     await send({ type: "submit" });
@@ -108,37 +110,53 @@ export default function ShareSheet() {
             </p>
           ) : null}
 
-          <GroupedSection className="mt-4">
-            {v.rows.length === 0 ? (
-              <div className="px-4 py-3 text-[13px] text-muted-foreground" data-share-empty>
-                {v.emptyText}
-              </div>
-            ) : (
-              v.rows.map((row) => (
-                <GroupedRow key={row.who} className="gap-2.5 py-2" data-share-row={row.who} data-role={row.role} data-connected={row.connected || undefined}>
-                  <span
-                    className={cn("size-1.5 shrink-0 rounded-full", row.connected ? "bg-emerald-500" : "bg-muted-foreground/40")}
-                    title={row.connected ? "Connected now" : undefined}
-                  />
-                  <span className="min-w-0 flex-1 truncate text-[13px]">{label(row.who)}</span>
-                  {locked ? (
-                    <span className="text-xs text-muted-foreground">{roles.find((r) => r.value === row.role)?.label ?? row.role}</span>
-                  ) : (
-                    <Select
-                      aria-label={`Role for ${row.who}`}
-                      className="min-w-28"
-                      value={row.role}
-                      options={roles}
-                      onValueChange={(role) => void send({ type: "change-role", who: row.who, role })}
-                    />
-                  )}
-                  <Button size="sm" variant="ghost" disabled={v.busy} onClick={() => void send({ type: "remove", who: row.who })} data-share-remove>
-                    {v.removeLabel}
+          {people.status === "unread" ? null : (
+            <GroupedSection className="mt-4">
+              {people.status === "loading" ? (
+                <div className="px-4 py-3 text-[13px] text-muted-foreground" role="status" data-share-loading>
+                  Loading…
+                </div>
+              ) : people.status === "failed" ? (
+                <div className="flex items-center gap-3 px-4 py-3 text-[13px]" role="alert" data-share-list-error>
+                  <div className="min-w-0 flex-1">
+                    <p>Couldn't load who this Space is shared with.</p>
+                    {people.error ? <p className="mt-0.5 text-xs break-words text-muted-foreground">{people.error}</p> : null}
+                  </div>
+                  <Button size="sm" variant="secondary" onClick={() => sharing.readShares()} data-share-list-retry>
+                    Try again
                   </Button>
-                </GroupedRow>
-              ))
-            )}
-          </GroupedSection>
+                </div>
+              ) : v.rows.length === 0 ? (
+                <div className="px-4 py-3 text-[13px] text-muted-foreground" data-share-empty>
+                  {v.emptyText}
+                </div>
+              ) : (
+                v.rows.map((row) => (
+                  <GroupedRow key={row.who} className="gap-2.5 py-2" data-share-row={row.who} data-role={row.role} data-connected={row.connected || undefined}>
+                    <span
+                      className={cn("size-1.5 shrink-0 rounded-full", row.connected ? "bg-emerald-500" : "bg-muted-foreground/40")}
+                      title={row.connected ? "Connected now" : undefined}
+                    />
+                    <span className="min-w-0 flex-1 truncate text-[13px]">{label(row.who)}</span>
+                    {locked ? (
+                      <span className="text-xs text-muted-foreground">{roles.find((r) => r.value === row.role)?.label ?? row.role}</span>
+                    ) : (
+                      <Select
+                        aria-label={`Role for ${row.who}`}
+                        className="min-w-28"
+                        value={row.role}
+                        options={roles}
+                        onValueChange={(role) => void send({ type: "change-role", who: row.who, role })}
+                      />
+                    )}
+                    <Button size="sm" variant="ghost" disabled={v.busy} onClick={() => void send({ type: "remove", who: row.who })} data-share-remove>
+                      {v.removeLabel}
+                    </Button>
+                  </GroupedRow>
+                ))
+              )}
+            </GroupedSection>
+          )}
           <UpsellPrompt surface="share" active={v.rows.some((r) => !r.who.startsWith("team:"))} className="mt-3" />
           {v.error ? (
             <p className="mt-2 text-[13px] text-destructive" data-share-error>

@@ -132,6 +132,10 @@ impl Fronted {
         Ok(self.worker.validate(read)?)
     }
 
+    pub(crate) fn validate(&self, read: impl FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.worker.validate(read)
+    }
+
     /// Input may still be on its way to the target: handing the front back
     /// would send the unread rest to another window (#4477).
     pub(crate) fn stay(&self, why: &'static str) {

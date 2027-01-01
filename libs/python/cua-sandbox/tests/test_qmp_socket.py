@@ -60,22 +60,32 @@ class QmpServer:
             # A client that leaves with unread data resets the connection.
             with suppress(ConnectionError), conn, conn.makefile("rwb") as stream:
 
-                def send(message: dict) -> None:
+                def send(message: dict, *, echo_id: dict | None = None) -> None:
+                    # QEMU repeats the id of every command it could parse.
+                    if echo_id is not None and "id" in echo_id:
+                        message = {**message, "id": echo_id["id"]}
                     stream.write(json.dumps(message).encode() + b"\r\n")
                     stream.flush()
 
                 send(GREETING)
                 while line := stream.readline():
                     requests.append(json.loads(line))
-                    command = requests[-1]["execute"]
+                    request = requests[-1]
+                    command = request["execute"]
                     if len(requests) == 1 and command != "qmp_capabilities":
-                        send({"error": {"class": "CommandNotFound", "desc": "negotiate first"}})
+                        send(
+                            {"error": {"class": "CommandNotFound", "desc": "negotiate first"}},
+                            echo_id=request,
+                        )
                     elif command == "bad":
-                        send({"error": {"class": "GenericError", "desc": "no"}})
+                        send({"error": {"class": "GenericError", "desc": "no"}}, echo_id=request)
                     else:
                         if command == "query-status":
                             send({"event": "RESUME"})
-                        send({"return": {"status": "running"} if command == "query-status" else {}})
+                        send(
+                            {"return": {"status": "running"} if command == "query-status" else {}},
+                            echo_id=request,
+                        )
             self.closed.release()
 
     def close(self) -> None:
@@ -471,7 +481,7 @@ async def test_the_transport_speaks_qmp_over_the_socket(vm, by):
     }[by]()
     await transport.connect()
     # The event before the reply is skipped.
-    assert await transport._execute("query-status") == {"return": {"status": "running"}}
+    assert (await transport._execute("query-status"))["return"] == {"status": "running"}
     with pytest.raises(RuntimeError, match="QMP error"):
         await transport._execute("bad")
     await transport.send("hotkey", keys=["ctrl", "c"])

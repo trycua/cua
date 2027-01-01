@@ -21,6 +21,7 @@ class QmpServer:
         self.hold: set[str] = set()
         self.held: list[dict] = []
         self.refuse: set[str] = set()
+        self.resets = 0
         self.screen = (1, 1)
         self.closed = asyncio.Event()
         self.writer: asyncio.StreamWriter | None = None
@@ -29,6 +30,10 @@ class QmpServer:
         self.writer = writer
         writer.write(b'{"QMP": {"version": {}}}\n')
         while line := await reader.readline():
+            if line == b"\xff\n":  # forces QEMU's parser into a known state
+                self.resets += 1
+                self.send(PARSE_ERROR)
+                continue
             command = json.loads(line)
             self.received.append(command)
             name = command["execute"]
@@ -82,6 +87,103 @@ async def test_a_late_reply_does_not_answer_the_next_command(server, qmp):
 
     server.send(server.held[0])
     assert (await qmp._execute("next"))["return"] == {"command": "next"}
+
+
+PARSE_ERROR = {"error": {"class": "GenericError", "desc": "JSON parse error"}}
+
+
+async def _in_flight(server, qmp, name: str) -> asyncio.Task:
+    """Send command ``name``, whose reply goes to ``server.held``."""
+    server.hold.add(name)
+    count = len(server.held)
+    task = asyncio.create_task(qmp._execute(name))
+    async with asyncio.timeout(10):
+        while len(server.held) == count:
+            await asyncio.sleep(0.01)
+    return task
+
+
+@pytest.mark.parametrize(
+    "stray",
+    [
+        {"return": {"stray": True}},
+        {"return": {"stray": True}, "id": None},
+        {**PARSE_ERROR, "id": None},
+        {"return": {"stray": True}, "id": "another"},
+        {**PARSE_ERROR, "id": "another"},
+        {"event": "RESUME"},
+        {"event": "JOB", "error": "an event all the same"},
+    ],
+    ids=str,
+)
+async def test_a_frame_that_is_not_the_reply_is_skipped(server, qmp, stray):
+    waiting = await _in_flight(server, qmp, "slow")
+    server.send(stray)
+    server.send(server.held[0])
+    async with asyncio.timeout(10):
+        assert (await waiting)["return"] == {"command": "slow"}
+
+
+async def test_an_error_without_an_id_fails_the_command_at_once(server, qmp):
+    # QEMU has no id to repeat when it cannot parse the request.
+    waiting = await _in_flight(server, qmp, "bad")
+    server.send(PARSE_ERROR)
+    async with asyncio.timeout(10):
+        with pytest.raises(RuntimeError, match="JSON parse error"):
+            await waiting
+
+
+async def test_trailing_errors_without_an_id_do_not_answer_the_next_command(server, qmp):
+    waiting = await _in_flight(server, qmp, "bad")
+    for _ in range(4):
+        server.send(PARSE_ERROR)
+    async with asyncio.timeout(10):
+        with pytest.raises(RuntimeError, match="JSON parse error"):
+            await waiting
+        assert (await qmp._execute("next"))["return"] == {"command": "next"}
+        assert (await qmp._execute("after"))["return"] == {"command": "after"}
+    # One sync, on the same connection.
+    assert [c["execute"] for c in server.received] == ["bad", "query-version", "next", "after"]
+    assert server.resets == 1
+
+
+async def test_a_late_error_without_an_id_does_not_answer_the_next_command(server, qmp):
+    cancelled = await _in_flight(server, qmp, "slow")
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    server.send(PARSE_ERROR)
+    async with asyncio.timeout(10):
+        assert (await qmp._execute("next"))["return"] == {"command": "next"}
+
+
+async def test_an_error_with_the_id_needs_no_sync(server, qmp):
+    server.refuse.add("bad")
+    with pytest.raises(RuntimeError, match="refused"):
+        await qmp._execute("bad")
+    await qmp._execute("next")
+    assert [c["execute"] for c in server.received] == ["bad", "next"]
+    assert server.resets == 0
+
+
+async def test_an_error_without_an_id_after_a_sync_fails_the_command(server, qmp):
+    waiting = await _in_flight(server, qmp, "bad")
+    server.send(PARSE_ERROR)
+    with pytest.raises(RuntimeError, match="JSON parse error"):
+        await waiting
+    waiting = await _in_flight(server, qmp, "worse")
+    server.send(PARSE_ERROR)
+    async with asyncio.timeout(10):
+        with pytest.raises(RuntimeError, match="JSON parse error"):
+            await waiting
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+async def test_a_number_json_lacks_is_refused_and_not_sent(server, qmp, value):
+    with pytest.raises(ValueError, match="JSON"):
+        await qmp._execute("bad", {"value": value})
+    await qmp._execute("next")
+    assert [c["execute"] for c in server.received] == ["next"]
 
 
 async def test_concurrent_commands_get_their_own_replies(qmp):

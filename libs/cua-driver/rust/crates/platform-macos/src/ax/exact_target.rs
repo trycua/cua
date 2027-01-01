@@ -40,6 +40,7 @@ pub(crate) const GATE_PHASE_INIT: u8 = 0;
 pub(crate) const GATE_PHASE_AX: u8 = 1;
 pub(crate) const GATE_PHASE_WINDOWSERVER: u8 = 2;
 pub(crate) const GATE_PHASE_SESSION_LOCK: u8 = 3;
+pub(crate) const GATE_PHASE_PANEL_SERVICE: u8 = 4;
 
 const DEFAULT_SCREEN_LOCK_BOUND: Duration = Duration::from_millis(5_000);
 const DEGRADED_SCREEN_LOCK_BOUND: Duration = Duration::from_millis(1_000);

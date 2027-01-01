@@ -13,7 +13,7 @@ use crate::{
         exact_target::{
             assemble_background_facts, ax_frame_matches_bounds, gather_ax_background_facts_within,
             in_parentless_menu, AxGatherOutcome, AxWindowId, GATE_PHASE_AX, GATE_PHASE_INIT,
-            GATE_PHASE_SESSION_LOCK, GATE_PHASE_WINDOWSERVER,
+            GATE_PHASE_PANEL_SERVICE, GATE_PHASE_SESSION_LOCK, GATE_PHASE_WINDOWSERVER,
         },
         responsiveness::{AxIpcStop, MIN_UNRESPONSIVE_TIMEOUT_SECONDS},
         snapshot::RetainedElement,
@@ -287,7 +287,7 @@ impl Asked {
                 self.judge(facts, probe, menu_open)
             });
         if let Some(stop) = probe.label(&facts) {
-            tracing::debug!(self.pid, self.window_id, stop, "the gate ran out of time");
+            tracing::warn!(self.pid, self.window_id, stop, "the gate ran out of time");
         }
         let ran = Ran {
             gathers: report.gathers.into(),
@@ -423,6 +423,12 @@ impl Asked {
     ) -> (Result<Admitted, Refused>, Ran) {
         let call_started = Instant::now();
         if hard_limit.is_zero() {
+            tracing::warn!(
+                self.pid,
+                self.window_id,
+                stop = Stalled::WindowServer.label(),
+                "the gate started with no remaining budget"
+            );
             let refused = Refused {
                 refusal: self.refused(timed_out(Stalled::WindowServer)),
                 facts: None,
@@ -436,7 +442,7 @@ impl Asked {
         });
         let (answer, mut ran) = decided.await.unwrap_or_else(|(stalled, probe)| {
             let stop = stalled.label();
-            tracing::debug!(self.pid, self.window_id, stop, "the gate never answered");
+            tracing::warn!(self.pid, self.window_id, stop, "the gate never answered");
             let refused = Refused {
                 refusal: self.refused(timed_out(stalled)),
                 facts: None,
@@ -475,7 +481,7 @@ impl Asked {
             after_token: (u64, u64),
         }
         enum SpeculativeWork {
-            FrameTimedOut { frame_ms: u64 },
+            FrameTimedOut { frame_ms: u64, stalled: Stalled },
             FrameMissed { frame_ms: u64 },
             Evaluated(Box<SpeculativeEvaluated>),
         }
@@ -513,17 +519,20 @@ impl Asked {
                 .phase
                 .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
             let frame_started = Instant::now();
-            let resolved =
-                px_frame::try_resolve_frame_without_capture_within(&worker_desc, hard_deadline);
+            let resolved = px_frame::try_resolve_frame_without_capture_within(
+                &worker_desc,
+                hard_deadline,
+                Some(&probe.phase),
+            );
             let frame_ms = frame_started.elapsed().as_millis() as u64;
             let (frame, source) = match resolved {
-                crate::event_cache::Bounded::TimedOut => {
-                    return SpeculativeWork::FrameTimedOut { frame_ms };
+                px_frame::FrameWithoutCapture::TimedOut(stalled) => {
+                    return SpeculativeWork::FrameTimedOut { frame_ms, stalled };
                 }
-                crate::event_cache::Bounded::Ready(None) => {
+                px_frame::FrameWithoutCapture::NeedsCapture => {
                     return SpeculativeWork::FrameMissed { frame_ms };
                 }
-                crate::event_cache::Bounded::Ready(Some(resolved)) => resolved,
+                px_frame::FrameWithoutCapture::Ready(frame, source) => (frame, source),
             };
             if probe.cancelled() || Instant::now() >= coop_deadline {
                 return SpeculativeWork::FrameMissed { frame_ms };
@@ -595,7 +604,7 @@ impl Asked {
                     eval.outcome.ipc_stop == Some(AxIpcStop::Timeout),
                     eval.outcome.lock_probe_timed_out,
                 );
-                tracing::debug!(
+                tracing::warn!(
                     self.pid,
                     self.window_id,
                     stop = stalled.label(),
@@ -610,15 +619,15 @@ impl Asked {
                     1,
                 )
             }
-            Ok(SpeculativeWork::FrameTimedOut { frame_ms }) => {
-                make_timeout(Stalled::WindowServer, frame_ms, wall_ms, 0, 0, 0)
+            Ok(SpeculativeWork::FrameTimedOut { frame_ms, stalled }) => {
+                make_timeout(stalled, frame_ms, wall_ms, 0, 0, 0)
             }
             Ok(SpeculativeWork::FrameMissed { frame_ms }) if budget_exhausted => {
                 make_timeout(Stalled::WindowServer, frame_ms, wall_ms, 0, 0, 0)
             }
             Ok(_) => SpeculativeClickOutcome::Fallback,
             Err((stalled, probe)) => {
-                tracing::debug!(
+                tracing::warn!(
                     self.pid,
                     self.window_id,
                     stop = stalled.label(),
@@ -696,7 +705,7 @@ impl Asked {
         now: Instant,
     ) -> Result<(T, Early), Refusal> {
         let timeout_refusal = |stalled: Stalled| {
-            tracing::debug!(
+            tracing::warn!(
                 self.pid,
                 self.window_id,
                 stop = stalled.label(),
@@ -765,7 +774,7 @@ impl Asked {
         let coop_deadline = early_started + COOPERATIVE_BUDGET;
         if remaining_hard.is_zero() || now >= coop_deadline {
             let stop = zero_stalled.label();
-            tracing::debug!(
+            tracing::warn!(
                 self.pid,
                 self.window_id,
                 stop,
@@ -849,7 +858,14 @@ impl Asked {
         ] {
             steps.put(step, value);
         }
-        let admitted = admitted.map_err(Refused::refusal)?;
+        let admitted = match admitted {
+            Ok(admitted) => admitted,
+            Err(refused) => {
+                let refusal = refused.refusal();
+                steps.set_stop(refusal_stop(&refusal));
+                return Err(refusal);
+            }
+        };
         if admitted.retried {
             snapshot.invalidate_after_mutation();
         }
@@ -942,6 +958,8 @@ pub(super) enum Stalled {
     App,
     LockProbe,
     WindowServer,
+    /// The Open/Save panel-service check did not answer in time.
+    PanelService,
     /// The worker panicked.
     Worker,
 }
@@ -952,6 +970,7 @@ impl Stalled {
             GATE_PHASE_AX => Self::App,
             GATE_PHASE_WINDOWSERVER => Self::WindowServer,
             GATE_PHASE_SESSION_LOCK => Self::LockProbe,
+            GATE_PHASE_PANEL_SERVICE => Self::PanelService,
             GATE_PHASE_INIT => Self::Init,
             _ => Self::WindowServer,
         }
@@ -965,12 +984,13 @@ impl Stalled {
         Self::at_phase(phase)
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Init => "hard_timeout_init",
             Self::App => "hard_timeout_ax",
             Self::LockProbe => "hard_timeout_lock",
             Self::WindowServer | Self::Worker => "hard_timeout_ws",
+            Self::PanelService => "hard_timeout_panel",
         }
     }
 }
@@ -1050,45 +1070,70 @@ pub(super) fn stalled_refusal(pid: i32, window_id: u32, stalled: Stalled) -> Ref
     gate_refusal(pid, window_id, timed_out(stalled))
 }
 
+const INIT_TIMEOUT_DETAIL: &str = "background gate startup did not finish in time";
+const APP_TIMEOUT_DETAIL: &str = "the app did not answer the accessibility check in time";
+const LOCK_PROBE_TIMEOUT_DETAIL: &str =
+    "the session did not say in time whether the screen is locked";
+const WINDOWSERVER_TIMEOUT_DETAIL: &str = "WindowServer did not describe the window in time";
+const PANEL_SERVICE_TIMEOUT_DETAIL: &str =
+    "the Open/Save panel service check did not finish in time";
+const WORKER_TIMEOUT_DETAIL: &str = "the background check ended early";
+
+/// Stable stop label for a refusal, used to log even sub-second refusals on stderr.
+pub(super) fn refusal_stop(refusal: &Refusal) -> &'static str {
+    let Some(fault) = refusal.fault() else {
+        return "stale_observation";
+    };
+    match fault.reason {
+        Some(WINDOWSERVER_BUSY) => match fault.detail.as_ref() {
+            PANEL_SERVICE_TIMEOUT_DETAIL => Stalled::PanelService.label(),
+            INIT_TIMEOUT_DETAIL => Stalled::Init.label(),
+            LOCK_PROBE_TIMEOUT_DETAIL => Stalled::LockProbe.label(),
+            WINDOWSERVER_TIMEOUT_DETAIL | WORKER_TIMEOUT_DETAIL => Stalled::WindowServer.label(),
+            _ => WINDOWSERVER_BUSY,
+        },
+        Some(refusal_codes::APP_UNRESPONSIVE) if fault.detail.as_ref() == APP_TIMEOUT_DETAIL => {
+            Stalled::App.label()
+        }
+        Some(reason) => reason,
+        None => fault.code.as_str(),
+    }
+}
+
 /// Fail-closed refusal when a pixel-frame lookup reaches the gate's hard
 /// deadline or gives up on WindowServer by itself. The window's `pid` may be
 /// unknown.
 pub(crate) fn windowserver_timeout_refusal(pid: impl Into<Option<i32>>, window_id: u32) -> Refusal {
+    px_frame_timeout_refusal(pid, window_id, Stalled::WindowServer)
+}
+
+/// Fail-closed refusal for a timed-out pixel-frame lookup, attributed to the
+/// specific [`Stalled`] stage that did not answer.
+pub(super) fn px_frame_timeout_refusal(
+    pid: impl Into<Option<i32>>,
+    window_id: u32,
+    stalled: Stalled,
+) -> Refusal {
     let pid = pid.into();
-    tracing::debug!(
+    tracing::warn!(
         pid,
         window_id,
-        stop = Stalled::WindowServer.label(),
+        stop = stalled.label(),
         "window frame lookup timed out"
     );
-    gate_refusal(
-        pid.unwrap_or_default(),
-        window_id,
-        timed_out(Stalled::WindowServer),
-    )
-    .target(pid.map(|pid| pid as u32), u64::from(window_id))
+    gate_refusal(pid.unwrap_or_default(), window_id, timed_out(stalled))
+        .target(pid.map(|pid| pid as u32), u64::from(window_id))
 }
 
 /// Facts that never came prove nothing about the window, so nothing is advised.
 fn timed_out(stalled: Stalled) -> BackgroundRefusal {
     let (code, reason) = match stalled {
-        Stalled::Init => (
-            WINDOWSERVER_BUSY,
-            "background gate startup did not finish in time",
-        ),
-        Stalled::App => (
-            refusal_codes::APP_UNRESPONSIVE,
-            "the app did not answer the accessibility check in time",
-        ),
-        Stalled::LockProbe => (
-            WINDOWSERVER_BUSY,
-            "the session did not say in time whether the screen is locked",
-        ),
-        Stalled::WindowServer => (
-            WINDOWSERVER_BUSY,
-            "WindowServer did not describe the window in time",
-        ),
-        Stalled::Worker => (WINDOWSERVER_BUSY, "the background check ended early"),
+        Stalled::Init => (WINDOWSERVER_BUSY, INIT_TIMEOUT_DETAIL),
+        Stalled::App => (refusal_codes::APP_UNRESPONSIVE, APP_TIMEOUT_DETAIL),
+        Stalled::LockProbe => (WINDOWSERVER_BUSY, LOCK_PROBE_TIMEOUT_DETAIL),
+        Stalled::WindowServer => (WINDOWSERVER_BUSY, WINDOWSERVER_TIMEOUT_DETAIL),
+        Stalled::PanelService => (WINDOWSERVER_BUSY, PANEL_SERVICE_TIMEOUT_DETAIL),
+        Stalled::Worker => (WINDOWSERVER_BUSY, WORKER_TIMEOUT_DETAIL),
     };
     BackgroundRefusal {
         code,
@@ -1867,6 +1912,50 @@ mod tests {
         ));
         assert_eq!(locked_refusal.code, WINDOWSERVER_BUSY);
         assert_eq!(probe.label(&locked_missing), Some("hard_timeout_ws"));
+    }
+
+    #[tokio::test]
+    async fn panel_service_timeout_emits_hard_timeout_panel_not_windowserver_label() {
+        assert_eq!(Stalled::PanelService.label(), "hard_timeout_panel");
+        assert_ne!(
+            Stalled::PanelService.label(),
+            Stalled::WindowServer.label(),
+            "panel timeout must not reuse the WindowServer-describe label"
+        );
+        assert_eq!(
+            Stalled::at_phase(GATE_PHASE_PANEL_SERVICE),
+            Stalled::PanelService
+        );
+
+        let stalled = within(Duration::from_millis(20), |probe: &Arc<Probe>| {
+            probe.unresponsive.store(true, Ordering::Release);
+            probe
+                .phase
+                .store(GATE_PHASE_PANEL_SERVICE, Ordering::Release);
+            while !probe.cancelled() {
+                std::thread::yield_now();
+            }
+        })
+        .await
+        .expect_err("must time out in panel-service phase");
+        assert_eq!(stalled, Stalled::PanelService);
+        assert_eq!(stalled.label(), "hard_timeout_panel");
+
+        let bg = timed_out(Stalled::PanelService);
+        assert_eq!(bg.code, WINDOWSERVER_BUSY);
+        assert!(bg.advice.is_none());
+        assert_ne!(bg.reason, WINDOWSERVER_TIMEOUT_DETAIL);
+        assert!(bg.reason.contains("Open/Save panel service"));
+
+        let refusal = px_frame_timeout_refusal(42, 7, Stalled::PanelService);
+        assert_eq!(refusal.code(), "facility_unavailable");
+        assert_eq!(refusal.fault().unwrap().reason, Some(WINDOWSERVER_BUSY));
+        assert_eq!(refusal_stop(&refusal), "hard_timeout_panel");
+        assert!(!refusal
+            .fault()
+            .unwrap()
+            .detail
+            .contains("WindowServer did not describe the window in time"));
     }
 
     #[tokio::test]

@@ -61,8 +61,14 @@ function playgroundReducer(state: PlaygroundState, action: PlaygroundAction): Pl
       return { ...state, chats: [...merged, ...current.values()] };
     }
 
-    case 'ADD_CHAT':
-      return { ...state, chats: [...state.chats, action.payload] };
+    case 'ADD_CHAT': {
+      // A list that arrived while the chat was being saved can already contain it
+      const added = action.payload;
+      const known = state.chats.find((chat) => chat.id === added.id);
+      if (!known) return { ...state, chats: [...state.chats, added] };
+      if (known.messages?.length) return state;
+      return { ...state, chats: state.chats.map((chat) => (chat === known ? added : chat)) };
+    }
 
     case 'UPDATE_CHAT': {
       const updatedChats = state.chats.map((chat) =>

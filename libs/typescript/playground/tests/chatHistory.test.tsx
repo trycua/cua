@@ -8,6 +8,7 @@ vi.mock('lottie-react', () => ({ default: () => null }));
 
 import { createLocalAdapter } from '../src/adapters/local';
 import type { ComputerInfo, PlaygroundAdapters } from '../src/adapters/types';
+import { ChatContent } from '../src/components/composed/ChatContent';
 import { ChatList } from '../src/components/composed/ChatList';
 import { ComputerList } from '../src/components/composed/ComputerList';
 import { ChatSidebar } from '../src/components/composed/ChatSidebar';
@@ -66,6 +67,11 @@ function ActiveChat() {
       <Probe />
     </ChatProvider>
   ) : null;
+}
+
+function PlaygroundProbe() {
+  playground = usePlayground();
+  return null;
 }
 
 type Overrides = { [K in keyof PlaygroundAdapters]?: Partial<PlaygroundAdapters[K]> };
@@ -300,6 +306,71 @@ describe('chats that arrive late', () => {
       ['new', 2],
     ]);
   });
+
+  it.each([
+    ['without messages', (c: Chat): Chat => ({ ...c, messages: [] })],
+    ['with messages', (c: Chat): Chat => ({ ...c, messages: [...c.messages] })],
+  ])(
+    'do not hide the first message of a chat that is still being saved (listed %s)',
+    async (_name, list) => {
+      let finish!: (chats: Chat[]) => void;
+      const chatsPromise = new Promise<Chat[]>((resolve) => (finish = resolve));
+      let stored!: Chat;
+      let finishSave!: () => void;
+      const saveMessages = vi.fn(async () => {});
+      const adapters = makeAdapters([], {
+        persistence: {
+          // The server has stored the new chat, but its answer is still on the way
+          saveChat: vi
+            .fn(async (c: Chat) => c)
+            .mockImplementationOnce((c) => {
+              stored = c;
+              return new Promise((resolve) => (finishSave = () => resolve(c)));
+            }),
+          loadChat: async () => stored,
+          saveMessages,
+        },
+      });
+      fetchMock.mockImplementation(async () => new Response(JSON.stringify({ output: [reply] })));
+      await render(
+        <PlaygroundProvider adapters={adapters} initialChats={[]}>
+          <DeferredChatsLoader chatsPromise={chatsPromise} />
+          <PlaygroundContent
+            renderChatContent={({ shouldAutoSendFirstMessage, onAutoSendComplete }) => (
+              <>
+                <Probe />
+                <ChatContent
+                  shouldAutoSendFirstMessage={shouldAutoSendFirstMessage}
+                  onAutoSendComplete={onAutoSendComplete}
+                />
+              </>
+            )}
+          />
+          <PlaygroundProbe />
+        </PlaygroundProvider>
+      );
+      await typeAndSubmit('open the calculator');
+      await act(async () => finish([chat('old'), list(stored)]));
+      await act(async () => finishSave());
+
+      expect(playground.state.chats.map((c) => c.id)).toEqual(['old', stored.id]);
+      const requests = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/responses'));
+      expect(requests).toHaveLength(1);
+      expect(JSON.parse(String(requests[0][1]?.body)).input).toEqual([user('open the calculator')]);
+      expect(saveMessages).toHaveBeenLastCalledWith(stored.id, [
+        user('open the calculator'),
+        reply,
+      ]);
+
+      await send('and close it');
+      expect(saveMessages).toHaveBeenLastCalledWith(stored.id, [
+        user('open the calculator'),
+        reply,
+        user('and close it'),
+        reply,
+      ]);
+    }
+  );
 
   it('are kept when they arrive before the computers', async () => {
     let finish!: (computers: ComputerInfo[]) => void;

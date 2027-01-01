@@ -9,8 +9,8 @@
 //! 1. A Space is made from the parent layer's checkpoint (or, for the first
 //!    layer, from the Cua image its `FROM` maps to).
 //! 2. The layer's instructions run in it as root through cua-spacesd
-//!    (`RUN` in a shell, `COPY` of context files, `ENV`/`WORKDIR`/`USER`
-//!    tracked as image configuration).
+//!    (`RUN` in a shell, `COPY` of context files, `WORKDIR` making its
+//!    directory, `ENV`/`WORKDIR`/`USER` tracked as image configuration).
 //! 3. The Space is checkpointed as `modal-<spec hash>` and deleted.
 //!
 //! A sandbox started from the image is a fork of that checkpoint. Builds are
@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// Bump to invalidate every cached layer when the build logic changes.
-pub const RECIPE_VERSION: u32 = 5;
+pub const RECIPE_VERSION: u32 = 6;
 
 pub type BuildFuture = Shared<BoxFuture<'static, Result<Arc<Built>, String>>>;
 
@@ -794,7 +794,10 @@ impl Modal {
             || plain_distro
             || instrs
                 .iter()
-                .any(|i| matches!(i, Instr::Run(_) | Instr::Copy(_)));
+                .any(|i| matches!(i, Instr::Run(_) | Instr::Copy(_)))
+            // `Image.workdir` is a layer of its own. `FROM scratch` has
+            // nothing to make the directory with.
+            || (source.is_some() && instrs.iter().any(|i| matches!(i, Instr::Workdir(_))));
         let mut envs: BTreeMap<String, String> = state.env.clone();
         let mut args: BTreeMap<String, String> = BTreeMap::new();
         let mut declared: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -900,18 +903,7 @@ impl Modal {
                             format!("{}/{}", workdir.trim_end_matches('/'), w)
                         };
                         if let Some(sp) = &space {
-                            sp.run(
-                                &[
-                                    "/bin/sh".into(),
-                                    "-c".into(),
-                                    format!("mkdir -p -- '{}'", workdir.replace('\'', "'\\''")),
-                                ],
-                                &BTreeMap::new(),
-                                "/",
-                                "root",
-                                log,
-                            )
-                            .await?;
+                            sp.make_workdir(&workdir, &user, log).await?;
                         }
                     }
                     Instr::User(u) => {
@@ -1076,10 +1068,38 @@ fn argv_of(e: &Exec, shell: &[String]) -> Vec<String> {
     }
 }
 
-/// Puts the files of a `COPY` in place: `$1` the uploaded tar, `$2` the
-/// destination, `$3` the owner and `$4` the mode (or empty), `$5` the name of
-/// the one file that may land at the destination itself (else empty), `$6` not
-/// empty when a directory was copied. Runs as root.
+/// What [`WORKDIR_SCRIPT`] and [`COPY_SCRIPT`] begin with: takes the owner (or
+/// empty) off the arguments and defines `make_dir`, which makes a directory and
+/// those on the way to it. The ones it makes get the owner; one that is there
+/// already, such as `/etc`, keeps its own.
+const MAKE_DIR: &str = r#"
+set -e
+umask 022
+owner="$1"; shift
+# Without a group: the user's own, or the one of the same number.
+case "$owner" in
+  ''|*:*) ;;
+  *[!0-9]*) owner="$owner:";;
+  *) owner="$owner:$owner";;
+esac
+make_dir() {
+  if [ -d "$1" ]; then return 0; fi
+  make_dir "$(dirname -- "$1")"
+  # `new/..` is there once `new` is.
+  if [ -d "$1" ]; then return 0; fi
+  mkdir -- "$1"
+  if [ -n "$owner" ]; then chown -h -- "$owner" "$1"; fi
+}
+"#;
+
+/// Makes the directory `$1` of a `WORKDIR`, after [`MAKE_DIR`]. Runs as root;
+/// as in Docker, the owner is the `USER` in force.
+const WORKDIR_SCRIPT: &str = r#"make_dir "$1""#;
+
+/// Puts the files of a `COPY` in place, after [`MAKE_DIR`]: `$1` their tar,
+/// `$2` the destination, `$3` the mode (or empty), `$4` the name of the one
+/// file that may land at the destination itself (else empty), `$5` not empty
+/// when a directory was copied. Runs as root.
 ///
 /// The owner and mode are for what is copied. They are set on the unpacked
 /// files before those are put in place, so a directory that is there already
@@ -1088,30 +1108,15 @@ fn argv_of(e: &Exec, shell: &[String]) -> Vec<String> {
 /// file is replaced, not written through; a link to a directory (`/bin`) stays
 /// and is copied into.
 const COPY_SCRIPT: &str = r#"
-set -e
-tar="$1"; dest="$2"; owner="$3"; mode="$4"; name="$5"; dir="$6"
+tar="$1"; dest="$2"; mode="$3"; name="$4"; dir="$5"
 tmp=$(mktemp -d /tmp/.cua-copy.XXXXXX)
 trap 'rm -rf "$tmp" "$tar"' EXIT
-umask 022
 new="$tmp/new"
 mkdir "$new"
 tar -xpof "$tar" -C "$new"
 rm -f "$tar"
-# Without a group: the user's own, or the one of the same number.
-case "$owner" in
-  ''|*:*) ;;
-  *[!0-9]*) owner="$owner:";;
-  *) owner="$owner:$owner";;
-esac
 if [ -n "$owner" ]; then chown -R -- "$owner" "$new"; fi
 if [ -n "$mode" ]; then find "$new" -mindepth 1 -exec chmod -- "$mode" {} +; fi
-make_dir() {
-  if [ -d "$1" ]; then return 0; fi
-  make_dir "$(dirname -- "$1")"
-  if [ -d "$1" ]; then return 0; fi
-  mkdir -- "$1"
-  if [ -n "$owner" ]; then chown -- "$owner" "$1"; fi
-}
 place() {
   if [ -d "$1" ] && [ -d "$2" ]; then
     for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
@@ -1136,6 +1141,37 @@ else
   if [ -n "$dir" ] && [ -n "$mode" ]; then chmod -- "$mode" "$dest"; fi
 fi
 "#;
+
+/// `c` with its variables expanded and its destination absolute.
+fn resolved(
+    c: &dockerfile::Copy,
+    scope: &BTreeMap<String, String>,
+    workdir: &str,
+) -> dockerfile::Copy {
+    let expand = |v: &String| dockerfile::expand(v, scope);
+    let mut dest = expand(&c.dest);
+    if !dest.starts_with('/') {
+        dest = format!("{}/{dest}", workdir.trim_end_matches('/'));
+    }
+    dockerfile::Copy {
+        add: c.add,
+        from: c.from.clone(),
+        chown: c.chown.as_ref().map(expand),
+        chmod: c.chmod.as_ref().map(expand),
+        sources: c.sources.iter().map(expand).collect(),
+        dest,
+    }
+}
+
+/// Whether what is copied goes into the destination, never to its very path.
+fn into_dir(c: &dockerfile::Copy) -> bool {
+    c.sources.len() > 1 || matches!(c.dest.rsplit('/').next(), Some("" | "." | ".."))
+}
+
+/// A path for the files of a `COPY` in the build Space, until they are placed.
+fn staging_path() -> String {
+    format!("/tmp/.cua-copy-{:016x}.tar", rand::random::<u64>())
+}
 
 /// A file to copy: its path below the destination, its SHA-256 and its mode.
 type CopyFile = (String, String, u32);
@@ -1206,6 +1242,48 @@ impl BuildSpace {
                 None => return Err("the build process vanished".into()),
             }
         }
+    }
+
+    /// Runs `script` as root, after [`MAKE_DIR`] for `owner`.
+    async fn run_owned<const N: usize>(
+        &self,
+        script: &str,
+        owner: &str,
+        args: [&str; N],
+        log: &Arc<BuildLog>,
+    ) -> Result<(), String> {
+        let script = format!("{MAKE_DIR}{script}");
+        let mut argv = ["/bin/sh", "-c", &script, "sh", owner]
+            .map(String::from)
+            .to_vec();
+        argv.extend(args.map(String::from));
+        self.run(&argv, &BTreeMap::new(), "/", "root", log).await
+    }
+
+    /// Makes the directory of a `WORKDIR`, for `user` (empty: root).
+    async fn make_workdir(&self, dir: &str, user: &str, log: &Arc<BuildLog>) -> Result<(), String> {
+        self.run_owned(WORKDIR_SCRIPT, user, [dir], log)
+            .await
+            .map_err(|code| format!("WORKDIR {dir} failed ({code})\n{}", log.tail()))
+    }
+
+    /// Puts the files in `tar`, a path in the Space, where the [`resolved`]
+    /// `c` says, with its owner and mode. See [`COPY_SCRIPT`] for `name`.
+    async fn place(
+        &self,
+        tar: &str,
+        c: &dockerfile::Copy,
+        name: &str,
+        copies_dir: bool,
+        log: &Arc<BuildLog>,
+    ) -> Result<(), String> {
+        let dest = &c.dest;
+        let owner = c.chown.as_deref().unwrap_or_default();
+        let mode = c.chmod.as_deref().unwrap_or_default();
+        let dir = if copies_dir { "dir" } else { "" };
+        self.run_owned(COPY_SCRIPT, owner, [tar, dest, mode, name, dir], log)
+            .await
+            .map_err(|code| format!("COPY to {dest} failed ({code})\n{}", log.tail()))
     }
 
     pub async fn checkpoint_as(&self, cp: &str) -> Result<(), String> {
@@ -1378,15 +1456,13 @@ impl Modal {
     /// `COPY --from=ghcr.io/astral-sh/uv:<tag> /uv <dest>`: how Modal's
     /// `uv_pip_install` and `uv_sync` put `uv` in an image. The image holds
     /// only the binary, so the same release's, checked against its pinned
-    /// SHA-256, is written to the destination. A release without a pin and any
+    /// SHA-256, is copied as a context file is. A release without a pin and any
     /// other `--from` source are refused.
     async fn copy_from_uv(
         &self,
         sp: &BuildSpace,
         from: &str,
         c: &dockerfile::Copy,
-        envs: &BTreeMap<String, String>,
-        args: &BTreeMap<String, String>,
         log: &Arc<BuildLog>,
     ) -> Result<(), String> {
         let (repo, tag) = from.split_once(':').unwrap_or((from, "latest"));
@@ -1396,9 +1472,14 @@ impl Modal {
                 "COPY --from={from} needs a multi-stage build; only the uv binary (`COPY --from=ghcr.io/astral-sh/uv:<tag> /uv <dest>`, what uv_pip_install writes) is supported in image layers"
             ));
         }
-        let sc = scope(envs, args);
-        let dest = dockerfile::expand(&c.dest, &sc);
-        let script = pinned::copy_uv(tag, &srcs[0][1..], &dest).map_err(|e| e.to_string())?;
+        let bin = &srcs[0][1..];
+        let staged = staging_path();
+        let dir = format!("{staged}.d");
+        let fetch =
+            pinned::copy_uv(tag, bin, &format!("{dir}/{bin}")).map_err(|e| e.to_string())?;
+        let script = format!(
+            "set -e\numask 077\nmkdir {dir}\ntrap 'rm -rf {dir}' EXIT\n{fetch}\ntar -cf {staged} -C {dir} {bin}"
+        );
         sp.run(
             &["/bin/sh".into(), "-c".into(), script],
             &BTreeMap::new(),
@@ -1407,6 +1488,9 @@ impl Modal {
             log,
         )
         .await
+        .map_err(|code| format!("COPY --from={from} failed ({code})\n{}", log.tail()))?;
+        let name = if into_dir(c) { "" } else { bin };
+        sp.place(&staged, c, name, false, log).await
     }
 
     /// The tar of `files`, for [`COPY_SCRIPT`]. Blocking.
@@ -1442,8 +1526,9 @@ impl Modal {
         workdir: &str,
         log: &Arc<BuildLog>,
     ) -> Result<(), String> {
+        let c = &resolved(c, &scope(envs, args), workdir);
         if let Some(from) = &c.from {
-            return self.copy_from_uv(sp, from, c, envs, args, log).await;
+            return self.copy_from_uv(sp, from, c, log).await;
         }
         // `add_python`: `COPY /python/. /usr/local` from Modal's global
         // python-build-standalone mount, which holds no files here. The same
@@ -1468,13 +1553,6 @@ impl Modal {
                 )
                 .await;
         }
-        let sc = scope(envs, args);
-        let dest = dockerfile::expand(&c.dest, &sc);
-        let dest_abs = if dest.starts_with('/') {
-            dest.clone()
-        } else {
-            format!("{}/{}", workdir.trim_end_matches('/'), dest)
-        };
         // The files available: the layer's context files, then the mount's.
         let mut files: Vec<(String, String, Option<u32>)> = spec
             .context_files
@@ -1499,12 +1577,9 @@ impl Modal {
                 )
             }));
         }
-        let into_dir =
-            c.sources.len() > 1 || matches!(dest_abs.rsplit('/').next(), Some("" | "." | ".."));
         let mut copied: Vec<CopyFile> = Vec::new();
         let (mut file_name, mut copies_dir) = (String::new(), false);
         for src in &c.sources {
-            let src = dockerfile::expand(src, &sc);
             let pat = src
                 .trim_start_matches("./")
                 .trim_start_matches('/')
@@ -1546,7 +1621,7 @@ impl Modal {
                 if rel.split('/').any(|part| part == "..") {
                     return Err(format!("COPY source {name:?} leaves the build context"));
                 }
-                if single_file && !into_dir {
+                if single_file && !into_dir(c) {
                     file_name = rel.to_string();
                 }
                 copied.push((rel.to_string(), sha.clone(), mode.unwrap_or(0o644) & 0o7777));
@@ -1557,7 +1632,7 @@ impl Modal {
         let tar = tokio::task::spawn_blocking(move || m.pack(&copied))
             .await
             .map_err(|e| e.to_string())??;
-        let staged = format!("/tmp/.cua-copy-{:016x}.tar", rand::random::<u64>());
+        let staged = staging_path();
         sp.client
             .upload(
                 &staged,
@@ -1568,26 +1643,8 @@ impl Modal {
                 },
             )
             .await
-            .map_err(|e| format!("COPY to {dest_abs} failed: {e}"))?;
-        let flag = |f: &Option<String>| {
-            f.as_ref()
-                .map_or_else(String::new, |v| dockerfile::expand(v, &sc))
-        };
-        let argv = [
-            "/bin/sh".into(),
-            "-c".into(),
-            COPY_SCRIPT.into(),
-            "sh".into(),
-            staged,
-            dest_abs.clone(),
-            flag(&c.chown),
-            flag(&c.chmod),
-            file_name,
-            if copies_dir { "dir" } else { "" }.into(),
-        ];
-        sp.run(&argv, &BTreeMap::new(), "/", "root", log)
-            .await
-            .map_err(|code| format!("COPY to {dest_abs} failed ({code})\n{}", log.tail()))?;
+            .map_err(|e| format!("COPY to {} failed: {e}", c.dest))?;
+        sp.place(&staged, c, &file_name, copies_dir, log).await?;
         log.push(format!("Copied {n} file(s)"));
         Ok(())
     }
@@ -1671,13 +1728,38 @@ mod tests {
         assert!(e.contains("no pinned SHA-256"), "{e}");
     }
 
+    /// Builds the image `id`, of these lines on the image `base`.
+    async fn layer(m: &Arc<Modal>, id: &str, base: Option<&str>, lines: &[&str]) -> Arc<Built> {
+        let rec = ImageRec {
+            id: id.into(),
+            key_id: "k".into(),
+            created_at: 0.0,
+            spec: Spec {
+                base_images: base
+                    .map(|b| ("base".into(), b.into()))
+                    .into_iter()
+                    .collect(),
+                commands: lines.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            },
+            hash: hex::encode(sha2::Sha256::digest(id)),
+            status: Status::Pending,
+            built: None,
+            tags: Default::default(),
+            expires_at: None,
+        };
+        m.db.write(|d| d.images.insert(rec.id.clone(), rec));
+        m.ensure_image(id.into()).await.unwrap()
+    }
+
     /// `Image.env` and `Image.workdir` send their values in single quotes
     /// (Python's `shlex.quote`): they arrive as the program gave them. The
     /// other forms of a value mean what they mean to Docker.
     #[tokio::test]
     async fn quoted_values_reach_the_image_as_they_were_given() {
         let mock = Arc::new(crate::backend::mock::MockBackend::new());
-        let (m, _dir) = Modal::for_tests(mock).unwrap();
+        let (mut m, _dir) = Modal::for_tests(mock).unwrap();
+        Arc::get_mut(&mut m).unwrap().cfg.dry_run_builds = true;
         let commands = [
             "FROM ghcr.io/trycua/linux:24.04",
             "ENV BASE=/srv",
@@ -1692,22 +1774,7 @@ mod tests {
             "WORKDIR '/my app'",
             "USER \"app\"",
         ];
-        let rec = ImageRec {
-            id: "im-1".into(),
-            key_id: "k".into(),
-            created_at: 0.0,
-            spec: Spec {
-                commands: commands.iter().map(|c| c.to_string()).collect(),
-                ..Default::default()
-            },
-            hash: "0".repeat(64),
-            status: Status::Pending,
-            built: None,
-            tags: Default::default(),
-            expires_at: None,
-        };
-        m.db.write(|d| d.images.insert(rec.id.clone(), rec));
-        let built = m.ensure_image("im-1".into()).await.unwrap();
+        let built = layer(&m, "im-1", None, &commands).await;
         let want = [
             ("BASE", "/srv"),
             ("PASSWORD", "pa$word"),
@@ -1722,6 +1789,35 @@ mod tests {
         assert_eq!(built.env, BTreeMap::from(want));
         assert_eq!(built.workdir.as_deref(), Some("/my app"));
         assert_eq!(built.user.as_deref(), Some("app"));
+    }
+
+    /// `Image.workdir` is a layer with nothing but a `WORKDIR`: its directory
+    /// is made all the same, for the `USER` of the layers below.
+    #[tokio::test]
+    async fn a_layer_of_only_a_workdir_makes_the_directory() {
+        let mock = Arc::new(crate::backend::mock::MockBackend::new());
+        let (mut m, _dir) = Modal::for_tests(mock).unwrap();
+        Arc::get_mut(&mut m).unwrap().cfg.dry_run_builds = true;
+        let user = layer(
+            &m,
+            "im-user",
+            None,
+            &["FROM ghcr.io/trycua/linux:24.04", "USER app"],
+        );
+        assert_eq!(user.await.checkpoint, None);
+        let lines = ["FROM base", "WORKDIR /srv", "WORKDIR app"];
+        let built = layer(&m, "im-dir", Some("im-user"), &lines).await;
+        assert!(built.checkpoint.is_some());
+        assert_eq!(built.workdir.as_deref(), Some("/srv/app"));
+        let log = m.build_log("im-dir").await.lines_from(0);
+        for dir in ["/srv", "/srv/app"] {
+            let end = format!("{WORKDIR_SCRIPT} sh app {dir}");
+            assert!(log.iter().any(|l| l.ends_with(&end)), "{dir}: {log:?}");
+        }
+
+        let built = layer(&m, "im-none", None, &["FROM scratch", "WORKDIR /srv"]).await;
+        assert_eq!(built.checkpoint, None);
+        assert_eq!(built.workdir.as_deref(), Some("/srv"));
     }
 
     #[test]
@@ -1797,7 +1893,7 @@ mod tests {
     }
 }
 
-/// `COPY` into an image: a directory of this computer stands in for the
+/// `COPY` and `WORKDIR` in an image: a directory of this computer stands in for the
 /// build Space, where what the build uploads is written and what it runs is
 /// run.
 #[cfg(all(test, unix))]
@@ -1883,9 +1979,53 @@ mod copy_tests {
             std::fs::read_to_string(self.at(p)).unwrap_or_else(|e| panic!("{p}: {e}"))
         }
 
-        /// Builds `line`, in which `@` is the image's root, and gives what it
-        /// changed the owner of, as `owner path`.
+        /// What a `COPY --from=ghcr.io/astral-sh/uv` needs: a `curl` that gives
+        /// a release whose digest is the pinned one.
+        fn with_uv() -> Self {
+            let image = Self::new();
+            let target = "uv-x86_64-unknown-linux-musl";
+            std::fs::create_dir(image.path(target)).unwrap();
+            for bin in ["uv", "uvx"] {
+                std::fs::write(image.path(target).join(bin), bin).unwrap();
+            }
+            let tar = Command::new("tar")
+                .arg("-czf")
+                .arg(image.path("uv.tgz"))
+                .arg("-C")
+                .arg(image.root.path())
+                .arg(target)
+                .status();
+            assert!(tar.unwrap().success());
+            let script = pinned::copy_uv("latest", "uv", "/x").unwrap();
+            let (_, sha) = script.split_once("sha256=").unwrap();
+            let sha = sha.split_whitespace().next().unwrap();
+            let curl = format!(
+                "while [ \"$1\" != -o ]; do shift; done; cp '{}' \"$2\"",
+                image.path("uv.tgz").display()
+            );
+            for (name, body) in [
+                ("curl", curl),
+                ("sha256sum", format!("echo {sha}")),
+                (
+                    "uname",
+                    "if [ \"$1\" = -s ]; then echo Linux; else echo x86_64; fi".into(),
+                ),
+            ] {
+                let path = image.path("bin").join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+            }
+            image
+        }
+
+        /// Builds a `COPY`, for which the `USER` does not matter.
         async fn copy(&self, line: &str) -> Result<Vec<String>, String> {
+            self.build(line, "").await
+        }
+
+        /// Builds `line`, in which `@` is the image's root, as `USER user`, and
+        /// gives what it changed the owner of, as `owner path`.
+        async fn build(&self, line: &str, user: &str) -> Result<Vec<String>, String> {
             let mock = Arc::new(crate::backend::mock::MockBackend::new());
             let (m, _dir) = Modal::for_tests(mock.clone()).unwrap();
             let files = self.context.iter().map(|(name, mode)| MountFileRec {
@@ -1934,17 +2074,23 @@ mod copy_tests {
             let image = self.path("image").display().to_string();
             let text = format!("FROM x\n{}", line.replace('@', &image));
             let instrs = dockerfile::parse(&text).unwrap();
-            let Instr::Copy(c) = &instrs[1] else {
-                panic!("{line}")
-            };
             let envs = [("UID".to_string(), "1000".to_string())].into();
             let build_log = BuildLog::new();
             let none = BTreeMap::new();
-            let r = m
-                .copy_into(&sp, &spec, c, &envs, &none, &image, &build_log)
-                .await;
+            let (r, runs) = match &instrs[1] {
+                Instr::Copy(c) => (
+                    m.copy_into(&sp, &spec, c, &envs, &none, &image, &build_log)
+                        .await,
+                    1 + usize::from(c.from.is_some()),
+                ),
+                Instr::Workdir(w) => {
+                    let dir = dockerfile::expand(w, &envs);
+                    (sp.make_workdir(&dir, user, &build_log).await, 1)
+                }
+                _ => panic!("{line}"),
+            };
             write_uploads(state.files(), &done, self.root.path());
-            assert!(state.started_processes().len() <= before + 1, "{line}");
+            assert!(state.started_processes().len() <= before + runs, "{line}");
             for p in done.lock().unwrap().iter() {
                 assert!(!p.starts_with("/tmp/.cua-") || !Path::new(p).exists());
             }
@@ -2118,6 +2264,137 @@ mod copy_tests {
         // An owner that could not be set fails the build and copies nothing.
         let e = image
             .copy("COPY --chown=nobody-here app.conf @/new/")
+            .await
+            .unwrap_err();
+        assert!(e.contains("invalid user"), "{e}");
+        assert!(!image.at("new").exists());
+    }
+
+    /// `USER app`, `WORKDIR /etc` does not make `/etc` the property of `app`.
+    #[tokio::test]
+    async fn a_workdir_that_is_there_keeps_its_owner() {
+        let image = Image::new();
+        symlink("etc", image.at("conf")).unwrap();
+        for dir in ["", "/", "/etc", "/etc/", "/etc/sub", "/etc/sub/..", "/conf"] {
+            let owned = image
+                .build(&format!("WORKDIR @{dir}"), "app")
+                .await
+                .unwrap();
+            assert!(owned.is_empty(), "WORKDIR {dir}: {owned:?}");
+        }
+        for dir in ["/", "/tmp", "/etc"] {
+            let owned = image.build(&format!("WORKDIR {dir}"), "app").await.unwrap();
+            assert!(owned.is_empty(), "WORKDIR {dir}: {owned:?}");
+        }
+        image.assert_untouched("WORKDIR");
+    }
+
+    /// Every directory made for a `WORKDIR` is the build user's, and none above
+    /// them is, also where the way there is through a link.
+    #[tokio::test]
+    async fn directories_made_for_a_workdir_are_the_build_users() {
+        let image = Image::new();
+        symlink("etc", image.at("conf")).unwrap();
+        for (dir, user, made) in [
+            ("etc/a/b", "app", vec!["app: etc/a", "app: etc/a/b"]),
+            ("etc/a/b", "other", vec![]),
+            ("etc/a/c", "1000", vec!["1000:1000 etc/a/c"]),
+            ("etc/a/d", "app:staff", vec!["app:staff etc/a/d"]),
+            ("etc/a/root", "", vec![]),
+            ("conf/linked", "app", vec!["app: conf/linked"]),
+            ("etc/x/../y", "app", vec!["app: etc/x", "app: etc/x/../y"]),
+            // Nothing in a path or a user is for the shell to run.
+            (
+                "a b/$(id) \"*\"",
+                "u;false",
+                vec!["u;false: a b", "u;false: a b/$(id) \"*\""],
+            ),
+        ] {
+            let owned = image.build(&format!("WORKDIR '@/{dir}'"), user).await;
+            assert_eq!(owned.unwrap(), made, "{dir}");
+            assert!(image.at(dir).is_dir(), "{dir}");
+        }
+        let owned = image.build("WORKDIR \"@/it's\"", "app").await.unwrap();
+        assert_eq!(owned, ["app: it's"]);
+        assert_eq!(image.mode("etc/a"), 0o755);
+        assert!(image.at("etc/linked").is_dir());
+        image.assert_untouched("made directories");
+    }
+
+    /// A file in the way, or a user there is not, fails the build.
+    #[tokio::test]
+    async fn a_workdir_that_cannot_be_made_fails_the_build() {
+        let image = Image::new();
+        for (dir, user) in [
+            ("etc/shadow", "app"),
+            ("etc/shadow/sub", "app"),
+            ("srv", "nobody-here"),
+        ] {
+            let e = image
+                .build(&format!("WORKDIR @/{dir}"), user)
+                .await
+                .unwrap_err();
+            assert!(e.starts_with("WORKDIR /") && e.contains(dir), "{e}");
+        }
+        image.assert_untouched("failed");
+    }
+
+    /// `uv` from its image is copied as a context file is: with the owner and
+    /// mode asked for, which are not for the directories that are there.
+    #[tokio::test]
+    async fn uv_is_copied_with_its_owner_and_mode() {
+        let from = "--from=ghcr.io/astral-sh/uv:latest";
+        for (line, at, mode, owned) in [
+            ("/uv @/etc/uv", "etc/uv", 0o755, vec![]),
+            (
+                "--chown=app:app --chmod=700 /uv @/etc/",
+                "etc/uv",
+                0o700,
+                vec!["app:app (staged)"],
+            ),
+            // A directory without a `/`, a relative path and a variable.
+            (
+                "--chown=$UID /uvx @/etc",
+                "etc/uvx",
+                0o755,
+                vec!["1000:1000 (staged)"],
+            ),
+            (
+                "--chown=app /uv tools/uv",
+                "tools/uv",
+                0o755,
+                vec!["app: (staged)", "app: tools"],
+            ),
+            (
+                "--chmod=500 /uv \"@/it's $UID\"",
+                "it's 1000",
+                0o500,
+                vec![],
+            ),
+        ] {
+            let image = Image::with_uv();
+            let got = image.copy(&format!("COPY {from} {line}")).await.unwrap();
+            assert_eq!(got, owned, "{line}");
+            assert_eq!(image.mode(at), mode, "{line}");
+            assert_eq!(
+                image.read(at),
+                if line.contains("uvx") { "uvx" } else { "uv" }
+            );
+            image.assert_untouched(line);
+        }
+
+        // A link at the destination is replaced, not written through.
+        let image = Image::with_uv();
+        symlink(image.at("etc/shadow"), image.at("uv")).unwrap();
+        image
+            .copy(&format!("COPY {from} --chown=app --chmod=755 /uv @/uv"))
+            .await
+            .unwrap();
+        assert!(!image.at("uv").is_symlink());
+        image.assert_untouched("link");
+
+        let e = image
+            .copy(&format!("COPY {from} --chown=nobody-here /uv @/new/uv"))
             .await
             .unwrap_err();
         assert!(e.contains("invalid user"), "{e}");

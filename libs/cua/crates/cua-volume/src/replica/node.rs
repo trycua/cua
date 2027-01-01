@@ -17,6 +17,7 @@ use tokio::sync::{Notify, watch};
 use super::copymark::{CopyMark, position_word};
 use super::detector::{Detector, Health, Timing};
 use super::era::{EraRec, Eras, Pos};
+use super::every::Every;
 use super::link::{Counters, Handler, Link, Stream};
 use super::oplog::{Found, OpLog};
 use super::outbox::Outbox;
@@ -1443,8 +1444,8 @@ impl Inner {
     /// The tick: heartbeats, health, dialing, takeover, hand-back, outbox.
     pub(super) async fn tick_loop(self: Arc<Self>) {
         let period = (self.cfg.timing.interval / 2).max(Duration::from_millis(10));
-        let mut last_ping = Instant::now() - self.cfg.timing.interval;
-        let mut last_size = Instant::now() - Duration::from_secs(3600);
+        let mut ping = Every::new(self.cfg.timing.interval);
+        let mut measure = Every::new(Duration::from_secs(60));
         let mut last_snap = Instant::now();
         let mut snapped = Pos::ZERO;
         loop {
@@ -1475,12 +1476,10 @@ impl Inner {
             if self.self_away.load(Ordering::SeqCst) {
                 continue;
             }
-            if now.saturating_duration_since(last_ping) >= self.cfg.timing.interval {
-                last_ping = now;
+            if ping.due(now) {
                 self.ping_all().await;
             }
-            if now.saturating_duration_since(last_size) >= Duration::from_secs(60) {
-                last_size = now;
+            if measure.due(now) {
                 self.measure_volume().await;
             }
             // A hard stop leaves the last snapshot, so keep it fresh.

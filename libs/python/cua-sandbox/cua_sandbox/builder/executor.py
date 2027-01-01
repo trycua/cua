@@ -19,13 +19,17 @@ from pathlib import Path
 from typing import Any, Optional
 
 from cua_sandbox._guest_commands import (
+    WINDOWS_TEMP_COMMAND,
     PowerShellExpression,
     check_packages,
     powershell_command,
+    powershell_file_content,
     powershell_quote,
     powershell_run,
+    powershell_run_file,
     private_guest_path,
     sudo_prefix,
+    windows_script_path,
     write_env,
 )
 from cua_sandbox.builder._downloads import INSTALL_UV_SH
@@ -306,7 +310,7 @@ class LayerExecutor:
         return {"success": rc == 0, "return_code": rc, "stderr": r.get("stderr", "")}
 
     async def _exec_app_install(self, layer: dict) -> dict:
-        """Install an app from cua-sandbox-apps. Reads its install.sh and runs it."""
+        """Install an app from cua-sandbox-apps. Reads its install script and runs it."""
         app_id = layer["app_id"]
         # Locate the install script from the apps catalog
         script = _find_app_install_script(app_id, self.os_type)
@@ -317,6 +321,18 @@ class LayerExecutor:
                 "stderr": f"No install script found for app '{app_id}' on {self.os_type}. "
                 f"Install cua-sandbox-apps or run 'cua-sandbox-apps generate' first.",
             }
+        if self._is_windows():
+            temp = await self.run_command(WINDOWS_TEMP_COMMAND)
+            if not temp.get("success"):
+                return temp
+            path = windows_script_path(temp["stdout"])
+            content_b64 = base64.b64encode(powershell_file_content(script)).decode()
+            written = await self.write_file(path, content_b64)
+            if not written.get("success"):
+                return written
+            return await self.run_command(
+                powershell_command(powershell_run_file(path)), timeout=900
+            )
         return await self.run_command(f"bash -c {_sh_quote(script)}", timeout=900)
 
     async def _exec_expose(self, layer: dict) -> dict:

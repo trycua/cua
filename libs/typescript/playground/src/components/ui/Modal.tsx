@@ -3,6 +3,7 @@ import type React from 'react';
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '../../utils/cn';
+import { isImeKey } from '../../utils/keyboard';
 
 export interface ModalProps {
   isOpen: boolean;
@@ -41,7 +42,7 @@ export const Modal = ({
 
   useEffect(() => {
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isImeKey(e)) {
         onClose();
       }
     };

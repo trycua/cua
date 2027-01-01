@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { Space } from "@/bridge";
+import { isThisMachine } from "@/bridge/derive";
 import type { HostWindow } from "@/bridge/detect";
 
 import { accountKey, setStorageAccount } from "./account-storage";
@@ -133,6 +134,20 @@ describe("where a task runs", () => {
   it("finds this Mac's own Space id from its host service", () => {
     expect(hostSpaceId(shared)).toBe("relay:m-ada-mbp");
     expect(hostSpaceId({ ...shared, mode: "direct", machineId: null, directUrl: "http://10.0.0.5:3211" })).toBe("direct:10.0.0.5:3211");
+    // Always with its port: the core reads `direct:<host>` as port 3211.
+    const direct = (directUrl: string) => hostSpaceId({ ...shared, mode: "direct", machineId: null, directUrl });
+    expect(direct("http://10.0.0.5")).toBe("direct:10.0.0.5:80");
+    expect(direct("http://10.0.0.5:80/")).toBe("direct:10.0.0.5:80");
+    expect(direct("https://studio.example")).toBe("direct:studio.example:443");
+    expect(direct("https://studio.example:/")).toBe("direct:studio.example:443");
+    expect(direct(" https://studio.example:443")).toBe("direct:studio.example:443");
+    expect(direct("https://[2001:DB8::1]")).toBe("direct:[2001:db8::1]:443");
+    expect(direct("http://[::1]:3211")).toBe("direct:[::1]:3211");
+    // The id it starts on is the one this machine is recognised by in the list.
+    for (const directUrl of ["http://10.0.0.5", "https://studio.example", "https://[2001:db8::1]", "http://10.0.0.5:3211"]) {
+      expect(isThisMachine({ id: direct(directUrl)! }, { directUrl }), directUrl).toBe(true);
+    }
+    for (const other of ["ws://10.0.0.5:3211", "file:///tmp/x", "10.0.0.5:3211", "nope"]) expect(direct(other), other).toBeNull();
     // Not set up, not sharing, or not sharing its desktop: no Space id, so the start says how to fix it.
     expect(hostSpaceId(null)).toBeNull();
     expect(hostSpaceId({ ...shared, configured: false })).toBeNull();

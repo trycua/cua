@@ -16,6 +16,7 @@ import { useSyncExternalStore } from "react";
 
 import type { AgentRunStatus, HostStatus, Space, SpaceOs, TranscriptItem } from "@/bridge";
 import type { DataAdapter } from "@/bridge/adapter";
+import { endpointOf } from "@/bridge/derive";
 import { threadOpAvailable } from "@/bridge/ops/thread";
 import { t } from "@/i18n";
 
@@ -262,8 +263,8 @@ export const HOST_NOT_SHARED = `${THIS_MAC_ID}: this Mac isn't shared by its hos
 /**
  * This Mac's own Space id, from its host service (`host.status`): the relay
  * machine (`relay:<machine>`) or the direct address (`direct:<host:port>`)
- * it shares its desktop on. Null when it isn't set up or doesn't share its
- * desktop.
+ * it shares its desktop on. Null when it isn't set up, doesn't share its
+ * desktop, or its direct address isn't an http(s) URL.
  */
 export function hostSpaceId(
   status: Pick<HostStatus, "configured" | "mode" | "machineId" | "directUrl" | "sharing" | "shareDesktop"> | null | undefined,
@@ -271,11 +272,9 @@ export function hostSpaceId(
   if (!status?.configured || !status.sharing || status.shareDesktop === false) return null;
   if (status.mode === "relay" && status.machineId) return `relay:${status.machineId}`;
   if (status.mode === "direct" && status.directUrl) {
-    try {
-      return `direct:${new URL(status.directUrl).host}`;
-    } catch {
-      return null;
-    }
+    // With its port, even 80 or 443: the core reads `direct:<host>` as port 3211.
+    const endpoint = endpointOf(status.directUrl);
+    return endpoint && `direct:${endpoint}`;
   }
   return null;
 }

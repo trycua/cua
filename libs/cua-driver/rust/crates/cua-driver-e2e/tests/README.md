@@ -152,8 +152,8 @@ desktop state outside the repo-local fixtures:
   `LO_SWRITER_EXE` pointing at `swriter.exe`; it fails when Writer is missing.
 - `installed_app_launch_macos_test.rs`: macOS Calculator/TextEdit launch focus
   checks. Requires a logged-in GUI session and usable System Events scripting.
-- `installed_app_textedit_macos_test.rs`: real TextEdit background AX write and
-  verification, plus the window-only foreground chord delivered while Finder
+- `installed_app_textedit_macos_test.rs`: real TextEdit background AX writes and
+  Undo/Redo with document read-back, plus the foreground chord sent while Finder
   holds the front or while a sibling document holds the keyboard focus.
   Requires a logged-in GUI session and Accessibility permission.
 - `screen_sharing_macos_test.rs`: foreground `type_text` into a minimized

@@ -136,12 +136,19 @@ fn missing_segment(depth: usize, prefix: &[String], titles: &[String]) -> Refusa
     ))
 }
 
-// AppKit can add an ellipsis while validating a menu. Only a shortcut may follow that rename, and
-// an unread modifier (`None`) makes any hit ambiguous.
+#[derive(Clone)]
+struct Shortcut {
+    combo: Combo,
+    original: Ax,
+}
+
+// AppKit validates a closed menu after focus changes. A different item can take the
+// shortcut, so only follow a dynamic title on the original item, or an added ellipsis.
 fn pick_shortcut(
     titles: &[String],
     segment: &str,
     matches: impl Fn(usize) -> Option<bool>,
+    same_item: impl Fn(usize) -> bool,
 ) -> TitleMatch {
     let mut hit = None;
     let mut uncertain = false;
@@ -155,7 +162,12 @@ fn pick_shortcut(
         }
     }
     match hit {
-        Some(index) if adds_ellipsis(segment, &titles[index]) => TitleMatch::One(index),
+        Some(index)
+            if adds_ellipsis(segment, &titles[index])
+                || (same_item(index) && !titles[index].trim().is_empty()) =>
+        {
+            TitleMatch::One(index)
+        }
         _ => TitleMatch::None,
     }
 }
@@ -172,7 +184,7 @@ fn adds_ellipsis(previous: &str, current: &str) -> bool {
 unsafe fn resolve_prefix(
     app: &Ax,
     prefix: &[String],
-    shortcut: Option<&Combo>,
+    shortcut: Option<&Shortcut>,
 ) -> Result<Ax, Refusal> {
     if prefix.is_empty() {
         return Err(refusal("the path is empty"));
@@ -187,13 +199,18 @@ unsafe fn resolve_prefix(
             .map(|child| copy_string_attr(**child, "AXTitle").unwrap_or_default())
             .collect();
         let picked = match (pick_title(&titles, segment), shortcut) {
-            (TitleMatch::None, Some(combo))
+            (TitleMatch::None, Some(shortcut))
                 if depth + 1 == prefix.len() && children.len() <= MAX_ITEMS =>
             {
-                pick_shortcut(&titles, segment, |i| {
-                    children[i].set_timeout(AX_MESSAGING_TIMEOUT_SECONDS);
-                    item_matches_combo(*children[i], combo)
-                })
+                pick_shortcut(
+                    &titles,
+                    segment,
+                    |i| {
+                        children[i].set_timeout(AX_MESSAGING_TIMEOUT_SECONDS);
+                        item_matches_combo(*children[i], &shortcut.combo)
+                    },
+                    |i| children[i] == shortcut.original,
+                )
             }
             (picked, _) => picked,
         };
@@ -705,7 +722,7 @@ struct BackgroundMenu<'a> {
     pid: i32,
     window_id: u32,
     path: &'a mut [String],
-    shortcut: Option<&'a Combo>,
+    shortcut: Option<&'a Shortcut>,
     /// The last press on a menu level or the item in an opened menu.
     last: MenuPress,
 }
@@ -797,21 +814,20 @@ impl BackgroundMenu<'_> {
         }
     }
 
-    /// Confirm that `item` still has the caller's shortcut and title, or the
-    /// title AppKit gave it while validating its menu (an added ellipsis).
+    /// A rename during validation must pass the same lookup as one before it.
     unsafe fn check_shortcut(&mut self, item: &Ax) -> Result<(), BackgroundPressError> {
-        let Some(combo) = self.shortcut else {
+        let Some(shortcut) = self.shortcut else {
             return Ok(());
         };
         let changed = || {
             BackgroundPressError::Other(refusal("the menu item or its shortcut changed meanwhile"))
         };
         let title = copy_string_attr(**item, "AXTitle").ok_or_else(changed)?;
-        if item_matches_combo(**item, combo) != Some(true) {
+        if item_matches_combo(**item, &shortcut.combo) != Some(true) {
             return Err(changed());
         }
         let last = self.path.last().ok_or_else(changed)?;
-        if adds_ellipsis(last, &title) {
+        if menu_title_key(last).to_lowercase() != menu_title_key(&title).to_lowercase() {
             // Another item can acquire the shortcut while this one is enabling,
             // so the lookup must still find this item alone.
             let unique = self.resolve().is_ok_and(|found| found == *item);
@@ -821,8 +837,6 @@ impl BackgroundMenu<'_> {
             if let Some(last) = self.path.last_mut() {
                 *last = title;
             }
-        } else if menu_title_key(last).to_lowercase() != menu_title_key(&title).to_lowercase() {
-            return Err(changed());
         }
         Ok(())
     }
@@ -880,7 +894,8 @@ impl BackgroundMenu<'_> {
                 return Err(refusal(detail).into());
             }
             settle_opened_menu(self.pid, &open, || {
-                resolve_prefix(&self.app, &self.path[..=depth + 1], None)
+                let shortcut = self.shortcut.filter(|_| depth + 2 == self.path.len());
+                resolve_prefix(&self.app, &self.path[..=depth + 1], shortcut)
                     .is_ok_and(|next| copy_bool_attr(*next, "AXEnabled") != Some(false))
             });
             self.last = MenuPress::Settled;
@@ -940,7 +955,7 @@ fn press_in_background(
     pid: i32,
     window_id: u32,
     path: &mut [String],
-    shortcut: Option<&Combo>,
+    shortcut: Option<&Shortcut>,
     make_key: bool,
     menu_left_open: &mut bool,
 ) -> Result<PressedItem, BackgroundPressError> {
@@ -982,11 +997,11 @@ fn press_in_background(
 /// Run a menu command without activating the app. A disabled Save goes through the app's scripting
 /// interface (TextEdit disables it in the background), and a Save is verified on disk. `make_key`
 /// makes the window key inside the app first and leaves it so, as a click would (CUA-1767).
-pub(super) async fn run_in_background(
+async fn run_in_background(
     pid: i32,
     window_id: u32,
     mut path: Vec<String>,
-    shortcut: Option<Combo>,
+    shortcut: Option<Shortcut>,
     make_key: bool,
 ) -> BackgroundRun {
     let document = spawn_blocking(move || document_path_of_window(pid, window_id))
@@ -1497,13 +1512,32 @@ mod tests {
             assert_eq!(adds_ellipsis(asked, title), adds, "{asked:?} {title:?}");
         }
         let titles = ["Save As\u{2026}", "Save\u{2026}"].map(String::from);
-        let pick = |matches: [Option<bool>; 2]| pick_shortcut(&titles, "Save", |i| matches[i]);
+        let pick =
+            |matches: [Option<bool>; 2]| pick_shortcut(&titles, "Save", |i| matches[i], |_| false);
         let (yes, no) = (Some(true), Some(false));
         assert_eq!(pick([no, yes]), TitleMatch::One(1));
         assert_eq!(pick([yes, no]), TitleMatch::None);
         assert_eq!(pick([no, no]), TitleMatch::None);
         assert_eq!(pick([yes, yes]), TitleMatch::Ambiguous);
         assert_eq!(pick([None, yes]), TitleMatch::Ambiguous);
+    }
+
+    #[test]
+    fn a_dynamic_title_follows_only_the_original_unique_shortcut() {
+        let (yes, no) = (Some(true), Some(false));
+        let pick = |title: &str, matches: [Option<bool>; 2], same| {
+            let titles = [title, "Redo"].map(String::from);
+            pick_shortcut(&titles, "Undo", |i| matches[i], |i| same && i == 0)
+        };
+        assert_eq!(pick("撤销键入", [yes, no], true), TitleMatch::One(0));
+        assert_eq!(pick("Undo Paste", [yes, no], false), TitleMatch::None);
+        assert_eq!(pick("Undo Typing", [no, yes], true), TitleMatch::None);
+        assert_eq!(pick("Undo Typing", [yes, yes], true), TitleMatch::Ambiguous);
+        assert_eq!(
+            pick("Undo Typing", [yes, None], true),
+            TitleMatch::Ambiguous
+        );
+        assert_eq!(pick("", [yes, no], true), TitleMatch::None);
     }
 
     #[test]

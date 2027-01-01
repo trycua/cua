@@ -25,10 +25,6 @@ _VERDICT = re.compile(
 )
 
 
-class NoAgentAnswerError(RuntimeError):
-    """The session carries nothing that says how the agent ended."""
-
-
 def reported_infeasible(session: Any) -> bool:
     """Whether the agent declared the task infeasible."""
     if getattr(session, "infeasible", None) is True:

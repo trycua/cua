@@ -12,11 +12,12 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from cua_bench.adapters.infeasible import has_agent_answer, reported_infeasible
+
 # Import evaluator modules - async getters and metrics
 from . import run_files
 from .evaluators import metrics
 from .evaluators.getters_async import get_async_getter
-from .infeasible import has_agent_answer, reported_infeasible
 from .setup_controller import WAASetupController
 
 logger = logging.getLogger("winarena.evaluator")

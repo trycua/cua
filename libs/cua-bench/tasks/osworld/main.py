@@ -43,6 +43,7 @@ from typing import Any
 import cua_bench as cb
 from cua_bench import images
 from cua_bench.adapters import BenchAdapter, ServerSpec
+from cua_bench.adapters.infeasible import reported_infeasible
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE.parent) not in sys.path:
@@ -197,9 +198,9 @@ class OSWorldAdapter(BenchAdapter):
 
     async def evaluate(self, task: cb.Task, session: Any, ep: Any) -> float:
         env = await self._env(task, ep)
-        # An agent that declared the task infeasible (session.infeasible is
-        # True) ends with OSWorld's FAIL action, as upstream agents do.
-        if getattr(session, "infeasible", False) is True:
+        # An agent that declared the task infeasible ends with OSWorld's FAIL
+        # action, as upstream agents do.
+        if reported_infeasible(session):
             env.action_history.append("FAIL")
         return float(await asyncio.to_thread(env.evaluate))
 

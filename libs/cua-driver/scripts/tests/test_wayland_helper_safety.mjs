@@ -277,7 +277,10 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
       get_pid: () => state.pid,
       is_fullscreen: () => state.fullscreen,
       allows_move: () => state.movable,
-      allows_resize: () => state.resizable,
+      allows_resize: () => state.resizable && !state.maximized && !state.fullscreen,
+      get resizeable() {
+        return state.resizable;
+      },
       get_frame_rect: () => ({ x: state.x, y: state.y, width: state.width, height: state.height }),
       move_frame: (userOp, x, y) => {
         state.calls.push(['move_frame', userOp, x, y]);
@@ -324,15 +327,17 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   const full = makeWindow(16, { pid: 106, fullscreen: true });
   const pinned = makeWindow(17, { pid: 107, x: 10, y: 20, width: 640, height: 480, movable: false });
   const minimized = makeWindow(18, { pid: 108, minimized: true });
+  const fixedByHints = makeWindow(19, { pid: 109 });
+  fixedByHints.allows_resize = () => false; // Equal minimum and maximum size hints.
+  const windows = [normal, legacyMax, maxFixed, maxPinned, fixed, full, pinned, minimized, fixedByHints];
   const nodeGlobal = globalThis.global;
   globalThis.global = {
-    get_window_actors: () =>
-      [normal, legacyMax, maxFixed, maxPinned, fixed, full, pinned, minimized].map(meta_window => ({
-        meta_window,
-      })),
+    get_window_actors: () => windows.map(meta_window => ({ meta_window })),
   };
 
   // GNOME 49+ maximized window unmaximizes and calls move_resize_frame.
+  assert.equal(normal.allows_resize(), false);
+  assert.equal(normal.resizeable, true);
   assert.deepEqual(JSON.parse(helper.MoveResize(11, 101, 180, 90, 760, 560)), {
     ok: true, id: 11, x: 180, y: 90, w: 760, h: 560,
   });
@@ -375,8 +380,12 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   assert.deepEqual(JSON.parse(helper.MoveResize(15, 0, 50, 60, 400, 300)), {
     ok: true, id: 15, x: 50, y: 60, w: 400, h: 300,
   });
-  assert.deepEqual(fixed.state.calls, [['move_frame', true, 50, 60]]);
   assert.equal(JSON.parse(helper.MoveResize(15, 105, 50, 60, 500, 300)).error, 'not_resizable');
+  assert.deepEqual(fixed.state.calls, [['move_frame', true, 50, 60]]);
+
+  assert.equal(fixedByHints.resizeable, true);
+  assert.equal(JSON.parse(helper.MoveResize(19, 109, 10, 20, 800, 600)).error, 'not_resizable');
+  assert.deepEqual(fixedByHints.state.calls, []);
 
   // allows_move: false still permits resize-only at the current origin, while rejecting moves.
   assert.deepEqual(JSON.parse(helper.MoveResize(17, 107, 10, 20, 800, 600)), {

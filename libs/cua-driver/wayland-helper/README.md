@@ -40,12 +40,12 @@ It exposes `org.cua.WinRects` on the session bus:
 - `MoveResize(id,pid,x,y,width,height) -> json` (API 15): move and resize a
   top-level window frame in stage pixels (`{ok: true, id, x, y, w, h}` or
   `{ok: false, error, message}`). Atomically verifies `window.get_pid() === pid`
-  when `pid > 0` (`owner_mismatch`), checks `allows_resize()` / `allows_move()`
-  before unmaximizing, refuses fullscreen/minimized/unmovable/non-resizable
-  targets with an explicit error code, and pairs with `cua-driver`'s post-write
-  `GetRects` `FrameReadback` loop so a Wayland client that ignores
-  `xdg_toplevel.configure` is reported honestly as a no-op or partial frame
-  rather than unverified success.
+  when `pid > 0` (`owner_mismatch`) and refuses fullscreen or minimized windows.
+  Before unmaximizing, it checks `allows_move()` and the `resizeable` property
+  because Mutter's `allows_resize()` returns false while maximized. For other
+  windows it checks `allows_move()` for moves and `allows_resize()` for resizes.
+  After the write, `cua-driver` reads `GetRects` again so `FrameReadback` can
+  report a no-op or partial frame if a client ignores `xdg_toplevel.configure`.
 - `Capture() -> png_base64`: capture the compositor stage through Shell's
   screenshot API. cua-driver crops it with the same authoritative geometry.
 - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()`: position and hide

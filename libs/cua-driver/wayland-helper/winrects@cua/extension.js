@@ -1109,7 +1109,11 @@ export default class WinRectsExtension extends Extension {
         : Boolean(window.get_maximized?.());
     const wantsResize = width !== before.width || height !== before.height || wasMaximized;
     const wantsMove = x !== before.x || y !== before.y || wasMaximized;
-    if (wantsResize && typeof window.allows_resize === 'function' && !window.allows_resize()) {
+    // Mutter's allows_resize() is always false while maximized.
+    const canResize = wasMaximized
+      ? window.resizeable !== false
+      : typeof window.allows_resize !== 'function' || window.allows_resize();
+    if (wantsResize && !canResize) {
       return JSON.stringify({
         ok: false,
         error: 'not_resizable',

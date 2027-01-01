@@ -7215,6 +7215,9 @@
             ]
           }
         },
+        "requestsError": {
+          "type": "string"
+        },
         "grants": {
           "type": "array",
           "items": {
@@ -7243,6 +7246,9 @@
               "mode"
             ]
           }
+        },
+        "grantsError": {
+          "type": "string"
         },
         "mount": {
           "anyOf": [

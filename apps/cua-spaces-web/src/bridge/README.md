@@ -417,6 +417,10 @@ native app already runs.
 | `volume.reveal`                   | `{ path }`                                                 | `null`                                                                                              | show a path inside the mounted volume in Finder (Tauri `drive_reveal`)          |
 | `agents.setupDriver`              | `{ agents }`                                               | `AgentSetupOutcome[]`                                                                               | `cua agents setup --cua-driver` (`AgentSetupRunning.setUpCuaDriver`)            |
 
+A failed `volume_requests` or `volume_grants` is never an empty list alone: the
+Electron and Tauri hosts add `requestsError` / `grantsError` with the reason
+and still answer the rest; the Swift host rejects the whole read.
+
 | Host     | Answers                                                                                                                       |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | demo     | everything; the experiment is on, one request, one grant, two devices with a conflict, mounted (off with `?demo=fresh`)       |

@@ -333,7 +333,7 @@ export function buildSpacesTree({
     node.tasks = tasksText(node.running, false);
     if (!online && !m.current && node.running > 0) node.tasks = t("computers.tree.tasks_paused");
     // A computer shared with you: whoever is on its Spaces is on it too.
-    if (node.people.length <= 1) node.people = [...new Set([...node.people, ...node.children.flatMap((c) => c.people)])];
+    if (node.people.length <= 1) node.people = [...new Set([...node.people, ...descendants(node).flatMap((c) => c.people)])];
     roots.push(node);
   }
   const orphans = listed.filter((s) => !placed.has(s.id) && madeBy(s) === null).map((s) => spaceNode(s, null));

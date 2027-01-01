@@ -1759,15 +1759,26 @@ fn thaw_device(display: *mut x11::xlib::Display, device_id: i32) {
     }
 }
 
+/// Outcome of requesting persistent X11 activation for `bring_to_front`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersistentActivation {
+    pub previous: Option<u64>,
+    pub was_focused: bool,
+    pub was_minimized: bool,
+}
+
 /// Persistent activation for `bring_to_front`. Like restoration, this uses
 /// a private connection and never swaps Xlib's process-wide error handler.
-pub fn x11_activate_window_persistent(xid: u64) -> Result<Option<u64>> {
+pub fn x11_activate_window_persistent(xid: u64) -> Result<PersistentActivation> {
     let x = focus_guard::X::open()?;
     let target = Window::try_from(xid)?;
-    let prior = x.active_window();
-    x.activate(target, prior.unwrap_or_default());
+    let (prior, was_focused, was_minimized) = x.activate_for_bring_to_front(target);
     x.set_focus(target, InputFocus::PARENT);
-    Ok(prior.map(u64::from))
+    Ok(PersistentActivation {
+        previous: prior.map(u64::from),
+        was_focused,
+        was_minimized,
+    })
 }
 
 fn button_code(button: u8) -> Result<Key> {

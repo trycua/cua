@@ -395,7 +395,7 @@ impl X11 {
     }
 
     /// Whether `focused` is `target` or one of its descendants.
-    fn is_within(&self, focused: Window, target: Window) -> bool {
+    pub(super) fn is_within(&self, focused: Window, target: Window) -> bool {
         self.ancestors(focused).any(|w| w == target)
     }
 
@@ -1148,29 +1148,20 @@ pub fn activate(
     })
 }
 
-/// Whether `xid` currently holds core input focus (and `_NET_ACTIVE_WINDOW`
-/// when an EWMH window manager is present). Returns `false` if the display
-/// cannot be reached or `xid` is out of range.
-pub fn is_active_and_focused(xid: u64) -> bool {
-    let Ok(target) = Window::try_from(xid) else {
-        return false;
-    };
-    let Ok(x) = X11::open() else {
-        return false;
-    };
-    let require_active = x.window_manager().is_some() || x.active_window().is_some();
-    (!require_active || x.active_window() == Some(target)) && x.focus_is_within(target)
-}
-
 /// Wait for a persistent X11 activation (`bring_to_front`) to take focus and
 /// for the target client to finish processing the focus change before
 /// returning. When no EWMH window manager is present, confirms only core input
 /// focus and client readiness so headless displays without a WM still succeed.
+///
+/// Returns whether activation restored a minimized window. A skipped check,
+/// a still-minimized window, ambiguous HIDDEN + SHADED flags, or a failed
+/// state query all yield `false`.
 pub fn confirm_persistent_activation(
     xid: u64,
     prior: Option<u64>,
     was_focused: bool,
-) -> Result<()> {
+    check_minimized: bool,
+) -> Result<bool> {
     let target = Window::try_from(xid)
         .map_err(|_| anyhow!("{CODE_UNAVAILABLE}: invalid X11 window id {xid}"))?;
     let opts = ForegroundOptions::keyboard();
@@ -1178,7 +1169,7 @@ pub fn confirm_persistent_activation(
     let started = Instant::now();
     let settle = req.deadline(opts.settle);
     let phase = req.deadline(opts.settle + Duration::from_millis(1500));
-    run_with_deadline(req, phase, move |req| -> Result<()> {
+    run_with_deadline(req, phase, move |req| -> Result<bool> {
         let x = X11::connect(req).map_err(|e| {
             anyhow!("{CODE_UNAVAILABLE}: cannot open DISPLAY to verify X11 input focus: {e}")
         })?;
@@ -1216,7 +1207,7 @@ pub fn confirm_persistent_activation(
         {
             return Err(anyhow::Error::msg(message));
         }
-        Ok(())
+        Ok(check_minimized && x.is_minimized(target) == Some(false))
     })
     .ok_or_else(|| {
         anyhow!(
@@ -1612,17 +1603,13 @@ mod tests {
     }
 }
 
-/// The grab probe against a real X server (#5674): another client's popup
-/// holding an active keyboard grab while the target is the active, focused
-/// window, as in the issue's reproduction.
 #[cfg(test)]
-mod grab_probe_tests {
+mod x11_test_support {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    use x11rb::wrapper::ConnectionExt as _;
 
-    struct Server(std::process::Child);
+    pub(super) struct Server(pub(super) std::process::Child);
     impl Drop for Server {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -1630,13 +1617,13 @@ mod grab_probe_tests {
         }
     }
 
-    fn start_xvfb() -> (Server, String) {
+    pub(super) fn start_xvfb() -> (Server, String) {
         let mut server = Server(
             Command::new("Xvfb")
                 .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
                 .stdout(Stdio::piped())
                 .spawn()
-                .expect("install xvfb to run the keyboard grab probe tests"),
+                .expect("install xvfb to run X11 tests"),
         );
         let mut number = String::new();
         BufReader::new(server.0.stdout.take().unwrap())
@@ -1645,7 +1632,7 @@ mod grab_probe_tests {
         (server, format!(":{}", number.trim()))
     }
 
-    fn window(conn: &RustConnection, root: Window, override_redirect: bool) -> Window {
+    pub(super) fn window(conn: &RustConnection, root: Window, override_redirect: bool) -> Window {
         let window = conn.generate_id().unwrap();
         conn.create_window(
             COPY_DEPTH_FROM_PARENT,
@@ -1668,6 +1655,198 @@ mod grab_probe_tests {
         conn.map_window(window).unwrap().check().unwrap();
         window
     }
+
+    pub(super) fn intern(conn: &RustConnection, name: &[u8]) -> u32 {
+        conn.intern_atom(false, name).unwrap().reply().unwrap().atom
+    }
+}
+
+#[cfg(test)]
+mod persistent_activation_tests {
+    use super::x11_test_support::{intern, start_xvfb, window, Server};
+    use super::*;
+    use crate::input::x11_activate_window_persistent;
+    use std::process::Command;
+    use x11rb::protocol::xproto::ClientMessageEvent;
+
+    fn wait_for(x: &X11, target: Window, what: &str, ready: impl Fn() -> bool) {
+        read_on_change(
+            &x.conn,
+            x.root,
+            target,
+            Instant::now() + Duration::from_secs(5),
+            || ready().then_some(()),
+        )
+        .unwrap_or_else(|| panic!("timed out waiting for {what}"));
+    }
+
+    fn request(x: &X11, target: Window, message: u32, data: [u32; 5]) {
+        x.conn
+            .send_event(
+                false,
+                x.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ClientMessageEvent::new(32, target, message, data),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    fn activate(target: Window, expected_minimized: bool) -> Result<bool> {
+        let xid = u64::from(target);
+        let activation = x11_activate_window_persistent(xid).unwrap();
+        assert_eq!(activation.was_minimized, expected_minimized);
+        if activation.was_focused && activation.previous.is_some() {
+            assert_eq!(activation.previous, Some(xid));
+        }
+        confirm_persistent_activation(
+            xid,
+            activation.previous,
+            activation.was_focused,
+            activation.was_minimized,
+        )
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn restoration_requires_an_unambiguous_state_after_activation() {
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let (_server, display) = start_xvfb();
+        let _env = crate::test_env::x11_display(&display);
+        let x = X11::open().unwrap();
+        let target = window(&x.conn, x.root, false);
+        let state = intern(&x.conn, b"_NET_WM_STATE");
+        let hidden = intern(&x.conn, b"_NET_WM_STATE_HIDDEN");
+        let shaded = intern(&x.conn, b"_NET_WM_STATE_SHADED");
+        let set_state = |kind: AtomEnum, flags: &[u32]| {
+            x.conn
+                .change_property32(PropMode::REPLACE, target, state, kind, flags)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+
+        // Without a WM the client stays viewable and we control its flags.
+        set_state(AtomEnum::ATOM, &[hidden]);
+        assert!(!activate(target, true).unwrap());
+        let restored = || confirm_persistent_activation(target.into(), None, true, true).unwrap();
+        set_state(AtomEnum::ATOM, &[hidden, shaded]);
+        assert!(!restored());
+        set_state(AtomEnum::CARDINAL, &[hidden]);
+        assert!(!restored());
+        set_state(AtomEnum::ATOM, &[]);
+        assert!(restored());
+        x.conn.destroy_window(target).unwrap().check().unwrap();
+        assert_eq!(x.is_minimized(target), None);
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb and openbox"]
+    fn openbox_restores_only_minimized_windows() {
+        const ICONIC: u32 = 3;
+        let (_server, display) = start_xvfb();
+        let _env = crate::test_env::x11_display(&display);
+        let home = tempfile::tempdir().unwrap();
+        let ready = home.path().join("openbox-ready");
+        let _wm = Server(
+            Command::new("openbox")
+                .args(["--sm-disable", "--startup", "touch openbox-ready"])
+                .current_dir(home.path())
+                .env_clear()
+                .env("HOME", home.path())
+                .env("DISPLAY", &display)
+                .spawn()
+                .expect("install openbox to run the activation test"),
+        );
+        let x = X11::open().unwrap();
+        let atom = |name: &[u8]| intern(&x.conn, name);
+        // Openbox publishes _NET_SUPPORTING_WM_CHECK before it handles MapRequest.
+        wait_for(&x, x.root, "Openbox startup", || {
+            ready.exists() && x.window_manager().is_some()
+        });
+
+        let target = window(&x.conn, x.root, false);
+        let wm_state = atom(b"WM_STATE");
+        let state = atom(b"_NET_WM_STATE");
+        let hidden = atom(b"_NET_WM_STATE_HIDDEN");
+        let shaded = atom(b"_NET_WM_STATE_SHADED");
+        let iconic = || x.first(target, wm_state, AtomEnum::ANY) == Some(ICONIC);
+        let has = |flag| x.has_wm_state(target, state, flag);
+        let viewable = || {
+            x.conn
+                .get_window_attributes(target)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .map_state
+                == MapState::VIEWABLE
+        };
+        let focused = || x.active_window() == Some(target) && x.core_focus().0 == target;
+        wait_for(&x, target, "a focused window", || viewable() && focused());
+        assert!(!activate(target, false).unwrap());
+
+        request(&x, target, atom(b"WM_CHANGE_STATE"), [ICONIC, 0, 0, 0, 0]);
+        wait_for(&x, target, "minimization", || {
+            iconic() && has(hidden) && !viewable()
+        });
+        assert!(activate(target, true).unwrap());
+        assert!(!has(hidden));
+        assert!(viewable() && focused());
+
+        request(&x, target, state, [1, shaded, 0, 2, 0]);
+        wait_for(&x, target, "shading", || iconic() && has(shaded));
+        assert!(!has(hidden));
+        assert!(!activate(target, false).unwrap());
+
+        request(&x, target, state, [0, shaded, 0, 2, 0]);
+        wait_for(&x, target, "unshading", || !has(shaded) && !iconic());
+        // Desktop zero is valid, whereas X11::first filters out zero XIDs.
+        let cardinal = |window, property: u32| {
+            let reply = x
+                .conn
+                .get_property(false, window, property, AtomEnum::CARDINAL, 0, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            reply.value32().and_then(|mut values| values.next())
+        };
+        let desktops = atom(b"_NET_NUMBER_OF_DESKTOPS");
+        let count = || cardinal(x.root, desktops);
+        if count().unwrap_or_default() < 2 {
+            request(&x, x.root, desktops, [2, 0, 0, 0, 0]);
+            wait_for(&x, x.root, "two desktops", || count() == Some(2));
+        }
+        let current = atom(b"_NET_CURRENT_DESKTOP");
+        let desktop = atom(b"_NET_WM_DESKTOP");
+        let on_other_desktop =
+            || cardinal(target, desktop) == Some(1) && cardinal(x.root, current) == Some(0);
+        request(&x, target, desktop, [1, 2, 0, 0, 0]);
+        wait_for(&x, target, "a window on desktop 1", || {
+            on_other_desktop() && iconic() && !viewable()
+        });
+        assert!(!has(hidden));
+        assert_eq!(x.is_minimized(target), Some(false));
+        // Openbox may refuse to switch desktops for an activation request.
+        match activate(target, false) {
+            Ok(restored) => assert!(!restored),
+            Err(error) => {
+                assert_eq!(error_code(&error), Some(CODE_UNAVAILABLE), "{error}");
+                assert!(on_other_desktop() && !focused(), "{error}");
+            }
+        }
+    }
+}
+
+/// The grab probe against a real X server (#5674): another client's popup
+/// holding an active keyboard grab while the target is the active, focused
+/// window, as in the issue's reproduction.
+#[cfg(test)]
+mod grab_probe_tests {
+    use super::x11_test_support::{intern, start_xvfb, window};
+    use super::*;
+    use x11rb::wrapper::ConnectionExt as _;
 
     /// A grabbing popup of `conn`'s client, as the issue's `popupgrab.c`.
     fn grab_from_popup(conn: &RustConnection, root: Window) -> Window {
@@ -1773,10 +1952,6 @@ mod grab_probe_tests {
         assert!(keyboard_outcome(target).unwrap());
         release(&app, menu);
         assert!(!keyboard_outcome(target).unwrap());
-    }
-
-    fn intern(conn: &RustConnection, name: &[u8]) -> u32 {
-        conn.intern_atom(false, name).unwrap().reply().unwrap().atom
     }
 
     #[test]

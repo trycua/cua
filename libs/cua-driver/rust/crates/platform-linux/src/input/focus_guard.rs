@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus,
-    KeyButMask, MapState, PropMode, Window, WindowClass,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GetPropertyReply,
+    InputFocus, KeyButMask, MapState, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -45,6 +45,7 @@ pub(super) struct Atoms {
     net_client_list_stacking: u32,
     pub(super) net_wm_pid: u32,
     net_wm_name: u32,
+    net_wm_state: u32,
 }
 
 pub struct X {
@@ -73,12 +74,14 @@ impl X {
         let stack = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
         let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
         let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
+        let state = conn.intern_atom(false, b"_NET_WM_STATE")?;
         let atoms = Atoms {
             net_active_window: active.reply()?.atom,
             net_client_list: list.reply()?.atom,
             net_client_list_stacking: stack.reply()?.atom,
             net_wm_pid: pid.reply()?.atom,
             net_wm_name: name.reply()?.atom,
+            net_wm_state: state.reply()?.atom,
         };
         Ok(Self { conn, root, atoms })
     }
@@ -425,6 +428,70 @@ impl X {
         let _ = self.conn.flush();
     }
 
+    /// Pipeline the prior active window, core input focus, and the target's
+    /// minimized state in one round trip. Map a minimized target (ICCCM §4.1.4)
+    /// before requesting `_NET_ACTIVE_WINDOW`, then return `(prior, was_focused,
+    /// was_minimized)`.
+    pub(super) fn activate_for_bring_to_front(
+        &self,
+        target: Window,
+    ) -> (Option<Window>, bool, bool) {
+        let active = self.conn.get_property(
+            false,
+            self.root,
+            self.atoms.net_active_window,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        );
+        let focus = self.conn.get_input_focus();
+        let was_minimized = self.is_minimized(target) == Some(true);
+        let prior = active
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32()?.next())
+            .filter(|v| *v != 0);
+        let focused = focus
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.focus)
+            .filter(|&w| w > 1);
+        let active_matches = match prior {
+            Some(window) => window == target,
+            None => self.window_manager().is_none(),
+        };
+        let was_focused =
+            active_matches && focused.is_some_and(|window| self.is_within(window, target));
+        if was_minimized {
+            let _ = self.conn.map_window(target);
+        }
+        self.activate(target, prior.unwrap_or_default());
+        (prior, was_focused, was_minimized)
+    }
+
+    /// `IconicState` can also mean shaded or on another desktop, and Mutter
+    /// can keep minimized windows viewable. Use the WM's EWMH flags instead.
+    pub(super) fn is_minimized(&self, window: Window) -> Option<bool> {
+        let state = self
+            .conn
+            .get_property(
+                false,
+                window,
+                self.atoms.net_wm_state,
+                AtomEnum::ATOM,
+                0,
+                1024,
+            )
+            .ok()?;
+        let hidden = self.conn.intern_atom(true, b"_NET_WM_STATE_HIDDEN").ok()?;
+        let shaded = self.conn.intern_atom(true, b"_NET_WM_STATE_SHADED").ok()?;
+        minimized_from_net_wm_state(
+            &state.reply().ok()?,
+            hidden.reply().ok()?.atom,
+            shaded.reply().ok()?.atom,
+        )
+    }
+
     pub(super) fn set_focus(&self, window: Window, revert_to: InputFocus) {
         // BadWindow / BadMatch (destroyed or unmapped meanwhile) are expected
         // and swallowed: the verification loop decides what to do next.
@@ -436,6 +503,34 @@ impl X {
         }
         let _ = self.conn.flush();
     }
+}
+
+/// Mutter and Metacity can set HIDDEN for shading alone, so seeing both
+/// flags proves neither minimization nor restoration.
+fn classify_minimized(hidden: bool, shaded: bool) -> Option<bool> {
+    match (hidden, shaded) {
+        (true, true) => None,
+        (hidden, _) => Some(hidden),
+    }
+}
+
+fn minimized_from_net_wm_state(
+    reply: &GetPropertyReply,
+    hidden_atom: u32,
+    shaded_atom: u32,
+) -> Option<bool> {
+    if reply.type_ == x11rb::NONE {
+        return Some(false);
+    }
+    if reply.type_ != u32::from(AtomEnum::ATOM) {
+        return None;
+    }
+    let (mut hidden, mut shaded) = (false, false);
+    for atom in reply.value32()? {
+        hidden |= hidden_atom != x11rb::NONE && atom == hidden_atom;
+        shaded |= shaded_atom != x11rb::NONE && atom == shaded_atom;
+    }
+    classify_minimized(hidden, shaded)
 }
 
 /// X timestamps come from PropertyNotify. Checking the request is a
@@ -1505,5 +1600,70 @@ mod grab_tests {
         ));
         // The request went through, but the core focus is still not there.
         assert!(!bounce_core_focus(&fake(None, 0), 0x42, InputFocus::PARENT));
+    }
+}
+
+#[cfg(test)]
+mod minimize_tests {
+    use super::*;
+
+    const HIDDEN: u32 = 100;
+    const SHADED: u32 = 101;
+    const OTHER: u32 = 102;
+
+    fn state(atoms: &[u32]) -> GetPropertyReply {
+        GetPropertyReply {
+            type_: AtomEnum::ATOM.into(),
+            format: 32,
+            value_len: atoms.len() as u32,
+            value: atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_hidden_without_shading_proves_minimization() {
+        assert_eq!(classify_minimized(false, false), Some(false));
+        assert_eq!(classify_minimized(true, false), Some(true));
+        assert_eq!(classify_minimized(false, true), Some(false));
+        assert_eq!(classify_minimized(true, true), None);
+    }
+
+    #[test]
+    fn net_wm_state_distinguishes_minimization_across_window_managers() {
+        let read = |atoms: &[u32]| minimized_from_net_wm_state(&state(atoms), HIDDEN, SHADED);
+        assert_eq!(read(&[OTHER]), Some(false), "normal window");
+        assert_eq!(read(&[]), Some(false), "other desktop, even when Iconic");
+        // Openbox, Metacity and Xfwm4 unmap minimized clients. Mutter can
+        // leave them viewable. All four set HIDDEN.
+        assert_eq!(read(&[HIDDEN]), Some(true));
+        assert_eq!(read(&[OTHER, HIDDEN]), Some(true));
+        // Shaded on Openbox and Xfwm4, then on Mutter and Metacity.
+        assert_eq!(read(&[SHADED]), Some(false));
+        assert_eq!(read(&[SHADED, HIDDEN]), None);
+        assert_eq!(read(&[HIDDEN, OTHER, SHADED]), None);
+    }
+
+    #[test]
+    fn absent_state_is_empty_but_malformed_state_is_unknown() {
+        let read = |reply: &GetPropertyReply| minimized_from_net_wm_state(reply, HIDDEN, SHADED);
+        assert_eq!(read(&GetPropertyReply::default()), Some(false));
+        let mut wrong_type = state(&[HIDDEN]);
+        wrong_type.type_ = AtomEnum::CARDINAL.into();
+        assert_eq!(read(&wrong_type), None);
+        let mut wrong_format = state(&[HIDDEN]);
+        wrong_format.format = 8;
+        assert_eq!(read(&wrong_format), None);
+    }
+
+    #[test]
+    fn nonexistent_atoms_do_not_match_zero_entries() {
+        let none = x11rb::NONE;
+        let read = |atoms: &[u32], hidden, shaded| {
+            minimized_from_net_wm_state(&state(atoms), hidden, shaded)
+        };
+        assert_eq!(read(&[none], none, none), Some(false));
+        assert_eq!(read(&[none, SHADED], none, SHADED), Some(false));
+        assert_eq!(read(&[HIDDEN, none], HIDDEN, none), Some(true));
     }
 }

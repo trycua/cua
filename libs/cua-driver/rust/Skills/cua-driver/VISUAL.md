@@ -45,9 +45,9 @@ forward Jev or any other decision-provider credential.
 ## Capture, parse, act once, and reobserve
 
 Use one persistent MCP connection or one typed SDK runtime for the stateful
-loop. Over the CLI, pass the same explicit `session` label on the capture, the
-parse, and the action: an unnamed one-shot CLI call's session ends with that
-call, so a later call cannot resolve its `capture_id`. Keep the four stages
+loop. Over the CLI, pass the same `--session` on the capture, the parse, and the
+action: an unnamed CLI call's session can end with that call, and a later call
+then cannot resolve its `capture_id`. Keep the four stages
 separate within the same session:
 
 1. Capture the exact native window with `get_window_state`, or an explicitly

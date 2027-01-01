@@ -399,10 +399,35 @@ wrappers that act on elements before you update:
    current snapshots. Earlier releases reported a token from another runtime
    as `generation_mismatch`.
 
-Each one-shot `cua-driver call` without a `session` label runs in its own
-disposable session, and that session's snapshots are retired when the call
-returns. Pass the same `session` label to the read and to the actions that use
-its tokens or pixels.
+### Sessions for shell calls
+
+Snapshots, screenshots and launched apps belong to a session. Each
+`cua-driver call` is its own process, so the CLI picks the session by name, from
+the first of these that is set:
+
+1. `--session <name>`
+2. `session` in the JSON arguments
+3. `CUA_DRIVER_SESSION`
+4. On macOS and Linux, the terminal the call runs in
+
+Commands typed in one terminal window therefore share a session. Without any of
+these, the session ends with the call: a later click is refused with
+`screenshot_context_missing`, and in `standard` mode `kill_app` is refused for
+an app an earlier call launched. Agents should pass `--session` on every call,
+because most agent shells have no terminal or open a new one per command.
+Windows consoles can't be identified reliably, so on Windows always give a name.
+
+```bash test="cli-shape" id="cua-driver-session-calls"
+cua-driver call get_window_state '{"pid":844,"window_id":10725}' --session research
+cua-driver call click '{"pid":844,"window_id":10725,"x":100,"y":200}' --session research
+cua-driver sessions end --session research
+```
+
+Unnamed calls in a terminal no longer clean up after each response. What they
+started, such as an isolated browser, stays until `cua-driver sessions end` or
+five idle minutes. After you end the terminal's session, calls in it are refused
+until you run `cua-driver call start_session`. Set `CUA_DRIVER_SESSION=default`
+to keep unnamed calls separate, as before.
 
 ### Channels
 

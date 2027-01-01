@@ -5,7 +5,7 @@
 //! generated reference pages (`cua-driver dump-docs`).
 
 use crate::release_channel::ReleaseChannel;
-use clap::builder::{PossibleValuesParser, TypedValueParser as _};
+use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser, TypedValueParser as _};
 use clap::error::{ContextKind, ContextValue};
 use clap::{value_parser, Args, Parser, Subcommand};
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
@@ -87,8 +87,12 @@ Examples:
         pid_file: Option<String>,
     },
 
-    /// List content-free lifecycle summaries for sessions owned by the daemon.
+    /// Start, inspect, list or end the named sessions `call` runs in.
+    ///
+    /// Also spelled `cua-driver session`. Listings are content-free and cover
+    /// every session the daemon owns.
     #[command(
+        alias = "session",
         after_help = "Examples:\n  # List live sessions as JSON\n  cua-driver sessions --json"
     )]
     Sessions {
@@ -116,6 +120,13 @@ Examples:
     ///
     /// Requires a Cua Driver daemon. JSON arguments may be passed as a
     /// positional JSON object or through stdin.
+    ///
+    /// Snapshots, screenshots and launched processes belong to a session. Its
+    /// name is --session, else "session" in the JSON, else
+    /// CUA_DRIVER_SESSION, else on macOS and Linux one for the terminal the
+    /// call runs in. Without any of them, as in most agent shells and always
+    /// on Windows, the session ends with the call. Agents should pass
+    /// --session on every call.
     #[command(after_help = "\
 Examples:
   # Call a tool with no arguments
@@ -127,8 +138,9 @@ Examples:
   # Inspect browser chrome or select a tab by its returned reference
   cua-driver call browser_window_tabs '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725}'
   cua-driver call select_browser_tab '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725,\"tab_ref\":\"TAB_REF\"}'
-  # Click at window coordinates
-  cua-driver call click '{\"pid\":844,\"x\":100,\"y\":200}'
+  # Read a window, then click at its coordinates in the same session
+  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --session run-1
+  cua-driver call click '{\"pid\":844,\"window_id\":10725,\"x\":100,\"y\":200}' --session run-1
   # Save the screenshot from a tool response
   cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png
   # Print a tool's text output instead of its structured JSON
@@ -713,6 +725,8 @@ pub struct CallArgs {
     /// piped.
     #[arg(id = "json-args", value_name = "json-args")]
     pub json: Option<String>,
+    #[command(flatten)]
+    pub session: SessionArg,
     /// Write the first image content block from the response to this path.
     #[arg(long, value_name = "PATH")]
     pub screenshot_out_file: Option<PathBuf>,
@@ -721,6 +735,15 @@ pub struct CallArgs {
     pub text: bool,
     #[command(flatten)]
     pub socket: SocketArg,
+}
+
+#[derive(Debug, Args)]
+#[group(skip)]
+pub struct SessionArg {
+    /// Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own
+    /// session.
+    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -863,6 +886,34 @@ pub enum SessionsCommand {
     #[default]
     #[command(after_help = "Examples:\n  # List live sessions\n  cua-driver sessions list")]
     List,
+    /// Start a session and print its name.
+    ///
+    /// A session that has ended starts again. Any call with a new name also
+    /// starts one, so this is only needed for a generated name or an ended one.
+    #[command(after_help = "\
+Examples:
+  # Give every later call in this shell one new session
+  export CUA_DRIVER_SESSION=\"$(cua-driver sessions start)\"
+  # Start a session by name
+  cua-driver sessions start --session run-1")]
+    Start {
+        /// Session name. Without one, a new name is generated.
+        #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+        session: Option<String>,
+    },
+    /// Show one session's state and when it expires.
+    #[command(
+        after_help = "Examples:\n  # Show the session calls from this terminal use\n  cua-driver sessions get"
+    )]
+    Get(SessionArg),
+    /// End a session and release what it holds.
+    ///
+    /// Calls on an ended name are refused until `sessions start` starts it
+    /// again.
+    #[command(
+        after_help = "Examples:\n  # End a session by name\n  cua-driver sessions end --session run-1"
+    )]
+    End(SessionArg),
 }
 
 #[derive(Debug, Default, Subcommand)]

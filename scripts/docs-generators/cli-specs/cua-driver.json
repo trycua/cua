@@ -557,10 +557,10 @@
    "subcommands": []
   },
   {
-   "abstract": "List content-free lifecycle summaries for sessions owned by the daemon",
+   "abstract": "Start, inspect, list or end the named sessions `call` runs in",
    "after_help": "Examples:\n  # List live sessions as JSON\n  cua-driver sessions --json",
    "arguments": [],
-   "discussion": "",
+   "discussion": "Also spelled `cua-driver session`. Listings are content-free and cover every session the daemon owns.",
    "flags": [
     {
      "default_value": false,
@@ -618,6 +618,135 @@
      ],
      "subcommand_optional": false,
      "subcommands": []
+    },
+    {
+     "abstract": "Start a session and print its name",
+     "after_help": "Examples:\n  # Give every later call in this shell one new session\n  export CUA_DRIVER_SESSION=\"$(cua-driver sessions start)\"\n  # Start a session by name\n  cua-driver sessions start --session run-1",
+     "arguments": [],
+     "discussion": "A session that has ended starts again. Any call with a new name also starts one, so this is only needed for a generated name or an ended one.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "start",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session name. Without one, a new name is generated",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Show one session's state and when it expires",
+     "after_help": "Examples:\n  # Show the session calls from this terminal use\n  cua-driver sessions get",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "get",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "End a session and release what it holds",
+     "after_help": "Examples:\n  # End a session by name\n  cua-driver sessions end --session run-1",
+     "arguments": [],
+     "discussion": "Calls on an ended name are refused until `sessions start` starts it again.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "end",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
     }
    ]
   },
@@ -659,7 +788,7 @@
   },
   {
    "abstract": "Invoke an MCP tool through the running daemon",
-   "after_help": "Examples:\n  # Call a tool with no arguments\n  cua-driver call list_apps\n  # Read preferred apps without the full inventory\n  cua-driver call list_apps '{\"defaults_only\":true}'\n  # Open a web URL with the OS default browser\n  cua-driver call launch_app '{\"urls\":[\"https://example.org/\"]}'\n  # Inspect browser chrome or select a tab by its returned reference\n  cua-driver call browser_window_tabs '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725}'\n  cua-driver call select_browser_tab '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725,\"tab_ref\":\"TAB_REF\"}'\n  # Click at window coordinates\n  cua-driver call click '{\"pid\":844,\"x\":100,\"y\":200}'\n  # Save the screenshot from a tool response\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png\n  # Print a tool's text output instead of its structured JSON\n  cua-driver call --text list_windows\n  # Read only what changed since an earlier snapshot_id\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'\n  # Return the structured elements instead of the markdown tree\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"tree_format\":\"elements\"}'",
+   "after_help": "Examples:\n  # Call a tool with no arguments\n  cua-driver call list_apps\n  # Read preferred apps without the full inventory\n  cua-driver call list_apps '{\"defaults_only\":true}'\n  # Open a web URL with the OS default browser\n  cua-driver call launch_app '{\"urls\":[\"https://example.org/\"]}'\n  # Inspect browser chrome or select a tab by its returned reference\n  cua-driver call browser_window_tabs '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725}'\n  cua-driver call select_browser_tab '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725,\"tab_ref\":\"TAB_REF\"}'\n  # Read a window, then click at its coordinates in the same session\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --session run-1\n  cua-driver call click '{\"pid\":844,\"window_id\":10725,\"x\":100,\"y\":200}' --session run-1\n  # Save the screenshot from a tool response\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png\n  # Print a tool's text output instead of its structured JSON\n  cua-driver call --text list_windows\n  # Read only what changed since an earlier snapshot_id\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'\n  # Return the structured elements instead of the markdown tree\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"tree_format\":\"elements\"}'",
    "arguments": [
     {
      "default_value": null,
@@ -684,7 +813,7 @@
      "type": "string"
     }
    ],
-   "discussion": "Requires a Cua Driver daemon. JSON arguments may be passed as a positional JSON object or through stdin.",
+   "discussion": "Requires a Cua Driver daemon. JSON arguments may be passed as a positional JSON object or through stdin.\n\nSnapshots, screenshots and launched processes belong to a session. Its name is --session, else \"session\" in the JSON, else CUA_DRIVER_SESSION, else on macOS and Linux one for the terminal the call runs in. Without any of them, as in most agent shells and always on Windows, the session ends with the call. Agents should pass --session on every call.",
    "flags": [
     {
      "default_value": false,
@@ -697,6 +826,17 @@
    "hidden": false,
    "name": "call",
    "options": [
+    {
+     "default_value": null,
+     "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
+     "hidden": false,
+     "is_optional": true,
+     "name": "session",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
     {
      "default_value": null,
      "help": "Write the first image content block from the response to this path",

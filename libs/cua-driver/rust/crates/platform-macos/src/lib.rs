@@ -58,6 +58,8 @@ pub mod input;
 #[cfg(target_os = "macos")]
 pub mod key_focus_guard;
 #[cfg(target_os = "macos")]
+pub mod kinfo;
+#[cfg(target_os = "macos")]
 mod os;
 #[cfg(target_os = "macos")]
 mod permission_observation;

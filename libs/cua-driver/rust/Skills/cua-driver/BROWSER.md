@@ -56,8 +56,8 @@ target IDs and native tab references belong to separate interfaces.
 
 The CLI, SDK, and full MCP registry expose `browser_prepare`, `get_browser_state`, and `browser_cdp`. Replace sample IDs in the examples below with returned values, and pass a non-empty, non-`default` `session` on every call (`start_session` is optional except to revive an ended name):
 
-- **CLI named session:** pass the same `session` label on every call against the running daemon. Calls share the daemon's CLI lifecycle (bindings and isolated browsers) until `end_session` or idle expiry (5 minutes by default). See [SKILL.md](SKILL.md) and [RUNTIME.md](RUNTIME.md#session-lifecycle).
-- **CLI unnamed call:** creates a disposable lease closed right after the response. Browser tools reject missing or `"default"` sessions.
+- **CLI named session:** pass the same `--session <name>` on every call against the running daemon. Calls share the daemon's CLI lifecycle (bindings and isolated browsers) until `end_session` or idle expiry (5 minutes by default). See [SKILL.md](SKILL.md) and [RUNTIME.md](RUNTIME.md#session-lifecycle).
+- **CLI unnamed call:** uses the terminal's own session on macOS and Linux. Without a terminal, and on Windows, it gets a disposable lease closed right after the response, which browser tools reject, as they do `"default"`.
 - **Persistent MCP/SDK connection:** keeps one private transport lifecycle. Bindings are never shared across different MCP connections or between CLI and MCP.
 
 ## 1. Isolated browser

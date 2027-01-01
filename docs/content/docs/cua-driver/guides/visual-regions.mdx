@@ -44,9 +44,9 @@ cua-driver perception remove
 
 ## Capture, parse, act once, reobserve
 
-Use one persistent MCP connection or SDK runtime for the whole loop. A
-one-shot `cua-driver call` process cannot resolve another process's
-`capture_id`.
+Use one persistent MCP connection or SDK runtime for the whole loop. With
+`cua-driver call`, pass the same `--session` on every step: a `capture_id`
+resolves only in the session that took it.
 
 ```text output
 state   = get_window_state({"pid":844,"window_id":10725})

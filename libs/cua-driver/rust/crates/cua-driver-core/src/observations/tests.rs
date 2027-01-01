@@ -378,6 +378,10 @@ fn a_retired_snapshot_still_attributes_its_token() {
         "a known pid with nothing current says so: {text}"
     );
     assert!(text.contains(SESSION_SCOPED_SNAPSHOTS), "{text}");
+    assert!(
+        text.contains("--session <name>") && text.contains("CUA_DRIVER_SESSION"),
+        "the hint says how to share a session on the CLI: {text}"
+    );
     assert_eq!(
         refusal.structured_content.unwrap()["current_snapshots"],
         serde_json::json!([])

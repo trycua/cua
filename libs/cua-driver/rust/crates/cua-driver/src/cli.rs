@@ -15,11 +15,12 @@ mod manifest;
 mod mcp_config;
 pub mod permissions;
 pub mod recording;
+mod session;
 pub mod tools;
 mod update;
 mod vnc;
 
-use args::{Cli, Cmd, KwinCommand, PermissionsCommand, SessionsCommand, TelemetryCommand};
+use args::{Cli, Cmd, KwinCommand, PermissionsCommand, TelemetryCommand};
 use clap::{CommandFactory as _, FromArgMatches as _};
 use std::sync::Mutex;
 
@@ -236,8 +237,11 @@ fn run_finite(command: Cmd) {
             crate::serve::run_status_cmd(&socket.path(), pid_file.as_deref())
         }
         Cmd::Sessions { daemon, command } => {
-            let SessionsCommand::List = command.unwrap_or_default();
-            crate::serve::run_sessions_list_cmd(&daemon.socket.path(), daemon.json);
+            session::run(
+                &daemon.socket.path(),
+                daemon.json,
+                command.unwrap_or_default(),
+            );
         }
         Cmd::Grant { daemon, command } => crate::grant::run_grant_cmd(
             command.unwrap_or_default(),
@@ -400,6 +404,10 @@ mod tests {
             "stop --socket /s --expected-pid 42",
             "sessions --json",
             "sessions list --json --socket /s",
+            "session start",
+            "session start --session run-1 --json",
+            "sessions get --session run-1",
+            "session end --socket /s",
             "permissions --json --socket /s",
             "permissions status --json",
             "permissions grant",
@@ -422,6 +430,7 @@ mod tests {
             "telemetry install-event",
             "dump-docs --type cli -p",
             "call click {} --socket /s --screenshot-out-file a.png",
+            "call click {} --session run-1",
             "update --apply --json",
             "check-update --json --no-cache",
             "channel",
@@ -460,6 +469,10 @@ mod tests {
             "serve --permision-mode bounded",
             "serve -psn_0_x",
             "sessions --json=yes",
+            "session start run-1",
+            "session list --session run-1",
+            "call click {} --session",
+            "call click {} --session=",
             "stop --expected-pid 0",
             "permissions grant --socket /s",
             "permissions --socket /s grant",
@@ -537,6 +550,8 @@ mod tests {
             ("--json doctor", "doctor --json"),
             ("--socket /s stop", "stop --socket /s"),
             ("--json sessions list", "sessions list --json"),
+            ("session start", "sessions start"),
+            ("--session run-1 click {}", "click --session run-1 {}"),
             (
                 "--json --socket /s permissions status",
                 "permissions status --json --socket /s",
@@ -620,6 +635,7 @@ mod tests {
             ("call click {}", "call"),
             ("private_input", "call"),
             ("recording start /private/path", "recording"),
+            ("session start --session private", "sessions"),
             ("list-tools", "list_tools"),
             ("", "mcp"),
         ] {

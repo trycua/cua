@@ -31,48 +31,39 @@ impl Redactions {
         self.0.is_empty()
     }
 
+    /// Matches are found in the original text, and ones that share characters
+    /// are replaced together, so no part of an overlapped value is left behind.
     fn scrub_str(&self, text: &str) -> Option<String> {
-        if self.0.is_empty() {
+        let mut matches: Vec<(usize, usize)> = Vec::new();
+        for value in self.0.iter() {
+            // Step one character past each match start, not past its end: a
+            // value can overlap another occurrence of itself.
+            let step = value.chars().next().map_or(1, char::len_utf8);
+            let mut from = 0;
+            while let Some(at) = text[from..].find(value.as_str()) {
+                let start = from + at;
+                matches.push((start, start + value.len()));
+                from = start + step;
+            }
+        }
+        if matches.is_empty() {
             return None;
         }
-        let mut cursor: usize = 0;
-        let mut out: Option<String> = None;
-        while cursor < text.len() {
-            let rest = &text[cursor..];
-            let mut best_pos: Option<usize> = None;
-            let mut best_len: usize = 0;
-            for value in self.0.iter() {
-                if let Some(pos) = rest.find(value.as_str()) {
-                    match best_pos {
-                        None => {
-                            best_pos = Some(pos);
-                            best_len = value.len();
-                        }
-                        Some(bp) if pos < bp || (pos == bp && value.len() > best_len) => {
-                            best_pos = Some(pos);
-                            best_len = value.len();
-                        }
-                        _ => {}
-                    }
-                    if pos == 0 {
-                        break;
-                    }
-                }
+        matches.sort_unstable();
+
+        let mut out = String::with_capacity(text.len());
+        // End of the last replaced range. Values are never empty, so the first
+        // match always starts a new range.
+        let mut end = 0;
+        for (start, stop) in matches {
+            if start >= end {
+                out.push_str(&text[end..start]);
+                out.push_str(REDACTED);
             }
-            match best_pos {
-                None => break,
-                Some(pos) => {
-                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                    buf.push_str(&rest[..pos]);
-                    buf.push_str(REDACTED);
-                    cursor += pos + best_len;
-                }
-            }
+            end = end.max(stop);
         }
-        if let Some(ref mut buf) = out {
-            buf.push_str(&text[cursor..]);
-        }
-        out
+        out.push_str(&text[end..]);
+        Some(out)
     }
 
     /// Replace every occurrence in the string values and object keys of
@@ -240,6 +231,40 @@ mod tests {
         let redactions2 = Redactions::new(["ed".into(), "editor".into()]);
         let scrubbed2 = redactions2.scrub_str("editor ed edition").unwrap();
         assert_eq!(scrubbed2, "[redacted] [redacted] [redacted]ition");
+    }
+
+    #[test]
+    fn partially_overlapping_values_leave_no_remainder() {
+        for (values, text, expected) in [
+            (vec!["abcdef", "defghi"], "<abcdefghi>", "<[redacted]>"),
+            // The longer value starts second, or a chain links several.
+            (vec!["ab", "bSECRET"], "<abSECRET>", "<[redacted]>"),
+            (vec!["abc", "cde", "efg"], "<abcdefg>", "<[redacted]>"),
+            // One value overlapping another occurrence of itself.
+            (vec!["abab"], "<ababab>", "<[redacted]>"),
+            (vec!["éaé"], "<éaéaé>", "<[redacted]>"),
+            // Values that only touch keep a marker each.
+            (vec!["abc", "def"], "<abcdef>", "<[redacted][redacted]>"),
+        ] {
+            let redactions = Redactions::new(values.iter().map(|v| v.to_string()));
+            assert_eq!(
+                redactions.scrub_str(text).as_deref(),
+                Some(expected),
+                "{values:?} in {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_values_are_scrubbed_from_json_and_plain_text() {
+        let redactions = Redactions::new(["abcdef".into(), "defghi".into()]);
+        let mut json = serde_json::json!({"abcdefghi": ["x abcdefghi y"]});
+        assert!(redactions.scrub_json(&mut json));
+        assert_eq!(json, serde_json::json!({"[redacted]": ["x [redacted] y"]}));
+
+        let mut text = b"typed abcdefghi".to_vec();
+        assert!(redactions.scrub_bytes(&mut text));
+        assert_eq!(text, b"typed [redacted]");
     }
 
     #[test]

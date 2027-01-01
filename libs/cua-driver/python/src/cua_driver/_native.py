@@ -2260,6 +2260,24 @@ async def _uniffi_rust_call_async(rust_future, ffi_poll, ffi_complete, ffi_free,
         )
     finally:
         ffi_free(rust_future)
+class _UniffiPermissionOwner:
+    def __init__(self, delegate):
+        self.delegate = delegate
+        self.loop = None
+
+    def __getattr__(self, name):
+        return getattr(self.delegate, name)
+
+    def bind(self):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # Synchronous metadata accessor.
+        with _UNIFFI_REMOTE_CHANNEL_LOOP_LOCK:
+            if self.loop is not None and self.loop is not loop and self.loop.is_running():
+                raise RuntimeError("permission host belongs to a different asyncio event loop")
+            self.loop = loop
+
 def _uniffi_permission_call_async(owner, make_call, dropped, success, fallback):
     async def run():
         try:
@@ -2270,7 +2288,7 @@ def _uniffi_permission_call_async(owner, make_call, dropped, success, fallback):
             answer = fallback
         success(answer)
 
-    loop = getattr(owner, "_uniffi_permission_loop", None)
+    loop = owner.loop
     coroutine = run()
     try:
         if loop is None or not loop.is_running():
@@ -2361,6 +2379,8 @@ def _uniffi_remote_channel_call_async(eventloop, make_call, uniffi_out_dropped_c
             )
     coroutine = make_call_and_call_callback()
     try:
+        if eventloop is None or not eventloop.is_running():
+            raise RuntimeError("closed callback loop")
         task = asyncio.run_coroutine_threadsafe(coroutine, eventloop)
     except RuntimeError:
         coroutine.close()
@@ -2368,7 +2388,8 @@ def _uniffi_remote_channel_call_async(eventloop, make_call, uniffi_out_dropped_c
         uniffi_out_dropped_callback[0] = _UniffiForeignFutureDroppedCallbackStruct(handle, _uniffi_future_dropped_callback)
         handle_error(
             _UniffiRustCallStatus.CALL_ERROR,
-            lower_error(error_type.Failed("remote Driver channel asyncio event loop is closed")),
+            lower_error(error_type.Failed("authorization host asyncio event loop is closed"
+                if error_type is DriverAuthorizationHostError else "remote Driver channel asyncio event loop is closed")),
         )
         return
     handle = _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert((eventloop, task))
@@ -6650,7 +6671,8 @@ class _UniffiFfiConverterTypePermissionOnboarding:
             return value._uniffi_clone_handle()
          else:
             # Python-implementated object, generate a new vtable handle and return that.
-            value._uniffi_permission_loop = asyncio.get_running_loop()
+            value = _UniffiPermissionOwner(value)
+            value.bind()
             return _UniffiFfiConverterTypePermissionOnboarding._handle_map.insert(value)
 
     @classmethod
@@ -6872,6 +6894,8 @@ class CuaDriver(CuaDriverProtocol):
         _UniffiFfiConverterOptionalString.check_lower(socket_path)
 
         _UniffiFfiConverterOptionalTypePermissionUI.check_lower(ui)
+        if ui is not None and not isinstance(ui, PermissionUiImpl):
+            ui = _UniffiPermissionOwner(ui)
         _uniffi_lowered_args = (
             _UniffiFfiConverterOptionalString.lower(socket_path),
             _UniffiFfiConverterOptionalTypePermissionUI.lower(ui),
@@ -6985,6 +7009,8 @@ class CuaDriver(CuaDriverProtocol):
         _UniffiFfiConverterTypeConfiguredDriverOptions.check_lower(options)
 
         _UniffiFfiConverterTypeDriverAuthorizationHost.check_lower(host)
+        if host is not None and not isinstance(host, DriverAuthorizationHostImpl):
+            host = _UniffiPermissionOwner(host)
         _uniffi_lowered_args = (
             _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
             _UniffiFfiConverterTypeDriverAuthorizationHost.lower(host),
@@ -6996,7 +7022,9 @@ class CuaDriver(CuaDriverProtocol):
             _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host,
             *_uniffi_lowered_args,
         )
-        return cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver = cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver._uniffi_permission_ui = host
+        return driver
     @classmethod
     def create_configured_with_authorization_host_and_client_kind(cls, options: ConfiguredDriverOptions,host: DriverAuthorizationHost,client_kind: SdkClientKind) -> CuaDriver:
         """
@@ -7008,6 +7036,8 @@ class CuaDriver(CuaDriverProtocol):
         _UniffiFfiConverterTypeDriverAuthorizationHost.check_lower(host)
 
         _UniffiFfiConverterTypeSdkClientKind.check_lower(client_kind)
+        if host is not None and not isinstance(host, DriverAuthorizationHostImpl):
+            host = _UniffiPermissionOwner(host)
         _uniffi_lowered_args = (
             _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
             _UniffiFfiConverterTypeDriverAuthorizationHost.lower(host),
@@ -7020,7 +7050,9 @@ class CuaDriver(CuaDriverProtocol):
             _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind,
             *_uniffi_lowered_args,
         )
-        return cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver = cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver._uniffi_permission_ui = host
+        return driver
     @classmethod
     def create_configured_with_client_kind(cls, options: ConfiguredDriverOptions,client_kind: SdkClientKind) -> CuaDriver:
         """
@@ -7054,6 +7086,8 @@ class CuaDriver(CuaDriverProtocol):
         _UniffiFfiConverterTypeDriverAuthorizationHost.check_lower(host)
 
         _UniffiFfiConverterTypeDriverActivityObserver.check_lower(observer)
+        if host is not None and not isinstance(host, DriverAuthorizationHostImpl):
+            host = _UniffiPermissionOwner(host)
         _uniffi_lowered_args = (
             _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
             _UniffiFfiConverterTypeDriverAuthorizationHost.lower(host),
@@ -7066,7 +7100,9 @@ class CuaDriver(CuaDriverProtocol):
             _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations,
             *_uniffi_lowered_args,
         )
-        return cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver = cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver._uniffi_permission_ui = host
+        return driver
     @classmethod
     def create_configured_with_host_integrations_and_client_kind(cls, options: ConfiguredDriverOptions,host: DriverAuthorizationHost,observer: DriverActivityObserver,client_kind: SdkClientKind) -> CuaDriver:
         """
@@ -7080,6 +7116,8 @@ class CuaDriver(CuaDriverProtocol):
         _UniffiFfiConverterTypeDriverActivityObserver.check_lower(observer)
 
         _UniffiFfiConverterTypeSdkClientKind.check_lower(client_kind)
+        if host is not None and not isinstance(host, DriverAuthorizationHostImpl):
+            host = _UniffiPermissionOwner(host)
         _uniffi_lowered_args = (
             _UniffiFfiConverterTypeConfiguredDriverOptions.lower(options),
             _UniffiFfiConverterTypeDriverAuthorizationHost.lower(host),
@@ -7093,7 +7131,9 @@ class CuaDriver(CuaDriverProtocol):
             _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind,
             *_uniffi_lowered_args,
         )
-        return cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver = cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver._uniffi_permission_ui = host
+        return driver
     @classmethod
     def create_private_worker(cls, options: PrivateWorkerOptions) -> CuaDriver:
         """
@@ -7185,6 +7225,8 @@ class CuaDriver(CuaDriverProtocol):
 """
 
         _UniffiFfiConverterOptionalTypePermissionUI.check_lower(ui)
+        if ui is not None and not isinstance(ui, PermissionUiImpl):
+            ui = _UniffiPermissionOwner(ui)
         _uniffi_lowered_args = (
             _UniffiFfiConverterOptionalTypePermissionUI.lower(ui),
         )
@@ -7228,11 +7270,8 @@ class CuaDriver(CuaDriverProtocol):
 
     def _uniffi_clone_handle(self):
         ui = getattr(self, "_uniffi_permission_ui", None)
-        if ui is not None:
-            try:
-                ui._uniffi_permission_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                pass  # Synchronous metadata accessor.
+        if isinstance(ui, _UniffiPermissionOwner):
+            ui.bind()
         return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_cuadriver, self._handle)
 
     # Used by alternative constructors or any methods which return this type.
@@ -8943,7 +8982,8 @@ class _UniffiTraitImplDriverAuthorizationHostImpl:
                     _UniffiRustCallStatus(status_code, rust_buffer),
                 )
             )
-        _uniffi_trait_interface_call_async_with_error(
+        _uniffi_remote_channel_call_async(
+            uniffi_obj.loop,
             make_call,
             uniffi_out_dropped_callback,
             handle_success,

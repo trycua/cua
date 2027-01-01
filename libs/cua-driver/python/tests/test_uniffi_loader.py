@@ -378,6 +378,49 @@ except FileNotFoundError:
         self.assertEqual(captured[4]["name"], "select_browser_tab")
         self.assertEqual(captured[4]["args"], {"pid": 42, "window_id": 123, "tab_ref": "native-tab"})
 
+    def test_legacy_authorization_host_answers_live_policy_asks(self) -> None:
+        from cua_driver import (
+            ConfiguredDriverOptions, CuaDriver, DriverAuthorizationAction,
+            DriverAuthorizationDecision, DriverAuthorizationHost,
+            DriverAuthorizationRequest, Policy, PolicyDecision, PolicyRule,
+            RuntimeAuthorizationOptions, SessionPermissionMode,
+        )
+
+        seen = []
+
+        class Host(DriverAuthorizationHost):
+            async def authorize(self, request):
+                seen.append(request)
+                return DriverAuthorizationDecision(
+                    action=DriverAuthorizationAction.ALLOW,
+                    request_digest=request.request_digest,
+                )
+
+        standard = SessionPermissionMode.STANDARD
+        options = ConfiguredDriverOptions(authorization=RuntimeAuthorizationOptions(
+            allowed_modes=[standard], compatibility_mode=standard,
+            unrestricted_acknowledged=False, max_session_ttl_seconds=60,
+            max_idle_ttl_seconds=30,
+        ))
+        driver = CuaDriver.create_configured_with_authorization_host(options, Host())
+
+        async def scenario() -> None:
+            try:
+                await driver.set_policy(Policy(rules=[
+                    PolicyRule(tool="get_config", decision=PolicyDecision.ASK),
+                ]))
+                for _ in range(2):
+                    result = await driver.call_tool("get_config", "{}")
+                    self.assertFalse(result.is_error, result.text)
+                self.assertEqual(len(seen), 1)
+                self.assertIsInstance(seen[0], DriverAuthorizationRequest)
+                self.assertEqual(seen[0].adapter_id, "get_config")
+                self.assertEqual(seen[0].schema, "cua-driver-authorization-request-v1")
+            finally:
+                await driver.shutdown()
+
+        asyncio.run(asyncio.wait_for(scenario(), 10), debug=True)
+
     def test_live_policy_prompts_run_on_the_callers_loop(self) -> None:
         from cua_driver import (
             AskReply, CuaDriver, PermissionUI, PermissionOnboarding, Policy,

@@ -111,3 +111,41 @@ test(
     }
   },
 )
+
+test(
+  "legacy authorization hosts answer live asks with the original digest contract",
+  { skip: !existsSync(library), timeout: 15_000 },
+  async () => {
+    const {
+      CuaDriver, DriverAuthorizationAction, PolicyDecision, SessionPermissionMode,
+    } = await import("@trycua/cua-driver")
+    const seen = []
+    const driver = CuaDriver.createConfiguredWithAuthorizationHost({
+      authorization: {
+        allowedModes: [SessionPermissionMode.Standard],
+        compatibilityMode: SessionPermissionMode.Standard,
+        unrestrictedAcknowledged: false,
+        maxSessionTtlSeconds: 60n,
+        maxIdleTtlSeconds: 30n,
+      },
+    }, {
+      async authorize(request) {
+        seen.push(request)
+        return { action: DriverAuthorizationAction.Allow, requestDigest: request.requestDigest }
+      },
+    })
+    try {
+      await driver.setPolicy({ rules: [{ tool: "get_config", decision: PolicyDecision.Ask }] })
+      for (let i = 0; i < 2; ++i) {
+        const result = await driver.callTool("get_config", "{}")
+        assert.equal(result.isError, false, result.text)
+      }
+      assert.equal(seen.length, 1)
+      assert.equal(seen[0].adapterId, "get_config")
+      assert.equal(seen[0].schema, "cua-driver-authorization-request-v1")
+    } finally {
+      await driver.shutdown()
+      driver.uniffiDestroy()
+    }
+  },
+)

@@ -166,31 +166,67 @@ function preserveDriverProtocol(source, language) {
 function normalizePythonPermissionUi(source) {
   if (!source.includes("class PermissionUi():")) return source
   let output = source
-  for (const name of ["create_with_permission_ui", "connect_with_permission_ui"]) {
+  for (const name of [
+    "create_with_permission_ui", "connect_with_permission_ui",
+    "create_configured_with_authorization_host",
+    "create_configured_with_authorization_host_and_client_kind",
+    "create_configured_with_host_integrations",
+    "create_configured_with_host_integrations_and_client_kind",
+  ]) {
     const start = output.indexOf("    def " + name + "(cls,")
     const end = output.indexOf("\n    @classmethod", start)
-    if (start < 0 || end < 0) throw new Error("missing permission UI constructor")
-    const method = replaceExact(output.slice(start, end),
+    if (start < 0 || end < 0) throw new Error("missing permission host constructor")
+    const [param, native] = name.endsWith("permission_ui")
+      ? ["ui", "PermissionUiImpl"] : ["host", "DriverAuthorizationHostImpl"]
+    // Use a separate owner for each driver. One embedding object can be
+    // shared by independent event loops and need not be mutable.
+    const lower = "        _uniffi_lowered_args = ("
+    let method = replaceExact(output.slice(start, end), lower,
+      `        if ${param} is not None and not isinstance(${param}, ${native}):
+            ${param} = _UniffiPermissionOwner(${param})
+` + lower)
+    method = replaceExact(method,
       "        return cls._uniffi_make_instance(_uniffi_ffi_result)",
       `        driver = cls._uniffi_make_instance(_uniffi_ffi_result)
-        driver._uniffi_permission_ui = ui
+        driver._uniffi_permission_ui = ${param}
         return driver`)
     output = output.slice(0, start) + method + output.slice(end)
   }
   const clone = "        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_cuadriver, self._handle)"
   output = replaceExact(output, clone,
     `        ui = getattr(self, "_uniffi_permission_ui", None)
-        if ui is not None:
-            try:
-                ui._uniffi_permission_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                pass  # Synchronous metadata accessor.
+        if isinstance(ui, _UniffiPermissionOwner):
+            ui.bind()
 ` + clone)
   const lower = "            return _UniffiFfiConverterTypePermissionOnboarding._handle_map.insert(value)"
   output = replaceExact(output, lower,
-    "            value._uniffi_permission_loop = asyncio.get_running_loop()\n" + lower)
+    "            value = _UniffiPermissionOwner(value)\n            value.bind()\n" + lower)
+  const legacy = output.indexOf("class _UniffiTraitImplDriverAuthorizationHostImpl:")
+  const legacyEnd = output.indexOf("\n    @_UNIFFI_CALLBACK_INTERFACE_FREE_", legacy)
+  if (legacy < 0 || legacyEnd < 0) throw new Error("missing authorization host callback")
+  output = output.slice(0, legacy) + replaceExact(output.slice(legacy, legacyEnd),
+    "        _uniffi_trait_interface_call_async_with_error(\n            make_call,",
+    "        _uniffi_remote_channel_call_async(\n            uniffi_obj.loop,\n            make_call,") + output.slice(legacyEnd)
   const marker = "def _uniffi_trait_interface_call_async(make_call,"
-  output = replaceExact(output, marker, `def _uniffi_permission_call_async(owner, make_call, dropped, success, fallback):
+  output = replaceExact(output, marker, `class _UniffiPermissionOwner:
+    def __init__(self, delegate):
+        self.delegate = delegate
+        self.loop = None
+
+    def __getattr__(self, name):
+        return getattr(self.delegate, name)
+
+    def bind(self):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # Synchronous metadata accessor.
+        with _UNIFFI_REMOTE_CHANNEL_LOOP_LOCK:
+            if self.loop is not None and self.loop is not loop and self.loop.is_running():
+                raise RuntimeError("permission host belongs to a different asyncio event loop")
+            self.loop = loop
+
+def _uniffi_permission_call_async(owner, make_call, dropped, success, fallback):
     async def run():
         try:
             answer = await make_call()
@@ -200,7 +236,7 @@ function normalizePythonPermissionUi(source) {
             answer = fallback
         success(answer)
 
-    loop = getattr(owner, "_uniffi_permission_loop", None)
+    loop = owner.loop
     coroutine = run()
     try:
         if loop is None or not loop.is_running():
@@ -305,6 +341,8 @@ function normalizePythonRemoteChannels(source) {
     "    eventloop = _uniffi_get_event_loop()\n    task = asyncio.run_coroutine_threadsafe(make_call_and_call_callback(), eventloop)",
     `    coroutine = make_call_and_call_callback()
     try:
+        if eventloop is None or not eventloop.is_running():
+            raise RuntimeError("closed callback loop")
         task = asyncio.run_coroutine_threadsafe(coroutine, eventloop)
     except RuntimeError:
         coroutine.close()
@@ -312,7 +350,8 @@ function normalizePythonRemoteChannels(source) {
         uniffi_out_dropped_callback[0] = _UniffiForeignFutureDroppedCallbackStruct(handle, _uniffi_future_dropped_callback)
         handle_error(
             _UniffiRustCallStatus.CALL_ERROR,
-            lower_error(error_type.Failed("remote Driver channel asyncio event loop is closed")),
+            lower_error(error_type.Failed("authorization host asyncio event loop is closed"
+                if error_type is DriverAuthorizationHostError else "remote Driver channel asyncio event loop is closed")),
         )
         return`)
   output = output.slice(0, end) + "\n_UNIFFI_REMOTE_CHANNEL_LOOP_LOCK = threading.Lock()\n\n" + helper + output.slice(end)

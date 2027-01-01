@@ -1267,16 +1267,20 @@ async fn open_machine_socket(
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
     let (ours, theirs) = tokio::io::duplex(256 * 1024);
+    let ended = connection.0.clone().cancelled_owned();
     let router = relay
         .router()
         .layer(axum::Extension(axum::extract::ConnectInfo(client)))
         .layer(axum::Extension(connection));
     tokio::spawn(async move {
         let service = hyper_util::service::TowerToHyperService::new(router);
-        let _ = hyper::server::conn::http1::Builder::new()
+        let served = hyper::server::conn::http1::Builder::new()
             .serve_connection(hyper_util::rt::TokioIo::new(theirs), service)
-            .with_upgrades()
-            .await;
+            .with_upgrades();
+        tokio::select! {
+            _ = served => {}
+            () = ended => {}
+        }
     });
     // The computer's own origin when the relay has a host domain (path mode
     // on the main origin would be redirected for a request without an
@@ -2387,6 +2391,72 @@ mod tests {
         });
         assert!(carried <= CAP && carried > CAP - 7, "{carried}");
         assert_eq!(b.moved(), CAP, "the share counts as full");
+    }
+
+    /// A computer that never answers, and a relay that still holds its own end
+    /// of the in-process connection: only the token says that it is over.
+    #[tokio::test]
+    async fn ending_the_connection_ends_its_request_to_the_computer() {
+        const ID: &str = "machine-0001";
+        let relay = Relay::new(crate::server::RelayConfig {
+            tokens: vec!["static-token".into()],
+            tcp_shares: Some(TcpShareConfig {
+                listen: IpAddr::from([127, 0, 0, 1]),
+                edge: true,
+                ..TcpShareConfig::default()
+            }),
+            ..crate::server::RelayConfig::default()
+        });
+        let listen = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        let (listener, silent) = (listen().await.unwrap(), listen().await.unwrap());
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let serving = relay.clone();
+        tokio::spawn(async move {
+            let _ = serving.serve(listener, std::future::pending()).await;
+        });
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _stops = stop.clone().drop_guard();
+        let local = silent.local_addr().unwrap();
+        let join = crate::client::JoinConfig::new(url, "static-token".into(), ID.into(), local);
+        tokio::spawn(crate::client::run(join, stop));
+        let eventually = async |what: &str, ok: &dyn Fn() -> bool| {
+            for _ in 0..1000 {
+                if ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never: {what}");
+        };
+        eventually("the computer is in", &|| relay.machine(ID).is_some()).await;
+
+        let share = Allocation {
+            port: 1,
+            machine: ID.into(),
+            owner: String::new(),
+            token: "a".repeat(40),
+            target_port: 25565,
+            service: None,
+            srv_name: None,
+            name: None,
+            created: 0,
+            lease_until: u64::MAX,
+            ends: u64::MAX,
+            allow: Vec::new(),
+            check_host: false,
+            max_bytes: 0,
+        };
+        let connection = tokio_util::sync::CancellationToken::new();
+        let client = "127.0.0.1:1".parse().unwrap();
+        let token = ClientConnection(connection.clone());
+        let mut socket = Box::pin(open_machine_socket(&relay, &share, client, token));
+        let open = || relay.streams.open() == 1;
+        tokio::select! {
+            answer = &mut socket => panic!("nobody answers: {:?}", answer.err()),
+            () = eventually("the request is open", &open) => {}
+        }
+        connection.cancel();
+        eventually("its place is given back", &|| relay.streams.open() == 0).await;
     }
 
     /// The sweep and an owner's close act on what they looked up. By then the

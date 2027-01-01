@@ -4978,26 +4978,29 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
             let machine_upgrade = hyper::upgrade::on(&mut response);
             tokio::spawn(async move {
                 let _guard = upgrade_guard;
-                match tokio::try_join!(client_upgrade, machine_upgrade) {
-                    Ok((client, machine)) => {
-                        let mut client = TokioIo::new(client);
-                        let mut machine = TokioIo::new(machine);
-                        // Blocked on a computer that does not read, the copy
-                        // would not notice that the client is gone.
-                        let gone = async {
-                            match &client_connection {
-                                Some(gone) => gone.cancelled().await,
-                                None => std::future::pending().await,
-                            }
-                            tokio::time::sleep(LAST_WORDS).await;
-                        };
-                        tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut client, &mut machine) => {}
-                            _ = upgrade_cut.cancelled() => {}
-                            () = gone => {}
-                        }
+                // The client's side is there once it has taken the answer,
+                // which may be never.
+                let relayed = async {
+                    let (client, machine) = tokio::try_join!(client_upgrade, machine_upgrade)?;
+                    let (mut client, mut machine) = (TokioIo::new(client), TokioIo::new(machine));
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut machine).await;
+                    Ok::<_, hyper::Error>(())
+                };
+                // Blocked on a computer that does not read, the copy would not
+                // notice that the client is gone.
+                let gone = async {
+                    match &client_connection {
+                        Some(gone) => gone.cancelled().await,
+                        None => std::future::pending().await,
                     }
-                    Err(e) => tracing::debug!(%e, "upgrade failed"),
+                    tokio::time::sleep(LAST_WORDS).await;
+                };
+                tokio::select! {
+                    ended = relayed => if let Err(e) = ended {
+                        tracing::debug!(%e, "upgrade failed");
+                    },
+                    () = upgrade_cut.cancelled() => {}
+                    () = gone => {}
                 }
             });
         }

@@ -299,6 +299,33 @@ async fn an_abandoned_websocket_is_let_go_of_though_its_computer_stays() {
     assert!(s.joined(), "the computer stays");
 }
 
+/// The upgrade is complete for the relay once the client has taken the answer
+/// to it. This one does not, and stays when its computer leaves.
+#[tokio::test]
+async fn an_upgrade_nobody_takes_ends_with_its_computer() {
+    let s = setup().await;
+    // No room for the answer.
+    let (mut client, relay) = tokio::io::duplex(16);
+    let service = hyper_util::service::TowerToHyperService::new(s.relay.router());
+    tokio::spawn(async move {
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(relay), service)
+            .with_upgrades()
+            .await;
+    });
+    let (id, host) = (&s.id, &s.host);
+    let request = format!("GET /m/{id}/deaf HTTP/1.1\r\nhost: {host}\r\n{UPGRADE}\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut begin = [0; 12];
+    client.read_exact(&mut begin).await.unwrap();
+    assert_eq!(&begin, b"HTTP/1.1 101");
+    tokio::time::sleep(KEEPALIVE / 4).await;
+    assert_eq!(s.streams().await, 1);
+    s.computer.cancel();
+    s.wait("end of the stream", async || s.streams().await == 0)
+        .await;
+}
+
 /// It has said all it had to say, and waits for the answer. Its computer
 /// takes its time to read it.
 #[tokio::test]

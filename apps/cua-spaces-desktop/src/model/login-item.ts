@@ -70,7 +70,7 @@ export class LoginItemModel {
   constructor(
     private readonly native: Native,
     readonly item: LoginItemControlling | null,
-    /** The user's saved choice (`AppSettings.launchAtLogin`), and saving it. */
+    /** The user's saved choice (`AppSettings.launchAtLogin`), and saving it (throws when it could not be saved). */
     private readonly choice: { get(): boolean | undefined; set(on: boolean | undefined): void },
     /** This machine provides Spaces, and runs persistent agents. */
     private readonly serves: { providesSpaces(): boolean; runsAgents(): Promise<boolean> | boolean },
@@ -90,14 +90,14 @@ export class LoginItemModel {
     return { status, providesSpaces: this.serves.providesSpaces(), runsAgents: this.runsAgents };
   }
 
-  /** The user turned it on or off (Settings, or the first run's Done): saved as their choice, applied, and read back. */
+  /** The user turned it on or off (Settings, or the first run's Done): saved as their choice, applied, and read back. A choice that could not be saved is not applied. */
   set(on: boolean): void {
     const item = this.item;
     if (!item || this.busy) return;
-    this.choice.set(on);
     this.busy = true;
     this.error = null;
     try {
+      this.choice.set(on);
       if (on) item.register();
       else item.unregister();
       this.record(on ? "launch_at_login_on" : "launch_at_login_off");
@@ -128,7 +128,13 @@ export class LoginItemModel {
         console.warn(`[cua-spaces] launch at login: ${words(error)}`);
       }
     }
-    if (plan.record !== undefined) this.choice.set(plan.record);
+    if (plan.record !== undefined) {
+      try {
+        this.choice.set(plan.record);
+      } catch (error) {
+        console.warn(`[cua-spaces] launch at login: ${words(error)}`);
+      }
+    }
     this.read();
   }
 }

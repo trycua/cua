@@ -101,10 +101,7 @@ export function hostParts(ctx: BridgeContext): HostParts {
     system?.loginItem ?? null,
     {
       get: () => model.settings.launchAtLogin,
-      set: (on) => {
-        model.settings = { ...model.settings, launchAtLogin: on };
-        model.saveSettings();
-      },
+      set: (on) => model.changeSettings((now) => ({ ...now, launchAtLogin: on })),
     },
     { providesSpaces: () => Boolean(model.host.state?.configured && model.host.state.provideSpaces), runsAgents: () => runsAgents(model) },
     (feature) => model.recordFeature(feature),

@@ -80,7 +80,9 @@ export function teleportMethods(ctx: BridgeContext): Handlers {
         }
         case "guest-window": {
           const { teleport, space } = await context(args);
-          const epoch = typeof t.epoch === "number" && t.epoch >= 0 ? BigInt(Math.floor(t.epoch)) : 0n;
+          if (t.epoch !== undefined && (typeof t.epoch !== "number" || !Number.isInteger(t.epoch) || t.epoch < 0))
+            throw Failure.badArgs("epoch: a whole number, 0 or more");
+          const epoch = typeof t.epoch === "number" ? BigInt(t.epoch) : 0n;
           return dataURL(await liveSources(teleport, space).guestThumbnail(string(t, "windowId"), epoch));
         }
         default:

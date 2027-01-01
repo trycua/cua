@@ -21,13 +21,9 @@ impl WaylandCompositor for Adapter {
 
     fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
         Outcome::when(is_session(), || {
-            let unavailable = "Hyprland window enumeration unavailable";
-            let monitors: Vec<_> = query("j/monitors").context(unavailable)?;
-            let windows = windows_on(&monitors).context(unavailable)?;
+            let (windows, frame) =
+                list_windows_with_frame().context("Hyprland window enumeration unavailable")?;
             let windows = windows.into_iter().map(listed).collect();
-            let displays: Option<Vec<_>> = monitors.into_iter().map(listed_display).collect();
-            let displays = displays.context("invalid Hyprland monitor geometry");
-            let frame = displays.and_then(|m| desktop_frame_from_monitors(&m));
             Ok((apply_pid_filter(windows, pid), None, Some(frame)))
         })
     }

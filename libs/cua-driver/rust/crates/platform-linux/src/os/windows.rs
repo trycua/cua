@@ -290,9 +290,20 @@ pub(super) mod tests {
     fn hyprland_list_and_aim_use_the_workspace_monitors_for_the_frame() {
         let test =
             "os::windows::tests::hyprland_list_and_aim_use_the_workspace_monitors_for_the_frame";
-        let Some((_display, ipc, case)) =
-            session(test, IpcCompositor::Hyprland, &["offset", "malformed"])
-        else {
+        let Some((_display, ipc, case)) = session(
+            test,
+            IpcCompositor::Hyprland,
+            &[
+                "{}",
+                r#"{"mirrorOf":123}"#,
+                r#"{"mirrorOf":null}"#,
+                r#"{"disabled":null}"#,
+                r#"{"name":null}"#,
+                r#"{"width":null}"#,
+                r#"{"width":"bad"}"#,
+                r#"{"id":"bad"}"#,
+            ],
+        ) else {
             return;
         };
         let mut monitors = json!([{
@@ -300,10 +311,9 @@ pub(super) mod tests {
             "name": "DP-2", "x": 1920, "y": -730, "width": 2560, "height": 1440,
             "scale": 1.0, "transform": 0
         }]);
-        let error = (case == "malformed").then(|| {
-            monitors[0]["width"] = Value::Null;
-            "invalid Hyprland monitor geometry"
-        });
+        let fields: serde_json::Map<_, _> = serde_json::from_str(&case).unwrap();
+        let error = (!fields.is_empty()).then_some("invalid Hyprland monitor geometry");
+        monitors[0].as_object_mut().unwrap().extend(fields);
         let clients = json!([{
             "address": "0x123456789", "pid": std::process::id(), "title": "Editor",
             "mapped": true, "hidden": false, "workspace": {"id": 1},
@@ -315,6 +325,15 @@ pub(super) mod tests {
             ["j/monitors", "j/clients"],
             error,
             IpcCompositor::Hyprland,
+        );
+        assert_eq!(wayland::hyprland::screen_report().is_err(), error.is_some());
+        assert_eq!(requests.try_recv().unwrap(), "j/monitors");
+        let windows = wayland::hyprland::list_windows().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].visible);
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            ["j/monitors", "j/clients"]
         );
     }
 

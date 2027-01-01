@@ -330,9 +330,18 @@ async fn seat_element_fallback_reports_the_frame_point_and_sends_the_local_point
     use socket2::{Domain, SockAddr, Socket, Type};
 
     let test = "os::click::wayland::tests::seat_element_fallback_reports_the_frame_point_and_sends_the_local_point";
-    let Some((_display, ipc, case)) =
-        session(test, IpcCompositor::Hyprland, &["foreground", "background"])
-    else {
+    let Some((_display, ipc, case)) = session(
+        test,
+        IpcCompositor::Hyprland,
+        &[
+            "foreground",
+            "background",
+            "numeric-mirror",
+            "null-mirror",
+            "null-disabled",
+            "bad-width",
+        ],
+    ) else {
         return;
     };
     let pid = std::process::id();
@@ -351,11 +360,19 @@ async fn seat_element_fallback_reports_the_frame_point_and_sends_the_local_point
             "synthetic_events",
         )
     };
-    let monitors = json!([{
+    let mut monitors = json!([{
         "activeWorkspace": {"id": 1}, "specialWorkspace": {},
         "name": "DP-2", "x": 1920, "y": -730, "width": 2560, "height": 1440,
         "scale": 1.0, "transform": 0
     }]);
+    match case.as_str() {
+        "numeric-mirror" => monitors[0]["mirrorOf"] = json!(123),
+        "null-mirror" => monitors[0]["mirrorOf"] = Value::Null,
+        "null-disabled" => monitors[0]["disabled"] = Value::Null,
+        "bad-width" => monitors[0]["width"] = json!("bad"),
+        _ => {}
+    }
+    let reported = matches!(case.as_str(), "foreground" | "background").then_some((110.0, 80.0));
     let clients = json!([{
         "address": format!("0x{TARGET:x}"), "pid": pid, "title": "Editor", "xwayland": false,
         "mapped": true, "hidden": false, "workspace": {"id": 1},
@@ -439,6 +456,7 @@ async fn seat_element_fallback_reports_the_frame_point_and_sends_the_local_point
             Attempt::Fallback
         ));
         assert_eq!(act.aim.screen, Some((2030.0, -650.0)));
+        assert_eq!(act.aim.reported_screen, reported);
         let listing = ["j/monitors", "j/clients"];
         assert_eq!(queries.try_iter().collect::<Vec<_>>(), listing);
         let sent = native.bg_pointer(act).await;
@@ -455,9 +473,9 @@ async fn seat_element_fallback_reports_the_frame_point_and_sends_the_local_point
             assert_eq!(fault.reason, Some("stale_geometry"));
             let at = fault.at.unwrap();
             assert_eq!(at.window, (10, 20));
-            assert_eq!(at.screen, Some((110, 80)));
+            assert_eq!(at.screen, reported.map(super::super::rounded));
         } else {
-            assert_eq!(sent.unwrap().screen, Some((110.0, 80.0)));
+            assert_eq!(sent.unwrap().screen, reported);
         }
     }
     server.join().unwrap();

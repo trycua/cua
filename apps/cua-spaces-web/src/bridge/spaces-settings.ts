@@ -31,11 +31,16 @@ export interface SpacesDefaultSnapshot {
 
 const EMPTY: SpacesDefaultSnapshot = { settings: null, resolved: null, loaded: false, unsupported: false };
 
+/** The host answers null when signed out: nothing was read, or nothing was saved. */
+const SIGNED_OUT = "This computer isn't signed in to Cua.";
+
 class SpacesDefaultStore {
   snap: SpacesDefaultSnapshot = EMPTY;
   private listeners = new Set<() => void>();
   private stop: (() => void) | null = null;
   private generation = 0;
+  /** The change on its way: the next one starts from what it left. */
+  private saving: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly adapter: DataAdapter) {
     onAccountLeft(() => this.accountLeft());
@@ -75,13 +80,33 @@ class SpacesDefaultStore {
     if (this.stop) void this.read();
   }
 
-  /** Replaces the setting, then reads the resolution again. */
-  async save(next: SpacesSettingsInput): Promise<void> {
+  /**
+   * Changes only what `patch` names. The relay replaces the whole setting, so the rest is read from it first: what is
+   * shown may be missing (a failed read) or older than a change made on another computer. Throws when it can't be read.
+   */
+  async save(patch: Partial<SpacesSettingsInput>): Promise<void> {
     const left = accountWatch();
-    const saved = await this.adapter.call("spaces.setSettings", { defaultSpace: next.defaultSpace, fallback: [...next.fallback], fallbackOn: next.fallbackOn });
-    if (left()) return;
-    this.set({ ...this.snap, settings: saved });
-    await this.read();
+    const write = async () => {
+      if (left()) return;
+      const now = await this.adapter.call("spaces.settings", {});
+      // Never one account's change in the next one's setting.
+      if (left()) return;
+      if (!now) throw new Error(SIGNED_OUT);
+      const defaultSpace = patch.defaultSpace !== undefined ? patch.defaultSpace : now.defaultSpace;
+      const saved = await this.adapter.call("spaces.setSettings", {
+        defaultSpace,
+        // The default is tried first anyway.
+        fallback: (patch.fallback ?? now.fallback).filter((id) => id !== defaultSpace),
+        fallbackOn: patch.fallbackOn ?? now.fallbackOn,
+      });
+      if (left()) return;
+      if (!saved) throw new Error(SIGNED_OUT);
+      this.set({ ...this.snap, settings: saved });
+    };
+    const mine = this.saving.then(write);
+    this.saving = mine.catch(() => undefined);
+    await mine;
+    if (!left()) await this.read();
   }
 
   private set(snap: SpacesDefaultSnapshot) {
@@ -118,8 +143,8 @@ const none = () => () => {};
 const empty = () => EMPTY;
 
 export interface SpacesDefaultHook extends SpacesDefaultSnapshot {
-  /** Replaces the whole setting (the relay keeps it for the account). */
-  save(next: SpacesSettingsInput): Promise<void>;
+  /** Changes what `patch` names and keeps the rest (the relay keeps the setting for the account). */
+  save(patch: Partial<SpacesSettingsInput>): Promise<void>;
   /** "Make this my default": only the default changes. */
   makeDefault(space: string): Promise<void>;
   refresh(): Promise<void>;
@@ -130,19 +155,14 @@ export function useSpacesDefault(enabled = true): SpacesDefaultHook {
   const adapter = useContext(BridgeContext)?.adapter ?? null;
   const store = enabled && adapter ? storeFor(adapter) : null;
   const snap = useSyncExternalStore(store?.subscribe ?? none, store?.snapshot ?? empty, empty);
-  const settings = snap.settings;
+  const save = async (patch: Partial<SpacesSettingsInput>) => {
+    if (!store) throw new Error("Not connected.");
+    await store.save(patch);
+  };
   return {
     ...snap,
-    save: async (next) => {
-      if (!store) throw new Error("Not connected.");
-      await store.save(next);
-    },
-    makeDefault: async (space) => {
-      if (!store) throw new Error("Not connected.");
-      // The fallback order stays; the new default leaves it (it is tried first anyway).
-      const fallback = (settings?.fallback ?? []).filter((id) => id !== space);
-      await store.save({ defaultSpace: space, fallback, fallbackOn: settings?.fallbackOn ?? true });
-    },
+    save,
+    makeDefault: (space) => save({ defaultSpace: space }),
     refresh: async () => {
       await store?.read();
     },

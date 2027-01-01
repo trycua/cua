@@ -4,7 +4,7 @@
 import { GripVerticalIcon } from "lucide-react";
 import { useState, type DragEvent, type KeyboardEvent } from "react";
 
-import type { SpacesSettings } from "@/bridge";
+import type { SpacesSettings, SpacesSettingsInput } from "@/bridge";
 import { SettingsGroup, SettingsRow } from "@/components/settings-group";
 import { TreeIcon } from "@/components/spaces/tree-parts";
 import { useSpacesTreeData } from "@/components/spaces/use-spaces-tree";
@@ -55,14 +55,7 @@ export function DefaultSpaceGroup() {
   const order = orderToTry(tree, settings, defaultKey);
   const here = tree.roots.find((r) => r.current);
   const fail = toastError(t("settings.default_space.save_failed"));
-  const save = (patch: Partial<Pick<SpacesSettings, "defaultSpace" | "fallback" | "fallbackOn">>) =>
-    void defaults
-      .save({
-        defaultSpace: patch.defaultSpace !== undefined ? patch.defaultSpace : (settings?.defaultSpace ?? null),
-        fallback: patch.fallback ?? settings?.fallback ?? [],
-        fallbackOn: patch.fallbackOn ?? fallbackOn,
-      })
-      .catch(fail);
+  const save = (patch: Partial<SpacesSettingsInput>) => void defaults.save(patch).catch(fail);
   const reorder = (from: number, to: number) => {
     if (from === to) return;
     save({ fallback: moved(order, from, to).map((n) => n.settingsId!) });
@@ -87,7 +80,7 @@ export function DefaultSpaceGroup() {
               value: n.settingsId!,
               label: parentName(n) ? t("settings.default_space.option_on", { name: n.name, parent: parentName(n) }) : n.name,
             }))}
-            onValueChange={(v) => save({ defaultSpace: v, fallback: (settings?.fallback ?? []).filter((id) => id !== v) })}
+            onValueChange={(v) => save({ defaultSpace: v })}
           />
         }
       />

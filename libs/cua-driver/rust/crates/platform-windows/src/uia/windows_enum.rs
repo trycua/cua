@@ -37,7 +37,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::IsChild;
 
-use super::{native_handle_in_other_window, snapshot::RetainedElement};
+use super::{root_belongs_to_window, snapshot::RetainedElement};
 
 /// HRESULT for "COM already initialized in another mode on this thread."
 /// Returned by `CoInitializeEx` when something else (a previous call in the
@@ -638,16 +638,25 @@ fn try_invoke_in_window_at_point_unbounded(
         // Pattern preference for menu items: when both Invoke AND
         // ExpandCollapse are advertised, the element is almost always a
         // top-level MenuItem whose intended click behaviour is "open the
-        // submenu" — Invoke would be a no-op. Prefer ExpandCollapse.Expand.
-        let winner_has_expand =
-            match point_pattern_available(winner.GetCurrentPattern(UIA_ExpandCollapsePatternId)) {
-                Ok(available) => available,
-                Err(outcome) => return outcome,
-            };
+        // submenu" — Invoke would be a no-op. Prefer ExpandCollapse.Expand
+        // in that case. Pure-Invoke leaves (buttons, links, etc.) go
+        // through Invoke as before.
+        let winner_has_expand = match point_pattern_available(
+            winner
+                .GetCurrentPattern(windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId),
+        ) {
+            Ok(available) => available,
+            Err(outcome) => return outcome,
+        };
         // Qt Invoke can block in a modal loop (#11784). Recheck the hit after the walk.
         let qt = !winner_has_expand && crate::input::delivery::is_qt_native_window(hwnd as u64);
-        let clear = qt && qt_native_target_clear(&uia, hwnd as u64, &winner, (sx, sy), cancelled);
-        let recheck = clear.then(|| winner.CurrentBoundingRectangle());
+        let enabled = qt
+            && !cancelled.load(Ordering::Acquire)
+            && winner.CurrentIsEnabled().is_ok_and(|e| e.as_bool());
+        let clear =
+            enabled && qt_native_target_clear(&uia, hwnd as u64, &winner, (sx, sy), cancelled);
+        let recheck = (clear && !cancelled.load(Ordering::Acquire))
+            .then(|| winner.CurrentBoundingRectangle());
         if cancelled.load(Ordering::Acquire) {
             return Timeout;
         }
@@ -705,11 +714,14 @@ fn try_invoke_in_window_at_point_unbounded(
     }
 }
 
+const QT_NON_PLAIN_PATTERNS: [UIA_PATTERN_ID; 3] = [
+    UIA_TogglePatternId,
+    UIA_SelectionItemPatternId,
+    UIA_ExpandCollapsePatternId,
+];
+
 fn plain_button(role: Option<UIA_CONTROLTYPE_ID>, absent: impl Fn(UIA_PATTERN_ID) -> bool) -> bool {
-    role == Some(UIA_ButtonControlTypeId)
-        && absent(UIA_TogglePatternId)
-        && absent(UIA_SelectionItemPatternId)
-        && absent(UIA_ExpandCollapsePatternId)
+    role == Some(UIA_ButtonControlTypeId) && QT_NON_PLAIN_PATTERNS.into_iter().all(absent)
 }
 
 unsafe fn qt_native_target_clear(
@@ -719,12 +731,15 @@ unsafe fn qt_native_target_clear(
     point: (i32, i32),
     cancelled: &AtomicBool,
 ) -> bool {
-    let absent = |id| point_pattern_available(element.GetCurrentPattern(id)) == Ok(false);
-    !cancelled.load(Ordering::Acquire)
-        && element.CurrentIsEnabled().is_ok_and(|e| e.as_bool())
+    let alive = || !cancelled.load(Ordering::Acquire);
+    let pat =
+        |id, want| alive() && point_pattern_available(element.GetCurrentPattern(id)) == Ok(want);
+    alive()
         && crate::input::point_in_window_bounds(hwnd, point.0, point.1)
         && crate::input::point_on_virtual_desktop(point.0, point.1)
-        && plain_button(element.CurrentControlType().ok(), absent)
+        && plain_button(element.CurrentControlType().ok(), |id| pat(id, false))
+        && pat(UIA_InvokePatternId, true)
+        && alive()
         && read_current_offscreen(element) == Some(false)
         && qt_native_ancestry(uia, hwnd, element, point, cancelled).is_some()
 }
@@ -734,13 +749,10 @@ fn point_in_rect_half_open((x, y): (i32, i32), rect: RECT) -> bool {
 }
 
 unsafe fn read_current_offscreen(element: &IUIAutomationElement) -> Option<bool> {
-    // Suppress UIA's default false for unsupported properties.
     let value = element.GetCurrentPropertyValueEx(UIA_IsOffscreenPropertyId, true);
     super::variant_bool(&value.ok()?)
 }
 
-// Only the button's own subtree needs a recursive scan. On the way up, check
-// all siblings of the branch we followed, regardless of their order in UIA.
 fn qt_children_clear<T>(
     node: &T,
     came_from: Option<&T>,
@@ -750,7 +762,7 @@ fn qt_children_clear<T>(
     next: &impl Fn(&T) -> windows::core::Result<T>,
     check: &impl Fn(&T, Option<&T>) -> Option<()>,
 ) -> Option<()> {
-    let mut child = first(node);
+    let mut child = (!cancelled()).then(|| first(node))?;
     loop {
         let c = match child {
             _ if cancelled() => return None,
@@ -762,7 +774,7 @@ fn qt_children_clear<T>(
         if came_from.is_none() {
             qt_children_clear(&c, None, budget, cancelled, first, next, check)?;
         }
-        child = next(&c);
+        child = (!cancelled()).then(|| next(&c))?;
     }
 }
 
@@ -770,20 +782,15 @@ fn qt_overlap_clear(is_self: Option<bool>, offscreen: impl FnOnce() -> Option<bo
     (is_self? || offscreen() == Some(true)).then_some(())
 }
 
+/// Ordinary Qt containers expose `Invoke` via `QAccessibleActionInterface`, so
+/// only interactive roles and toggle/selection/expand patterns block posting.
 fn qt_ancestor_allows_posting(
     role: UIA_CONTROLTYPE_ID,
     pattern_absent: impl Fn(UIA_PATTERN_ID) -> bool,
 ) -> bool {
     role != UIA_DocumentControlTypeId
         && !is_coord_independent_role(role)
-        && [
-            UIA_InvokePatternId,
-            UIA_TogglePatternId,
-            UIA_SelectionItemPatternId,
-            UIA_ExpandCollapsePatternId,
-        ]
-        .into_iter()
-        .all(pattern_absent)
+        && QT_NON_PLAIN_PATTERNS.into_iter().all(pattern_absent)
 }
 
 unsafe fn qt_native_ancestry(
@@ -794,22 +801,26 @@ unsafe fn qt_native_ancestry(
     cancelled: &AtomicBool,
 ) -> Option<()> {
     let root = HWND(hwnd as *mut _);
-    let walker = uia.ControlViewWalker().ok()?;
-    let mut node = element.clone();
-    let mut came_from: Option<IUIAutomationElement> = None;
     let cancelled = || cancelled.load(Ordering::Acquire);
-    let mut budget = 256u16;
+    let walker = (!root.0.is_null() && !cancelled())
+        .then(|| uia.ControlViewWalker().ok())
+        .flatten()?;
+    let (mut node, mut came_from, mut budget) = (element.clone(), None, 256u16);
     for _ in 0..64 {
-        let role = node.CurrentControlType().ok()?;
-        let blocked = came_from.is_some()
-            && !qt_ancestor_allows_posting(role, |id| {
-                point_pattern_available(node.GetCurrentPattern(id)) == Ok(false)
-            });
-        if cancelled() || role == UIA_DocumentControlTypeId || blocked {
-            return None;
-        }
-        let native = node.CurrentNativeWindowHandle().ok()?;
-        if native_handle_in_other_window(root, Some(native), |p, c| IsChild(p, c).as_bool()) {
+        let role = (!cancelled())
+            .then(|| node.CurrentControlType().ok())
+            .flatten()?;
+        let ok = role != UIA_DocumentControlTypeId
+            && (came_from.is_none()
+                || qt_ancestor_allows_posting(role, |id| {
+                    !cancelled() && point_pattern_available(node.GetCurrentPattern(id)) == Ok(false)
+                }));
+        let native = (ok && !cancelled())
+            .then(|| node.CurrentNativeWindowHandle().ok())
+            .flatten()?;
+        if !native.0.is_null()
+            && !root_belongs_to_window(root, Some(native), |p, c| IsChild(p, c).as_bool())
+        {
             return None;
         }
         qt_children_clear(
@@ -817,23 +828,32 @@ unsafe fn qt_native_ancestry(
             came_from.as_ref(),
             &mut budget,
             &cancelled,
-            &|parent| walker.GetFirstChildElement(parent),
-            &|child| walker.GetNextSiblingElement(child),
+            &|p| walker.GetFirstChildElement(p),
+            &|c| walker.GetNextSiblingElement(c),
             &|c, prev| {
+                if cancelled() {
+                    return None;
+                }
                 if !point_in_rect_half_open(point, c.CurrentBoundingRectangle().ok()?) {
                     return Some(());
                 }
-                let is_self = prev.map_or(Some(false), |p| {
-                    uia.CompareElements(c, p).ok().map(|same| same.as_bool())
+                let same = prev.map_or(Some(false), |p| {
+                    (!cancelled())
+                        .then(|| uia.CompareElements(c, p).ok().map(|b| b.as_bool()))
+                        .flatten()
                 });
-                qt_overlap_clear(is_self, || read_current_offscreen(c))
+                qt_overlap_clear(same, || {
+                    (!cancelled()).then(|| read_current_offscreen(c)).flatten()
+                })
             },
         )?;
         if native == root {
             return (!cancelled()).then_some(());
         }
-        let parent = walker.GetParentElement(&node).ok()?;
-        if !point_in_rect_half_open(point, parent.CurrentBoundingRectangle().ok()?) {
+        let parent = (!cancelled())
+            .then(|| walker.GetParentElement(&node).ok())
+            .flatten()?;
+        if cancelled() || !point_in_rect_half_open(point, parent.CurrentBoundingRectangle().ok()?) {
             return None;
         }
         came_from = Some(node);
@@ -1267,31 +1287,31 @@ pub(crate) fn qt_native_live_click_target_bounded(
     hwnd: u64,
     target: &RetainedElement,
 ) -> Result<QtLiveClickTarget, ()> {
-    let read = move |retained: &RetainedElement, cancelled: &AtomicBool| unsafe {
-        if cancelled.load(Ordering::Acquire) {
-            return None;
-        }
-        // The worker owns the reference for the duration of this read.
-        let raw = retained.as_ptr() as *mut _;
-        let element = IUIAutomationElement::from_raw_borrowed(&raw)?;
-        let enabled = retained.element_is_enabled();
-        let read_center = || {
-            let rect = element.CurrentBoundingRectangle().ok()?;
-            control_center(rect).filter(|&pt| point_in_rect_half_open(pt, rect))
-        };
-        let center = (enabled != Some(false)).then(read_center).flatten();
-        let clear = enabled == Some(true)
-            && get_uia().zip(center).is_some_and(|(uia, pt)| {
-                qt_native_target_clear(&uia, hwnd, element, pt, cancelled)
-            });
-        let recheck = (clear && !cancelled.load(Ordering::Acquire))
-            .then(read_center)
-            .flatten();
-        (!cancelled.load(Ordering::Acquire))
-            .then(|| classify_qt_live_target(enabled, center, recheck, clear))
-    };
-    read_element_bounded(pid, target, "Qt button read", ELEMENT_READ_TIMEOUT, read)
-        .map(|read| read.unwrap_or(QtLiveClickTarget::Unreadable))
+    read_element_bounded(
+        pid,
+        target,
+        "Qt button read",
+        ELEMENT_READ_TIMEOUT,
+        move |retained, cancelled| unsafe {
+            let alive = || !cancelled.load(Ordering::Acquire);
+            let raw = alive().then_some(retained.as_ptr() as *mut _)?;
+            let element = IUIAutomationElement::from_raw_borrowed(&raw)?;
+            let enabled = retained.element_is_enabled();
+            let read_center = || {
+                let r = alive().then(|| element.CurrentBoundingRectangle().ok())??;
+                control_center(r).filter(|&pt| point_in_rect_half_open(pt, r))
+            };
+            let center = (enabled != Some(false)).then(read_center).flatten();
+            let clear = enabled == Some(true)
+                && alive()
+                && get_uia().zip(center).is_some_and(|(uia, pt)| {
+                    qt_native_target_clear(&uia, hwnd, element, pt, cancelled)
+                });
+            let recheck = clear.then(read_center).flatten();
+            alive().then(|| classify_qt_live_target(enabled, center, recheck, clear))
+        },
+    )
+    .map(|read| read.unwrap_or(QtLiveClickTarget::Unreadable))
 }
 
 fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i32)> {
@@ -1299,17 +1319,10 @@ fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i
     crate::input::point_in_window_bounds(hwnd, x, y).then_some((x, y))
 }
 
-fn half_open_midpoint(left: i32, right: i32) -> i32 {
-    left.wrapping_add((right.wrapping_sub(left) as u32 / 2) as i32)
-}
-
 fn control_center(rect: windows::Win32::Foundation::RECT) -> Option<(i32, i32)> {
-    (rect.right > rect.left && rect.bottom > rect.top).then(|| {
-        (
-            half_open_midpoint(rect.left, rect.right),
-            half_open_midpoint(rect.top, rect.bottom),
-        )
-    })
+    let mid = |a: i32, b: i32| a.wrapping_add((b.wrapping_sub(a) as u32 / 2) as i32);
+    (rect.right > rect.left && rect.bottom > rect.top)
+        .then(|| (mid(rect.left, rect.right), mid(rect.top, rect.bottom)))
 }
 
 #[test]
@@ -2108,16 +2121,22 @@ mod tests {
     #[test]
     fn clickable_or_document_ancestors_keep_semantic_delivery() {
         use windows::Win32::UI::Accessibility::{
-            UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_WindowControlTypeId,
+            UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_ToolBarControlTypeId,
+            UIA_WindowControlTypeId,
         };
+        // Issue #11784 hierarchy: Qt QWidget containers expose Invoke via
+        // QAccessibleActionInterface, so Invoke on a container must still allow
+        // posting to a plain child QToolButton.
         for container in [
             UIA_WindowControlTypeId,
             UIA_PaneControlTypeId,
             UIA_GroupControlTypeId,
+            UIA_ToolBarControlTypeId,
         ] {
-            assert!(qt_ancestor_allows_posting(container, |_| true));
+            assert!(qt_ancestor_allows_posting(container, |id| {
+                id != UIA_InvokePatternId
+            }));
             for pattern in [
-                UIA_InvokePatternId,
                 UIA_TogglePatternId,
                 UIA_SelectionItemPatternId,
                 UIA_ExpandCollapsePatternId,

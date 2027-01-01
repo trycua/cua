@@ -136,7 +136,6 @@ fn snapshot_with(ptrs: Vec<usize>) -> UiaSnapshot {
                 msaa_role: None,
                 in_web_content: false,
                 read_while_minimized: false,
-                qt_native_click: false,
             })
             .collect(),
     }

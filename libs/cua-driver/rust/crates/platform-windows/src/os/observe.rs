@@ -87,11 +87,9 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
         SnapshotKind::Uia
     };
     let minimized = minimized || input::window_is_iconic(hwnd);
-    let is_qt_window = !minimized && input::delivery::is_qt_native_window(hwnd);
     RawTree {
         snapshot: Some(
-            UiaSnapshot::from_nodes_with_qt_context(&mut tree.nodes, kind, is_qt_window)
-                .with_read_while_minimized(minimized),
+            UiaSnapshot::from_nodes(&mut tree.nodes, kind).with_read_while_minimized(minimized),
         ),
         text: tree.text,
         walk: budget.outcome(),

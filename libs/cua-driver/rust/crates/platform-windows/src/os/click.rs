@@ -120,11 +120,16 @@ impl Native {
                 && element.cached_control_type() == Some(UIA_ButtonControlTypeId)
                 && crate::input::is_chromium_target_window(hwnd)
         });
-        let qt_live = target.element().is_some_and(|e| {
-            !e.read_while_minimized
-                && input.action.hold.is_none()
-                && is_qt_native_element_click(e.qt_native_click, background, &input.action)
-        });
+        let qt_live = !live
+            && input.action.hold.is_none()
+            && is_qt_native_element_click(background, &input.action)
+            && target.element().is_some_and(|e| {
+                e.is_uia()
+                    && !e.in_web_content
+                    && !e.read_while_minimized
+                    && e.cached_control_type() == Some(UIA_ButtonControlTypeId)
+            })
+            && delivery::is_qt_native_window(hwnd);
         if !live && !qt_live {
             target.refuse_unready(true).await?;
         }
@@ -273,8 +278,8 @@ fn plain(action: &Click) -> bool {
     action.modifiers.is_empty() && action.count == 1 && action.button == "left"
 }
 
-fn is_qt_native_element_click(qt_native_click: bool, background: bool, action: &Click) -> bool {
-    qt_native_click && background && plain(action) && matches!(action.action.as_str(), "" | "press")
+fn is_qt_native_element_click(background: bool, action: &Click) -> bool {
+    background && plain(action) && matches!(action.action.as_str(), "" | "press")
 }
 
 async fn qt_live_target(target: Target) -> Result<QtLiveClickTarget, ()> {
@@ -907,25 +912,24 @@ mod tests {
     #[test]
     fn qt_native_element_click_requires_a_plain_background_press() {
         let mut click = left_click();
-        assert!(is_qt_native_element_click(true, true, &click));
+        assert!(is_qt_native_element_click(true, &click));
         click.action = "press".into();
-        assert!(is_qt_native_element_click(true, true, &click));
-        assert!(!is_qt_native_element_click(false, true, &click));
-        assert!(!is_qt_native_element_click(true, false, &click));
+        assert!(is_qt_native_element_click(true, &click));
+        assert!(!is_qt_native_element_click(false, &click));
         for action in ["invoke", "toggle", "expand", "select", "collapse", "focus"] {
             click.action = action.into();
-            assert!(!is_qt_native_element_click(true, true, &click), "{action}");
+            assert!(!is_qt_native_element_click(true, &click), "{action}");
         }
         click.action.clear();
         for button in ["middle", "right"] {
             click.button = button.into();
-            assert!(!is_qt_native_element_click(true, true, &click), "{button}");
+            assert!(!is_qt_native_element_click(true, &click), "{button}");
         }
         click.button = "left".into();
         click.count = 2;
-        assert!(!is_qt_native_element_click(true, true, &click));
+        assert!(!is_qt_native_element_click(true, &click));
         click.count = 1;
         click.modifiers.push("shift".into());
-        assert!(!is_qt_native_element_click(true, true, &click));
+        assert!(!is_qt_native_element_click(true, &click));
     }
 }

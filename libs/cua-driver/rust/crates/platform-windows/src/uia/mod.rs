@@ -532,22 +532,12 @@ unsafe fn walk_client(
 // ApplicationFrameHost can own multiple unrelated frames. A hosted
 // CoreWindow can also run in a different process from its parent frame.
 // Only native window ancestry establishes membership in either case.
-fn root_belongs_to_window(
+pub(crate) fn root_belongs_to_window(
     target: HWND,
     native: Option<HWND>,
     is_child: impl FnOnce(HWND, HWND) -> bool,
 ) -> bool {
     native.is_some_and(|hwnd| !hwnd.0.is_null() && (hwnd == target || is_child(target, hwnd)))
-}
-
-/// Windowless nodes inherit their parent's window.
-pub(crate) fn native_handle_in_other_window(
-    root: HWND,
-    native: Option<HWND>,
-    is_child: impl FnOnce(HWND, HWND) -> bool,
-) -> bool {
-    !root.0.is_null()
-        && native.is_some_and(|hwnd| !hwnd.0.is_null() && hwnd != root && !is_child(root, hwnd))
 }
 
 /// One element's place in the walk.
@@ -1125,33 +1115,6 @@ mod tests {
             assert_eq!(variant_bool(&VARIANT::from(false)), Some(false));
             assert_eq!(variant_bool(&VARIANT::from(true)), Some(true));
         }
-    }
-
-    #[test]
-    fn native_handle_in_other_window_flags_owned_toplevels_only() {
-        let main = HWND(201 as *mut _);
-        let child = HWND(202 as *mut _);
-        let owned_dialog = HWND(203 as *mut _);
-        let is_child = |parent, candidate| (parent, candidate) == (main, child);
-
-        assert!(!native_handle_in_other_window(main, None, is_child));
-        assert!(!native_handle_in_other_window(
-            main,
-            Some(HWND::default()),
-            is_child
-        ));
-        assert!(!native_handle_in_other_window(main, Some(main), is_child));
-        assert!(!native_handle_in_other_window(main, Some(child), is_child));
-        assert!(native_handle_in_other_window(
-            main,
-            Some(owned_dialog),
-            is_child
-        ));
-        assert!(!native_handle_in_other_window(
-            HWND::default(),
-            Some(owned_dialog),
-            is_child
-        ));
     }
 
     #[test]

@@ -17,8 +17,6 @@ pub struct RetainedElement {
     pub msaa_role: Option<i32>,
     pub in_web_content: bool,
     pub read_while_minimized: bool,
-    /// A candidate for a live bounds and visibility check before posting.
-    pub(crate) qt_native_click: bool,
 }
 
 impl RetainedElement {
@@ -213,7 +211,6 @@ impl Clone for RetainedElement {
             msaa_role: self.msaa_role,
             in_web_content: self.in_web_content,
             read_while_minimized: self.read_while_minimized,
-            qt_native_click: self.qt_native_click,
         }
     }
 }
@@ -241,25 +238,11 @@ pub struct UiaSnapshot {
     elements: Vec<RetainedElement>,
 }
 
-fn is_qt_native_click_eligible(node: &UiaNode, kind: SnapshotKind, is_qt_window: bool) -> bool {
-    let plain = |a: &String| matches!(a.as_str(), "invoke" | "set_value");
-    kind == SnapshotKind::Uia
-        && is_qt_window
-        && node.control_type == "Button"
-        && !node.in_web_content
-        && node.actions.iter().any(|a| a == "invoke")
-        && node.actions.iter().all(plain)
-}
-
 impl UiaSnapshot {
     /// Take every walker reference out of `nodes`. Indexed nodes become the
     /// snapshot's elements; the rest (content-only rows) are released here.
     /// Each `element_ptr` is zeroed, so the nodes no longer own anything.
     pub fn from_nodes(nodes: &mut [UiaNode], kind: SnapshotKind) -> Self {
-        Self::from_nodes_with_qt_context(nodes, kind, false)
-    }
-
-    pub fn from_nodes_with_qt_context(nodes: &mut [UiaNode], kind: SnapshotKind, qt: bool) -> Self {
         let mut elements = Vec::new();
         for node in nodes.iter_mut() {
             let ptr = std::mem::take(&mut node.element_ptr);
@@ -271,7 +254,6 @@ impl UiaSnapshot {
                 msaa_role: node.msaa_role,
                 in_web_content: node.in_web_content,
                 read_while_minimized: false,
-                qt_native_click: is_qt_native_click_eligible(node, kind, qt),
             };
             if node.element_index.is_some() {
                 elements.push(element);
@@ -285,7 +267,6 @@ impl UiaSnapshot {
     pub fn with_read_while_minimized(mut self, minimized: bool) -> Self {
         for element in &mut self.elements {
             element.read_while_minimized = minimized;
-            element.qt_native_click &= !minimized;
         }
         self
     }
@@ -309,67 +290,3 @@ impl SnapshotPayload for UiaSnapshot {
 #[cfg(test)]
 #[path = "snapshot_uaf_repro.rs"]
 mod snapshot_uaf_repro;
-
-#[cfg(test)]
-mod qt_native_click_tests {
-    use super::*;
-
-    fn button() -> UiaNode {
-        UiaNode {
-            element_index: Some(0),
-            control_type: "Button".into(),
-            actions: vec!["invoke".into()],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn enabled_state_and_bounds_are_checked_live() {
-        let mut node = button();
-        assert!(is_qt_native_click_eligible(&node, SnapshotKind::Uia, true));
-        node.enabled = Some(false);
-        node.rect = Some((150, 60, 150, 100));
-        assert!(is_qt_native_click_eligible(&node, SnapshotKind::Uia, true));
-    }
-
-    #[test]
-    fn native_and_webengine_buttons_share_one_qt_window() {
-        let mut web = button();
-        web.element_index = Some(1);
-        web.in_web_content = true;
-        let mut nodes = [button(), web];
-        let snapshot = UiaSnapshot::from_nodes_with_qt_context(&mut nodes, SnapshotKind::Uia, true);
-        assert!(snapshot.elements[0].clone().qt_native_click);
-        assert!(!snapshot.elements[1].qt_native_click);
-        let minimized = snapshot.with_read_while_minimized(true);
-        assert!(!minimized.elements[0].qt_native_click);
-        assert!(minimized.elements[0].read_while_minimized);
-    }
-
-    #[test]
-    fn only_plain_invoke_buttons_qualify() {
-        let eligible = |node: &UiaNode| is_qt_native_click_eligible(node, SnapshotKind::Uia, true);
-        let mut node = button();
-        node.actions.push("set_value".into());
-        assert!(eligible(&node));
-        for action in ["toggle", "expand", "select", "unknown"] {
-            node.actions[1] = action.into();
-            assert!(!eligible(&node), "{action}");
-        }
-        node.actions = vec!["set_value".into()];
-        assert!(!eligible(&node));
-        for role in ["CheckBox", "MenuItem", "SplitButton", "Edit", "Hyperlink"] {
-            assert!(!eligible(&UiaNode {
-                control_type: role.into(),
-                ..button()
-            }));
-        }
-        assert!(!is_qt_native_click_eligible(
-            &button(),
-            SnapshotKind::Msaa,
-            true
-        ));
-        let default = UiaSnapshot::from_nodes(&mut [button()], SnapshotKind::Uia);
-        assert!(!default.elements[0].qt_native_click);
-    }
-}

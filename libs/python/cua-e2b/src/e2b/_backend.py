@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import secrets
 import subprocess
 import threading
@@ -384,6 +385,20 @@ def _scrollback(cua) -> dict:
     return {}
 
 
+GIVEN_ENV = "CUA_E2B_ENVS"
+"""The names of the variables a command was given, for the profile of a
+template: its ENV values are defaults, which those replace. A login shell reads
+the profile after it got its environment, and cannot tell them from the rest."""
+
+
+def _with_given(env: Dict[str, str]) -> Dict[str, str]:
+    """`env` with the names in it listed in `GIVEN_ENV`. Not PATH: a login shell
+    sets that itself, so a given one is lost before the profile runs, and without
+    the template's there would be neither."""
+    names = [k for k in env if k != "PATH" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)]
+    return {**env, GIVEN_ENV: " ".join(names)} if names else dict(env)
+
+
 class OutputLost(Exception):
     """Command output was evicted from cua-spacesd's scrollback before the
     reader got it (mapped to a `SandboxException`)."""
@@ -616,7 +631,7 @@ class CuaMachine:
         cmd = cua.SpacesdCommand(
             program=argv[0],
             args=list(argv[1:]),
-            env=dict(env),
+            env=_with_given(env),
             cwd=cwd,
             user=user,
             timeout_ms=timeout_ms,
@@ -632,7 +647,10 @@ class CuaMachine:
         return CuaProcess(await self._env.attach(pid, None, cua.ReplayMode.NONE()))
 
     async def list_processes(self) -> List[dict]:
-        return json.loads(await self._env.list_processes(False))
+        procs = json.loads(await self._env.list_processes(False))
+        for p in procs:
+            ((p.get("config") or {}).get("env") or {}).pop(GIVEN_ENV, None)
+        return procs
 
     # files
     #

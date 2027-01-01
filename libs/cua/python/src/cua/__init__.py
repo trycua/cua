@@ -202,8 +202,9 @@ async def _agent_run_stream(
     """Normalized events from ``cursor``, polling while nothing is new.
 
     Stops after the newest turn ends (``until_idle``) or after ``max_polls``
-    empty polls. The run lives in the sandbox: breaking out of the loop, or
-    losing the connection, does not stop it; resume with ``stream(cursor=...)``.
+    consecutive empty polls. The run lives in the sandbox: breaking out of
+    the loop, or losing the connection, does not stop it; resume with
+    ``stream(cursor=...)``.
     """
     import asyncio
 
@@ -228,8 +229,8 @@ async def _agent_run_stream(
                 # What the run wrote between the two calls is read before returning.
                 stopped = True
                 continue
-        if not page.events:
-            empty += 1
+        # Count only an uninterrupted stall: any new event breaks one.
+        empty = 0 if page.events else empty + 1
         if page.caught_up or cursor == start:
             await asyncio.sleep(poll)
 

@@ -95,6 +95,26 @@ def test_a_page_without_progress_waits_before_the_next_poll(monkeypatch):
     assert len(waits) == 4
 
 
+def test_an_event_resets_the_empty_poll_watchdog():
+    """Empty polls broken by new events must not count toward `max_polls`:
+    on a long run that emits an event every few polls, the watchdog is for
+    an uninterrupted stall, not cumulative idle time."""
+    # The run starts with one event and appends another on every third
+    # status check, ending on the ninth. With empty polls counted
+    # cumulatively the stream would stop after the first two events;
+    # counted as a run of consecutive silence it yields every event.
+    run = ScriptedRun(["message"], page_size=1)
+    tick = [0]
+
+    def every_third():
+        tick[0] += 1
+        if tick[0] % 3 == 0:
+            run.log.append("message" if tick[0] < 9 else "turn_ended")
+
+    run.on_status = every_third
+    assert collect(run, max_polls=3) == ["message", "message", "message", "turn_ended"]
+
+
 def test_a_sandbox_that_could_not_be_read_does_not_end_the_stream():
     run = ScriptedRun(["turn_started"], status="unknown")
 

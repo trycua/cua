@@ -1455,6 +1455,71 @@
     ],
     "stdout": ""
    }
+  },
+  {
+   "dockerfile": "FROM a\nRUN cat <<<\"hello\" > /greeting",
+   "expect": {
+    "base": "a",
+    "calls": [
+     [
+      "set_user",
+      "root"
+     ],
+     [
+      "set_workdir",
+      "/"
+     ],
+     [
+      "run_cmd",
+      "cat <<<\"hello\" > /greeting",
+      null
+     ],
+     [
+      "set_user",
+      "user"
+     ],
+     [
+      "set_workdir",
+      "/home/user"
+     ]
+    ],
+    "stdout": ""
+   }
+  },
+  {
+   "dockerfile": "FROM a\nRUN read -r first rest <<< \"$WORDS\" && echo \"$first\"\nRUN echo done",
+   "expect": {
+    "base": "a",
+    "calls": [
+     [
+      "set_user",
+      "root"
+     ],
+     [
+      "set_workdir",
+      "/"
+     ],
+     [
+      "run_cmd",
+      "read -r first rest <<< \"$WORDS\" && echo \"$first\"",
+      null
+     ],
+     [
+      "run_cmd",
+      "echo done",
+      null
+     ],
+     [
+      "set_user",
+      "user"
+     ],
+     [
+      "set_workdir",
+      "/home/user"
+     ]
+    ],
+    "stdout": ""
+   }
   }
  ]
 }

@@ -68,7 +68,8 @@ _HEREDOC_INSTRUCTIONS = {"ADD", "COPY", "RUN"}
 _DIRECTIVE = re.compile(r"^#\s*([a-zA-Z][a-zA-Z0-9]*)\s*=\s*(.+?)\s*$")
 _VALID_DIRECTIVES = {"syntax", "escape", "check"}
 _NAME_CHARS = re.compile(r"\d+|[@*#?\-$!0]|\w+")
-_HEREDOC_MARKER = re.compile(r"^(\d*)<<(-?)(.*)$", re.DOTALL)
+# As in BuildKit, a name holding `<` is no heredoc: `<<<word` is a here-string.
+_HEREDOC_MARKER = re.compile(r"^(\d*)<<(-?)([^<]*)$", re.DOTALL)
 
 
 def is_space(ch: str) -> bool:

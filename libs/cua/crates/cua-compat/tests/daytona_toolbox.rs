@@ -334,10 +334,10 @@ async fn file_calls_name_the_sandbox_user_to_an_agent_that_switches_users() {
 }
 
 /// Deleting a session ends what waits in it too: a queued command does not
-/// start once the one before it is over.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// start once the one before it is over. One worker: the delete must get
+/// through while the first command's start still holds the guest up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_deleted_session_starts_nothing_more() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::time::Duration;
     let g = start().await;
     let name = g.mock.names().await[0].clone();
@@ -347,15 +347,17 @@ async fn a_deleted_session_starts_nothing_more() {
         all.filter_map(|p| p.config?.env.get("CUA_SESSION_CMD").cloned())
             .collect()
     };
-    // The first command takes until it is let go.
-    let go = Arc::new(AtomicBool::new(false));
-    let wait = go.clone();
+    // The first command takes until it is let go, or gives up so that a delete
+    // that waits for it fails the test.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(Some(wait));
     *state.script_handler.lock().unwrap() = Some(Arc::new(move |_, line| {
         if !line.contains(".cua-sessions/") || !line.contains("eval") {
             return None;
         }
-        while !wait.load(SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
+        let held = wait.lock().unwrap().take();
+        if let Some(wait) = held {
+            let _ = wait.recv_timeout(Duration::from_secs(20));
         }
         Some((0, vec![], vec![]))
     }));
@@ -377,7 +379,7 @@ async fn a_deleted_session_starts_nothing_more() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.status());
-    go.store(true, SeqCst);
+    go.send(()).expect("the delete waited for the command");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(commands(&state), ["first"]);
 }

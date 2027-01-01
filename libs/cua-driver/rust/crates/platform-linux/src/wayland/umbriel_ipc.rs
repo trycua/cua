@@ -436,7 +436,7 @@ impl WaylandCompositor for Adapter {
                     })
                     .collect();
                 let frame = outputs.and_then(|outputs| desktop_frame_from_outputs(&outputs));
-                Listing::with_frame(apply_pid_filter(windows, pid), frame)
+                (apply_pid_filter(windows, pid), None, Some(frame))
             })
             .into()
     }

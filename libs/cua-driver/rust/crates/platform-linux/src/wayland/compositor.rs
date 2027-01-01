@@ -33,32 +33,9 @@ use std::time::{Duration, Instant};
 /// `(x, y, width, height)` in layout coordinates.
 pub(super) type Bounds = (i32, i32, u32, u32);
 
-/// Windows in compositor-layout coordinates and any enumeration caveat.
-pub(crate) struct Listing {
-    pub windows: Vec<WindowInfo>,
-    pub note: Option<String>,
-    /// Desktop-frame origin from the same compositor snapshot, when this
-    /// adapter owns the session layout. `None` asks `logical_layout`.
-    pub origin: Option<Result<(i32, i32)>>,
-}
-
-impl Listing {
-    pub(super) fn plain(windows: Vec<WindowInfo>, note: Option<String>) -> Self {
-        Self {
-            windows,
-            note,
-            origin: None,
-        }
-    }
-
-    pub(super) fn with_frame(windows: Vec<WindowInfo>, frame: Result<DesktopFrame>) -> Self {
-        Self {
-            windows,
-            note: None,
-            origin: Some(frame.map(|f| (f.x, f.y))),
-        }
-    }
-}
+type ListedFrame = Option<Result<DesktopFrame>>;
+pub(crate) type Listing = (Vec<WindowInfo>, Option<String>, ListedFrame);
+pub(super) type FramedPoint<T = AimedPoint> = (T, Option<(i32, i32)>);
 
 /// The input an adapter runs while it holds an input gate.
 pub(super) type Body<'a> = dyn FnMut(Request<'_>) -> Result<()> + 'a;
@@ -255,12 +232,8 @@ pub(super) trait WaylandCompositor: Sync {
         Ok(wayland_client::Connection::connect_to_env()?)
     }
 
-    /// Layout and desktop-frame points from one snapshot. `None` aims at the centre.
-    fn aim(
-        &self,
-        _id: u64,
-        _local: Option<(i32, i32)>,
-    ) -> Outcome<(AimedPoint, Option<(i32, i32)>)> {
+    /// Layout point of window-local `(x, y)`; `None` aims at the centre.
+    fn aim(&self, _id: u64, _local: Option<(i32, i32)>) -> Outcome<FramedPoint> {
         Outcome::NotApplicable
     }
 

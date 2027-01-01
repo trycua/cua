@@ -30,31 +30,17 @@ pub fn tiled_refusal(window_id: u64) -> Option<anyhow::Error> {
 /// the pointer gate can prove it still holds. A window without a place (a
 /// tiled one) refuses instead of passing `(x, y)` through as output
 /// coordinates.
-pub fn aim(window_id: u64, local: Option<(i32, i32)>) -> Result<(AimedPoint, Option<(i32, i32)>)> {
-    let scene = ipc().scene().map_err(input_unavailable)?;
-    aim_in(&scene, window_id, local)
+pub fn aim(window_id: u64, local: Option<(i32, i32)>) -> Result<FramedPoint> {
+    aim_in(&ipc().scene().map_err(input_unavailable)?, window_id, local)
 }
 
-fn aim_in(
-    scene: &Scene,
-    window_id: u64,
-    local: Option<(i32, i32)>,
-) -> Result<(AimedPoint, Option<(i32, i32)>)> {
+fn aim_in(scene: &Scene, window_id: u64, local: Option<(i32, i32)>) -> Result<FramedPoint> {
     single_output_pointer(scene)?;
     let window = scene.window(window_id).map_err(input_unavailable)?;
-    let rect = placed_or_refuse(&window)?.rect;
-    let (x, y) = local.unwrap_or(((rect.width / 2) as i32, (rect.height / 2) as i32));
-    let point = (rect.x.saturating_add(x), rect.y.saturating_add(y));
-    let frame = screen_frame_in(scene)
-        .ok()
-        .map(|f| f.from_layout(point.0, point.1));
-    Ok((
-        AimedPoint {
-            point,
-            rect: Some(rect),
-        },
-        frame,
-    ))
+    let aimed = aim_at(&window, local)?;
+    let (x, y) = aimed.point;
+    let reported = screen_frame_in(scene).ok().map(|f| f.from_layout(x, y));
+    Ok((aimed, reported))
 }
 
 /// Window-addressed pointer input needs a single output: with several, the
@@ -67,6 +53,15 @@ pub(super) fn single_output_pointer(scene: &Scene) -> Result<()> {
             "niri window-coordinate pointer input supports a single output; this layout has {outputs}"
         ))),
     }
+}
+
+fn aim_at(window: &Window, local: Option<(i32, i32)>) -> Result<AimedPoint> {
+    let rect = placed_or_refuse(window)?.rect;
+    let (x, y) = local.unwrap_or(((rect.width / 2) as i32, (rect.height / 2) as i32));
+    Ok(AimedPoint {
+        point: (rect.x.saturating_add(x), rect.y.saturating_add(y)),
+        rect: Some(rect),
+    })
 }
 
 /// A pointer action admitted on the current layout. [`Self::holds`] reads

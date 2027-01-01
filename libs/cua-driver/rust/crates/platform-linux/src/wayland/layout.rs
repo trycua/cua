@@ -99,15 +99,6 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
     }
 }
 
-/// An IPC owner supplies its origin alongside its windows. Only other
-/// Wayland sessions need a separate logical layout query.
-pub(crate) fn desktop_frame_origin() -> anyhow::Result<Option<(i32, i32)>> {
-    if !is_wayland() || owner().is_some() {
-        return Ok(None);
-    }
-    logical_layout::desktop_frame().map(|frame| frame.map(|f| (f.x, f.y)))
-}
-
 /// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`, as
 /// `(origin_x, origin_y, extent_w, extent_h)`. The compositor maps
 /// `x / x_extent` onto its logical layout, so the extent must be in the

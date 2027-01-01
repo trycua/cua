@@ -28,7 +28,7 @@ impl WaylandCompositor for Adapter {
             let displays: Option<Vec<_>> = monitors.into_iter().map(listed_display).collect();
             let displays = displays.context("invalid Hyprland monitor geometry");
             let frame = displays.and_then(|m| desktop_frame_from_monitors(&m));
-            Ok(Listing::with_frame(apply_pid_filter(windows, pid), frame))
+            Ok((apply_pid_filter(windows, pid), None, Some(frame)))
         })
     }
 

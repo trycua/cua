@@ -23,40 +23,33 @@ impl From<&WindowInfo> for WindowRecord {
 }
 
 pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
-    let listing = wayland::list_windows_checked_with_frame(scope.pid)
+    let (mut windows, kwin, frame) = wayland::list_windows_checked_with_note(scope.pid)
         .map_err(|error| Refusal::failed(format!("{error:#}")))?;
-    let mut windows = listing.windows;
     let unlisted = scope.pid.filter(|_| windows.is_empty());
     // An exited application can stay in AT-SPI and X11 as a zombie.
     windows.retain(|window| window.pid.is_none_or(crate::proc_fs::is_process_live));
     windows.retain(|window| window.is_on_screen || !scope.on_screen_only);
     windows.retain(|window| (scope.wanted)(window.pid.unwrap_or(0), &window.app_name));
-    let mut notes: Vec<_> = unlisted
-        .and_then(crate::atspi::unlisted_window_note)
-        .into_iter()
-        .chain(listing.note)
-        .collect();
+    let mut note = None;
     if wayland::is_wayland() {
-        // Keep the cache in compositor-layout coordinates for input
-        // fallbacks; only the returned geometry is rebased.
         wayland::remember_observed_window_origins(&windows);
         if windows.iter().any(|w| w.width > 0 && w.height > 0) {
-            let origin = listing
-                .origin
-                .map_or_else(wayland::desktop_frame_origin, |origin| origin.map(Some));
-            match origin {
-                Ok(Some(origin)) => crate::os::screen::rebase_windows(&mut windows, origin),
-                Ok(None) => {}
-                Err(error) => notes.push(format!(
-                    "Could not read the desktop frame ({error:#}), so window bounds are in compositor-layout coordinates."
-                )),
+            match frame.or_else(|| wayland::logical_layout::desktop_frame().transpose()) {
+                Some(Ok(f)) => super::screen::rebase_windows(&mut windows, (f.x, f.y)),
+                Some(Err(e)) => note = Some(format!("Using compositor-layout coordinates. {e:#}")),
+                None => {}
             }
         }
     }
     Ok(WindowInventory {
         windows: windows.iter().map(Into::into).collect(),
         current_space: None,
-        notes,
+        notes: unlisted
+            .and_then(crate::atspi::unlisted_window_note)
+            .into_iter()
+            .chain(kwin)
+            .chain(note)
+            .collect(),
     })
 }
 
@@ -240,6 +233,7 @@ pub(super) mod tests {
         requests: &mpsc::Receiver<String>,
         expected: [&str; 2],
         error: Option<&str>,
+        backend: IpcCompositor,
     ) {
         let listed = inventory();
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
@@ -271,6 +265,18 @@ pub(super) mod tests {
             wayland::window_local_to_output_with_frame(window.id.0, 10, 20).unwrap();
         assert_eq!(aimed.point, (2030, -650));
         assert_eq!(frame, error.is_none().then_some((110, 80)));
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
+
+        wayland::remember_foreign_handle(998, "Editor", "app");
+        let foreign = wayland::window_local_to_output_with_frame(998, 10, 20);
+        if backend == IpcCompositor::Umbriel {
+            assert_eq!(foreign.unwrap(), (aimed, frame));
+        } else {
+            assert_eq!(
+                foreign.unwrap_err().to_string(),
+                "foreground_unavailable: window 998 has no on-screen geometry"
+            );
+        }
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
 
         let missing = wayland::window_local_to_output_with_frame(999, 10, 20).unwrap_err();
@@ -305,7 +311,12 @@ pub(super) mod tests {
             "class": "app", "at": [2020, -670], "size": [300, 200]
         }]);
         let requests = serve_queries(ipc, [("j/monitors", monitors), ("j/clients", clients)]);
-        check_listing_and_aim(&requests, ["j/monitors", "j/clients"], error);
+        check_listing_and_aim(
+            &requests,
+            ["j/monitors", "j/clients"],
+            error,
+            IpcCompositor::Hyprland,
+        );
     }
 
     #[test]
@@ -337,7 +348,7 @@ pub(super) mod tests {
         };
         let commands = [r#"{"cmd":"windows"}"#, r#"{"cmd":"outputs"}"#];
         let requests = serve_queries(ipc, [(commands[0], windows), (commands[1], outputs)]);
-        check_listing_and_aim(&requests, commands, error);
+        check_listing_and_aim(&requests, commands, error, IpcCompositor::Umbriel);
     }
 
     #[test]

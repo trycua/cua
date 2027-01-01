@@ -4,13 +4,15 @@
 //! What a window handle resolves to: its process, geometry, class and output
 //! position.
 
-use super::compositor::{ask, owner, owner_route, Bounds, Listing};
+use super::compositor::{ask, owner, owner_route, Bounds, FramedPoint, Listing};
 use super::compositor_peer::session;
 use super::cua_compositor::{apply_inject_geometry, inject_geometry, is_inject_mode};
 use super::gate::AimedPoint;
-use super::identity::{
-    atspi_identity, identity_for, remember_listed_windows, windows as ids, ToplevelIdentity,
-};
+use super::identity::identity_for;
+use super::identity::remember_listed_windows;
+use super::identity::windows as ids;
+use super::identity::{lookup_identity, ToplevelIdentity as Label};
+use super::logical_layout::desktop_frame;
 use super::{compositor_peer, ext_toplevel, hyprland, is_wayland, kwin, sway_ipc, window_tree};
 use crate::foreign_toplevel_pid::{
     match_atspi_exact, AtspiCandidate, ToplevelInput, ToplevelMatch,
@@ -18,7 +20,7 @@ use crate::foreign_toplevel_pid::{
 use crate::routes::{Backend, Outcome, LISTING_ROUTES, WINDOW_PID_ROUTES};
 use crate::wlr_foreign_toplevel::LiveToplevel;
 use crate::x11::WindowInfo;
-use anyhow::Context as _;
+use anyhow::{anyhow, Context as _, Result};
 use std::collections::HashSet;
 
 /// Translate window-local screenshot coordinates into compositor output
@@ -30,90 +32,43 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
     aim_window(window_id, x, y, false).map(|(point, _)| point)
 }
 
-pub(crate) fn window_local_to_output_with_frame(
-    window_id: u64,
-    x: i32,
-    y: i32,
-) -> anyhow::Result<(AimedPoint, Option<(i32, i32)>)> {
-    aim_window(window_id, x, y, true)
+pub(crate) fn window_local_to_output_with_frame(id: u64, x: i32, y: i32) -> Result<FramedPoint> {
+    aim_window(id, x, y, true)
 }
 
-fn aim_window(
-    window_id: u64,
-    x: i32,
-    y: i32,
-    report: bool,
-) -> anyhow::Result<(AimedPoint, Option<(i32, i32)>)> {
+fn aim_window(window_id: u64, x: i32, y: i32, report: bool) -> Result<FramedPoint> {
     let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
         owner.aim(window_id, Some((x, y)))
     });
     match aimed {
-        Outcome::Done(points) => return Ok(points),
-        Outcome::Refused(error) => return Err(error),
-        Outcome::NotApplicable => {}
-    }
-    let ((left, top), origin) = match owner_window_with_origin(window_id)? {
-        Some(origins) => origins,
-        None => {
-            let (left, top, ..) = window_geometry(window_id).unwrap_or_default();
-            let origin = if report {
-                super::layout::desktop_frame_origin()
-                    .ok()
-                    .map(Option::unwrap_or_default)
-            } else {
-                None
-            };
-            ((left, top), origin)
+        Outcome::Done(points) => Ok(points),
+        Outcome::Refused(error) => Err(error),
+        Outcome::NotApplicable => {
+            let ((left, top), origin) = window_origins(window_id, report)?;
+            let (x, y) = (left.saturating_add(x), top.saturating_add(y));
+            let frame = origin.map(|(ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy)));
+            Ok(((x, y).into(), frame))
         }
-    };
-    let (x, y) = (left.saturating_add(x), top.saturating_add(y));
-    let frame = origin.map(|(ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy)));
-    Ok(((x, y).into(), frame))
+    }
 }
 
-type WindowOrigins = ((i32, i32), Option<(i32, i32)>);
-
-pub(crate) fn owner_window_with_origin(id: u64) -> anyhow::Result<Option<WindowOrigins>> {
+pub(crate) fn window_origins(id: u64, report: bool) -> Result<FramedPoint<(i32, i32)>> {
     let Some((backend, owner)) = owner_route() else {
-        return Ok(None);
+        let (x, y, ..) = window_geometry(id).unwrap_or_default();
+        let frame = report.then(desktop_frame).and_then(Result::ok);
+        return Ok(((x, y), frame.map(|f| f.map_or((0, 0), |f| (f.x, f.y)))));
     };
-    let listing = match owner.list_windows(None) {
+    let missing = || anyhow!("foreground_unavailable: window {id} has no on-screen geometry");
+    let (windows, _, frame) = match owner.list_windows(None) {
         Outcome::Done(listing) => listing,
         Outcome::Refused(error) => anyhow::bail!(
             "foreground_unavailable: could not read geometry for window {id}: {error:#}"
         ),
-        Outcome::NotApplicable => return Ok(None),
+        Outcome::NotApplicable => return Err(missing()),
     };
-    let window = owner_window(backend, &listing.windows, id).with_context(|| {
-        format!("foreground_unavailable: window {id} has no on-screen geometry")
-    })?;
-    Ok(Some((
-        (window.x, window.y),
-        listing.origin.and_then(Result::ok),
-    )))
-}
-
-fn owner_window(backend: Backend, windows: &[WindowInfo], id: u64) -> Option<&WindowInfo> {
-    if let Some(window) = windows.iter().find(|window| window.xid == id) {
-        return (window.width > 0 && window.height > 0).then_some(window);
-    }
-    if backend != Backend::Umbriel {
-        return None;
-    }
-    let cached = ids().label(id);
-    let identity = cached.or_else(|| atspi_identity(id))?;
-    by_identity(windows, &identity)
-}
-
-fn by_identity<'a>(
-    windows: &'a [WindowInfo],
-    identity: &ToplevelIdentity,
-) -> Option<&'a WindowInfo> {
-    identity.find(
-        windows.iter().filter(|w| w.width > 0 && w.height > 0),
-        |w| (undecorated_native_title(w), &w.app_name),
-        true,
-    )
+    let label = || (backend == Backend::Umbriel).then(|| lookup_identity(id, false))?;
+    let (x, y, ..) = bounds(id, &windows, label).ok_or_else(missing)?;
+    Ok(((x, y), frame.and_then(Result::ok).map(|f| (f.x, f.y))))
 }
 
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
@@ -136,11 +91,19 @@ pub fn window_geometry(window_id: u64) -> Option<Bounds> {
         }
     }
 
-    let windows = list_windows_dispatch(None);
-    let listed = windows
-        .iter()
-        .find(|w| w.xid == window_id && w.width > 0 && w.height > 0);
-    let window = listed.or_else(|| by_identity(&windows, identity.as_ref()?))?;
+    bounds(window_id, &list_windows_dispatch(None), || identity)
+}
+
+fn bounds(id: u64, list: &[WindowInfo], label: impl FnOnce() -> Option<Label>) -> Option<Bounds> {
+    let listed = list.iter().find(|window| window.xid == id);
+    let window = listed.or_else(|| {
+        label()?.find(
+            list.iter().filter(|w| w.width > 0 && w.height > 0),
+            |window| (undecorated_native_title(window), &window.app_name),
+            true,
+        )
+    })?;
+    (window.width > 0 && window.height > 0).then_some(())?;
     Some((window.x, window.y, window.width, window.height))
 }
 
@@ -257,7 +220,7 @@ pub(super) fn apply_pid_filter(
 /// `Err` instead of collapsing them to an empty list, so security-critical
 /// guards (such as [`crate::security_prompt`]) fail closed.
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
-    list_windows_checked_with_frame(filter_pid).map(|listing| listing.windows)
+    list_windows_checked_with_note(filter_pid).map(|(windows, ..)| windows)
 }
 
 fn check_missing_wayland_display() -> Option<String> {
@@ -323,15 +286,16 @@ fn check_missing_wayland_display() -> Option<String> {
     missing_display_message(&ctx)
 }
 
-/// Like [`list_windows_checked`], retaining the enumeration note and the
-/// desktop origin observed alongside the windows.
-pub(crate) fn list_windows_checked_with_frame(filter_pid: Option<u32>) -> anyhow::Result<Listing> {
+/// Like [`list_windows_checked`], also returning an optional plain-text note
+/// (for example when native KWin enumeration falls back to the read-only KWin
+/// helper because of a desktop-entry mismatch).
+pub(crate) fn list_windows_checked_with_note(filter_pid: Option<u32>) -> anyhow::Result<Listing> {
     if let Some(message) = check_missing_wayland_display() {
         anyhow::bail!("{message}");
     }
     if !is_wayland() {
         return crate::x11::list_windows_checked(filter_pid)
-            .map(|windows| Listing::plain(windows, None))
+            .map(|windows| (windows, None, None))
             .context("X11 window enumeration unavailable");
     }
     let full_since = filter_pid.is_none().then(std::time::Instant::now);
@@ -341,7 +305,7 @@ pub(crate) fn list_windows_checked_with_frame(filter_pid: Option<u32>) -> anyhow
     .unwrap_or_refuse(|| {
         anyhow::anyhow!("no Linux window enumeration route applies to this desktop")
     })?;
-    remember_listed_windows(&result.windows, full_since);
+    remember_listed_windows(&result.0, full_since);
     Ok(result)
 }
 
@@ -565,7 +529,7 @@ fn native_windows_for_pid(windows: Vec<WindowInfo>, pid: u32) -> Option<Vec<Wind
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(in crate::wayland) fn window(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {
@@ -583,16 +547,18 @@ pub(super) mod tests {
         }
     }
 
+    pub(crate) fn remember_foreign_handle(id: u64, title: &str, app: &str) {
+        ids().name(id, title, app);
+    }
+
     #[test]
-    fn only_umbriel_matches_a_foreign_handle_to_a_unique_sized_window() {
-        if std::env::var_os("CUA_TEST_CHILD").is_none() {
-            let runtime = tempfile::tempdir().unwrap();
-            let test = "wayland::windows::tests::only_umbriel_matches_a_foreign_handle_to_a_unique_sized_window";
-            crate::test_env::assert_passes(&mut crate::test_env::child(test, runtime.path()));
-            return;
-        }
-        let foreign = 0xdecaf;
-        ids().name(foreign, "Editor", "app");
+    fn a_foreign_handle_needs_one_sized_match_and_cannot_override_a_listed_id() {
+        let label = || {
+            Some(Label {
+                title: "Editor".into(),
+                app_id: "app".into(),
+            })
+        };
         let placed = |id, title: &str| {
             window_info(
                 id,
@@ -609,14 +575,11 @@ pub(super) mod tests {
             placed(9, "Other"),
         ];
         windows[1].width = 0;
-        let lookup = |backend, windows: &[WindowInfo]| {
-            owner_window(backend, windows, foreign).map(|w| w.xid)
-        };
-        assert_eq!(lookup(Backend::Umbriel, &windows), Some(7));
-        assert_eq!(lookup(Backend::Hyprland, &windows), None);
-        assert!(owner_window(Backend::Umbriel, &windows, 8).is_none());
+        assert_eq!(bounds(10, &windows, label), Some((10, 20, 300, 200)));
+        assert_eq!(bounds(10, &windows, || None), None);
+        assert!(bounds(8, &windows, || panic!("an existing id is final")).is_none());
         windows[2].title = "Editor".into();
-        assert_eq!(lookup(Backend::Umbriel, &windows), None);
+        assert_eq!(bounds(10, &windows, label), None);
     }
 
     #[test]

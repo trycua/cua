@@ -34,6 +34,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use super::compositor::FramedPoint;
 use super::compositor_peer::peer_pid;
 use cua_driver_core::desktop_state::foreground::{
     confirm, newer_choice, operation_deadline, reach, settled, Miss, Point, SETTLE_CAP,

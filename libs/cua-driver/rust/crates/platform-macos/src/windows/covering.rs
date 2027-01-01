@@ -318,6 +318,20 @@ fn bounds_contain_point(bounds: &WindowBounds, x: f64, y: f64) -> bool {
         && y < bounds.y + bounds.height
 }
 
+/// The front window of `pid` itself at a screen point, from a front-to-back on-screen window list.
+/// A hit-test of the app answers for this one.
+pub(crate) fn front_window_at(
+    windows: &[WindowDescription],
+    pid: i32,
+    x: f64,
+    y: f64,
+) -> Option<u32> {
+    windows
+        .iter()
+        .find(|w| w.pid == pid && is_visible_window(w) && bounds_contain_point(&w.bounds, x, y))
+        .map(|window| window.window_id)
+}
+
 /// Foreground pointer input can be intercepted by any visible layer, including
 /// panels and menus. Ignore the driver's own windows and click-through overlays.
 pub(crate) fn window_covering(target: u32, x: f64, y: f64) -> Cover {
@@ -373,6 +387,20 @@ mod tests {
             pid: window.pid as u32,
             id: u64::from(window.window_id),
         })
+    }
+
+    /// A helper's element is the named window's only where no sibling lies in front.
+    #[test]
+    fn the_front_window_at_a_point_is_the_apps_own() {
+        let small = |id, pid| fixture(id, pid, 0, [0.0, 0.0, 50.0, 50.0]);
+        let clear = WindowDescription {
+            alpha: 0.0,
+            ..small(4, 42)
+        };
+        let main = fixture(7, 42, 0, [0.0, 0.0, 100.0, 100.0]);
+        let windows = [small(5, 99), clear, small(6, 42), main];
+        let at = |x| front_window_at(&windows, 42, x, 10.0);
+        assert_eq!((at(10.0), at(60.0), at(100.0)), (Some(6), Some(7), None));
     }
 
     #[test]

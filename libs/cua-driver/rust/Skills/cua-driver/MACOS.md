@@ -881,6 +881,13 @@ There is no backgrounded path that reaches these apps today.
   cheaply; their background result stays "not driver-verified" and says the
   pointer was not moved. Retry with `delivery_mode:"foreground"`, which moves
   the pointer first.
+- **Parts of a window that another process draws** (System Settings panes,
+  system panels). Mouse events sent to the app in the background never reach
+  them. A background click, button hold or drag that would need them returns
+  `background_unavailable` with `reason: "helper_process_surface"`. Press the
+  control by its `element_token` if it offers a press, or retry with
+  `delivery_mode:"foreground"`. A web page inside such a part is not
+  recognized: its result stays "not driver-verified".
 
 - **Chromium `<video>` play/pause**: pixel click is often rejected
   by HTML5's click-to-play handler on some builds. Use keyboard

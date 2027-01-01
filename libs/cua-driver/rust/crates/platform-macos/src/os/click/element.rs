@@ -32,6 +32,7 @@ use crate::{
         event_transport,
         foreground::Guard,
         gate::{self, Asked},
+        helper_surface::{Drawer, Hit},
         menu, px_frame,
         refuse::input_failed,
         text,
@@ -254,8 +255,8 @@ pub(super) struct ElementClick {
 pub(super) enum Admitted {
     Element(Box<AdmittedClick>),
     /// A link that has no AXPress: its live point, for the pixel path, with
-    /// what was read about the window on the way.
-    Link(Box<(Aim, PixelElementOrigin, ActionWindowSnapshot)>),
+    /// what was read about the window and who draws the link on the way.
+    Link(Box<(Aim, PixelElementOrigin, ActionWindowSnapshot, Hit)>),
 }
 
 /// An element click that may be sent, with what its checks read.
@@ -264,6 +265,8 @@ pub(super) struct AdmittedClick {
     target: ClickTarget,
     /// The element takes a pointer click at its centre instead of an action.
     pub(super) by_pointer: bool,
+    /// Another process that draws the element.
+    drawer: Option<Drawer>,
     windows: OnScreenWindows,
     /// The window as the gate read it, and the epoch of that read. Kept only
     /// when the gate read once.
@@ -304,6 +307,7 @@ impl ElementClick {
         let element = ptr as AXUIElementRef;
         let target = self.element.click_target().ok_or_else(identity_changed)?;
         crate::security_prompt::prove_press(self.prompt, pid, element)?;
+        let drawer = self.admit_drawer()?;
         // A failed AXOpen never retries through a differently gated pointer.
         let by_pointer = needs_pointer(&self.button, self.count, &target.actions);
         if self.count == 2 && !by_pointer {
@@ -401,7 +405,8 @@ impl ElementClick {
                 title: identity.title.or(identity.description).unwrap_or_default(),
                 label,
             };
-            return Ok(Admitted::Link(Box::new((aim, origin, snapshot))));
+            let hit = Hit::drawn_by(drawer);
+            return Ok(Admitted::Link(Box::new((aim, origin, snapshot, hit))));
         }
         if by_pointer && foreground && apps::frontmost_pid() == Some(pid) {
             // Only a refusal ends the click here: activation can enable the
@@ -423,9 +428,22 @@ impl ElementClick {
             click: self,
             target,
             by_pointer,
+            drawer,
             windows,
             window,
         })))
+    }
+
+    /// Who draws the element, when another process does and it may be acted on.
+    fn admit_drawer(&self) -> Result<Option<Drawer>, Refusal> {
+        let Some(element) = self.element.ax() else {
+            return Ok(None);
+        };
+        let drawer = Drawer::of(self.pid, element);
+        if let Some(drawer) = &drawer {
+            drawer.admit(self.prompt, element)?;
+        }
+        Ok(drawer)
     }
 
     /// Input on its way to the element through accessibility.
@@ -493,6 +511,20 @@ impl AdmittedClick {
     /// The element's centre, when it has one.
     pub(super) fn center(&self) -> Option<(f64, f64)> {
         self.target.frame.and_then(finite_screen_center)
+    }
+
+    /// [`Drawer::refuse_mouse`] for the element.
+    pub(super) fn refuse_mouse(&self) -> Result<(), Refusal> {
+        self.drawer.as_ref().map_or(Ok(()), |drawer| {
+            drawer.refuse_mouse((self.click.pid, self.click.wid))
+        })
+    }
+
+    /// Held modifier keys need the real input queue, and so does a part of the window that mouse
+    /// events to the app don't reach.
+    pub(super) fn needs_real_input(&self) -> bool {
+        let beyond_mouse = |drawer: &Drawer| self.by_pointer && !drawer.takes_mouse();
+        !self.click.modifiers.is_empty() || self.drawer.as_ref().is_some_and(beyond_mouse)
     }
 
     fn on_element(&self, sent: DeliveryOutcome) -> DeliveryOutcome {
@@ -572,9 +604,11 @@ impl AdmittedClick {
         let center = self.pointer_center()?;
         click.prove().map_err(|error| click.failed(error))?;
         let sent = front.send(|| {
-            if click.modifiers.is_empty() {
+            if !self.needs_real_input() {
                 return click.routed_click(center, None);
             }
+            // The activation can have brought up a prompt.
+            click.admit_drawer()?;
             let modifiers: Vec<&str> = click.modifiers.iter().map(String::as_str).collect();
             let button = super::pointer(&click.button);
             let (prompt, count) = (click.prompt, click.count);

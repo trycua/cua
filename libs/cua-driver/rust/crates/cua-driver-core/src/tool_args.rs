@@ -139,23 +139,52 @@ pub(crate) fn click_press(
     Ok((count, hold))
 }
 
+fn project_legacy_click(
+    source: &serde_json::Map<String, Value>,
+) -> (serde_json::Map<String, Value>, bool) {
+    let mut projected = serde_json::Map::new();
+    let mut has_press_arg = false;
+    for (name, value) in source {
+        match name.as_str() {
+            "x" | "y" | "target" | "session" | "button" => {
+                projected.insert(name.clone(), value.clone());
+            }
+            "count" | "click_count" | "hold" => has_press_arg = true,
+            _ => {}
+        }
+    }
+    (projected, has_press_arg)
+}
+
 /// Keep the released desktop-coordinate wire parser independent of the SDK's
 /// explicit addressing API. Native handlers still accept legacy scope/defaults.
 pub fn parse_legacy_click_input(
     args: &Value,
 ) -> Result<cua_driver_contract::LegacyClickInput, ToolResult> {
-    const FIELDS: &[&str] = &["x", "y", "target", "session", "button"];
     let Some(source) = args.as_object() else {
         return parse_typed_input("click", args.clone());
     };
-    let (count, _) = click_press(source).map_err(|msg| {
-        ToolResult::error(msg).with_structured(serde_json::json!({"code": "invalid_arguments"}))
-    })?;
-    let mut projected: serde_json::Map<String, Value> = source
-        .iter()
-        .filter(|(name, _)| FIELDS.contains(&name.as_str()))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
+    let (mut projected, has_press_arg) = project_legacy_click(source);
+    if has_press_arg {
+        let (count, _) = click_press(source).map_err(|msg| {
+            ToolResult::error(msg).with_structured(serde_json::json!({"code": "invalid_arguments"}))
+        })?;
+        if let Some(n) = count {
+            projected.insert("count".to_owned(), Value::from(n));
+        }
+    }
+    parse_typed_input("click", Value::Object(projected))
+}
+
+/// Reuse a count already validated by `click_press` on the desktop click path.
+pub(crate) fn parse_legacy_click_with_count(
+    args: &Value,
+    count: Option<u64>,
+) -> Result<cua_driver_contract::LegacyClickInput, ToolResult> {
+    let Some(source) = args.as_object() else {
+        return parse_typed_input("click", args.clone());
+    };
+    let (mut projected, _) = project_legacy_click(source);
     if let Some(n) = count {
         projected.insert("count".to_owned(), Value::from(n));
     }

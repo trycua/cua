@@ -657,7 +657,7 @@ impl<B: Os> Input<B, Click> {
                 }
                 return Err(scope_required("click"));
             }
-            let click = crate::tool_args::parse_legacy_click_input(args)?;
+            let click = crate::tool_args::parse_legacy_click_with_count(args, count)?;
             (
                 0,
                 click

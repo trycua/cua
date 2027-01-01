@@ -419,24 +419,39 @@ fn window_click(mut args: Value) -> Value {
     args
 }
 
+fn flat_click(mut args: Value) -> Value {
+    args["tool"] = json!("click");
+    args
+}
+
 #[tokio::test]
 async fn direct_and_batched_clicks_dispatch_the_same_count_and_hold() {
     for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
         let harness = Harness::for_clicks(platform);
         for (fields, count) in [
-            (json!({"click_count": "3"}), 3),
-            (json!({"count": "3", "click_count": 3}), 3),
-            (json!({"count": 3, "click_count": "3"}), 3),
-            (json!({"count": " 2 "}), 2),
-            (json!({"count": null, "click_count": " 3 "}), 3),
-            (json!({"count": 2, "click_count": null}), 2),
-            (json!({"hold": "down", "count": 1}), 1),
-            (json!({"hold": "down", "click_count": "1"}), 1),
+            (json!({"click_count": "3"}), Some(3)),
+            (json!({"count": "3", "click_count": 3}), Some(3)),
+            (json!({"count": 3, "click_count": "3"}), Some(3)),
+            (json!({"count": " 2 "}), Some(2)),
+            (json!({"count": null, "click_count": " 3 "}), Some(3)),
+            (json!({"count": 2, "click_count": null}), Some(2)),
+            (json!({"count": null}), None),
+            (json!({"count": null, "click_count": null}), None),
+            (json!({"hold": "down", "count": 1}), Some(1)),
+            (json!({"hold": "down", "click_count": "1"}), Some(1)),
         ] {
             let args = window_click(fields);
             let direct = harness.registry.invoke("click", args.clone()).await;
-            let batch = harness.run(json!({"steps": [{"click": args}]})).await;
-            for result in [direct, batch] {
+            let shorthand = harness
+                .run(json!({"steps": [{"click": args.clone()}]}))
+                .await;
+            let nested = harness
+                .run(json!({"steps": [{"tool": "click", "args": args.clone()}]}))
+                .await;
+            let flat = harness
+                .run(json!({"steps": [flat_click(args.clone())]}))
+                .await;
+            for result in [direct, shorthand, nested, flat] {
                 assert_ne!(
                     result.is_error,
                     Some(true),
@@ -444,9 +459,13 @@ async fn direct_and_batched_clicks_dispatch_the_same_count_and_hold() {
                 );
             }
             let calls = std::mem::take(&mut *harness.calls["click"].lock().unwrap());
-            assert_eq!(calls.len(), 2, "{platform:?} {args}");
+            assert_eq!(calls.len(), 4, "{platform:?} {args}");
             for call in calls {
-                assert_eq!(call["count"], count, "{platform:?} {args}");
+                assert_eq!(
+                    call.get("count").and_then(Value::as_u64),
+                    count,
+                    "{platform:?} {args}"
+                );
                 assert_eq!(call.get("hold"), args.get("hold"), "{platform:?} {args}");
                 assert!(call.get("click_count").is_none(), "{platform:?} {args}");
             }
@@ -470,6 +489,8 @@ async fn invalid_clicks_are_refused_before_any_batch_input() {
             (json!({"count": 0}), COUNT),
             (json!({"count": 4}), COUNT),
             (json!({"count": 3.0}), COUNT),
+            (json!({"count": {}, "click_count": 3}), COUNT),
+            (json!({"count": 3, "click_count": {}}), COUNT),
             (json!({"click_count": 0}), COUNT),
             (json!({"click_count": 3.0}), COUNT),
             (json!({"click_count": 4}), COUNT),
@@ -497,22 +518,25 @@ async fn invalid_clicks_are_refused_before_any_batch_input() {
             assert_eq!(refusal["code"], "invalid_arguments");
             assert_eq!(refusal["detail"], reason, "{platform:?} {args}");
 
-            let batch = harness
-                .run(json!({"steps": [
-                    {"click": first}, {"tool": "click", "args": args}
-                ]}))
-                .await;
-            assert_eq!(batch.is_error, Some(true), "{platform:?} {args}");
-            let refusal = batch.structured_content.unwrap();
-            assert_eq!(refusal["code"], "invalid_batch");
-            assert_eq!(
-                refusal["detail"],
-                format!("click: {reason}"),
-                "{platform:?} {args}"
-            );
-            assert_eq!(refusal["failed_step"], 1);
-            assert_eq!(refusal["executed"], 0);
-            assert_eq!(harness.hits("click"), 0, "{platform:?} {args}");
+            for step in [
+                json!({"tool": "click", "args": args.clone()}),
+                flat_click(args.clone()),
+            ] {
+                let batch = harness
+                    .run(json!({"steps": [{"click": first}, step]}))
+                    .await;
+                assert_eq!(batch.is_error, Some(true), "{platform:?} {args}");
+                let refusal = batch.structured_content.unwrap();
+                assert_eq!(refusal["code"], "invalid_batch");
+                assert_eq!(
+                    refusal["detail"],
+                    format!("click: {reason}"),
+                    "{platform:?} {args}"
+                );
+                assert_eq!(refusal["failed_step"], 1);
+                assert_eq!(refusal["executed"], 0);
+                assert_eq!(harness.hits("click"), 0, "{platform:?} {args}");
+            }
         }
     }
 }

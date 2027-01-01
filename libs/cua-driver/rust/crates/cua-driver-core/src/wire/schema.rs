@@ -168,6 +168,8 @@ fn normalize_click_args(tool_name: &str, args: &mut Value) -> Result<(), String>
         if had_alias || matches!(object.get("count"), Some(Value::String(_))) {
             object.insert("count".to_owned(), Value::from(n));
         }
+    } else if matches!(object.get("count"), Some(Value::Null)) {
+        object.remove("count");
     }
     Ok(())
 }

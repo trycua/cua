@@ -1107,21 +1107,38 @@ export class AppModel {
     this.settings = { ...this.settings, experiments: { ...now, ciRunners: kept.ciRunners, tcpShares: kept.tcpShares, mobile: kept.mobile } };
   }
 
-  /** Saves the experiments as the person just chose them in the app. */
-  saveExperiments(experiments: AppSettings["experiments"]): void {
-    this.settings = { ...this.settings, experiments };
-    this.writeSettings();
+  /**
+   * A change the person just made in the app. It counts only once it is saved:
+   * a save that fails leaves every setting as it was and throws, so the page
+   * never shows a choice that the daemon ignores or the next launch forgets.
+   */
+  changeSettings(change: (now: AppSettings) => AppSettings): void {
+    this.refreshDaemonExperiments();
+    const before = this.settings;
+    const next = change(before);
+    try {
+      this.native.appSettingsSave(this.settingsPath, next);
+      this.settings = next;
+    } catch (error) {
+      try {
+        // The settings file is written before the experiments' switches: it may hold the change already.
+        this.native.appSettingsSave(this.settingsPath, before);
+      } catch {
+        // The first failure is the one to tell.
+      }
+      console.warn(`[cua-spaces] could not save ${this.settingsPath}: ${words(error)}`);
+      throw new Error(`Could not save your settings: ${words(error)}`);
+    } finally {
+      this.changed("settings");
+    }
   }
 
-  /** Saves every other setting. The save writes the daemon's experiments to
-   * the cua home too, so they are read again first: this app's copy may be
+  /** Saves what the app itself keeps in the settings (a marker, a remembered
+   * choice); a failure is only logged. The save writes the daemon's experiments
+   * to the cua home too, so they are read again first: this app's copy may be
    * from before `cua experiments` changed them. */
   saveSettings(): void {
     this.refreshDaemonExperiments();
-    this.writeSettings();
-  }
-
-  private writeSettings(): void {
     try {
       this.native.appSettingsSave(this.settingsPath, this.settings);
     } catch (error) {

@@ -160,17 +160,14 @@ export function chooseExperiment(model: AppModel, row: string, option: string): 
   const after = model.native.appExperimentsChoose(before, row, option);
   const signals = model.native.appTelemetryExperimentsChanged(before, after);
   if (!signals.length) return;
-  model.saveExperiments(after);
+  model.changeSettings((now) => ({ ...now, experiments: after }));
   model.telemetry?.record(signals);
 }
 
 export function settingsMethods(ctx: BridgeContext): Handlers {
   const { model } = ctx;
   const parts = () => hostParts(ctx);
-  const save = (patch: Partial<AppModel["settings"]>) => {
-    model.settings = { ...model.settings, ...patch };
-    model.saveSettings();
-  };
+  const save = (patch: Partial<AppModel["settings"]>) => model.changeSettings((now) => ({ ...now, ...patch }));
 
   /** What Settings shows that the host reads (the Swift app's `loadSettings`): the runtimes, the login item. */
   const load = async () => {
@@ -266,8 +263,7 @@ export function settingsMethods(ctx: BridgeContext): Handlers {
       // General's Show tips and Reset tips: the core's (`settings::choose`).
       case "tips":
       case "reset-tips":
-        model.settings = model.native.appSettingsChoose(model.settings, row, option);
-        model.saveSettings();
+        model.changeSettings((now) => model.native.appSettingsChoose(now, row, option));
         return;
       case "telemetry":
         model.telemetry?.setEnabled(option === "on");

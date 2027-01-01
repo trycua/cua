@@ -531,6 +531,7 @@ impl Wire {
         json!({"tools":tools,"capability_version":CAPABILITY_VERSION,"schema_version":TOOLS_LIST_SCHEMA_VERSION,"enforcement_adapters":enforcement_adapter_inventory_json()})
     }
     pub async fn tools_list_live(&self) -> Value {
+        restrictions::refresh_user_policy().await;
         let mut list = self.tools_list();
         if let Some(perception) = &self.perception {
             if let Some(note) = perception.list_description_note().await {

@@ -226,8 +226,17 @@ impl SdkAdapter {
     }
 
     pub fn describe(&self, name: &str) -> Option<Value> {
-        self.inventory()
-            .get("tools")?
+        Self::description(self.inventory(), name)
+    }
+
+    /// Socket clients must see the latest disk floor, including tools that
+    /// were unavailable to the daemon at startup.
+    pub async fn describe_live(&self, name: &str) -> Option<Value> {
+        Self::description(&self.tools_list().await, name)
+    }
+
+    fn description(inventory: &Value, name: &str) -> Option<Value> {
+        inventory.get("tools")?
             .as_array()?
             .iter()
             .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))

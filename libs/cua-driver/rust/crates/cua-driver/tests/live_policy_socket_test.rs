@@ -210,6 +210,18 @@ fn legacy_mcp_proxy_and_grant_cli_observe_the_same_running_daemon() {
     );
     assert_eq!(metadata()["pid"], original["pid"]);
 
+    // Discovery and admission must agree after both tightening and
+    // restoring the document, including for an already running proxy.
+    let describe = || {
+        let mut request = DaemonRequest::new("describe");
+        request.name = Some("get_config".into());
+        send_request(socket, &request).unwrap()
+    };
+    std::fs::write(&path, r#"{"disabled_tools":["get_config"]}"#).unwrap();
+    assert_eq!(describe().exit_code, Some(64));
+    update(pid);
+    assert_eq!(describe().result.unwrap()["name"], "get_config");
+
     let root = IsolatedStateRoot::new().unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_cua-driver"))
         .args(["grant", "--socket", socket, "--json"])

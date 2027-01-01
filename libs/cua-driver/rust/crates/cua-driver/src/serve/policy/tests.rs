@@ -197,7 +197,7 @@ async fn exchange(socket: &mut BufReader<LocalIpcStream>, request: Value) -> Val
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_original_connection_can_answer_and_a_bad_replacement_denies_every_call() {
     let _guard = crate::test_runtime_lock().lock().await;
-    let (_host, sdk, calls) = crate::probe_sdk().await;
+    let (host, sdk, calls) = crate::probe_sdk().await;
     let daemon = TestDaemon::start(sdk.clone()).await;
     let path = daemon.socket();
     let connect = || LocalIpcStream::connect(path.to_str().unwrap(), ConnectPolicy::REQUEST);
@@ -228,7 +228,26 @@ async fn only_the_original_connection_can_answer_and_a_bad_replacement_denies_ev
     );
     assert_eq!(exchange(&mut client, ask).await["ok"], true);
     assert!(exchange(&mut client, call).await["result"]["request_id"].is_string());
+    // Model an admitted native operation that outlives cancellation of the
+    // async caller. EOF closes admission now and cleanup waits for the worker.
+    use cua_driver_core::session;
+    let prefix = host.runtime_scope_prefix().unwrap();
+    let snapshots = session::list_session_snapshots_with_prefix(&prefix, Duration::from_secs(30));
+    let [active] = snapshots.as_slice() else {
+        panic!("expected one active session: {snapshots:?}")
+    };
+    let worker = session::retain_worker(&active.runtime_id, &active.owner_transport).unwrap();
     drop(client);
+    timeout(Duration::from_secs(5), async {
+        while !session::is_session_ending(&active.runtime_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!session::is_session_ended(&active.runtime_id));
+    assert!(session::retain_worker(&active.runtime_id, &active.owner_transport).is_none());
+    drop(worker);
     timeout(Duration::from_secs(5), async {
         while !sdk.operator_sessions_json()["sessions"]
             .as_array()

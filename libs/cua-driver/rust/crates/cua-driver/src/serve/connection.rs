@@ -185,7 +185,9 @@ impl Connection {
                 )
                 .await
                 .is_err()
+                    || request.method == "set_policy"
                 {
+                    // An invalid replacement must not preserve any grants.
                     return;
                 }
                 continue;
@@ -277,7 +279,6 @@ impl Connection {
             ),
             "status" => super::control::status(sdk).await,
             "list" => {
-                cua_driver_core::restrictions::refresh_user_policy().await;
                 let mut list = sdk.daemon_tools_list().await;
                 if let (Some(policy), Some(tools)) = (&self.policy, list["tools"].as_array_mut()) {
                     let rules = policy.restrictions();
@@ -291,7 +292,8 @@ impl Connection {
             }
             "describe" => {
                 let name = request.name.as_deref().unwrap_or("");
-                sdk.describe(name)
+                sdk.describe_live(name)
+                    .await
                     .filter(|_| {
                         self.policy
                             .as_ref()

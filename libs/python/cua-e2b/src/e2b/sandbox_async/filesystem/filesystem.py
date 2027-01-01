@@ -50,7 +50,7 @@ _META_PREFIX = len("user.e2b.")
 # name (an xattr removed between `listxattr` and `getxattr`, an ERANGE on a
 # value that grew) is skipped rather than aborting the whole read, so a file
 # whose metadata changes under a concurrent writer still reports what could
-# be read, as `_metadata_of` does when listing.
+# be read, as `_LIST_METADATA_SCRIPT` does when listing.
 _READ_METADATA_SCRIPT = (
     "import json,os,sys\n"
     "p=sys.argv[1]\n"
@@ -62,6 +62,26 @@ _READ_METADATA_SCRIPT = (
     "  try: m[n[9:]]=os.getxattr(p,n).decode('utf-8','replace')\n"
     "  except OSError: pass\n"
     "print(json.dumps(m))"
+)
+
+# Reads the `user.e2b.*` xattrs of every path in `sys.argv[1:]` and prints
+# them as a JSON object keyed by path. Per-path `listxattr` failure skips
+# that path; per-xattr `getxattr` failure skips only that one attribute, so
+# a file whose metadata races with a concurrent writer reports what could be
+# read instead of dropping every attribute of that file.
+_LIST_METADATA_SCRIPT = (
+    "import json,os,sys\n"
+    "r={}\n"
+    "for p in sys.argv[1:]:\n"
+    " try: names=os.listxattr(p,follow_symlinks=False)\n"
+    " except OSError: continue\n"
+    " m={}\n"
+    " for n in names:\n"
+    "  if n.startswith('user.e2b.'):\n"
+    "   try: m[n[9:]]=os.getxattr(p,n,follow_symlinks=False).decode('utf-8','replace')\n"
+    "   except OSError: pass\n"
+    " if m: r[p]=m\n"
+    "print(json.dumps(r))"
 )
 
 
@@ -506,15 +526,7 @@ class Filesystem:
             out.update(
                 json.loads(
                     await self._py(
-                        "import json,os,sys\n"
-                        "r={}\n"
-                        "for p in sys.argv[1:]:\n"
-                        " try:\n"
-                        "  m={n[9:]:os.getxattr(p,n,follow_symlinks=False).decode('utf-8','replace')"
-                        " for n in os.listxattr(p,follow_symlinks=False) if n.startswith('user.e2b.')}\n"
-                        " except OSError: continue\n"
-                        " if m: r[p]=m\n"
-                        "print(json.dumps(r))",
+                        _LIST_METADATA_SCRIPT,
                         *paths[i : i + 200],
                         request_timeout=request_timeout,
                     )

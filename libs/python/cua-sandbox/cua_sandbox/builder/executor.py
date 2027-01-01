@@ -246,9 +246,14 @@ class LayerExecutor:
             return await self.run_command(
                 powershell_run(["uv", "add", "--directory", project, *pkgs]), timeout=600
             )
-        # Linux/macOS: install uv if missing, then install packages system-wide
+        # Linux/macOS: install uv if missing, then install packages system-wide. Only
+        # root can write to the system Python of Linux, and sudo has a PATH of its own.
+        # Homebrew's belongs to the user.
+        sudo = 'sudo env PATH="$PATH" ' if self.os_type == "linux" else ""
         return await self.run_command(
-            f"{INSTALL_UV_SH}uv pip install --system {shlex.join(pkgs)}", timeout=600
+            f"{INSTALL_UV_SH}{sudo}uv pip install --system --break-system-packages "
+            f"{shlex.join(pkgs)}",
+            timeout=600,
         )
 
     async def _exec_pip_install(self, layer: dict) -> dict:

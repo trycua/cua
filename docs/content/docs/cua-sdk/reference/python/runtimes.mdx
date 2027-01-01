@@ -670,7 +670,8 @@ Apple Virtualization.framework runtime via Tart CLI.
 
 Uses VNC (host-side, random port) for screenshots and SSH for shell commands.
 
-`start()` always creates a new VM and refuses a name that is taken.
+`start()` always creates a new VM and refuses a name that is taken. It
+raises `Unsupported` for an image with env, files or layers.
 `stop()` deletes an ephemeral VM and only stops a persistent one. The VM
 is persistent when either this runtime or the sandbox is not ephemeral.
 

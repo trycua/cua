@@ -459,6 +459,29 @@ describe('repeating a step', () => {
     expect(keys[1]).not.toBe(keys[0]);
   });
 
+  it.each([401, 429, 503])(
+    'keeps the key of a step that may have run when its repeat is refused with %i',
+    async (status) => {
+      await mount([computer('one')]);
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      await send('go');
+
+      // Longer than a step may wait, so a busy server is not asked again automatically
+      const refusal = { status, headers: { 'Retry-After': '120' } };
+      fetchMock.mockResolvedValueOnce(new Response('{}', refusal));
+      await act(async () => probe.agent.handleRetry());
+      expect(probe.chat.chatError?.message).toBe(
+        `Request failed: ${status}. The agent may already have carried out this step. Check the screen before you try again.`
+      );
+
+      fetchMock.mockResolvedValueOnce(ok(reply('done')));
+      await act(async () => probe.agent.handleRetry());
+      const keys = sent().map((s) => s.idempotencyKey);
+      expect(keys).toEqual([keys[0], keys[0], keys[0]]);
+      expect(probe.chat.chatError).toBeNull();
+    }
+  );
+
   it('ignores a second send while the chat is running', async () => {
     await mount([computer('one')]);
     fetchMock.mockReturnValue(new Promise(() => {}));

@@ -230,6 +230,7 @@ export function useAgentRequest() {
               modelId: model.id,
               computerId: computer.id,
             };
+      const isRepeat = step === unresolved;
       agentRuns.unresolvedSteps.set(chatId, step);
 
       try {
@@ -264,8 +265,11 @@ export function useAgentRequest() {
         }
         return response;
       } catch (error) {
+        // Refusing a repeat says nothing about the earlier request, which may have been carried out.
+        // A new key would let the server carry out the step a second time.
         if (
           error instanceof AgentRequestRejectedError &&
+          !isRepeat &&
           agentRuns.get(chatId) === run &&
           agentRuns.unresolvedSteps.get(chatId) === step
         ) {

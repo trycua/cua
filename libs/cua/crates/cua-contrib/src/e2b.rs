@@ -280,7 +280,7 @@ impl E2b {
         budget: Duration,
     ) -> Result<()> {
         let path = format!("/templates/{template}/builds/{build}/status");
-        let polls = (budget.as_secs() / self.config.build_poll.as_secs().max(1)).max(1) as u32 + 1;
+        let polls = common::poll_count(budget, self.config.build_poll);
         common::poll(
             &format!("E2B template {template} build"),
             budget,

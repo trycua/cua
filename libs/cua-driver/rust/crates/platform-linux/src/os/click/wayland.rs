@@ -17,10 +17,9 @@ use cua_driver_core::{
     os::{Refusal, RefusalCode},
 };
 
-type Point = (f64, f64);
-type Placement = (Option<Point>, Option<Point>, Option<AimedPoint>);
+type Placement = (Option<(f64, f64)>, Option<(f64, f64)>, Option<AimedPoint>);
 
-pub(super) fn aim(xid: u64, local: Point) -> Result<Placement> {
+pub(super) fn aim(xid: u64, local: (f64, f64)) -> Result<Placement> {
     let (aim, frame) = aim_window(xid, super::rounded(local), true)?;
     let point = |(x, y)| (f64::from(x), f64::from(y));
     Ok((Some(point(aim.point)), frame.map(point), Some(aim)))
@@ -36,7 +35,7 @@ pub(super) async fn place(
     token: TokenElement,
     delivery: DeliveryMode,
     seat: bool,
-) -> Result<(Point, Placement), Refusal> {
+) -> Result<((f64, f64), Placement), Refusal> {
     let placed = spawn_blocking(move || find(pid, xid, &token, seat)).await;
     if seat {
         return super::worked(placed);
@@ -56,20 +55,19 @@ fn no_pointer(error: &Error) -> Refusal {
     Refusal::new(RefusalCode::ForegroundUnavailable, detail).reason("no_pointer_fallback")
 }
 
-fn find(pid: u32, xid: u64, token: &TokenElement, seat: bool) -> Result<(Point, Placement)> {
+fn find(pid: u32, xid: u64, token: &TokenElement, seat: bool) -> Result<((f64, f64), Placement)> {
     // Refuses empty bounds, whose centre is a corner and not the element.
-    let (cx, cy) = element_screen_center(pid, token, Some(xid))?;
-    let screen = Some((cx, cy));
+    let point = element_screen_center(pid, token, Some(xid))?;
     if seat {
         let (window, frame) = window_origins(xid, true)?;
-        let relative = |(x, y)| (cx - f64::from(x), cy - f64::from(y));
-        return Ok((relative(window), (screen, frame.map(relative), None)));
+        let relative = |(x, y)| (point.0 - f64::from(x), point.1 - f64::from(y));
+        return Ok((relative(window), (Some(point), frame.map(relative), None)));
     }
     if is_inject_mode() {
         // The control socket may report a content size smaller than the
         // surface it clicks, so the centre is not held to that size.
         let local = element_local_center(pid, token, xid)?;
-        return Ok((local, (screen, screen, None)));
+        return Ok((local, (Some(point), Some(point), None)));
     }
     if let Some(gap) = element_pointer_gap(xid) {
         anyhow::bail!("{gap}");

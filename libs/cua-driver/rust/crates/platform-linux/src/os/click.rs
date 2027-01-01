@@ -74,10 +74,6 @@ impl Press {
         self.button == 1 && self.count == 1 && self.modifiers.is_empty()
     }
 
-    fn tries_atspi(&self, delivery: DeliveryMode) -> bool {
-        !delivery.is_foreground() && self.plain_left()
-    }
-
     fn modified(&self) -> bool {
         !self.modifiers.is_empty()
     }
@@ -325,7 +321,7 @@ impl Native {
         let (screen, reported_screen, output) = if !is_wayland() {
             let screen = screen_point(xid, local).await;
             (screen, screen, None)
-        } else if seat.is_some() && !press.tries_atspi(call.delivery) {
+        } else if seat.is_some() && (call.delivery.is_foreground() || !press.plain_left()) {
             (None, None, None)
         } else {
             worked(spawn_blocking(move || wayland::aim(xid, local)).await)?
@@ -369,7 +365,7 @@ impl Native {
 impl Native {
     async fn control_press(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let (pid, delivery) = (act.input.pid, act.input.call.delivery);
-        let (aim, xid) = (&act.aim, act.aim.xid);
+        let (aim, xid, plain) = (&act.aim, act.aim.xid, act.aim.press.plain_left());
         let token = match &aim.target {
             Target::Element { token, way } => {
                 let foreground_seat = aim.seat == Some(DeliveryRoute::Foreground);
@@ -383,7 +379,7 @@ impl Native {
                 }
                 token
             }
-            Target::Pixel { .. } if !aim.press.tries_atspi(delivery) => {
+            Target::Pixel { .. } if delivery.is_foreground() || !plain => {
                 return Ok(Attempt::Fallback)
             }
             Target::Pixel {
@@ -427,10 +423,9 @@ impl Native {
             return Err(BackgroundUnavailable::SyntheticPointerDropped.refusal());
         }
         if act.aim.seat.is_some() || inject {
-            let place = move || aim.aim.local(pid, false);
             let (x, y) = match act.aim.target {
                 Target::Pixel { local, .. } => local,
-                Target::Element { .. } => worked(spawn_blocking(place).await)?,
+                _ => worked(spawn_blocking(move || aim.aim.local(pid, false)).await)?,
             };
             let Some(route) = act.aim.seat else {
                 let click =

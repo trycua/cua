@@ -386,7 +386,7 @@ pub(super) mod tests {
         let error = wayland::aim_window(7, (10, 20), true).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "foreground_unavailable: could not read geometry for window 7: Umbriel window enumeration unavailable: Umbriel IPC error: unavailable"
+            "foreground_unavailable: window 7 geometry: Umbriel window enumeration unavailable: Umbriel IPC error: unavailable"
         );
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), [windows]);
     }

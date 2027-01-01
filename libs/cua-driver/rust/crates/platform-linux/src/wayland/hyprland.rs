@@ -81,8 +81,6 @@ struct Monitor {
     /// is visible to the user.
     #[serde(rename = "dpmsStatus", default = "powered_by_default")]
     dpms_status: bool,
-    #[serde(flatten)]
-    display: Option<DisplayMonitor>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -104,6 +102,10 @@ struct DisplayMonitor {
     /// Name of the output this one mirrors, or `"none"`.
     #[serde(rename = "mirrorOf", default)]
     mirror_of: String,
+    #[serde(rename = "activeWorkspace", default)]
+    active_workspace: Option<Workspace>,
+    #[serde(rename = "specialWorkspace", default)]
+    special_workspace: Option<Workspace>,
 }
 
 fn powered_by_default() -> bool {
@@ -389,9 +391,9 @@ pub(super) fn verify_capture_peer(connection: &wayland_client::Connection) -> Re
     attested_ipc_connection(deadline, wayland_peer).map(drop)
 }
 
-fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
+fn query_bytes(command: &str) -> Result<Vec<u8>> {
     let mut expected_peer = None;
-    query_with(
+    query_bytes_with(
         command,
         QUERY_TIMEOUT,
         QUERY_TOTAL_TIMEOUT,
@@ -414,6 +416,10 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
     )
 }
 
+fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
+    serde_json::from_slice(&query_bytes(command)?).context("invalid Hyprland IPC JSON")
+}
+
 /// What is left of `cap` once capped by the action's deadline.
 fn action_capped(cap: Duration) -> Result<Duration> {
     Hyprland.remaining(cua_driver_core::desktop_state::foreground::operation_deadline(cap))
@@ -430,13 +436,13 @@ fn is_query_timeout(error: &anyhow::Error) -> bool {
 
 /// Retry only a timed-out observation, never an action or an identity failure.
 /// Each attempt discards all previous bytes and opens newly attested sockets.
-fn query_with<T: serde::de::DeserializeOwned>(
+fn query_bytes_with(
     command: &str,
     per_attempt: Duration,
     total: Duration,
     backoff: Duration,
     mut connect: impl FnMut(Instant) -> Result<UnixStream>,
-) -> Result<T> {
+) -> Result<Vec<u8>> {
     let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(total);
     // Keep this a closed list: a generic "j/" prefix also admits JSON-formatted
     // dispatch commands. JSON output does not imply a read-only operation.
@@ -454,9 +460,7 @@ fn query_with<T: serde::de::DeserializeOwned>(
             .remaining(attempt_deadline)
             .and_then(|remaining| read_reply(&mut ipc, command.as_bytes(), remaining));
         match reply {
-            Ok(bytes) => {
-                return serde_json::from_slice(&bytes).context("invalid Hyprland IPC JSON")
-            }
+            Ok(bytes) => return Ok(bytes),
             Err(error) => {
                 if !read_only
                     || !is_query_timeout(&error)
@@ -711,18 +715,25 @@ pub fn single_output_transform() -> Result<u32> {
     Ok(monitor.transform)
 }
 
+fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, Result<DesktopFrame>)> {
+    if let Ok(ms) = serde_json::from_slice::<Vec<DisplayMonitor>>(bytes) {
+        let any = ms.iter().any(|m| m.dpms_status);
+        if let Some(active) = ms.iter().try_fold(HashSet::new(), |mut set, m| {
+            let (a, s) = (m.active_workspace.as_ref()?, m.special_workspace.as_ref()?);
+            let on = m.dpms_status || !any;
+            set.extend([a.id, s.id].into_iter().filter(|&id| on && id != 0));
+            Some(set)
+        }) {
+            return Ok((active, desktop_frame_from_monitors(&ms)));
+        }
+    }
+    let ms = serde_json::from_slice(bytes).context("invalid Hyprland IPC JSON")?;
+    let err = anyhow::anyhow!("invalid Hyprland monitor geometry");
+    Ok((active_workspaces(ms), Err(err)))
+}
+
 fn list_windows_with_frame() -> Result<(Vec<Window>, Result<DesktopFrame>)> {
-    let mut monitors: Vec<Monitor> = query("j/monitors")?;
-    let display = |m: &mut Monitor| {
-        // The workspace fields consume dpmsStatus before the flattened display sees it.
-        m.display.as_mut()?.dpms_status = m.dpms_status;
-        m.display.take()
-    };
-    let screens = monitors.iter_mut().map(display).collect::<Option<Vec<_>>>();
-    let frame = screens
-        .context("invalid Hyprland monitor geometry")
-        .and_then(|screens| desktop_frame_from_monitors(&screens));
-    let active = active_workspaces(monitors);
+    let (active, frame) = parse_monitors_with_frame(&query_bytes("j/monitors")?)?;
     Ok((windows_from_clients(query("j/clients")?, &active)?, frame))
 }
 
@@ -1160,6 +1171,17 @@ mod tests {
         let start = Instant::now();
         assert!(read_reply(&mut client, b"j/clients", Duration::from_millis(30)).is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    fn query_with<T: serde::de::DeserializeOwned>(
+        command: &str,
+        per_attempt: Duration,
+        total: Duration,
+        backoff: Duration,
+        connect: impl FnMut(Instant) -> Result<UnixStream>,
+    ) -> Result<T> {
+        let bytes = query_bytes_with(command, per_attempt, total, backoff, connect)?;
+        serde_json::from_slice(&bytes).context("invalid Hyprland IPC JSON")
     }
 
     fn replying_ipc(bytes: Vec<u8>, delay: Duration) -> UnixStream {
@@ -2253,12 +2275,14 @@ mod tests {
         for key in ["activeWorkspace", "specialWorkspace"] {
             let mut missing = value.clone();
             missing.as_object_mut().unwrap().remove(key);
-            assert!(serde_json::from_value::<Monitor>(missing).is_err());
+            let bytes = serde_json::to_vec(&[missing]).unwrap();
+            assert!(parse_monitors_with_frame(&bytes).is_err());
         }
         for key in ["activeWorkspace", "specialWorkspace", "dpmsStatus"] {
             let mut malformed = value.clone();
             malformed[key] = serde_json::Value::Null;
-            assert!(serde_json::from_value::<Monitor>(malformed).is_err());
+            let bytes = serde_json::to_vec(&[malformed]).unwrap();
+            assert!(parse_monitors_with_frame(&bytes).is_err());
         }
         for key in [
             "width",
@@ -2268,19 +2292,30 @@ mod tests {
             "y",
             "transform",
             "disabled",
+            "mirrorOf",
         ] {
             for invalid in [
                 serde_json::Value::Null,
+                serde_json::json!(123),
                 serde_json::json!("unknown"),
                 serde_json::json!({"bad":1}),
             ] {
+                if key == "mirrorOf" && invalid.is_string() {
+                    continue;
+                }
+                if matches!(key, "width" | "height" | "scale" | "x" | "y" | "transform")
+                    && invalid.is_number()
+                {
+                    continue;
+                }
                 let mut malformed = value.clone();
                 malformed[key] = invalid;
-                let bytes = serde_json::to_vec(&malformed).unwrap();
-                let monitor: Monitor = serde_json::from_slice(&bytes).unwrap();
-                assert!(monitor.display.is_none());
-                assert_eq!(active_workspaces(vec![monitor]), HashSet::from([7]));
-                assert!(serde_json::from_slice::<DisplayMonitor>(&bytes).is_err());
+                let single = serde_json::to_vec(&malformed).unwrap();
+                let list = serde_json::to_vec(&[malformed]).unwrap();
+                let (active, frame) = parse_monitors_with_frame(&list).unwrap();
+                assert_eq!(active, HashSet::from([7]));
+                assert!(frame.is_err());
+                assert!(serde_json::from_slice::<DisplayMonitor>(&single).is_err());
             }
         }
     }

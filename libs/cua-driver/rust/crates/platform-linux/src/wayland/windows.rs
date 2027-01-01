@@ -20,7 +20,7 @@ use crate::foreign_toplevel_pid::{
 use crate::routes::{Backend, Outcome, LISTING_ROUTES, WINDOW_PID_ROUTES};
 use crate::wlr_foreign_toplevel::LiveToplevel;
 use crate::x11::WindowInfo;
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use std::collections::HashSet;
 
 /// Translate window-local screenshot coordinates into compositor output
@@ -57,9 +57,7 @@ pub(crate) fn window_origins(id: u64, report: bool) -> Result<FramedPoint<(i32, 
     let missing = || anyhow!("foreground_unavailable: window {id} has no on-screen geometry");
     let (windows, _, frame) = match owner.list_windows(None) {
         Outcome::Done(listing) => listing,
-        Outcome::Refused(error) => anyhow::bail!(
-            "foreground_unavailable: could not read geometry for window {id}: {error:#}"
-        ),
+        Outcome::Refused(e) => bail!("foreground_unavailable: window {id} geometry: {e:#}"),
         Outcome::NotApplicable => return Err(missing()),
     };
     let label = || (backend == Backend::Umbriel).then(|| lookup_identity(id, false))?;

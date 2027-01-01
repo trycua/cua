@@ -295,8 +295,8 @@ pub(super) fn identity_for(id: u64) -> Option<ToplevelIdentity> {
 }
 
 pub(super) fn lookup_identity(id: u64, read_tree: bool) -> Option<ToplevelIdentity> {
-    let cached = windows().label(id);
-    cached
+    windows()
+        .label(id)
         .or_else(|| {
             let window = read_tree.then(|| window_tree::by_id(id))??;
             Some(ToplevelIdentity {

@@ -22,7 +22,6 @@ use super::connection::{client_state, Client, Global, Globals};
 use super::frame::{DesktopFrame, FrameOutput};
 use crate::routes::Backend;
 use crate::wayland_display::IpcCompositor;
-use cua_driver_core::desktop_state::foreground::operation_deadline;
 use cua_driver_core::os::Monitor;
 
 /// One output's logical rectangle plus its current mode, as announced.
@@ -174,9 +173,8 @@ impl Outputs {
     fn rect(&mut self, id: u32, done: Option<bool>) -> Option<&mut OutputRect> {
         let output = self.all.iter_mut().find(|output| output.id == id)?;
         if self.staged {
-            let legacy = output.logical.as_ref().is_some_and(|l| l.version() < 3);
             // Physical fields wait too since desktop_frame callers only use (x, y).
-            if done == Some(legacy) {
+            if done == Some(output.logical.as_ref().is_some_and(|l| l.version() < 3)) {
                 output.rect = output.pending.clone();
             }
             return Some(&mut output.pending);
@@ -496,19 +494,18 @@ pub(crate) fn desktop_layout(named: bool) -> anyhow::Result<Option<DesktopLayout
     }))
 }
 
-// Cache successful probes, including Some(None) for an unsupported compositor.
 static CACHE: std::sync::Mutex<Option<Option<Client<Report>>>> = std::sync::Mutex::new(None);
-
 pub(crate) fn desktop_frame() -> anyhow::Result<Option<DesktopFrame>> {
     if super::is_inject_mode() || IpcCompositor::Sway.known() == Some(true) {
         return Ok(None);
     }
-    let end = operation_deadline(Duration::from_secs(1));
+    let end = cua_driver_core::desktop_state::foreground::operation_deadline(Duration::new(1, 0));
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if matches!(*cache, Some(None)) {
         return Ok(None);
     }
-    let mut client = match cache.take().flatten().take_if(|c| c.drain(end)) {
+    let live = cache.take().flatten();
+    let mut client = match live.and_then(|mut c| c.drain(end).then_some(c)) {
         Some(client) => client,
         None => {
             let mut report = Report::default();
@@ -576,16 +573,20 @@ fn query_on(
     };
     let name = compositor.name();
     let ready = |o: &Output| o.rect.logical_size().is_some();
-    if report.known.replace(compositor).is_none() || !report.outputs.all.iter().all(ready) {
-        let missing = || format!("{name} did not announce zxdg_output_manager_v1");
-        report.outputs.ask_logical(&qh).with_context(missing)?;
-        let context = || format!("{name}'s output layout could not be read");
-        client.roundtrip(deadline).with_context(context)?;
-        // Only the initial layout can use a round trip in place of a missing done.
-        for output in &mut client.state.outputs.all {
-            if output.rect.logical_size().is_none() && output.pending.logical_size().is_some() {
-                output.rect = output.pending.clone();
-            }
+    if report.known.replace(compositor).is_some() && report.outputs.all.iter().all(ready) {
+        let outputs = report.outputs.all.iter().map(|o| o.rect.clone()).collect();
+        return Ok(Some((compositor, outputs)));
+    }
+    report
+        .outputs
+        .ask_logical(&qh)
+        .with_context(|| format!("{name} did not announce zxdg_output_manager_v1"))?;
+    client
+        .roundtrip(deadline)
+        .with_context(|| format!("{name}'s output layout could not be read"))?;
+    for o in &mut client.state.outputs.all {
+        if !ready(o) && o.pending.logical_size().is_some() {
+            o.rect = o.pending.clone();
         }
     }
     let mut outputs: Vec<_> = client

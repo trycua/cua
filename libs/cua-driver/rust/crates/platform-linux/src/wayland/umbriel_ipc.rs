@@ -320,15 +320,11 @@ pub fn screen_report() -> Result<(DesktopFrame, Vec<Monitor>)> {
     Ok((frame, monitors))
 }
 
-fn query_windows(deadline: Instant) -> Result<Vec<Window>> {
-    windows_with_outputs(deadline).map(|(windows, _)| windows)
-}
-
-fn windows_with_outputs(deadline: Instant) -> Result<(Vec<Window>, Result<Vec<RawOutput>>)> {
+fn query_windows(deadline: Instant) -> Result<(Vec<Window>, Result<Vec<RawOutput>>)> {
     let windows_val = request(br#"{"cmd":"windows"}"#, deadline)?;
     let outputs = query_outputs(deadline);
-    let windows = parse_windows_with_outputs(windows_val, outputs.as_deref().unwrap_or_default())?;
-    Ok((windows, outputs))
+    let raw = outputs.as_deref().unwrap_or_default();
+    Ok((parse_windows_with_outputs(windows_val, raw)?, outputs))
 }
 
 /// Whether the current Wayland session is attested to an Umbriel compositor.
@@ -349,7 +345,7 @@ pub fn is_session() -> bool {
 
 /// Query attested Umbriel windows using the default query deadline.
 pub fn list_windows_result() -> Result<Vec<Window>> {
-    query_windows(operation_deadline(QUERY_CAP))
+    query_windows(operation_deadline(QUERY_CAP)).map(|(windows, _)| windows)
 }
 
 pub fn list_windows() -> Option<Vec<Window>> {
@@ -361,7 +357,7 @@ pub fn list_windows() -> Option<Vec<Window>> {
 
 /// The globally active Umbriel window's `(pid, id)` by `deadline`.
 pub fn focused(deadline: Instant) -> Result<Option<(u32, u64)>> {
-    Ok(window_tree::focused(&query_windows(deadline)?))
+    Ok(window_tree::focused(&query_windows(deadline)?.0))
 }
 
 /// Focus exact Umbriel window `id` of `pid` and read the focus back by `deadline`.
@@ -376,6 +372,7 @@ pub fn activate(window_id: u64, target_pid: Option<u32>) -> Result<()> {
 
 fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
     let window = query_windows(deadline)?
+        .0
         .into_iter()
         .find(|w| w.id == id)
         .with_context(|| format!("Umbriel window {id} not found"))?;
@@ -425,7 +422,7 @@ impl WaylandCompositor for Adapter {
         if !is_session() {
             return Outcome::NotApplicable;
         }
-        windows_with_outputs(operation_deadline(QUERY_CAP))
+        query_windows(operation_deadline(QUERY_CAP))
             .context("Umbriel window enumeration unavailable")
             .map(|(windows, outputs)| {
                 let windows = windows

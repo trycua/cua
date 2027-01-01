@@ -14,7 +14,7 @@ import { AGENT_HOME_IMAGE, containerHome, HOME_LABELS, joinLabel } from "./conta
 import { allowListAll, allowMachine, grantsFor, homeMentionsArg, resetGrants } from "./grants";
 import { parseMentions, saidWhere } from "./mentions";
 import { abilityOfAction, approvalAction, homePrompt } from "./prompt";
-import { askText, covered, openAbilityRequests } from "./requests";
+import { askText, covered, namedMachine, openAbilityRequests } from "./requests";
 import { retryTarget } from "@/lib/ask-first";
 import { forgetHome, homeSpaceId, isHomeSpaceId, homeForRequest, rememberHome, resetHomes, reusableHome } from "./home-space";
 
@@ -183,6 +183,58 @@ describe("the agent's requests", () => {
     expect(covered(mac!, NO_GRANTS, names)).toBe(false);
     expect(covered(mac!, { listAll: false, machines: ["m-mini"] }, names)).toBe(true);
     expect(covered(spawn!, NO_GRANTS, names)).toBe(true);
+  });
+
+  // Regression: `covered` used to substring-match the granted machine's name/id in the detail, so
+  // a grant for "mac mini" silently covered a request for "mac minion" (and an "mbp" grant
+  // covered "mbp-work"). The longer, more specific name wins now, and a grant for the shorter one
+  // no longer waves the longer one through.
+  it("never treats one machine's grant as covering another whose name contains it", () => {
+    const names = new Map([
+      ["m-mini", "mac mini"],
+      ["m-minion", "mac minion"],
+    ]);
+    const [mini, minion] = openAbilityRequests([ask(1, "machines.use", "use the mac mini"), ask(2, "machines.use", "use the mac minion")]);
+    // A grant for the mac mini: covers a request for it, never one for the mac minion.
+    expect(covered(mini!, { listAll: false, machines: ["m-mini"] }, names)).toBe(true);
+    expect(covered(minion!, { listAll: false, machines: ["m-mini"] }, names)).toBe(false);
+    // A grant for the mac minion: covers a request for it, never one for the mac mini.
+    expect(covered(minion!, { listAll: false, machines: ["m-minion"] }, names)).toBe(true);
+    expect(covered(mini!, { listAll: false, machines: ["m-minion"] }, names)).toBe(false);
+  });
+
+  it("also tells a short id from a longer one that has it as a prefix", () => {
+    // Ids such as `m1` and `m1-work` are common; the one the person named is the one the request
+    // is about, whatever the order the names were listed in.
+    const names = new Map([
+      ["m1-work", "work box"],
+      ["m1", "main"],
+    ]);
+    const [req] = openAbilityRequests([ask(1, "machines.use", "run it on m1-work")]);
+    // Grant for `m1` alone must not cover an `m1-work` request.
+    expect(covered(req!, { listAll: false, machines: ["m1"] }, names)).toBe(false);
+    expect(covered(req!, { listAll: false, machines: ["m1-work"] }, names)).toBe(true);
+  });
+
+  it("picks the machine the agent named by the longest name or id that matches the detail", () => {
+    // Used by `useAbilityAnswer` to remember the grant for the machine the person said yes to:
+    // the person must not end up granting "mac mini" when they approved a "mac minion" request.
+    const names = new Map([
+      ["m-mini", "mac mini"],
+      ["m-minion", "mac minion"],
+    ]);
+    expect(namedMachine("use the mac minion", names)?.id).toBe("m-minion");
+    expect(namedMachine("use the mac mini", names)?.id).toBe("m-mini");
+    expect(namedMachine("do something else", names)).toBeNull();
+    // An id that is a prefix of another does not win over the longer one.
+    const ids = new Map([
+      ["m1", "main"],
+      ["m1-work", "work box"],
+    ]);
+    expect(namedMachine("run on m1-work", ids)?.id).toBe("m1-work");
+    expect(namedMachine("run on m1", ids)?.id).toBe("m1");
+    // An empty name or id never matches.
+    expect(namedMachine("anything", new Map([["", ""]]))).toBeNull();
   });
 
   it("asks in plain words, never with a middle dot", () => {

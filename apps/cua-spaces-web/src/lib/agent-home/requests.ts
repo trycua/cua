@@ -36,16 +36,32 @@ export function openAbilityRequests(entries: readonly ThreadEntry[]): AbilityReq
   return out.sort((a, b) => a.seq - b.seq);
 }
 
+/**
+ * The machine the request names (by its name or id, as the agent wrote it), from `machines`. The
+ * longest matching name or id wins, so "mac mini" does not claim a request for "mac minion", and a
+ * grant for "mbp" does not wave a request for "mbp-work" through.
+ */
+export function namedMachine(detail: string, machines: ReadonlyMap<string, string>): { id: string; name: string } | null {
+  const named = detail.toLowerCase();
+  let best: { id: string; name: string; length: number } | null = null;
+  for (const [id, name] of machines) {
+    for (const candidate of [name, id]) {
+      const lc = candidate.toLowerCase();
+      if (lc.length === 0 || !named.includes(lc)) continue;
+      if (!best || lc.length > best.length) best = { id, name, length: lc.length };
+    }
+  }
+  return best ? { id: best.id, name: best.name } : null;
+}
+
 /** Whether what the agent holds already covers this request (so no question is needed). */
 export function covered(req: AbilityRequest, grants: AgentGrants, machineIds: ReadonlyMap<string, string>): boolean {
   if (req.ability === "spaces.spawn") return true;
   if (req.ability === "spaces.list") return grants.listAll;
-  // `machines.use`: the machine the agent named, matched by name or id.
-  const named = req.detail.toLowerCase();
-  for (const [id, name] of machineIds) {
-    if (grants.machines.includes(id) && (named.includes(name.toLowerCase()) || named.includes(id.toLowerCase()))) return true;
-  }
-  return false;
+  // `machines.use`: the one the agent named must be granted, not a shorter-named one that is only
+  // a substring of it.
+  const m = namedMachine(req.detail, machineIds);
+  return m !== null && grants.machines.includes(m.id);
 }
 
 /** The question the person is asked, in plain words. */

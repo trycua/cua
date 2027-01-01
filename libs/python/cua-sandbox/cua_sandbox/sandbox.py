@@ -722,6 +722,7 @@ class Sandbox:
         _runtime_info: Optional[RuntimeInfo] = None,
         _ephemeral: Optional[bool] = None,
         _telemetry_enabled: bool = True,
+        _os_type: Optional[str] = None,
     ):
         self._transport = transport
         self.name = name
@@ -759,7 +760,9 @@ class Sandbox:
         """Older named-service helpers; prefer `service(name)`."""
         self.driver = Driver(transport)
         """Typed Cua Driver access (`cua-sandbox[driver]`)."""
-        self.apps = Apps(transport, os_type=getattr(_runtime_info, "environment", None))
+        # The guest's OS: what the runtime said, else what was recorded at create.
+        self._os_type = getattr(_runtime_info, "environment", None) or _os_type
+        self.apps = Apps(transport, os_type=self._os_type)
         """Install and launch catalog applications (cua-spacesd)."""
 
     async def _connect(self) -> None:
@@ -869,6 +872,17 @@ class Sandbox:
         ms = None if timeout is None else int(timeout * 1000)
         return list(await handle.overlay(_overlay_specs(overlay), ms))
 
+    async def _guest_os(self) -> Optional[str]:
+        """The guest's OS, or ``None`` when unknown. A machine reached by URL has no
+        record of it, so its guest is asked; no other info depends on the guest."""
+        if self._os_type is None and self._direct_url is None:
+            return None
+        try:
+            return await self.apps._guest_os()
+        except Exception as error:  # noqa: BLE001 - info() works without a guest agent
+            logger.debug("The guest of %r did not say its OS: %s", self.name, error)
+            return None
+
     async def info(self) -> SandboxInfo:
         """Portable info: ``status`` (provisioning, starting, ready, stopped),
         ``location`` (local or direct), ``services`` (name -> guest port),
@@ -885,7 +899,7 @@ class Sandbox:
             name=self.name or record.name,
             status=phase,
             source=record.runtime_type,
-            os_type=getattr(self._runtime_info, "environment", None),
+            os_type=await self._guest_os(),
             id=record.id or self.id,
             location=record.location,
             services={k: v for k, v in dict(record.services).items() if v or k != "env"},
@@ -1599,6 +1613,7 @@ class Sandbox:
                 await _local_state_transport(name, sandbox_state.load(name) or state),
                 name=name,
                 _ephemeral=False,
+                _os_type=state.get("os_type"),
             )
             await sb._connect()
             return sb
@@ -1623,7 +1638,7 @@ class Sandbox:
             transport = _vm_transport(rt_info) or _env_transport(
                 rt_info, environment=state.get("os_type")
             )
-            sb = cls(transport, name=name, _ephemeral=False)
+            sb = cls(transport, name=name, _ephemeral=False, _os_type=state.get("os_type"))
             await sb._connect()
             return sb
         raise ValueError(f"Cannot resume sandbox '{name}': unknown runtime_type '{runtime_type}'")
@@ -1818,7 +1833,13 @@ class Sandbox:
                     transport = ADBTransport(serial=adb_serial, sdk_root=sdk_root)
             else:
                 transport = await _local_state_transport(name, state)
-            sb = cls(transport, name=name, _ephemeral=False, _telemetry_enabled=telemetry_enabled)
+            sb = cls(
+                transport,
+                name=name,
+                _ephemeral=False,
+                _telemetry_enabled=telemetry_enabled,
+                _os_type=state.get("os_type"),
+            )
             await sb._connect()
             _record_sandbox_create(sb, image=None, local=local, ephemeral=False, t_start=_t_start)
             return sb
@@ -2023,6 +2044,7 @@ class Sandbox:
             _runtime_info=rt_info,
             _ephemeral=ephemeral,
             _telemetry_enabled=telemetry_enabled,
+            _os_type=image.os_type,
         )
         sb._image_info_fallback = getattr(image, "_resolved", None)
         try:

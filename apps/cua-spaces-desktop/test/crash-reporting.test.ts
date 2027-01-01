@@ -245,6 +245,11 @@ describe("scrubbing", () => {
     expect(scrubString("/Volumes/data/me/x", "/Volumes/data/me/")).toBe("~/x");
   });
 
+  it("does not match the drive-letter pattern inside a file:// URL scheme", () => {
+    expect(scrubString("file:///Users/jane/app.asar/main.cjs")).toBe("file://~/app.asar/main.cjs");
+    expect(scrubString("file:///C:/Users/Jane/app/main.cjs")).toBe("file:///~/app/main.cjs");
+  });
+
   it("leaves no part of a name that starts like this user's", () => {
     expect(scrubString(`${HOME}t/x`, HOME)).toBe("~/x");
     expect(scrubString("/srv/al-old/x and /srv/al", "/srv/al")).toBe("~/x and ~");

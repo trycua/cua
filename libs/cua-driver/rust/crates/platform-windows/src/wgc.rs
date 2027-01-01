@@ -284,7 +284,7 @@ unsafe fn wgc_capture_impl(
         anyhow::anyhow!(
             "WGC TryGetNextFrame returned no frame within 1500 ms — \
          DWM may not be compositing this window (cloaked / not actually \
-         rendered). Fall through to screen-region BitBlt."
+         rendered)."
         )
     })?;
 
@@ -301,6 +301,14 @@ unsafe fn wgc_capture_impl(
     // 7. Create a staging texture we can map for CPU read, copy frame in.
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     frame_texture.GetDesc(&mut desc);
+    // During a mode switch the pool can still have its old dimensions.
+    // Pixels outside ContentSize are undefined, and a larger frame is clipped.
+    let size = frame.ContentSize()?;
+    let bytes = crate::capture_scale::checked_bgra_byte_len(size.Width, size.Height)
+        .context("invalid WGC frame dimensions")?;
+    if (size.Width as u32, size.Height as u32) != (desc.Width, desc.Height) {
+        bail!("WGC frame size changed during capture");
+    }
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -318,10 +326,20 @@ unsafe fn wgc_capture_impl(
     d3d_context
         .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         .context("ID3D11DeviceContext::Map")?;
+    struct Unmap<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+    impl Drop for Unmap<'_> {
+        fn drop(&mut self) {
+            unsafe { self.0.Unmap(self.1, 0) };
+        }
+    }
+    let _mapping = Unmap(d3d_context, &staging);
     let width = desc.Width as usize;
     let height = desc.Height as usize;
     let stride = mapped.RowPitch as usize;
-    let mut bgra = vec![0u8; width * height * 4];
+    if mapped.pData.is_null() || stride < width * 4 || stride > isize::MAX as usize / height {
+        bail!("invalid WGC staging texture layout");
+    }
+    let mut bgra = vec![0u8; bytes as usize];
     let src_base = mapped.pData as *const u8;
     for row in 0..height {
         std::ptr::copy_nonoverlapping(
@@ -330,7 +348,6 @@ unsafe fn wgc_capture_impl(
             width * 4,
         );
     }
-    d3d_context.Unmap(&staging, 0);
 
     Ok((bgra, desc.Width, desc.Height))
 }

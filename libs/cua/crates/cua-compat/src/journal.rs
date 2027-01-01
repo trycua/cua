@@ -5,10 +5,11 @@
 //! asking Cua to create a Space and recording the sandbox, or whose delete
 //! fails because the Cua daemon is down, would leave a Space nothing owns
 //! and nothing ends. The journal makes that impossible to forget: the name
-//! is appended to `owned.jsonl` *before* the create call and removed only
-//! after the delete succeeded (or found nothing). The sweeper deletes every
-//! owned Space that no sandbox record claims, at start and while running,
-//! and retries until the daemon accepts the delete.
+//! is appended to `owned.jsonl` *before* the create call (a name that cannot
+//! be written is not created) and removed only after the delete succeeded
+//! (or found nothing). The sweeper deletes every owned Space that no sandbox
+//! record claims, at start and while running, and retries until the daemon
+//! accepts the delete.
 //!
 //! Appends are plain `O_APPEND` writes: they survive the process being
 //! killed (only a machine crash could lose the last line, and then the
@@ -151,38 +152,45 @@ impl Journal {
         *appended = 0;
     }
 
-    fn append(&self, line: &Line) {
-        let Some(p) = &self.path else { return };
-        let mut text = serde_json::to_string(line).unwrap_or_default();
-        text.push('\n');
-        let mut appended = self.appended.lock().expect("journal");
-        let mut f = {
-            let mut o = std::fs::OpenOptions::new();
-            o.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                o.mode(0o600);
-            }
-            match o.open(p) {
-                Ok(f) => f,
-                Err(e) => {
-                    tracing::warn!("compat: owned-Spaces journal: {e}");
-                    return;
-                }
-            }
-        };
-        if let Err(e) = f.write_all(text.as_bytes()) {
-            tracing::warn!("compat: owned-Spaces journal: {e}");
+    /// Appends `line` to the file. `appended` is the file's lock.
+    fn append(&self, appended: &mut usize, line: &Line) -> std::io::Result<()> {
+        let Some(p) = &self.path else { return Ok(()) };
+        // On a line of its own, also after an append that stopped half way
+        // (a full disk): empty and torn lines are skipped when it is read.
+        let text = format!("\n{}\n", serde_json::to_string(line)?);
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
         }
+        o.open(p)?.write_all(text.as_bytes())?;
         *appended += 1;
-        if *appended > 4096 {
-            self.compact(&mut appended);
-        }
+        Ok(())
     }
 
-    /// A create of `name` is about to start.
-    pub fn begin(&self, name: &str, who: &Identity) {
+    /// A create of `name` is about to start. An error means the name could
+    /// not be recorded (no free file descriptor, a full disk): the create
+    /// must not start, or a gateway killed during it leaves a Space that
+    /// nothing knows of.
+    pub fn begin(&self, name: &str, who: &Identity) -> std::io::Result<()> {
+        // Held until the entry is in `owned`: a rewrite in between would drop
+        // the line.
+        let mut appended = self.appended.lock().expect("journal");
+        self.append(
+            &mut appended,
+            &Line {
+                op: "+".into(),
+                name: name.into(),
+                daemon: who.daemon.clone(),
+                token: who.token.clone(),
+            },
+        )?;
+        self.creating
+            .lock()
+            .expect("journal")
+            .insert(name.to_string());
         self.owned.lock().expect("journal").insert(
             name.to_string(),
             Entry {
@@ -191,16 +199,10 @@ impl Journal {
                 stale: false,
             },
         );
-        self.creating
-            .lock()
-            .expect("journal")
-            .insert(name.to_string());
-        self.append(&Line {
-            op: "+".into(),
-            name: name.into(),
-            daemon: who.daemon.clone(),
-            token: who.token.clone(),
-        });
+        if *appended > 4096 {
+            self.compact(&mut appended);
+        }
+        Ok(())
     }
 
     /// The create call returned (either way).
@@ -217,13 +219,22 @@ impl Journal {
 
     /// The Space is gone for good.
     pub fn resolve(&self, name: &str) {
-        if self.owned.lock().expect("journal").remove(name).is_some() {
-            self.append(&Line {
-                op: "-".into(),
-                name: name.into(),
-                daemon: None,
-                token: None,
-            });
+        let mut appended = self.appended.lock().expect("journal");
+        if self.owned.lock().expect("journal").remove(name).is_none() {
+            return;
+        }
+        let line = Line {
+            op: "-".into(),
+            name: name.into(),
+            daemon: None,
+            token: None,
+        };
+        // A line that stays only makes the next start look for the Space.
+        if let Err(e) = self.append(&mut appended, &line) {
+            tracing::warn!("compat: owned-Spaces journal: {e}");
+        }
+        if *appended > 4096 {
+            self.compact(&mut appended);
         }
     }
 
@@ -413,7 +424,12 @@ impl Backend for Journaled {
         extras: CreateExtras,
     ) -> Result<Created> {
         let name = spec.name.clone();
-        self.journal.begin(&name, who);
+        if let Err(e) = self.journal.begin(&name, who) {
+            tracing::warn!("compat: owned-Spaces journal: {e}; not creating {name}");
+            return Err(BackendError::Other(format!(
+                "the Space was not created: recording it failed: {e}"
+            )));
+        }
         let mut creating = Creating {
             journal: &self.journal,
             name: name.clone(),
@@ -566,8 +582,8 @@ mod tests {
             daemon: Some("d".into()),
             token: Some("t".into()),
         };
-        j.begin("a", &who);
-        j.begin("b", &who);
+        j.begin("a", &who).unwrap();
+        j.begin("b", &who).unwrap();
         j.resolve("a");
         let again = Journal::open(Some(p)).unwrap();
         assert_eq!(again.owned_names(), ["b"]);
@@ -614,7 +630,8 @@ mod tests {
         let p = d.path().join("owned.jsonl");
         Journal::open(Some(p.clone()))
             .unwrap()
-            .begin("x", &Identity::default());
+            .begin("x", &Identity::default())
+            .unwrap();
         // The gateway restarts: an entry of an earlier process is judged now.
         let mock = Arc::new(MockBackend::new());
         let j = Journal::open(Some(p)).unwrap();
@@ -677,13 +694,55 @@ mod tests {
         assert!(mock.names().await.is_empty());
     }
 
+    /// A Space whose name cannot be written to the journal is not created: a
+    /// gateway killed before it recorded the sandbox would leave it running
+    /// with nothing that knows of it.
+    #[tokio::test]
+    async fn a_space_that_cannot_be_journaled_is_not_created() {
+        let d = tempfile::tempdir().unwrap();
+        let (dir, away) = (d.path().join("gw"), d.path().join("away"));
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.join("owned.jsonl");
+        let mock = Arc::new(MockBackend::new());
+        let b = Journaled::new(mock.clone(), Journal::open(Some(p.clone())).unwrap(), None);
+        let who = Identity::default();
+        b.create(&who, spec("before")).await.unwrap();
+
+        // The file cannot be opened, as when no file descriptor is free.
+        std::fs::rename(&dir, &away).unwrap();
+        let err = b.create(&who, spec("lost")).await.unwrap_err();
+        assert!(err.to_string().contains("not created"), "{err}");
+        // A name it already owns (made by an earlier create) stays owned.
+        b.create(&who, spec("before")).await.unwrap_err();
+        assert_eq!(mock.names().await, ["before"]);
+        assert_eq!(mock.created.lock().await.len(), 1);
+        assert_eq!(b.journal.owned_names(), ["before"]);
+
+        std::fs::rename(&away, &dir).unwrap();
+        b.create(&who, spec("after")).await.unwrap();
+        // Every Space that exists is known after a kill.
+        let again = Journal::open(Some(p)).unwrap();
+        assert_eq!(again.owned_names(), mock.names().await);
+    }
+
+    /// The entry after an append that stopped half way is not lost with it.
+    #[test]
+    fn an_entry_after_a_torn_line_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("owned.jsonl");
+        let j = Journal::open(Some(p.clone())).unwrap();
+        std::fs::write(&p, br#"{"op":"+","na"#).unwrap();
+        j.begin("a", &Identity::default()).unwrap();
+        assert_eq!(Journal::open(Some(p)).unwrap().owned_names(), ["a"]);
+    }
+
     /// One damaged line does not hide the Spaces of the others.
     #[test]
     fn a_damaged_line_is_skipped_alone() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("owned.jsonl");
         let j = Journal::open(Some(p.clone())).unwrap();
-        j.begin("a", &Identity::default());
+        j.begin("a", &Identity::default()).unwrap();
         let mut bytes = std::fs::read(&p).unwrap();
         bytes.splice(0..0, *b"\xff\xfe torn\n");
         std::fs::write(&p, bytes).unwrap();
@@ -701,7 +760,7 @@ mod tests {
                 let j = &j;
                 s.spawn(move || {
                     for i in 0..3000 {
-                        j.begin(&format!("s{t}-{i}"), &Identity::default());
+                        j.begin(&format!("s{t}-{i}"), &Identity::default()).unwrap();
                     }
                 });
             }

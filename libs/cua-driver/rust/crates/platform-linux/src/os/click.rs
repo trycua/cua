@@ -39,7 +39,7 @@ use crate::{
     registry::State,
     toolkit::synthetic_pointer_is_dropped,
     wayland::{
-        agent_seat::{Action, DeliveryRoute},
+        agent_seat::{execute, Action, DeliveryRoute},
         click_focused, inject_click, is_inject_mode, is_wayland, seat_input, AimedPoint,
     },
 };
@@ -72,6 +72,10 @@ impl Press {
     /// An accessibility action carries no button, count or modifier.
     fn plain_left(&self) -> bool {
         self.button == 1 && self.count == 1 && self.modifiers.is_empty()
+    }
+
+    fn tries_atspi(&self, delivery: DeliveryMode) -> bool {
+        !delivery.is_foreground() && self.plain_left()
     }
 
     fn modified(&self) -> bool {
@@ -117,6 +121,7 @@ fn naming_focused_cell(outcome: DeliveryOutcome, pid: u32) -> DeliveryOutcome {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Aim {
     xid: u64,
     press: Press,
@@ -129,6 +134,7 @@ pub(crate) struct Aim {
     output: Option<AimedPoint>,
 }
 
+#[derive(Clone)]
 enum Target {
     Element {
         token: Box<TokenElement>,
@@ -316,11 +322,13 @@ impl Native {
             let scale = screenshot_scale(&self.state, call, pid, Some(xid))?;
             (point.0 * scale, point.1 * scale)
         };
-        let (screen, reported_screen, output) = if is_wayland() {
-            worked(spawn_blocking(move || wayland::aim(xid, local)).await)?
-        } else {
+        let (screen, reported_screen, output) = if !is_wayland() {
             let screen = screen_point(xid, local).await;
             (screen, screen, None)
+        } else if seat.is_some() && !press.tries_atspi(call.delivery) {
+            (None, None, None)
+        } else {
+            worked(spawn_blocking(move || wayland::aim(xid, local)).await)?
         };
         Ok(Aim {
             xid,
@@ -361,7 +369,7 @@ impl Native {
 impl Native {
     async fn control_press(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let (pid, delivery) = (act.input.pid, act.input.call.delivery);
-        let (aim, xid, plain) = (&act.aim, act.aim.xid, act.aim.press.plain_left());
+        let (aim, xid) = (&act.aim, act.aim.xid);
         let token = match &aim.target {
             Target::Element { token, way } => {
                 let foreground_seat = aim.seat == Some(DeliveryRoute::Foreground);
@@ -375,7 +383,7 @@ impl Native {
                 }
                 token
             }
-            Target::Pixel { .. } if delivery.is_foreground() || !plain => {
+            Target::Pixel { .. } if !aim.press.tries_atspi(delivery) => {
                 return Ok(Attempt::Fallback)
             }
             Target::Pixel {
@@ -394,14 +402,12 @@ impl Native {
         };
         if aim.seat.is_none() {
             reach::admit_chromium(pid, delivery)?;
+            reach::admit_wayland_focus(delivery, true)?;
         }
         if !is_wayland() {
             return Ok(Attempt::Fallback);
         }
         let seat = aim.seat.is_some();
-        if !seat {
-            reach::admit_wayland_focus(delivery, true)?;
-        }
         let (local, placed) = wayland::place(pid, xid, (**token).clone(), delivery, seat).await?;
         (act.aim.screen, act.aim.reported_screen, act.aim.output) = placed;
         act.aim.target = Target::Pixel {
@@ -441,8 +447,25 @@ impl Native {
                 button,
                 count,
             };
-            let sent = seat_input::send(&call, pid, xid, route, click).await;
-            return act.aim.located(sent);
+            let (mut aim, state, owner) = (act.aim.clone(), self.state.clone(), cursor::key(&call));
+            let worker = seat_input::spawn(&call, route, move |cancel| {
+                if aim.screen.is_none() {
+                    (aim.screen, aim.reported_screen, aim.output) =
+                        wayland::aim(xid, (x, y)).map_err(input_refusal)?;
+                    if let Err(error) = cancel.check() {
+                        return aim.located(seat_input::reply(route, Err(error)));
+                    }
+                    aim.show(&state, &owner);
+                }
+                let raw = execute(Some(owner), (pid, xid), click.into(), route, None, cancel);
+                aim.located(seat_input::reply(route, raw))
+            });
+            return match worker {
+                Err(refusal) => act.aim.located(Err(refusal)),
+                Ok((_guard, dispatch)) => dispatch.await.unwrap_or_else(|e| {
+                    act.aim.located(seat_input::finished(route, Err(e), false))
+                }),
+            };
         }
         // Whatever the click opens may take the focus: guard and restore.
         let cursor_id = cursor::key(&call);

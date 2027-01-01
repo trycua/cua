@@ -190,11 +190,11 @@ fn unknown(route: DeliveryRoute, error: &anyhow::Error) -> Refusal {
 }
 
 /// Run `work` under the calling session's admitted lifecycle.
-pub(crate) fn spawn(
+pub(crate) fn spawn<T: Send + 'static>(
     call: &Call,
     route: DeliveryRoute,
-    work: impl FnOnce(ActionCancellation) -> anyhow::Result<Value> + Send + 'static,
-) -> Result<(CancelOnDrop, JoinHandle<anyhow::Result<Value>>), Refusal> {
+    work: impl FnOnce(ActionCancellation) -> T + Send + 'static,
+) -> Result<(CancelOnDrop, JoinHandle<T>), Refusal> {
     use cua_driver_core::session;
     if route == DeliveryRoute::Foreground {
         foreground_available()?;
@@ -280,7 +280,6 @@ mod tests {
             move |_| {
                 started.send(()).unwrap();
                 released.recv().unwrap();
-                Ok(json!({"ok":true}))
             },
         )
         .unwrap();
@@ -291,7 +290,7 @@ mod tests {
         assert!(session::is_session_ending(sid));
         assert!(!session::is_session_ended(sid));
         release.send(()).unwrap();
-        dispatch.await.unwrap().unwrap();
+        dispatch.await.unwrap();
         assert!(session::is_session_ended(sid));
     }
 

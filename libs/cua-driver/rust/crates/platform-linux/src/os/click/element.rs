@@ -39,6 +39,7 @@ use std::time::Duration;
 /// GTK/VCL window chains many of them; observed stalls ran to minutes.
 const ELEMENT_AX_BUDGET: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
 pub(super) enum Way {
     /// The element's own action first: it does what a click would.
     Act,

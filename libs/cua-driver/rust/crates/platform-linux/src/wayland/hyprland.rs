@@ -81,29 +81,12 @@ struct Monitor {
     /// is visible to the user.
     #[serde(rename = "dpmsStatus", default = "powered_by_default")]
     dpms_status: bool,
+    #[serde(flatten)]
+    display: Option<DisplayMonitor>,
 }
 
-// Keep both replies flat so a listing decodes the same display fields in one pass.
-macro_rules! display_monitors {
-    ($($(#[$attr:meta])* $field:ident: $ty:ty,)*) => {
-        #[derive(Clone, Debug, Deserialize)]
-        struct DisplayMonitor { $($(#[$attr])* $field: $ty,)* }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct FullMonitor {
-            active_workspace: Workspace,
-            special_workspace: Workspace,
-            $($(#[$attr])* $field: $ty,)*
-        }
-        fn split_monitor(full: FullMonitor) -> (Monitor, DisplayMonitor) {
-            let FullMonitor { active_workspace, special_workspace, dpms_status, .. } = full;
-            let monitor = Monitor { active_workspace, special_workspace, dpms_status };
-            (monitor, DisplayMonitor { $($field: full.$field,)* })
-        }
-    };
-}
-
-display_monitors! {
+#[derive(Clone, Debug, Deserialize)]
+struct DisplayMonitor {
     #[serde(default)]
     id: Option<i64>,
     #[serde(default)]
@@ -407,10 +390,6 @@ pub(super) fn verify_capture_peer(connection: &wayland_client::Connection) -> Re
 }
 
 fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
-    serde_json::from_slice(&query_bytes(command)?).context("invalid Hyprland IPC JSON")
-}
-
-fn query_bytes(command: &str) -> Result<Vec<u8>> {
     let mut expected_peer = None;
     query_with(
         command,
@@ -451,13 +430,13 @@ fn is_query_timeout(error: &anyhow::Error) -> bool {
 
 /// Retry only a timed-out observation, never an action or an identity failure.
 /// Each attempt discards all previous bytes and opens newly attested sockets.
-fn query_with(
+fn query_with<T: serde::de::DeserializeOwned>(
     command: &str,
     per_attempt: Duration,
     total: Duration,
     backoff: Duration,
     mut connect: impl FnMut(Instant) -> Result<UnixStream>,
-) -> Result<Vec<u8>> {
+) -> Result<T> {
     let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(total);
     // Keep this a closed list: a generic "j/" prefix also admits JSON-formatted
     // dispatch commands. JSON output does not imply a read-only operation.
@@ -475,7 +454,9 @@ fn query_with(
             .remaining(attempt_deadline)
             .and_then(|remaining| read_reply(&mut ipc, command.as_bytes(), remaining));
         match reply {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => {
+                return serde_json::from_slice(&bytes).context("invalid Hyprland IPC JSON")
+            }
             Err(error) => {
                 if !read_only
                     || !is_query_timeout(&error)
@@ -731,17 +712,16 @@ pub fn single_output_transform() -> Result<u32> {
 }
 
 fn list_windows_with_frame() -> Result<(Vec<Window>, Result<DesktopFrame>)> {
-    let bytes = query_bytes("j/monitors")?;
-    let (monitors, frame) = match serde_json::from_slice::<Vec<FullMonitor>>(&bytes) {
-        Ok(full) => {
-            let (monitors, screens): (_, Vec<_>) = full.into_iter().map(split_monitor).unzip();
-            (monitors, desktop_frame_from_monitors(&screens))
-        }
-        Err(error) => (
-            serde_json::from_slice(&bytes).context("invalid Hyprland IPC JSON")?,
-            Err(error).context("invalid Hyprland monitor geometry"),
-        ),
+    let mut monitors: Vec<Monitor> = query("j/monitors")?;
+    let display = |m: &mut Monitor| {
+        // The workspace fields consume dpmsStatus before the flattened display sees it.
+        m.display.as_mut()?.dpms_status = m.dpms_status;
+        m.display.take()
     };
+    let screens = monitors.iter_mut().map(display).collect::<Option<Vec<_>>>();
+    let frame = screens
+        .context("invalid Hyprland monitor geometry")
+        .and_then(|screens| desktop_frame_from_monitors(&screens));
     let active = active_workspaces(monitors);
     Ok((windows_from_clients(query("j/clients")?, &active)?, frame))
 }
@@ -1201,7 +1181,7 @@ mod tests {
     fn timed_out_observation_uses_fresh_connection_and_discards_partial_bytes() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let bytes = query_with(
+        let value: serde_json::Value = query_with(
             "j/clients",
             Duration::from_millis(30),
             Duration::from_secs(1),
@@ -1219,14 +1199,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(bytes, b"[]");
+        assert_eq!(value, serde_json::json!([]));
         assert_eq!(attempts, 2);
     }
 
     #[test]
     fn healthy_slow_observation_is_not_retried() {
         let mut attempts = 0;
-        let bytes = query_with(
+        let value: serde_json::Value = query_with(
             "j/monitors",
             Duration::from_secs(1),
             Duration::from_secs(2),
@@ -1237,7 +1217,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(bytes, b"[]");
+        assert_eq!(value, serde_json::json!([]));
         assert_eq!(attempts, 1);
     }
 
@@ -1245,7 +1225,7 @@ mod tests {
     fn observation_connection_and_attestation_errors_are_not_retried() {
         for timeout in [false, true] {
             let mut attempts = 0;
-            let error = query_with(
+            let error = query_with::<serde_json::Value>(
                 "j/clients",
                 QUERY_TIMEOUT,
                 QUERY_TOTAL_TIMEOUT,
@@ -1268,7 +1248,7 @@ mod tests {
     fn observation_retry_must_pass_fresh_attestation() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let error = query_with(
+        let error = query_with::<serde_json::Value>(
             "j/activewindow",
             Duration::from_millis(30),
             Duration::from_secs(1),
@@ -1296,7 +1276,7 @@ mod tests {
             vec![b' '; MAX_REPLY_BYTES + 1],
         ] {
             let mut attempts = 0;
-            assert!(query_with(
+            assert!(query_with::<serde_json::Value>(
                 "j/clients",
                 QUERY_TIMEOUT,
                 QUERY_TOTAL_TIMEOUT,
@@ -1305,9 +1285,6 @@ mod tests {
                     attempts += 1;
                     Ok(replying_ipc(bytes.clone(), Duration::ZERO))
                 },
-            )
-            .and_then(
-                |reply| serde_json::from_slice::<serde_json::Value>(&reply).map_err(Into::into)
             )
             .is_err());
             assert_eq!(attempts, 1);
@@ -1319,7 +1296,7 @@ mod tests {
         let mut attempts = 0;
         let mut stalled = Vec::new();
         let start = Instant::now();
-        let error = query_with(
+        let error = query_with::<serde_json::Value>(
             "j/clients",
             Duration::from_millis(80),
             Duration::from_millis(110),
@@ -1345,7 +1322,7 @@ mod tests {
     fn observation_attempt_cap_applies_with_a_generous_total_budget() {
         let mut attempts = 0;
         let mut stalled = Vec::new();
-        let error = query_with(
+        let error = query_with::<serde_json::Value>(
             "j/clients",
             Duration::from_millis(30),
             Duration::from_secs(10),
@@ -1367,7 +1344,7 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         let mut client = Some(client);
         let mut attempts = 0;
-        let error = query_with(
+        let error = query_with::<serde_json::Value>(
             "j/clients",
             Duration::from_millis(10),
             Duration::from_millis(10),
@@ -1390,7 +1367,7 @@ mod tests {
         for command in ["dispatch nop", "j/dispatch nop", "j/unknown"] {
             let mut attempts = 0;
             let mut stalled = Vec::new();
-            assert!(query_with(
+            assert!(query_with::<serde_json::Value>(
                 command,
                 Duration::from_millis(30),
                 Duration::from_secs(1),
@@ -2276,13 +2253,11 @@ mod tests {
         for key in ["activeWorkspace", "specialWorkspace"] {
             let mut missing = value.clone();
             missing.as_object_mut().unwrap().remove(key);
-            assert!(serde_json::from_value::<FullMonitor>(missing.clone()).is_err());
             assert!(serde_json::from_value::<Monitor>(missing).is_err());
         }
         for key in ["activeWorkspace", "specialWorkspace", "dpmsStatus"] {
             let mut malformed = value.clone();
             malformed[key] = serde_json::Value::Null;
-            assert!(serde_json::from_value::<FullMonitor>(malformed.clone()).is_err());
             assert!(serde_json::from_value::<Monitor>(malformed).is_err());
         }
         for key in [
@@ -2303,8 +2278,8 @@ mod tests {
                 malformed[key] = invalid;
                 let bytes = serde_json::to_vec(&malformed).unwrap();
                 let monitor: Monitor = serde_json::from_slice(&bytes).unwrap();
+                assert!(monitor.display.is_none());
                 assert_eq!(active_workspaces(vec![monitor]), HashSet::from([7]));
-                assert!(serde_json::from_slice::<FullMonitor>(&bytes).is_err());
                 assert!(serde_json::from_slice::<DisplayMonitor>(&bytes).is_err());
             }
         }

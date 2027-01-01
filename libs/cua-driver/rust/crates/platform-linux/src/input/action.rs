@@ -170,7 +170,7 @@ impl Action {
     }
 }
 
-fn out_of_time() -> anyhow::Error {
+pub(super) fn out_of_time() -> anyhow::Error {
     anyhow::anyhow!(
         "{}: the call ran out of time, so no further input was sent",
         super::foreground::CODE_TIMEOUT

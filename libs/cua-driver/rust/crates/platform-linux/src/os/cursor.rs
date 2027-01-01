@@ -25,6 +25,19 @@ pub(crate) fn key(call: &Call) -> String {
     call.cursor_key(Platform::Linux)
 }
 
+/// A session owns its X11 devices even when the host suppresses its cursor.
+pub(crate) fn mpx_key(call: &Call) -> String {
+    if let Some(session) = call.session().filter(|id| !id.is_empty()) {
+        return session.to_owned();
+    }
+    let id = key(call);
+    if id.is_empty() {
+        "default".into()
+    } else {
+        id
+    }
+}
+
 /// Show the session's cursor going to the point of a pointer action, and its
 /// click. The action itself never waits for the overlay.
 pub(crate) fn reveal(state: &State, cursor_id: &str, sx: f64, sy: f64, click_pulse: bool) {
@@ -105,6 +118,32 @@ pub(crate) async fn reveal_keyboard(
         OVERLAY.send(&id, OverlayCommand::PinAbove(xid));
     }
     reveal(state, &id, x, y, false);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn mpx_ownership_survives_cursor_suppression() {
+    use cua_driver_core::desktop_state::DesktopMode;
+    use serde_json::json;
+
+    let session = "__cua_runtime_test:default";
+    let call = Call::parse(&json!({"session": session}));
+    let legacy = Call::parse(&json!({"cursor_id": "legacy"}));
+    let empty = Call::parse(&json!({"session": "", "cursor_id": "legacy"}));
+    assert_eq!(mpx_key(&call), session);
+    assert_eq!(mpx_key(&legacy), "legacy");
+    assert_eq!(mpx_key(&empty), "legacy");
+    assert_eq!(mpx_key(&Call::default()), "default");
+    DesktopMode::Foreground
+        .scope(async {
+            assert!(!Dispatch::draw_cursor());
+            assert!(key(&call).is_empty());
+            assert_eq!(mpx_key(&call), session);
+            assert_eq!(mpx_key(&legacy), "default");
+            assert_eq!(mpx_key(&empty), "default");
+            assert_eq!(mpx_key(&Call::default()), "default");
+        })
+        .await;
 }
 
 #[cfg(test)]

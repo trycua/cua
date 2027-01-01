@@ -361,7 +361,11 @@ impl Native {
             steps: drag.path.step_count(),
         };
         OVERLAY.send(&id, OverlayCommand::SetPressed(true));
-        let session = id.clone();
+        let session = if gtk3 {
+            id.clone()
+        } else {
+            cursor::mpx_key(&input.call)
+        };
         let sent = spawn_blocking_bounded("drag", budget(&drag), move |req| {
             guarded(req, Some(pid), || {
                 if gtk3 {

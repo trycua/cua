@@ -60,7 +60,7 @@ use cursor_overlay::{OverlayCommand, OVERLAY};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -235,6 +235,7 @@ struct Master {
 /// its name or refer to another session's slave.
 #[derive(Default)]
 struct Mpx {
+    is_global: bool,
     mode: MasterMode,
     nonce: u64,
     masters: HashMap<String, Master>,
@@ -248,8 +249,23 @@ struct Mpx {
 type MpxGuard = std::sync::MutexGuard<'static, Mpx>;
 
 fn mpx() -> MpxGuard {
-    static POOL: LazyLock<Mutex<Mpx>> = LazyLock::new(Default::default);
+    static POOL: LazyLock<Mutex<Mpx>> = LazyLock::new(|| {
+        Mutex::new(Mpx {
+            is_global: true,
+            ..Mpx::default()
+        })
+    });
     POOL.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// Teardown of an unrelated session must not wait for X11 or a hover dwell.
+// Take this lock alone or after mpx(), and release it before doing any I/O.
+static HELD_MPX_KEYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+fn held_mpx_keys() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    HELD_MPX_KEYS
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -281,6 +297,36 @@ struct ClickPopups {
 }
 
 impl Mpx {
+    fn begin_operation<'a>(
+        &mut self,
+        req: Request<'_>,
+        ids: impl Iterator<Item = &'a str> + Clone,
+    ) -> Result<()> {
+        // Publish before checking abandonment. Either cleanup sees a key and
+        // waits for this operation, or a late worker sees the cancellation.
+        if self.is_global {
+            held_mpx_keys().extend(ids.clone().map(str::to_owned));
+        }
+        if req.abandoned().is_some() {
+            if self.is_global {
+                let mut held = held_mpx_keys();
+                for id in ids {
+                    if !self.masters.contains_key(id)
+                        && !self.last_use.contains_key(id)
+                        && !self.popups.contains_key(id)
+                    {
+                        held.remove(id);
+                    }
+                }
+            }
+            return Err(action::out_of_time());
+        }
+        for id in ids {
+            self.mark_used(id);
+        }
+        Ok(())
+    }
+
     fn mark_used(&mut self, cursor_id: &str) {
         self.last_use.insert(cursor_id.to_owned(), Instant::now());
         if let Some(popups) = self.popups.get_mut(cursor_id) {
@@ -323,9 +369,9 @@ impl Mpx {
 #[error("no live session's click opened the popup")]
 pub struct PopupOwnerGone;
 
-fn mpx_op_guard(cursor_id: &str) -> MpxGuard {
+fn mpx_op_guard(req: Request<'_>, cursor_id: &str) -> Result<MpxGuard> {
     let mut pool = mpx();
-    pool.mark_used(cursor_id);
+    pool.begin_operation(req, std::iter::once(cursor_id))?;
     if !pool.reaping {
         pool.reaping = std::thread::Builder::new()
             .name("cua-mpx-idle-reaper".into())
@@ -339,7 +385,7 @@ fn mpx_op_guard(cursor_id: &str) -> MpxGuard {
             })
             .is_ok();
     }
-    pool
+    Ok(pool)
 }
 
 /// Sessions whose last MPX use is older than `ttl`.
@@ -812,7 +858,7 @@ impl Mpx {
     }
 
     fn forget(&mut self, cursor_id: &str) {
-        if !cursor_id.ends_with(":hover") {
+        if !cursor_id.ends_with(hover::HOVER_KEY_SUFFIX) {
             self.forget(&hover::hover_key(cursor_id));
         }
         match self.popups.get_mut(cursor_id) {
@@ -838,7 +884,39 @@ impl Mpx {
 }
 
 pub fn forget_master_pointer(cursor_id: &str) {
-    mpx().forget(cursor_id);
+    let held = {
+        let keys = held_mpx_keys();
+        if keys.is_empty() {
+            return;
+        }
+        keys.contains(cursor_id)
+            || (!cursor_id.ends_with(hover::HOVER_KEY_SUFFIX)
+                && keys.contains(&hover::hover_key(cursor_id)))
+    };
+    if held {
+        mpx().forget(cursor_id);
+    }
+}
+
+/// Release only this runtime's pairs, including those awaiting popup dismissal.
+pub(crate) fn release_runtime_master_pairs(prefix: &str) {
+    if prefix.is_empty() || !held_mpx_keys().iter().any(|id| id.starts_with(prefix)) {
+        return;
+    }
+    let mut pool = mpx();
+    let owned = |id: &&String| id.starts_with(prefix);
+    let mut ids: HashSet<_> = pool
+        .masters
+        .keys()
+        .chain(pool.last_use.keys())
+        .chain(pool.popups.keys())
+        .filter(owned)
+        .cloned()
+        .collect();
+    ids.extend(held_mpx_keys().iter().filter(owned).cloned());
+    for id in ids {
+        pool.release(&id);
+    }
 }
 
 /// Release every MPX master pair held by this process, ignoring popup waiters.
@@ -906,6 +984,9 @@ impl Mpx {
     /// churn. Under [`REMOVE_MASTERS_ENV`], the uinput slaves are closed before
     /// removing the pair so Xorg does not return them to the virtual core devices.
     fn release(&mut self, cursor_id: &str) {
+        if self.is_global {
+            held_mpx_keys().remove(cursor_id);
+        }
         self.last_use.remove(cursor_id);
         self.popups.remove(cursor_id);
         let Some(Master {
@@ -966,6 +1047,9 @@ impl Mpx {
         }
         self.last_use.clear();
         self.popups.clear();
+        if self.is_global {
+            held_mpx_keys().clear();
+        }
     }
 }
 
@@ -2028,10 +2112,8 @@ pub fn send_parallel_virtual_pointer_drags(
     let Some((first, _)) = drags.first() else {
         return Ok(());
     };
-    let mut pool = mpx_op_guard(first);
-    for (cursor_id, _) in &drags[1..] {
-        pool.mark_used(cursor_id);
-    }
+    let mut pool = mpx_op_guard(req, first)?;
+    pool.begin_operation(req, drags[1..].iter().map(|(id, _)| id.as_str()))?;
     struct ActiveDrag<'a> {
         cursor_id: &'a str,
         ids: MasterPointerIds,
@@ -2802,7 +2884,7 @@ pub fn send_virtual_pointer_click(
     cursor_id: &str,
     click: &VirtualPointerClick,
 ) -> Result<PointerEffect> {
-    let mut pool = mpx_op_guard(cursor_id);
+    let mut pool = mpx_op_guard(req, cursor_id)?;
     with_virtual_pointer(|display| {
         let probe = probe_after_sync(display)?;
         let retargeted_to = check_point(&probe, click.target_window, click.x, click.y)?;
@@ -2870,7 +2952,8 @@ pub fn send_virtual_pointer_drag(
     cursor_id: &str,
     drag: &VirtualPointerDrag,
 ) -> Result<PointerEffect> {
-    let mut pool = mpx_op_guard(cursor_id);
+    let mut pool = mpx_op_guard(req, cursor_id)?;
+    let draw_cursor = cua_driver_core::desktop_state::Dispatch::draw_cursor();
     with_virtual_pointer(|display| {
         if drag.path.len() < 2 {
             bail!("drag path needs at least 2 points");
@@ -2901,13 +2984,15 @@ pub fn send_virtual_pointer_drag(
                 let (dx, dy) = (ix - last_x, iy - last_y);
                 if dx != 0 || dy != 0 {
                     emit_relative_motion(req, device, dx, dy)?;
-                    OVERLAY.send(
-                        cursor_id,
-                        OverlayCommand::SnapTo {
-                            x: ix as f64,
-                            y: iy as f64,
-                        },
-                    );
+                    if draw_cursor {
+                        OVERLAY.send(
+                            cursor_id,
+                            OverlayCommand::SnapTo {
+                                x: ix as f64,
+                                y: iy as f64,
+                            },
+                        );
+                    }
                 }
                 last_x = ix;
                 last_y = iy;
@@ -2957,7 +3042,7 @@ pub fn send_virtual_pointer_scroll(
     cursor_id: &str,
     scroll: &VirtualPointerScroll,
 ) -> Result<()> {
-    let mut pool = mpx_op_guard(cursor_id);
+    let mut pool = mpx_op_guard(req, cursor_id)?;
     with_virtual_pointer(|display| {
         let (ids, device) = pool.pointer_for(req, display, cursor_id)?;
 
@@ -6805,11 +6890,12 @@ mod path_tests {
         use std::sync::Arc;
 
         let entered_second = Arc::new(AtomicBool::new(false));
-        let first = mpx_op_guard("test-a");
+        let mut first = mpx_op_guard(super::Request::default(), "test-a").unwrap();
         let entered_second_clone = entered_second.clone();
         let handle = std::thread::spawn(move || {
-            let _second = mpx_op_guard("test-b");
+            let mut second = mpx_op_guard(super::Request::default(), "test-b").unwrap();
             entered_second_clone.store(true, Ordering::SeqCst);
+            second.release("test-b");
         });
         // The second guard cannot have been acquired yet — it is blocked on
         // the lock we are still holding.
@@ -6818,6 +6904,7 @@ mod path_tests {
             !entered_second.load(Ordering::SeqCst),
             "second guard acquired while the first was still held"
         );
+        first.release("test-a");
         drop(first);
         handle.join().unwrap();
         assert!(entered_second.load(Ordering::SeqCst));
@@ -7247,11 +7334,16 @@ mod type_pacing_tests {
 #[cfg(test)]
 mod mpx_pool_tests {
     use super::{
-        classify_orphan_pair, mpx_owner::Owner, pair_claimable, pair_holder,
-        release_all_master_pairs, ClickPopups, Master, MasterMode, MasterPointerIds, Mpx,
-        OrphanPairAction, PairHolder, UNVERIFIABLE_HOLDER,
+        action::Action, classify_orphan_pair, forget_master_pointer, held_mpx_keys, hover, mpx,
+        mpx_op_guard, mpx_owner::Owner, pair_claimable, pair_holder, release_all_master_pairs,
+        release_runtime_master_pairs, ClickPopups, Master, MasterMode, MasterPointerIds, Mpx,
+        OrphanPairAction, PairHolder, Request, UNVERIFIABLE_HOLDER,
     };
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     fn this_process() -> Owner {
         Owner::current().expect("procfs identity")
@@ -7468,13 +7560,176 @@ mod mpx_pool_tests {
         );
     }
 
+    fn test_master(pointer_id: i32) -> Master {
+        Master {
+            ids: MasterPointerIds {
+                pointer_id,
+                keyboard_id: pointer_id + 1,
+            },
+            name: format!("CUA test-{pointer_id} pointer"),
+            pointer: None,
+            keyboard: None,
+        }
+    }
+
+    fn assert_runtime_empty(prefix: &str) {
+        let pool = mpx();
+        for id in pool
+            .masters
+            .keys()
+            .chain(pool.last_use.keys())
+            .chain(pool.popups.keys())
+            .chain(held_mpx_keys().iter())
+        {
+            assert!(!id.starts_with(prefix), "leaked MPX key {id}");
+        }
+    }
+
+    #[test]
+    fn runtime_cleanup_releases_only_its_own_masters_and_popup_waiters() {
+        let _display = crate::test_env::unreachable_x11_display();
+        let a = crate::registry::build_registry();
+        let b = crate::registry::build_registry();
+        let id_a = a.runtime_session_key("shared");
+        let id_b = b.runtime_session_key("shared");
+        for (id, pointer_id) in [(&id_a, 10), (&id_b, 20)] {
+            let mut pool = mpx_op_guard(Request::default(), id).unwrap();
+            pool.masters.insert(id.clone(), test_master(pointer_id));
+            pool.track_click_popups(id, [pointer_id as u64]);
+            pool.forget(id);
+            assert!(pool.popups[id].removal_due.is_some());
+            assert!(held_mpx_keys().contains(id));
+            drop(pool);
+
+            let hover = hover::hover_key(id);
+            let mut pool = mpx_op_guard(Request::default(), &hover).unwrap();
+            pool.masters.insert(hover, test_master(pointer_id + 2));
+        }
+        let prefix_a = a.runtime_session_key("");
+        let prefix_b = b.runtime_session_key("");
+        {
+            let mut pool = mpx();
+            pool.last_use
+                .insert(a.runtime_session_key("idle"), Instant::now());
+            pool.popups
+                .entry(a.runtime_session_key("popup"))
+                .or_default();
+            held_mpx_keys().insert(a.runtime_session_key("index-only"));
+        }
+
+        release_runtime_master_pairs("");
+        drop(crate::registry::build_registry());
+        a.shutdown();
+        assert_runtime_empty(&prefix_a);
+        {
+            let pool = mpx();
+            let hover = hover::hover_key(&id_b);
+            assert_eq!(pool.masters[&id_b].ids.pointer_id, 20);
+            assert_eq!(pool.masters[&hover].ids.pointer_id, 22);
+            assert!(pool.popups[&id_b].removal_due.is_some());
+            assert!(pool.last_use.contains_key(&hover));
+            assert!(held_mpx_keys().contains(&id_b));
+            assert!(held_mpx_keys().contains(&hover));
+        }
+        drop(b);
+        assert_runtime_empty(&prefix_b);
+    }
+
+    // Hold the lock until the operation finishes. The timeout only bounds a regression.
+    fn while_mpx_is_busy<T>(operation: impl FnOnce() -> T) -> T {
+        let (ready, started) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let holder = thread::spawn(move || {
+            let id = "__cua_runtime_busy:default:hover";
+            let mut pool = mpx_op_guard(Request::default(), id).unwrap();
+            ready.send(()).unwrap();
+            let result = finished.recv_timeout(Duration::from_secs(2));
+            pool.release(id);
+            result
+        });
+        started.recv().unwrap();
+        let result = operation();
+        let _ = done.send(());
+        holder
+            .join()
+            .unwrap()
+            .expect("cleanup waited for the MPX lock");
+        result
+    }
+
+    #[test]
+    fn empty_runtime_and_unrelated_session_do_not_wait_for_mpx() {
+        while_mpx_is_busy(|| {
+            release_runtime_master_pairs("");
+            release_runtime_master_pairs("__cua_runtime_unrelated:");
+            forget_master_pointer("__cua_runtime_unrelated:default");
+            drop(crate::registry::build_registry());
+        });
+    }
+
+    #[test]
+    fn abandoned_worker_cannot_recreate_state_after_runtime_cleanup() {
+        let prefix = "__cua_runtime_late:";
+        let worker = while_mpx_is_busy(|| {
+            let action = Action::new(Duration::from_secs(30));
+            let request = action.clone();
+            let (ready, started) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let req = Request::new(&request);
+                ready.send(()).unwrap();
+                mpx_op_guard(req, "__cua_runtime_late:default").map(drop)
+            });
+            started.recv().unwrap();
+            action.abandon();
+            release_runtime_master_pairs(prefix);
+            worker
+        });
+        assert!(worker.join().unwrap().is_err());
+        assert_runtime_empty(prefix);
+    }
+
+    #[test]
+    fn abandoned_drag_batch_only_discards_unused_keys() {
+        let action = Action::new(Duration::from_secs(30));
+        let req = Request::new(&action);
+        let first = "__cua_runtime_batch:first";
+        let second = "__cua_runtime_batch:second";
+        let mut pool = mpx_op_guard(req, first).unwrap();
+        action.abandon();
+        assert!(pool
+            .begin_operation(req, [first, second].into_iter())
+            .is_err());
+        assert!(held_mpx_keys().contains(first));
+        assert!(!held_mpx_keys().contains(second));
+        assert!(!pool.last_use.contains_key(second));
+        pool.release(first);
+        assert!(!held_mpx_keys().contains(first));
+    }
+
+    #[test]
+    fn forgetting_a_session_also_finds_a_hover_only_key() {
+        let _display = crate::test_env::unreachable_x11_display();
+        let id = "__cua_runtime_hover_only:default";
+        let hover = hover::hover_key(id);
+        drop(mpx_op_guard(Request::default(), &hover).unwrap());
+        assert!(held_mpx_keys().contains(&hover));
+        forget_master_pointer(id);
+        assert_runtime_empty("__cua_runtime_hover_only:");
+    }
+
     #[test]
     fn clear_held_state_and_release_all_handle_empty_pool_and_ignore_popup_waiters() {
         let _display = crate::test_env::unreachable_x11_display();
 
-        // Empty global pool: idempotent fast no-op without opening X11.
+        let id = "__cua_runtime_exit:idle";
+        drop(mpx_op_guard(Request::default(), id).unwrap());
+        let mut local = Mpx::default();
+        local.release(id);
+        local.clear_held_state();
+        assert!(held_mpx_keys().contains(id));
         release_all_master_pairs();
         release_all_master_pairs();
+        assert_runtime_empty("__cua_runtime_exit:");
 
         // Empty masters with stray idle/popup state still clears tracking without opening X11.
         let mut pool = Mpx::default();
@@ -7494,18 +7749,7 @@ mod mpx_pool_tests {
         // Held masters with active popup waiters are released immediately on shutdown.
         let now = Instant::now();
         for (id, pointer_id) in [("session-a", 10), ("session-a:hover", 12)] {
-            pool.masters.insert(
-                id.into(),
-                Master {
-                    ids: MasterPointerIds {
-                        pointer_id,
-                        keyboard_id: pointer_id + 1,
-                    },
-                    name: format!("CUA test-{pointer_id} pointer"),
-                    pointer: None,
-                    keyboard: None,
-                },
-            );
+            pool.masters.insert(id.into(), test_master(pointer_id));
             pool.last_use.insert(id.into(), now);
         }
         pool.popups.insert(

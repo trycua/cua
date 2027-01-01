@@ -273,8 +273,11 @@ mod tests {
         assert_eq!(frame, error.is_none().then_some((110, 80)));
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
 
-        let missing = wayland::window_local_to_output_with_frame(999, 10, 20).unwrap();
-        assert_eq!(missing, ((10, 20).into(), None));
+        let missing = wayland::window_local_to_output_with_frame(999, 10, 20).unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "foreground_unavailable: window 999 has no on-screen geometry"
+        );
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
     }
 
@@ -351,8 +354,11 @@ mod tests {
                 (r#"{"cmd":"outputs"}"#, json!({"ok":[]})),
             ],
         );
-        let aimed = wayland::window_local_to_output_with_frame(7, 10, 20).unwrap();
-        assert_eq!(aimed, ((10, 20).into(), None));
+        let error = wayland::window_local_to_output_with_frame(7, 10, 20).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "foreground_unavailable: could not read geometry for window 7: Umbriel window enumeration unavailable: Umbriel IPC error: unavailable"
+        );
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), [windows]);
     }
 }

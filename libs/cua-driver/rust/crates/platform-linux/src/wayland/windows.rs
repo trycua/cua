@@ -27,63 +27,78 @@ use std::collections::HashSet;
 /// carries the rectangle used, so the pointer gate refuses if the window moved
 /// before the input is sent.
 pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
-    let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
-        owner.aim(window_id, Some((x, y)))
-    });
-    match aimed {
-        Outcome::Done((point, _)) => Ok(point),
-        Outcome::Refused(error) => Err(error),
-        Outcome::NotApplicable => Ok(window_geometry(window_id)
-            .map_or((x, y), |(window_x, window_y, _, _)| {
-                (window_x.saturating_add(x), window_y.saturating_add(y))
-            })
-            .into()),
-    }
+    aim_window(window_id, x, y, false).map(|(point, _)| point)
 }
 
-/// Like [`window_local_to_output`], with the desktop-frame point when known.
-/// An IPC owner must supply both points from the same snapshot.
 pub(crate) fn window_local_to_output_with_frame(
     window_id: u64,
     x: i32,
     y: i32,
 ) -> anyhow::Result<(AimedPoint, Option<(i32, i32)>)> {
-    let in_frame = |(x, y): (i32, i32), (ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy));
-    if let Some((backend, owner)) = owner_route() {
-        match owner.aim(window_id, Some((x, y))) {
-            Outcome::Done(points) => return Ok(points),
-            Outcome::Refused(error) => return Err(error),
-            Outcome::NotApplicable => {}
-        }
-        match owner.list_windows(None) {
-            Outcome::Done(listing) => {
-                let Some(window) = owner_window(backend, &listing.windows, window_id) else {
-                    return Ok(((x, y).into(), None));
-                };
-                let point = (window.x.saturating_add(x), window.y.saturating_add(y));
-                let frame_point = listing
-                    .origin
-                    .and_then(Result::ok)
-                    .map(|origin| in_frame(point, origin));
-                return Ok((point.into(), frame_point));
-            }
-            Outcome::Refused(_) => return Ok(((x, y).into(), None)),
-            Outcome::NotApplicable => {}
-        }
+    aim_window(window_id, x, y, true)
+}
+
+fn aim_window(
+    window_id: u64,
+    x: i32,
+    y: i32,
+    report: bool,
+) -> anyhow::Result<(AimedPoint, Option<(i32, i32)>)> {
+    let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
+        owner.aim(window_id, Some((x, y)))
+    });
+    match aimed {
+        Outcome::Done(points) => return Ok(points),
+        Outcome::Refused(error) => return Err(error),
+        Outcome::NotApplicable => {}
     }
-    let aimed = window_local_to_output(window_id, x, y)?;
-    let frame_point = super::layout::desktop_frame_origin()
-        .ok()
-        .map(|origin| origin.map_or(aimed.point, |origin| in_frame(aimed.point, origin)));
-    Ok((aimed, frame_point))
+    let ((left, top), origin) = match owner_window_with_origin(window_id)? {
+        Some(origins) => origins,
+        None => {
+            let (left, top, ..) = window_geometry(window_id).unwrap_or_default();
+            let origin = if report {
+                super::layout::desktop_frame_origin()
+                    .ok()
+                    .map(Option::unwrap_or_default)
+            } else {
+                None
+            };
+            ((left, top), origin)
+        }
+    };
+    let (x, y) = (left.saturating_add(x), top.saturating_add(y));
+    let frame = origin.map(|(ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy)));
+    Ok(((x, y).into(), frame))
+}
+
+type WindowOrigins = ((i32, i32), Option<(i32, i32)>);
+
+pub(crate) fn owner_window_with_origin(id: u64) -> anyhow::Result<Option<WindowOrigins>> {
+    let Some((backend, owner)) = owner_route() else {
+        return Ok(None);
+    };
+    let listing = match owner.list_windows(None) {
+        Outcome::Done(listing) => listing,
+        Outcome::Refused(error) => anyhow::bail!(
+            "foreground_unavailable: could not read geometry for window {id}: {error:#}"
+        ),
+        Outcome::NotApplicable => return Ok(None),
+    };
+    let window = owner_window(backend, &listing.windows, id).with_context(|| {
+        format!("foreground_unavailable: window {id} has no on-screen geometry")
+    })?;
+    Ok(Some((
+        (window.x, window.y),
+        listing.origin.and_then(Result::ok),
+    )))
 }
 
 fn owner_window(backend: Backend, windows: &[WindowInfo], id: u64) -> Option<&WindowInfo> {
-    let listed = windows.iter().find(|window| window.xid == id);
-    // Only Umbriel accepts a foreign handle. The listing already answered
-    // the tree lookup, and asking Hyprland for bounds would read it again.
-    if listed.is_some() || backend != Backend::Umbriel {
-        return listed;
+    if let Some(window) = windows.iter().find(|window| window.xid == id) {
+        return (window.width > 0 && window.height > 0).then_some(window);
+    }
+    if backend != Backend::Umbriel {
+        return None;
     }
     let cached = ids().label(id);
     let identity = cached.or_else(|| atspi_identity(id))?;
@@ -599,6 +614,7 @@ pub(super) mod tests {
         };
         assert_eq!(lookup(Backend::Umbriel, &windows), Some(7));
         assert_eq!(lookup(Backend::Hyprland, &windows), None);
+        assert!(owner_window(Backend::Umbriel, &windows, 8).is_none());
         windows[2].title = "Editor".into();
         assert_eq!(lookup(Backend::Umbriel, &windows), None);
     }

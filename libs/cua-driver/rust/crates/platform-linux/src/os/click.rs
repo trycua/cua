@@ -421,8 +421,12 @@ impl Native {
             return Err(BackgroundUnavailable::SyntheticPointerDropped.refusal());
         }
         if act.aim.seat.is_some() || inject {
-            let place = spawn_blocking(move || aim.aim.local(pid, false)).await;
-            let (x, y) = worked(place)?;
+            let (x, y) = match act.aim.target {
+                Target::Pixel { local, .. } => local,
+                Target::Element { .. } => {
+                    worked(spawn_blocking(move || aim.aim.local(pid, false)).await)?
+                }
+            };
             let Some(route) = act.aim.seat else {
                 let click =
                     move |req: Request<'_>| inject_click(req, pid, x, y, count as u32, button);
@@ -625,9 +629,10 @@ mod tests {
         assert_eq!(at.screen, Some((171, 141)));
     }
 
-    #[tokio::test]
-    async fn bg_pointer_attaches_the_desktop_frame_point_to_a_seat_refusal() {
+    #[test]
+    fn bg_pointer_attaches_the_desktop_frame_point_to_a_seat_refusal() {
         use cua_driver_core::element_token::ResolvedElement;
+        use futures_util::FutureExt;
 
         let native = Native {
             state: State::new(),
@@ -654,7 +659,11 @@ mod tests {
                 point: Some((10.0, 20.0)),
             };
             // An anonymous call reaches the seat's lifecycle check but sends no input.
-            let refused = native.bg_pointer(Act { input, aim }).await.unwrap_err();
+            let refused = native
+                .bg_pointer(Act { input, aim })
+                .now_or_never()
+                .expect("a resolved pixel must reach seat admission without a worker")
+                .unwrap_err();
             let fault = refused.fault().unwrap();
             assert_eq!(fault.detail, "authenticated lifecycle required");
             let at = fault.at.expect("seat refusal must identify the pixel");

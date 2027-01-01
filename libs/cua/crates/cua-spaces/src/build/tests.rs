@@ -24,6 +24,8 @@ struct State {
     /// Every command run, with the builder it ran in.
     execs: Vec<(String, ExecSpec)>,
     puts: Vec<(String, String)>,
+    /// What `put` wrote, by path.
+    files: BTreeMap<String, Vec<u8>>,
     /// Layer a builder was forked from (None: started from the base).
     started_from: Vec<Option<String>>,
     /// Commands containing this text fail with the exit code.
@@ -134,12 +136,10 @@ impl BuildHost for Fake {
             ..Default::default()
         })
     }
-    async fn put(&self, builder: &str, path: &str, _data: Vec<u8>, _mode: u32) -> Result<()> {
-        self.st
-            .lock()
-            .unwrap()
-            .puts
-            .push((builder.to_string(), path.to_string()));
+    async fn put(&self, builder: &str, path: &str, data: Vec<u8>, _mode: u32) -> Result<()> {
+        let mut s = self.st.lock().unwrap();
+        s.puts.push((builder.to_string(), path.to_string()));
+        s.files.insert(path.to_string(), data);
         Ok(())
     }
     async fn put_file(&self, builder: &str, path: &str, _host: &Path) -> Result<()> {
@@ -625,7 +625,12 @@ async fn copy_uploads_a_tar_and_applies_owner_and_mode_as_root() {
         .await
         .unwrap();
     let st = fake.st.lock().unwrap();
-    assert_eq!(st.puts.len(), 2, "the tar and the path list: {:?}", st.puts);
+    assert_eq!(
+        st.puts.len(),
+        3,
+        "the tar and two path lists: {:?}",
+        st.puts
+    );
     assert!(st.puts.iter().any(|(_, p)| p.ends_with(".tar")));
     drop(st);
     let line = fake
@@ -635,6 +640,189 @@ async fn copy_uploads_a_tar_and_applies_owner_and_mode_as_root() {
         .unwrap();
     assert!(line.contains("chown -h -- cua:cua"), "{line}");
     assert!(line.contains("MODE=640"), "{line}");
+}
+
+/// A `COPY` step run for real: an image below a temporary directory, the
+/// step's script in this computer's shell, `chown` only noted down.
+#[cfg(unix)]
+struct CopyRun {
+    dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl CopyRun {
+    /// `None` where tar is not GNU tar, as it is in the images (macOS).
+    fn new() -> Option<Self> {
+        let gnu = ["tar", "gtar"].into_iter().find(|t| {
+            std::process::Command::new(t)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("GNU tar"))
+        });
+        let Some(gnu) = gnu else {
+            if cfg!(target_os = "linux") {
+                panic!("GNU tar is missing");
+            }
+            eprintln!("skipped: needs GNU tar");
+            return None;
+        };
+        let run = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        run.write("context/.keep", 0o644);
+        run.write("image/.keep", 0o644);
+        run.write("tmp/chowned", 0o644);
+        let log = run.path("tmp/chowned");
+        run.tool(
+            "chown",
+            &format!("shift 3; printf '%s\\n' \"$@\" >> '{}'", log.display()),
+        );
+        if gnu != "tar" {
+            run.tool("tar", &format!("exec {gnu} \"$@\""));
+        }
+        Some(run)
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn write(&self, rel: &str, mode: u32) {
+        let p = self.path(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "").unwrap();
+        self.chmod(rel, mode);
+    }
+
+    fn tool(&self, name: &str, body: &str) {
+        let rel = format!("bin/{name}");
+        self.write(&rel, 0o755);
+        std::fs::write(self.path(&rel), format!("#!/bin/sh\n{body}\n")).unwrap();
+    }
+
+    fn chmod(&self, rel: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(self.path(rel), mode).unwrap();
+    }
+
+    fn mode(&self, rel: &str) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(self.path(rel)).unwrap();
+        meta.permissions().mode() & 0o7777
+    }
+
+    /// `COPY --chown=app:app --chmod=<mode> <src> <image>/<dest>`; the paths
+    /// in the image that `chown` got.
+    async fn copy(&self, mode: &str, src: &str, dest: &str) -> Vec<String> {
+        let image = self.path("image");
+        let fake = Fake::new();
+        let r = recipe(vec![BuildStep::Copy {
+            sources: vec![src.into()],
+            dest: format!("{}/{dest}", image.display()),
+            owner: Some("app:app".into()),
+            mode: Some(mode.into()),
+            unpack: false,
+        }]);
+        build(&fake, &r, Some(&self.path("context")), &opts(None))
+            .await
+            .unwrap();
+        // The step's temporary files go below this run's directory.
+        let here = |s: &str| {
+            let tmp = self.path("tmp/build");
+            s.replace("/tmp/.cua-build", tmp.to_str().unwrap())
+        };
+        for (path, data) in &fake.st.lock().unwrap().files {
+            std::fs::write(here(path), data).unwrap();
+        }
+        let lines = fake.lines();
+        let script = lines.iter().find(|l| l.contains("tar -xpf")).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &here(script)])
+            .env("PATH", format!("{}:{path}", self.path("bin").display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let left = std::fs::read_dir(self.path("tmp")).unwrap().count();
+        assert_eq!(left, 1, "temporary files stay behind");
+        let image = format!("{}/", image.display());
+        let mut chowned: Vec<String> = std::fs::read_to_string(self.path("tmp/chowned"))
+            .unwrap()
+            .lines()
+            .map(|l| l.strip_prefix(&image).unwrap_or(l).to_string())
+            .collect();
+        chowned.sort();
+        chowned
+    }
+}
+
+/// `COPY --chmod=644 conf/ /etc/` must not close `/etc`, nor give it away
+/// with `--chown`.
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_keeps_the_owner_and_mode_of_directories_the_image_has() {
+    let Some(run) = CopyRun::new() else { return };
+    run.write("image/etc/app.d/old.conf", 0o600);
+    run.chmod("image/etc", 0o755);
+    run.chmod("image/etc/app.d", 0o711);
+    for f in ["main.conf", "app.d/a.conf", "new/b.conf"] {
+        run.write(&format!("context/conf/{f}"), 0o644);
+    }
+    let chowned = run.copy("750", "conf", "etc/").await;
+    assert_eq!(run.mode("image/etc"), 0o755);
+    assert_eq!(run.mode("image/etc/app.d"), 0o711);
+    assert_eq!(run.mode("image/etc/app.d/old.conf"), 0o600);
+    // What the step created has the owner and mode it asked for.
+    let created = [
+        "etc/app.d/a.conf",
+        "etc/main.conf",
+        "etc/new",
+        "etc/new/b.conf",
+    ];
+    for p in created {
+        assert_eq!(run.mode(&format!("image/{p}")), 0o750, "{p}");
+    }
+    assert_eq!(chowned, created);
+}
+
+/// The parents a `COPY` has to create belong to `--chown`; `--chmod` is for
+/// what is copied, so a file's mode does not close them.
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_gives_the_parents_it_creates_the_owner_only() {
+    let Some(run) = CopyRun::new() else { return };
+    run.write("image/srv/.keep", 0o644);
+    run.chmod("image/srv", 0o755);
+    run.write("context/main.py", 0o644);
+    let chowned = run.copy("640", "main.py", "srv/app/src/").await;
+    assert_eq!(
+        chowned,
+        ["srv/app", "srv/app/src", "srv/app/src/main.py"],
+        "not /srv, which the image has"
+    );
+    assert_eq!(run.mode("image/srv"), 0o755);
+    assert_eq!(run.mode("image/srv/app/src") & 0o700, 0o700);
+    assert_eq!(run.mode("image/srv/app/src/main.py"), 0o640);
+}
+
+/// `COPY tools/ /bin/` with `/bin -> usr/bin` copies into `/usr/bin`; it does
+/// not put a new directory in place of the symlink.
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_goes_through_a_symlink_to_a_directory_the_image_has() {
+    let Some(run) = CopyRun::new() else { return };
+    run.write("image/usr/bin/sh", 0o755);
+    run.chmod("image/usr/bin", 0o755);
+    std::os::unix::fs::symlink("usr/bin", run.path("image/bin")).unwrap();
+    run.write("context/tools/tool", 0o644);
+    let chowned = run.copy("750", "tools", "bin/").await;
+    let target = std::fs::read_link(run.path("image/bin")).unwrap();
+    assert_eq!(target, Path::new("usr/bin"));
+    assert_eq!(run.mode("image/usr/bin"), 0o755);
+    assert_eq!(run.mode("image/usr/bin/sh"), 0o755);
+    assert_eq!(run.mode("image/usr/bin/tool"), 0o750);
+    assert_eq!(chowned, ["bin/tool"]);
 }
 
 #[tokio::test]

@@ -175,6 +175,12 @@ pub(super) struct RunOpts {
 
 const TAIL_LINES: usize = 40;
 
+/// Prints its arguments NUL-separated, without the directories (`/` at the
+/// end) that already exist. Runs before a `COPY` extracts, so `--chown` and
+/// `--chmod` leave the image's own directories (`/etc`) alone.
+const WITHOUT_EXISTING_DIRS: &str =
+    r#"for p; do case $p in */) [ -d "$p" ] && continue;; esac; printf "%s\0" "${p%/}"; done"#;
+
 fn emit(sink: &Option<BuildSink>, e: BuildEvent) {
     if let Some(s) = sink {
         s(&e);
@@ -388,44 +394,45 @@ impl Runner<'_> {
                         .await?;
                     }
                 }
-                let (tarball, paths) = pack(entries)?;
-                if paths.is_empty() {
+                let packed = pack(entries)?;
+                if packed.moded.is_empty() {
                     return Ok(());
                 }
                 let tmp_tar = format!("/tmp/.cua-build-{n}.tar");
-                let tmp_list = format!("/tmp/.cua-build-{n}.list");
                 self.host
-                    .put(&self.builder, &tmp_tar, tarball, 0o644)
+                    .put(&self.builder, &tmp_tar, packed.tar, 0o644)
                     .await?;
-                let mut script = format!(
-                    "set -e; tar -xpf {t} -C / --no-same-owner --no-overwrite-dir",
-                    t = sh_quote(&tmp_tar)
-                );
-                if owner.is_some() || mode.is_some() {
-                    self.host
-                        .put(&self.builder, &tmp_list, paths, 0o644)
-                        .await?;
-                    if let Some(o) = owner {
-                        script.push_str(&format!(
-                            "; xargs -r -0 chown -h -- {} < {}",
-                            sh_quote(o),
-                            sh_quote(&tmp_list)
-                        ));
-                    }
-                    if let Some(m) = mode {
-                        // Symlinks keep their own mode.
-                        script.push_str(&format!(
-                            "; MODE={} xargs -r -0 sh -c 'for p; do [ -L \"$p\" ] || chmod \"$MODE\" -- \"$p\"; done' sh < {}",
-                            sh_quote(m),
-                            sh_quote(&tmp_list)
-                        ));
-                    }
+                // What to run on which paths. Symlinks keep their own mode.
+                let chown = owner.as_ref().map(|o| {
+                    let run = format!("xargs -r -0 chown -h -- {}", sh_quote(o));
+                    ("owner", packed.owned, run)
+                });
+                let chmod = mode.as_ref().map(|m| {
+                    let run = format!(
+                        "MODE={} xargs -r -0 sh -c 'for p; do [ -L \"$p\" ] || chmod -- \"$MODE\" \"$p\"; done' sh",
+                        sh_quote(m)
+                    );
+                    ("mode", packed.moded, run)
+                });
+                let mut before = String::new();
+                let mut after = String::new();
+                let mut tmp = vec![tmp_tar.clone()];
+                for (name, paths, run) in [chown, chmod].into_iter().flatten() {
+                    let list = format!("/tmp/.cua-build-{n}.{name}");
+                    let new = format!("{list}.new");
+                    self.host.put(&self.builder, &list, paths, 0o644).await?;
+                    before.push_str(&format!(
+                        "xargs -r -0 sh -c '{WITHOUT_EXISTING_DIRS}' sh < {list} > {new}; "
+                    ));
+                    after.push_str(&format!("{run} < {new}; "));
+                    tmp.extend([list, new]);
                 }
-                script.push_str(&format!(
-                    "; rm -f {} {}",
-                    sh_quote(&tmp_tar),
-                    sh_quote(&tmp_list)
-                ));
+                // A directory the image has stays as it is, also when it is
+                // a symlink to one (`/bin`).
+                let script = format!(
+                    "set -e; {before}tar -xpf {tmp_tar} -C / --no-same-owner --no-overwrite-dir --keep-directory-symlink; {after}rm -f {}",
+                    tmp.join(" ")
+                );
                 self.root(text, script).await
             }
         }

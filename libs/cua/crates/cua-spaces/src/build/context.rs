@@ -9,6 +9,7 @@
 //! else inside `dest`; symlinks are copied as symlinks; `ADD` unpacks a local
 //! tar archive into `dest`.
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -450,14 +451,27 @@ pub(super) fn plan_copy(
     Ok(keep)
 }
 
-/// The entries as a tar stream rooted at `/` (paths without the leading
-/// slash, owned by root, parents created by the extraction), plus the list
-/// of paths to `chown` / `chmod` (NUL-separated). `Archive` entries are not
-/// included (they travel as their own file).
-pub(super) fn pack(entries: &[CopyEntry]) -> Result<(Vec<u8>, Vec<u8>)> {
+/// What [`pack`] makes of a `COPY`. The path lists are NUL-separated, a
+/// directory with a `/` at its end: only the image knows which directories it
+/// already has, and those keep their owner and mode.
+pub(super) struct Packed {
+    /// A tar stream rooted at `/` (paths without the leading slash, owned by
+    /// root, parents created by the extraction).
+    pub tar: Vec<u8>,
+    /// What `--chown` applies to: the entries and the parents they need.
+    pub owned: Vec<u8>,
+    /// What `--chmod` applies to: the entries. A parent the extraction
+    /// creates is no copy of anything and stays traversable.
+    pub moded: Vec<u8>,
+}
+
+/// Packs `entries`. `Archive` entries are not included (they travel as their
+/// own file).
+pub(super) fn pack(entries: &[CopyEntry]) -> Result<Packed> {
     let mut tar = tar::Builder::new(Vec::new());
     tar.mode(tar::HeaderMode::Deterministic);
-    let mut paths = Vec::new();
+    let mut moded = Vec::new();
+    let mut parents = BTreeSet::new();
     for e in entries {
         let name = e.dest.trim_start_matches('/');
         if name.is_empty() {
@@ -503,10 +517,35 @@ pub(super) fn pack(entries: &[CopyEntry]) -> Result<(Vec<u8>, Vec<u8>)> {
             }
             EntryKind::Archive { .. } => continue,
         }
-        paths.extend_from_slice(e.dest.as_bytes());
-        paths.push(0);
+        moded.extend_from_slice(e.dest.as_bytes());
+        if matches!(e.kind, EntryKind::Dir) {
+            moded.push(b'/');
+        }
+        moded.push(0);
+        let mut path = e.dest.as_str();
+        while let Some((parent, _)) = path.rsplit_once('/')
+            && !parent.is_empty()
+            && parents.insert(parent)
+        {
+            path = parent;
+        }
     }
-    Ok((tar.into_inner()?, paths))
+    for e in entries {
+        if matches!(e.kind, EntryKind::Dir) {
+            parents.remove(e.dest.as_str());
+        }
+    }
+    let mut owned = Vec::new();
+    for p in parents {
+        owned.extend_from_slice(p.as_bytes());
+        owned.extend_from_slice(b"/\0");
+    }
+    owned.extend_from_slice(&moded);
+    Ok(Packed {
+        tar: tar.into_inner()?,
+        owned,
+        moded,
+    })
 }
 
 #[cfg(test)]
@@ -715,8 +754,8 @@ mod tests {
     fn packs_a_rooted_tar_owned_by_root() {
         let d = tree();
         let e = plan_copy(Some(d.path()), &["app".into()], "/opt/app", false).unwrap();
-        let (tarball, paths) = pack(&e).unwrap();
-        let mut ar = tar::Archive::new(&tarball[..]);
+        let packed = pack(&e).unwrap();
+        let mut ar = tar::Archive::new(&packed.tar[..]);
         let names: Vec<String> = ar
             .entries()
             .unwrap()
@@ -724,12 +763,31 @@ mod tests {
             .collect();
         assert!(names.contains(&"opt/app/main.py".to_string()), "{names:?}");
         assert!(names.contains(&"opt/app/lib/".to_string()), "{names:?}");
-        let mut ar = tar::Archive::new(&tarball[..]);
+        let mut ar = tar::Archive::new(&packed.tar[..]);
         for e in ar.entries().unwrap() {
             let e = e.unwrap();
             assert_eq!(e.header().uid().unwrap(), 0);
         }
-        assert!(paths.starts_with(b"/opt/app\0"));
+        assert!(packed.moded.starts_with(b"/opt/app/\0"));
+    }
+
+    #[test]
+    fn lists_directories_apart_and_parents_only_for_the_owner() {
+        let d = tree();
+        let src = ["app".into(), "hello.txt".into()];
+        let e = plan_copy(Some(d.path()), &src, "/opt/x/app/", false).unwrap();
+        let packed = pack(&e).unwrap();
+        let list = |l: &[u8]| -> Vec<String> {
+            let text = String::from_utf8(l.to_vec()).unwrap();
+            text.split_terminator('\0').map(String::from).collect()
+        };
+        let moded = list(&packed.moded);
+        assert_eq!(moded[0], "/opt/x/app/");
+        assert!(moded.contains(&"/opt/x/app/lib/".to_string()), "{moded:?}");
+        assert!(moded.contains(&"/opt/x/app/hello.txt".to_string()));
+        let owned = list(&packed.owned);
+        assert_eq!(owned[..2], ["/opt/", "/opt/x/"]);
+        assert_eq!(owned[2..], moded);
     }
 
     #[cfg(unix)]

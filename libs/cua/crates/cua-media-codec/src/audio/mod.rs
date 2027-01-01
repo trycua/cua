@@ -58,7 +58,13 @@ impl AudioFormat {
 
     /// Duration of `samples_per_channel` samples in microseconds.
     pub fn duration_us(&self, samples_per_channel: usize) -> u64 {
-        samples_per_channel as u64 * 1_000_000 / u64::from(self.sample_rate)
+        if self.sample_rate == 0 {
+            return 0;
+        }
+        u64::try_from(
+            u128::from(samples_per_channel as u64) * 1_000_000 / u128::from(self.sample_rate),
+        )
+        .unwrap_or(u64::MAX)
     }
 }
 
@@ -274,7 +280,7 @@ impl FrameChunker {
     pub fn new(format: AudioFormat, frame_us: u64) -> Self {
         Self {
             format,
-            frame_samples: format.samples_for_us(frame_us),
+            frame_samples: format.samples_for_us(frame_us).max(1),
             pending: Vec::new(),
             next_pts_us: None,
             gap_tolerance_us: frame_us,
@@ -288,7 +294,7 @@ impl FrameChunker {
 
     /// Feeds captured samples; returns complete frames.
     pub fn push(&mut self, frame: &AudioFrame) -> Vec<AudioFrame> {
-        let ch = usize::from(self.format.channels);
+        let ch = usize::from(self.format.channels.max(1));
         let mut samples = frame.samples.as_slice();
         // Timeline for the first pending sample.
         let buffered_us = self.format.duration_us(self.pending.len() / ch);
@@ -308,7 +314,7 @@ impl FrameChunker {
             }
         }
         self.pending.extend_from_slice(samples);
-        let per = self.frame_samples * ch;
+        let per = self.frame_samples.saturating_mul(ch).max(1);
         let mut out = Vec::new();
         while self.pending.len() >= per {
             let samples: Vec<i16> = self.pending.drain(..per).collect();
@@ -423,5 +429,68 @@ mod tests {
         assert_eq!(c.push(&f(10_000))[0].pts_us, 10_000);
         // 500 ms of silence (DTX / paused capture).
         assert_eq!(c.push(&f(520_000))[0].pts_us, 520_000);
+    }
+
+    #[test]
+    fn duration_us_returns_zero_for_zero_sample_rate() {
+        let fmt = AudioFormat {
+            sample_rate: 0,
+            channels: 2,
+        };
+        assert_eq!(fmt.duration_us(0), 0);
+        assert_eq!(fmt.duration_us(960), 0);
+        assert_eq!(fmt.samples_for_us(20_000), 0);
+        assert_eq!(AudioFormat::STEREO_48K.duration_us(960), 20_000);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(AudioFormat::STEREO_48K.duration_us(usize::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn chunker_with_zero_sample_rate_does_not_loop() {
+        let fmt = AudioFormat {
+            sample_rate: 0,
+            channels: 1,
+        };
+        let mut c = FrameChunker::new(fmt, 20_000);
+        assert!(c.frame_samples() >= 1);
+        let out = c.push(&AudioFrame {
+            pts_us: 0,
+            format: fmt,
+            samples: vec![0; 100],
+        });
+        assert_eq!(out.len(), 100);
+        assert!(out.iter().all(|f| f.pts_us == 0));
+        let next = c.push(&AudioFrame {
+            pts_us: 0,
+            format: fmt,
+            samples: vec![0; 1],
+        });
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].pts_us, 0);
+    }
+
+    #[test]
+    fn chunker_with_zero_channels_does_not_panic_or_loop() {
+        let fmt = AudioFormat {
+            sample_rate: 48_000,
+            channels: 0,
+        };
+        let mut c = FrameChunker::new(fmt, 20_000);
+        assert_eq!(c.frame_samples(), 960);
+        assert!(c
+            .push(&AudioFrame {
+                pts_us: 0,
+                format: fmt,
+                samples: vec![0; 100],
+            })
+            .is_empty());
+        let out = c.push(&AudioFrame {
+            pts_us: 2_000,
+            format: fmt,
+            samples: vec![0; 1_820],
+        });
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].pts_us, 0);
+        assert_eq!(out[1].pts_us, 20_000);
     }
 }

@@ -1337,11 +1337,18 @@ fn enrolled_devices(relay: &Relay, account: &str) -> HashMap<String, (String, St
 }
 
 async fn pool_of(relay: &Relay, who: &Identity) -> Result<AccountRef, Response> {
-    relay
-        .pool
-        .account(&who.account)
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e))
+    relay.pool.account(&who.account).await.map_err(|e| {
+        tracing::error!(
+            account = %crate::ident::tag(&who.account),
+            error = %e,
+            "pool open storage error"
+        );
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            "internal server error",
+        )
+    })
 }
 
 fn ttl_of(ms: Option<u64>) -> Duration {
@@ -1485,7 +1492,16 @@ async fn lease(
         if let Err(e) = a.save_lease() {
             a.lease.epoch -= 1;
             a.lease.holder = previous;
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+            tracing::error!(
+                account = %crate::ident::tag(&account),
+                error = %e,
+                "pool lease storage error"
+            );
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "internal server error",
+            );
         }
         a.expires = now + ttl;
         a.mailbox.holder_changed();
@@ -1510,7 +1526,14 @@ async fn lease(
         .into_response()
     })
     .await
-    .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "pool lease task failed");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal server error",
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -1559,7 +1582,14 @@ async fn append(
     let devices = enrolled_devices(&relay, &who.account);
     crate::erasure::spawn_blocking(move || append_now(&pool, &device, &devices, body))
         .await
-        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "pool append task failed");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal server error",
+            )
+        })
 }
 
 fn append_now(
@@ -1702,10 +1732,11 @@ fn append_now(
         }
     }
     if let Err(err) = a.append_files(&lines, &new) {
+        tracing::error!(error = %err, "pool append storage error");
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage",
-            format!("the append was not stored ({err}); retry"),
+            "the append was not stored; retry",
         );
     }
     for (e, size) in new.into_iter().zip(sizes) {
@@ -1882,7 +1913,12 @@ async fn put_snapshot(
                 &bytes,
             ));
             if let Err(e) = written {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+                tracing::error!(error = %e, "pool snapshot write storage error");
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage",
+                    "internal server error",
+                );
             }
         }
         let old = a.lease.clone();
@@ -1890,7 +1926,12 @@ async fn put_snapshot(
         a.lease.snapshot_hash = hash;
         if let Err(e) = a.save_lease() {
             a.lease = old;
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+            tracing::error!(error = %e, "pool snapshot lease storage error");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "internal server error",
+            );
         }
         if let Some(dir) = &a.dir {
             // The snapshot is stored: what fails here is done at the next one,
@@ -1907,7 +1948,14 @@ async fn put_snapshot(
         Json(json!({"snapshot_seq": a.lease.snapshot_seq})).into_response()
     })
     .await
-    .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "pool snapshot task failed");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal server error",
+        )
+    })
 }
 
 async fn read_snapshot(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
@@ -2157,7 +2205,16 @@ async fn member(
                 Some(o) => a.keys.members.insert(device.clone(), o),
                 None => a.keys.members.remove(&device),
             };
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+            tracing::error!(
+                account = %crate::ident::tag(&who.account),
+                error = %e,
+                "pool member key storage error"
+            );
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "internal server error",
+            );
         }
         drop(a);
         relay.devices.audit(
@@ -2300,16 +2357,30 @@ async fn put_keys(
     (a, saved) = on_disk(a, |a| a.save_keys()).await;
     if let Err(e) = saved {
         a.keys = old;
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+        tracing::error!(
+            account = %crate::ident::tag(&who.account),
+            error = %e,
+            "pool keyring storage error"
+        );
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage",
+            "internal server error",
+        );
     }
     if body.reset {
         let reset;
         (a, reset) = on_disk(a, |a| a.reset_log()).await;
         if let Err(e) = reset {
+            tracing::error!(
+                account = %crate::ident::tag(&who.account),
+                error = %e,
+                "pool log reset storage error"
+            );
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "storage",
-                format!("the keyring is stored but the old log was not dropped ({e}); retry"),
+                "the keyring is stored but the old log was not dropped; retry",
             );
         }
     }

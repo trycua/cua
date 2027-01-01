@@ -524,16 +524,8 @@ async fn account_token_errors_never_duplicate_prefix_and_json_errors_stay_consis
         assert_eq!(body["error"], "missing account token", "{path}: {body}");
 
         for (label, tok, expected) in [
-            (
-                "bad_sig",
-                &bad_sig,
-                "invalid account token: InvalidSignature",
-            ),
-            (
-                "expired",
-                &expired,
-                "invalid account token: ExpiredSignature",
-            ),
+            ("bad_sig", &bad_sig, "invalid or expired account token"),
+            ("expired", &expired, "invalid or expired account token"),
             (
                 "wrong_client",
                 &wrong_client,
@@ -552,6 +544,8 @@ async fn account_token_errors_never_duplicate_prefix_and_json_errors_stay_consis
             assert_eq!(body["code"], "unauthenticated", "{path} {label}: {body}");
             let err = body["error"].as_str().unwrap();
             assert_eq!(err, expected, "{path} {label}");
+            assert!(!err.contains("InvalidSignature"), "{path} {label}: {err}");
+            assert!(!err.contains("ExpiredSignature"), "{path} {label}: {err}");
             assert_eq!(
                 err.matches("account token").count(),
                 1,
@@ -573,7 +567,7 @@ async fn account_token_errors_never_duplicate_prefix_and_json_errors_stay_consis
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["code"], "unauthenticated");
-        assert_eq!(body["error"], "invalid account token: InvalidSignature");
+        assert_eq!(body["error"], "invalid or expired account token");
     }
 
     // Proxy route with bad account token does not duplicate "account token:" either.
@@ -596,7 +590,7 @@ async fn account_token_errors_never_duplicate_prefix_and_json_errors_stay_consis
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     let text = r.text().await.unwrap();
-    assert_eq!(text, "invalid account token: InvalidSignature");
+    assert_eq!(text, "invalid or expired account token");
     assert_eq!(text.matches("account token").count(), 1);
 
     // 405 Method Not Allowed on a JSON API route returns JSON + preserves Allow.
@@ -716,4 +710,228 @@ async fn account_token_errors_never_duplicate_prefix_and_json_errors_stay_consis
         .unwrap()
         .starts_with("text/plain"));
     assert_security_headers(r.headers(), Some("no-store"), "404 /unknown-path");
+}
+
+#[tokio::test]
+async fn push_event_rate_limit_includes_retry_after_header() {
+    let env = start(true).await;
+    let ada = env.issuer.token_for_client(
+        "ada",
+        Some("ada@example.com"),
+        "cua-relay",
+        600,
+        ALLOWED_CLIENT,
+    );
+
+    let mut limited = None;
+    for i in 0..(cua_relay::push_api::EVENTS_PER_WINDOW + 5) {
+        let r = env
+            .http
+            .post(format!("{}/v1/push/events", env.base))
+            .bearer_auth(&ada)
+            .json(&json!({"id": format!("ev-{i}"), "kind": "task_failed"}))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(r);
+            break;
+        }
+        assert_eq!(r.status(), StatusCode::OK, "event {i}");
+    }
+    let r = limited.expect("push event flood should hit 429");
+    let retry_after: u64 = r
+        .headers()
+        .get(header::RETRY_AFTER)
+        .expect("missing Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("numeric Retry-After");
+    assert!((1..=60).contains(&retry_after), "retry_after={retry_after}");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "rate_limited");
+    assert_eq!(body["error"], "too many events; try again in a minute");
+}
+
+#[tokio::test]
+async fn oidc_jwks_failure_returns_sanitized_401_without_internal_urls() {
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let secret_jwks = format!("http://{closed}/internal-secret-jwks-path");
+    let issuer = FakeIssuer::new(ISSUER);
+    let mut oidc_cfg = OidcConfig::new(ISSUER);
+    oidc_cfg.jwks_url = Some(secret_jwks.clone());
+    oidc_cfg.authorized_parties = vec![ALLOWED_CLIENT.into()];
+    let push = PushConfig::new(Arc::new(PushHub::new(
+        Registry::in_memory(),
+        Arc::new(MockProvider::new()),
+    )));
+    let relay = Relay::new(RelayConfig {
+        oidc: Some(Arc::new(OidcValidator::new(oidc_cfg))),
+        device_enrollment: true,
+        device_policy: DevicePolicy {
+            grace_secs: 3600,
+            ..DevicePolicy::default()
+        },
+        push: Some(push),
+        ..RelayConfig::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let _ = relay.serve(listener, std::future::pending()).await;
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let token = issuer.token_for_client(
+        "ada",
+        Some("ada@example.com"),
+        "cua-relay",
+        600,
+        ALLOWED_CLIENT,
+    );
+
+    for path in ["/v1/machines", "/v1/devices", "/v1/push"] {
+        let r = http
+            .get(format!("{base}{path}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["code"], "unauthenticated", "{path}: {body}");
+        assert_eq!(
+            body["error"], "invalid or expired account token",
+            "{path}: {body}"
+        );
+        let raw = body.to_string();
+        for forbidden in [
+            secret_jwks.as_str(),
+            "internal-secret-jwks-path",
+            "127.0.0.1",
+            "http://",
+            "reqwest",
+            "JWKS",
+            "InvalidSignature",
+            "ExpiredSignature",
+        ] {
+            assert!(!raw.contains(forbidden), "{path} leaked {forbidden}: {raw}");
+        }
+    }
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn storage_500_responses_are_sanitized() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("machines.json");
+    let issuer = FakeIssuer::new(ISSUER);
+    let mut oidc_cfg = OidcConfig::new(ISSUER);
+    oidc_cfg.authorized_parties = vec![ALLOWED_CLIENT.into()];
+    let relay = Relay::new(RelayConfig {
+        oidc: Some(Arc::new(OidcValidator::with_jwks(oidc_cfg, issuer.jwks()))),
+        state_file: Some(state_file.clone()),
+        device_enrollment: true,
+        device_policy: DevicePolicy {
+            grace_secs: 3600,
+            ..DevicePolicy::default()
+        },
+        ..RelayConfig::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let _ = relay.serve(listener, std::future::pending()).await;
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ada = issuer.token_for_client(
+        "ada",
+        Some("ada@example.com"),
+        "cua-relay",
+        600,
+        ALLOWED_CLIENT,
+    );
+
+    // Seed machine + spaces settings so their state files exist.
+    let reg = http
+        .post(format!("{base}/v1/machines"))
+        .bearer_auth(&ada)
+        .json(&json!({"id": "stor-box-1", "name": "box"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    let set_spaces = http
+        .put(format!("{base}/v1/spaces/settings"))
+        .bearer_auth(&ada)
+        .json(&json!({"default_space": "relay:stor-box-1", "fallback": [], "fallback_on": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_spaces.status(), StatusCode::OK);
+
+    // Replace state files with non-empty directories so atomic rename fails with EISDIR/ENOTEMPTY.
+    for path in [
+        dir.path().join("machines.json"),
+        dir.path().join("machines.spaces.json"),
+        dir.path().join("machines.pairing.json"),
+    ] {
+        if path.exists() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("block"), b"x").unwrap();
+    }
+
+    let checks = [
+        (
+            "POST /v1/machines",
+            http.post(format!("{base}/v1/machines"))
+                .bearer_auth(&ada)
+                .json(&json!({"id": "stor-box-2", "name": "box2"}))
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "PUT /v1/spaces/settings",
+            http.put(format!("{base}/v1/spaces/settings"))
+                .bearer_auth(&ada)
+                .json(&json!({"default_space": "relay:stor-box-1", "fallback": [], "fallback_on": false}))
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "POST /v1/pairing-codes",
+            http.post(format!("{base}/v1/pairing-codes"))
+                .bearer_auth(&ada)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap(),
+        ),
+    ];
+
+    for (label, resp) in checks {
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{label}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "internal server error", "{label}: {body}");
+        let raw = body.to_string().to_ascii_lowercase();
+        for forbidden in ["directory", "os error", "machines.", "permission", "rename"] {
+            assert!(
+                !raw.contains(forbidden),
+                "{label} leaked {forbidden}: {raw}"
+            );
+        }
+    }
+
+    task.abort();
 }

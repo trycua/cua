@@ -219,10 +219,7 @@ pub(crate) async fn caller(
         if e.reason == Reason::UnauthorizedParty {
             (StatusCode::FORBIDDEN, e.message)
         } else {
-            (
-                StatusCode::UNAUTHORIZED,
-                format!("invalid account token: {e}"),
-            )
+            (StatusCode::UNAUTHORIZED, e.client_message())
         }
     })
 }

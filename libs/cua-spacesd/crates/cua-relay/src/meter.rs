@@ -1470,10 +1470,7 @@ async fn usage(Extract(relay): Extract<Relay>, headers: HeaderMap) -> Response {
         }
         Err(e) => {
             auth_log::rejected(&headers, Route::Machines, e.reason, Some(&e.facts));
-            error(
-                StatusCode::UNAUTHORIZED,
-                format!("invalid account token: {e}"),
-            )
+            error(StatusCode::UNAUTHORIZED, e.client_message())
         }
     }
 }

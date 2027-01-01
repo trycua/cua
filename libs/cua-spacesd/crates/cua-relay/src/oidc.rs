@@ -470,13 +470,22 @@ impl OidcValidator {
         // refresher renews them. Only a first request (no keys) or an
         // unknown key id waits, for a bounded time and at most once per
         // cooldown.
-        let _ = self.refresh(Why::Missing).await;
+        let jwks_unavailable = |e: String| {
+            tracing::warn!(
+                issuer = %self.config.issuer,
+                error = %e,
+                "OIDC signing keys unavailable"
+            );
+            (
+                Reason::JwksUnavailable,
+                "signing keys unavailable".to_owned(),
+            )
+        };
+        self.refresh(Why::Missing).await.map_err(jwks_unavailable)?;
         let key = match self.key_for(header.kid.as_deref(), header.alg) {
             Some(key) => key,
             None => {
-                self.refresh(Why::Unknown)
-                    .await
-                    .map_err(|e| (Reason::JwksUnavailable, e))?;
+                self.refresh(Why::Unknown).await.map_err(jwks_unavailable)?;
                 self.key_for(header.kid.as_deref(), header.alg)
                     .ok_or((Reason::UnknownSigningKey, "unknown signing key".to_owned()))?
             }
@@ -491,8 +500,12 @@ impl OidcValidator {
         validation.leeway = 30;
         // A token that is not valid yet is not valid.
         validation.validate_nbf = self.config.validate_nbf;
-        let data = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
-            .map_err(|e| (jwt_reason(e.kind()), e.to_string()))?;
+        let data =
+            jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation).map_err(|e| {
+                let reason = jwt_reason(e.kind());
+                tracing::debug!(jwt_error = %e, "OIDC token verification failed");
+                (reason, jwt_error_message(e.kind()).to_owned())
+            })?;
         let claims = data.claims;
         let azp = claims
             .get("azp")
@@ -574,6 +587,20 @@ pub struct TokenError {
     pub facts: crate::auth_log::TokenFacts,
 }
 
+impl TokenError {
+    /// Client-facing 401 error message. Preserves explicit policy refusals
+    /// (erased account, disallowed OAuth client) while collapsing internal
+    /// OIDC/JWKS and JWT verification diagnostics into a fixed phrase.
+    pub fn client_message(&self) -> String {
+        match self.reason {
+            Reason::AccountErased | Reason::UnauthorizedParty => {
+                format!("invalid account token: {}", self.message)
+            }
+            _ => "invalid or expired account token".to_owned(),
+        }
+    }
+}
+
 impl std::fmt::Display for TokenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -593,6 +620,20 @@ fn jwt_reason(kind: &jsonwebtoken::errors::ErrorKind) -> Reason {
         K::MissingRequiredClaim(_) => Reason::MissingClaim,
         K::InvalidAlgorithm | K::MissingAlgorithm => Reason::UnsupportedAlgorithm,
         _ => Reason::Malformed,
+    }
+}
+
+fn jwt_error_message(kind: &jsonwebtoken::errors::ErrorKind) -> &'static str {
+    use jsonwebtoken::errors::ErrorKind as K;
+    match kind {
+        K::InvalidSignature => "invalid signature",
+        K::ExpiredSignature => "token expired",
+        K::ImmatureSignature => "token not yet valid",
+        K::InvalidIssuer => "invalid issuer",
+        K::InvalidAudience => "invalid audience",
+        K::MissingRequiredClaim(_) => "missing required claim",
+        K::InvalidAlgorithm | K::MissingAlgorithm => "unsupported algorithm",
+        _ => "malformed token",
     }
 }
 
@@ -1108,7 +1149,7 @@ mod tests {
             (
                 v.validate(&bad_sig).await.unwrap_err(),
                 Reason::BadSignature,
-                "InvalidSignature",
+                "invalid signature",
             ),
             (
                 v.validate(&issuer.token_for_client(
@@ -1121,7 +1162,7 @@ mod tests {
                 .await
                 .unwrap_err(),
                 Reason::Expired,
-                "ExpiredSignature",
+                "token expired",
             ),
             (
                 v.validate(&issuer.token_for_client(
@@ -1134,7 +1175,7 @@ mod tests {
                 .await
                 .unwrap_err(),
                 Reason::WrongAudience,
-                "InvalidAudience",
+                "invalid audience",
             ),
             (
                 v.validate(&issuer.token_for_client("u1", None, "cua-relay", 300, "other"))
@@ -1159,6 +1200,37 @@ mod tests {
                 "unexpected prefix in {:?}",
                 err.message
             );
+            let client = err.client_message();
+            if reason == Reason::UnauthorizedParty {
+                assert_eq!(
+                    client,
+                    "invalid account token: this client may not use this relay"
+                );
+            } else {
+                assert_eq!(client, "invalid or expired account token");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn jwks_fetch_failure_does_not_leak_internal_urls_or_reqwest_errors() {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let secret_url = format!("http://{closed}/internal-jwks-endpoint");
+        let issuer = FakeIssuer::new("https://auth.example/realms/cua");
+        let mut config = OidcConfig::new(issuer.issuer.clone());
+        config.jwks_url = Some(secret_url.clone());
+        let v = OidcValidator::new(config);
+        let token = issuer.token("u1", None, "cua-relay", 300);
+
+        let err = v.validate(&token).await.unwrap_err();
+        assert_eq!(err.reason, Reason::JwksUnavailable);
+        assert_eq!(err.message, "signing keys unavailable");
+        assert_eq!(err.client_message(), "invalid or expired account token");
+        assert!(!err.message.contains(&secret_url), "{err:?}");
+        assert!(!err.message.contains("127.0.0.1"), "{err:?}");
+        assert!(!err.message.contains("http://"), "{err:?}");
     }
 }

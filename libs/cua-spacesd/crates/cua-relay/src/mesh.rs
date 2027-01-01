@@ -2263,12 +2263,10 @@ async fn authenticate(relay: &Relay, headers: &HeaderMap) -> Result<Joining, Res
     // A client device.
     match (account_token(headers), &relay.config.oidc) {
         (Some(token), Some(oidc)) => {
-            let who = relay.account_for_token(oidc, token).await.map_err(|e| {
-                refuse(
-                    StatusCode::UNAUTHORIZED,
-                    &format!("invalid account token: {e}"),
-                )
-            })?;
+            let who = relay
+                .account_for_token(oidc, token)
+                .await
+                .map_err(|e| refuse(StatusCode::UNAUTHORIZED, &e.client_message()))?;
             let ticket = JoinTicket::new(&relay.mesh, &who);
             let gate =
                 crate::device_api::gate(relay, crate::device_api::session_header(headers), &who)

@@ -1076,6 +1076,8 @@ async fn a_snapshot_whose_lease_was_not_saved_does_not_replace_the_old_one() {
     std::fs::create_dir(&lease).unwrap();
     let (s, v) = put(base.clone(), 3, second.clone()).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["code"], "storage", "{v}");
+    assert_eq!(v["error"], "internal server error", "{v}");
     std::fs::remove_dir(&lease).unwrap();
     std::fs::write(&lease, saved).unwrap();
 

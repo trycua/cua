@@ -421,7 +421,15 @@ async fn ack(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            tracing::error!(
+                computer = %id,
+                space,
+                error = %e,
+                "pending deletion ack storage error"
+            );
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        }
     }
 }
 

@@ -196,7 +196,10 @@ fn directory_error(e: DirectoryError) -> Response {
         DirectoryError::Forbidden(_) => StatusCode::FORBIDDEN,
         DirectoryError::NotFound => StatusCode::NOT_FOUND,
         DirectoryError::Conflict(_) => StatusCode::CONFLICT,
-        DirectoryError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        DirectoryError::Storage(_) => {
+            tracing::error!(error = %e, "directory storage error");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+        }
     };
     error(status, e.to_string())
 }
@@ -294,10 +297,7 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
         })
         .map_err(|e| {
             auth_log::rejected(headers, Route::Machines, e.reason, Some(&e.facts));
-            error(
-                StatusCode::UNAUTHORIZED,
-                format!("invalid account token: {e}"),
-            )
+            error(StatusCode::UNAUTHORIZED, e.client_message())
         })
 }
 
@@ -695,7 +695,13 @@ async fn register(
             );
         }
         if let Err(e) = relay.pairing.spend(&p.id, &body.id).await {
-            return error(StatusCode::UNAUTHORIZED, e.to_string());
+            return match e {
+                crate::pairing::PairingError::Storage(_) => {
+                    tracing::error!(error = %e, "pairing spend storage error");
+                    error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                }
+                other => error(StatusCode::UNAUTHORIZED, other.to_string()),
+            };
         }
     }
     let name = pairing

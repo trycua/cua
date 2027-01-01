@@ -3401,7 +3401,7 @@ async fn authorize_account_client(
                     headers,
                     StatusCode::UNAUTHORIZED,
                     GrpcCode::Unauthenticated,
-                    format!("invalid account token: {e}"),
+                    e.client_message(),
                 ));
             }
             Err(_) => None,

@@ -308,6 +308,76 @@ describe("signing out while something else is on its way", () => {
   });
 });
 
+describe("a session that changed outside the app", () => {
+  /** The sign-in every process on this machine shares changes under the app; its regular check of the account follows. */
+  const regularCheck = async (host: HostModel) => {
+    await host.reconcileAccount(120_000);
+    await flush();
+  };
+
+  it("signs the app out when the session expired or `cua auth logout` ended it", async () => {
+    const { model, account, machine, host } = sharingApp();
+    const changes: string[] = [];
+    model.subscribe((change) => changes.push(change));
+    model.registrySpaces = [
+      { id: "local:dev", provider: "local" },
+      { id: "relay:studio", provider: "relay" },
+    ] as never;
+    account.stored = null;
+    await regularCheck(host);
+    expect([model.identity, host.identity, model.devices.signedIn]).toEqual([null, null, false]);
+    expect(model.registrySpaces.map((s) => s.id)).toEqual(["local:dev"]);
+    // The page offers Sign in.
+    expect(changes).toContain("session");
+    expect(machine.calls).toContain("pause");
+  });
+
+  it("shows the account `cua auth login` signed in, with nothing of the last one's", async () => {
+    const { model, account, host } = sharingApp();
+    model.registrySpaces = [{ id: "relay:studio", provider: "relay" }] as never;
+    model.hosts = [{ id: "studio" }] as never;
+    account.stored = "bob";
+    await regularCheck(host);
+    expect([model.identity, host.identity]).toEqual(["bob", "bob"]);
+    expect(model.registrySpaces).toEqual([]);
+    expect(model.hosts).toEqual([]);
+  });
+
+  it("signs the app in when it was signed out", async () => {
+    const { model, account, host } = sharingApp();
+    await model.signOut();
+    account.stored = "ada";
+    await host.reconcileAccount();
+    expect([model.identity, model.devices.signedIn]).toEqual(["ada", true]);
+  });
+
+  it("keeps the account while it can't tell: offline, or a credential store that can't be read", async () => {
+    const { model, account, host } = sharingApp();
+    host.accountToken = async () => {
+      throw new Error("offline");
+    };
+    account.stored = null;
+    await regularCheck(host);
+    expect(model.identity).toBe("ada");
+    // The token is there, the stored identity is not readable now.
+    host.accountToken = async () => "token";
+    await regularCheck(host);
+    expect(model.identity).toBe("ada");
+  });
+
+  it("leaves a sign-in in progress to finish on its own", async () => {
+    const { model, account, host, browser } = sharingApp();
+    const signingIn = model.beginSignIn();
+    await flush();
+    account.stored = null;
+    await regularCheck(host);
+    expect([model.signInPhase(), model.identity]).toEqual(["Waiting", "ada"]);
+    browser[0]!.resolve("bob");
+    await signingIn;
+    expect([model.signInPhase(), model.identity]).toEqual(["Idle", "bob"]);
+  });
+});
+
 describe("the list poll and the reconnect", () => {
   beforeEach(() => {
     vi.useFakeTimers();

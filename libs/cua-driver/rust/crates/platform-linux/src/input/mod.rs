@@ -972,9 +972,13 @@ impl Mpx {
     /// churn. Under [`REMOVE_MASTERS_ENV`], the uinput slaves are closed before
     /// removing the pair so Xorg does not return them to the virtual core devices.
     fn release(&mut self, cursor_id: &str) {
+        self.release_inner(cursor_id);
         if self.is_global {
             lock(&HELD_MPX_KEYS).remove(cursor_id);
         }
+    }
+
+    fn release_inner(&mut self, cursor_id: &str) {
         self.last_use.remove(cursor_id);
         self.popups.remove(cursor_id);
         let Some(Master {

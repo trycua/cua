@@ -329,8 +329,8 @@ impl Target {
 
     pub(crate) fn delivery_from_args(args: &Value) -> Option<RequestedDelivery> {
         args.get("delivery_mode").map(|v| match v.as_str() {
-            Some("foreground") => RequestedDelivery::Foreground,
-            Some("background") => RequestedDelivery::Background,
+            Some(mode) if mode.eq_ignore_ascii_case("foreground") => RequestedDelivery::Foreground,
+            Some(mode) if mode.eq_ignore_ascii_case("background") => RequestedDelivery::Background,
             _ => RequestedDelivery::NotApplicable,
         })
     }

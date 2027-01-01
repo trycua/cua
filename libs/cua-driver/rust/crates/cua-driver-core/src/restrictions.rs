@@ -218,7 +218,15 @@ pub(crate) struct Evidence<'a> {
 impl Arguments<'_> {
     pub(crate) fn delivery(self, tool: &str) -> Option<Delivery> {
         let requested = match self {
-            Self::Wire(_, mode) => mode,
+            Self::Wire(args, mode) => {
+                if crate::lanes::is_physical_desktop_action(tool)
+                    && crate::screen_lock::scope_for_args(args)
+                        == crate::screen_lock::LockScope::DesktopInput
+                {
+                    return Some(Delivery::Foreground);
+                }
+                mode
+            }
             _ => None,
         };
         if matches!(tool, "bring_to_front" | "select_browser_tab")
@@ -239,8 +247,11 @@ impl Match {
     }
 
     fn conditional(&self) -> bool {
-        self.delivery.is_some()
-            || self.app.is_some()
+        self.delivery.is_some() || self.scoped()
+    }
+
+    fn scoped(&self) -> bool {
+        self.app.is_some()
             || self.bundle_id.is_some()
             || self.pid.is_some()
             || self.window_id.is_some()
@@ -286,35 +297,66 @@ impl Match {
         });
         let window = facts.window_id.or_else(|| raw["window_id"].as_u64());
         if self.pid.is_some_and(|id| Some(id) != pid)
-            || self.window_id.is_some_and(|id| Some(id) != window)
-            || self
-                .browser
-                .as_deref()
-                .is_some_and(|id| raw["target_id"] != id)
-            || self
-                .tab_id
-                .as_deref()
-                .is_some_and(|id| raw["tab_id"] != id && raw["tab_ref"] != id)
+            || self.window_id.is_some_and(|id| {
+                Some(id) != window
+                    || raw["drags"].as_array().is_some_and(|drags| {
+                        drags
+                            .iter()
+                            .any(|drag| drag["window_id"].as_u64() != Some(id))
+                    })
+            })
         {
             return false;
         }
-        if let Some(id) = self.bundle_id.as_deref() {
-            let bundle = if tool == "launch_app" {
-                match args {
-                    Arguments::Launch(app) => app.bundle_id.as_deref(),
-                    _ => raw["bundle_id"].as_str(),
-                }
-            } else {
-                facts.bundle
-            };
-            if bundle != Some(id) {
-                return false;
-            }
+        // A selector must constrain the field the addressed tool actually
+        // consumes. A similarly named argument cannot stand in for it.
+        let target_key = if tool == "get_browser_state" {
+            "refresh_target_id"
+        } else {
+            "target_id"
+        };
+        let tab_key = if tool == "select_browser_tab" {
+            "tab_ref"
+        } else {
+            "tab_id"
+        };
+        if self
+            .browser
+            .as_deref()
+            .is_some_and(|id| raw[target_key] != id)
+            || self.tab_id.as_deref().is_some_and(|id| raw[tab_key] != id)
+        {
+            return false;
         }
-        if let Some(name) = self.app.as_deref() {
-            if !facts.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        if tool == "launch_app" && (self.bundle_id.is_some() || self.app.is_some()) {
+            // No process exists yet. Match only an unambiguous launch by
+            // name or bundle. Never accept a second platform-specific path.
+            let launch = args.json();
+            if ["path", "launch_path", "aumid"]
+                .iter()
+                .any(|k| !launch[*k].is_null())
+                || !launch["name"].is_null() && !launch["bundle_id"].is_null()
+                || self
+                    .bundle_id
+                    .as_deref()
+                    .is_some_and(|id| launch["bundle_id"] != id)
+                || self
+                    .app
+                    .as_deref()
+                    .is_some_and(|name| launch["name"] != name)
+            {
                 return false;
             }
+        } else if self
+            .bundle_id
+            .as_deref()
+            .is_some_and(|id| facts.bundle != Some(id))
+            || self
+                .app
+                .as_deref()
+                .is_some_and(|name| !facts.names.iter().any(|n| n.eq_ignore_ascii_case(name)))
+        {
+            return false;
         }
         if let Some(origin) = self.origin.as_deref() {
             if facts.origin != Some(origin)
@@ -341,6 +383,19 @@ impl Policy {
             rules: Vec<Rule>,
             ttl_ms: Option<u64>,
             idle_timeout_ms: Option<u64>,
+        }
+        // serde's Option treats explicit null as omission. In a live
+        // policy that could turn a missing window pin into a wildcard.
+        let has_null = |v: &Value| {
+            v.as_object()
+                .is_some_and(|fields| fields.values().any(Value::is_null))
+        };
+        if has_null(&value)
+            || value["rules"]
+                .as_array()
+                .is_some_and(|rules| rules.iter().any(has_null))
+        {
+            return Err("null is not a policy predicate or lifetime".into());
         }
         let Input {
             mut rules,
@@ -369,7 +424,20 @@ impl Policy {
                 return Err("invalid policy rule or constraint".into());
             }
             if let Some(origin) = &mut m.origin {
-                *origin = manifest::origin(origin).ok_or("expected an HTTP or HTTPS origin")?;
+                let url =
+                    url::Url::parse(origin).map_err(|_| "expected an HTTP or HTTPS origin")?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                {
+                    return Err(
+                        "expected an HTTP or HTTPS origin without a path or credentials".into(),
+                    );
+                }
+                *origin = url.origin().ascii_serialization();
             }
         }
         Ok(Self {
@@ -416,7 +484,7 @@ impl Restrictions {
         let blocked = |r: &Self| {
             r.0.iter().find_map(|p| {
                 let first = p.rules.first()?;
-                (first.when.tool == "*" && first.decision == Decision::Deny)
+                (first.when.tool == "*" && first.decision == Decision::Deny && !first.when.scoped())
                     .then_some(first.when.delivery)
                     .flatten()
             })
@@ -568,6 +636,10 @@ mod tests {
             json!({"rules":[{"tool":"*","decision":"allow","delivery":"both"}]}),
             json!({"rules":[{"tool":"*","decision":"allow","constraints":{"x":{"min":2,"max":1}}}]}),
             json!({"rules":[],"ttl_ms":0}),
+            json!({"rules":[{"tool":"*","decision":"allow","pid":null}]}),
+            json!({"rules":[{"tool":"*","decision":"allow","origin":"https://example.org/private"}]}),
+            json!({"rules":[{"tool":"*","decision":"allow","origin":"https://example.org/#one"}]}),
+            json!({"rules":[{"tool":"*","decision":"allow","origin":"https://user@example.org"}]}),
         ] {
             assert!(Policy::from_json(bad.clone()).is_err(), "{bad}");
         }
@@ -590,6 +662,13 @@ mod tests {
             rules.check("browser_cdp", &tab, &facts),
             Ok(Decision::Allow)
         );
+        tab["tab_ref"] = json!("a");
+        tab["tab_id"] = json!("other");
+        assert_eq!(
+            rules.check("browser_cdp", &tab, &facts),
+            Err("Permission denied: tool 'browser_cdp' denied by policy".into())
+        );
+        tab["tab_id"] = json!("a");
         tab["method"] = json!("Page.navigate");
         tab["params"] = json!({"url":"https://other.example"});
         assert!(rules.check("browser_cdp", &tab, &facts).is_err());
@@ -601,6 +680,55 @@ mod tests {
             rules.check("click", &json!({}), &facts),
             Ok(Decision::Allow)
         );
+    }
+
+    #[test]
+    fn scoped_matches_use_the_actual_recipient_and_delivery() {
+        let policy = Policy::from_json(json!({"rules":[
+            {"tool":"click","delivery":"background","decision":"allow"},
+            {"tool":"launch_app","app":"Editor","decision":"allow"},
+            {"tool":"launch_app","bundle_id":"com.example.Editor","decision":"allow"},
+            {"tool":"select_browser_tab","tab":"active","decision":"allow"},
+            {"tool":"get_browser_state","browser":"pinned","decision":"allow"}
+        ]}))
+        .unwrap();
+        for (tool, args, decision) in [
+            ("click", json!({"scope":"desktop"}), Decision::Deny),
+            ("click", json!({"window_id":15}), Decision::Allow),
+            ("launch_app", json!({"name":"Editor"}), Decision::Allow),
+            (
+                "launch_app",
+                json!({"name":"Editor","path":"/other"}),
+                Decision::Deny,
+            ),
+            (
+                "launch_app",
+                json!({"bundle_id":"com.example.Editor"}),
+                Decision::Allow,
+            ),
+            (
+                "launch_app",
+                json!({"bundle_id":"com.example.Editor","name":"Other"}),
+                Decision::Deny,
+            ),
+            (
+                "select_browser_tab",
+                json!({"tab_ref":"active"}),
+                Decision::Allow,
+            ),
+            (
+                "select_browser_tab",
+                json!({"tab_ref":"other","tab_id":"active"}),
+                Decision::Deny,
+            ),
+            (
+                "get_browser_state",
+                json!({"refresh_target_id":"pinned"}),
+                Decision::Allow,
+            ),
+        ] {
+            assert_eq!(policy.decision(tool, &args), decision, "{tool} {args}");
+        }
     }
 
     #[tokio::test]

@@ -213,8 +213,7 @@
               src = rustTestSrc;
               sourceSubdir = "cua-driver/rust";
             };
-            # Keep the published check name for CI and flake consumers.
-            cua-driver-policy-yaml = import ./nix/cua-driver/tests/policy-json.nix {
+            cua-driver-policy-yaml = import ./nix/cua-driver/tests/policy-yaml.nix {
               inherit pkgs;
               cuaDriver = cuaDriverPackage;
             };

@@ -87,11 +87,7 @@ impl Desktop {
         let tools = listed["tools"].as_array().map_or(&[][..], Vec::as_slice);
         let lists = |name: &str| tools.iter().any(|t| t["name"] == name);
         let browser = if lists("get_browser_state") && lists("browser_cdp") {
-            direct
-                .sdk
-                .driver()
-                .local_permissions()
-                .map(|p| browser::Access::new(p, direct.transport(), lists("browser_prepare")))
+            browser::Access::configured(lists("browser_prepare"))
         } else {
             None
         };

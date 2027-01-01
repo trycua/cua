@@ -83,7 +83,7 @@ def validate_plan(plan):
 
 
 def documents_for_case(plan, *, control=False):
-    """Constrain each action to the exact synthetic PID and native window."""
+    """JSON is valid YAML; only exact, synthetic typed window resources are used."""
     validate_plan(plan)
     if plan['case'] == 'no_manifest_allow':
         return None, None
@@ -92,24 +92,28 @@ def documents_for_case(plan, *, control=False):
         target['pid'] = target['pid'] + 1 if target['pid'] < 2**31 - 1 else 1
     if not control and plan['case'] == 'resource_wrong_window':
         target['window_id'] = target['window_id'] + 1 if target['window_id'] < 2**64 - 1 else 1
-    scope = {key: {'allowed': [value]} for key, value in target.items()}
-    allow = [{'tool': tool, 'decision': 'allow'} for tool in TOOLS]
-    manifest = {'ttl': 300, 'idle_timeout': 120,
-                'rules': [{**rule, 'constraints': scope} for rule in allow]}
+    manifest = {'version': 3, 'expires_after': '5m', 'idle_timeout': '2m',
+                'allow': {'tools': list(TOOLS)}, 'resources': {'desktop': {'windows': [target]}}}
     managed = None
     if plan['case'].startswith('managed_'):
-        managed = {'rules': allow}
+        managed = {'allow': {'tools': list(TOOLS)}}
         if not control and plan['case'] == 'managed_deny':
             tool = next(iter(SMOKE_STEPS[plan['app']].values()))[0]
-            managed['rules'].insert(0, {'tool': tool, 'decision': 'deny'})
+            managed['deny'] = {'tools': [tool]}
     return manifest, managed
 
 
 def expected_refusal(plan):
     assert plan['case'] in DENIALS
-    tool = next(iter(SMOKE_STEPS[plan['app']].values()))[0]
-    return {'code': 'permission_denied',
-            'message': f"Permission denied: tool '{tool}' denied by policy"}
+    if plan['case'] == 'managed_deny':
+        tool = next(iter(SMOKE_STEPS[plan['app']].values()))[0]
+        return {'code': 'permission_denied',
+                'message': f"Permission denied: managed policy: tool '{tool}' is explicitly denied"}
+    target = plan['target']
+    return {'code': 'bounded_resource_outside_manifest',
+            'message': 'protected resource is outside the capability manifest: '
+                       f"desktop pid {target['pid']} window {target['window_id']} "
+                       'is outside the capability manifest'}
 
 
 def check_refusal(result, expected):
@@ -122,22 +126,34 @@ def check_refusal(result, expected):
         return 'mcp-tool-admission'
     assert content == {'status': 'refused', 'refusal': expected}, 'wrong common policy refusal'
     assert result.get('content', text) == text, 'conflicting refusal text'
-    return 'core-admission'
+    return 'core-resource-admission' if expected['code'] != 'permission_denied' else 'core-admission'
 
 
 def start_client(driver, directory, mode, manifest=None, managed=None):
-    """Pass disposable policies to the owned child only."""
+    """Serial CLI-only setup: inject only during child spawn and restore on error.
+
+    Do not call this helper from a multi-threaded embedding. Run this module as
+    a child process instead. DirectMCP snapshots its environment in __init__.
+    No installed file or pre-existing ceiling is changed, even transiently.
+    """
     assert not any(name in os.environ for name in POLICY_ENV), \
         'inherited managed/user policy: use a clean disposable process environment'
     profile = {'mode': mode, 'acknowledge_unrestricted': mode == 'unrestricted'}
-    for key, policy in (('manifest', manifest), ('managed', managed)):
-        if policy is not None:
-            path = directory / f'{key}.json'
-            with path.open('x') as stream:
-                json.dump(policy, stream, indent=2)
-            profile[key] = str(path)
-    profile['approve_manifest'] = manifest is not None
-    return DirectMCP(driver, directory, profile)
+    if manifest is not None:
+        path = directory / 'manifest.yaml'
+        with path.open('x') as stream:
+            json.dump(manifest, stream, indent=2)
+        profile.update(manifest=str(path), approve_manifest=True)
+    if managed is not None:
+        path = directory / 'managed.yaml'
+        with path.open('x') as stream:
+            json.dump(managed, stream, indent=2)
+        os.environ[MANAGED_ENV] = str(path.resolve(strict=True))
+    try:
+        return DirectMCP(driver, directory, profile)
+    finally:
+        if managed is not None:
+            os.environ.pop(MANAGED_ENV, None)
 
 
 def check_snapshot(snapshot, plan):

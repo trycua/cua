@@ -43,7 +43,7 @@ pub async fn host_sdk(
     Arc<cua_driver_live::SdkAdapter>,
 ) {
     let driver =
-        cua_driver_sdk::CuaDriver::try_create_for_host(cua_driver_sdk::DriverHostOptions {
+        cua_driver_sdk::CuaDriver::try_create_service_for_host(cua_driver_sdk::DriverHostOptions {
             cursor: cursor_overlay::CursorConfig {
                 enabled: false,
                 ..cursor_overlay::CursorConfig::default()
@@ -52,8 +52,7 @@ pub async fn host_sdk(
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: Some(register),
-            managed_floor: None,
-            permission_ui: None,
+            authorization_host: None,
             activity_observer: None,
         })
         .expect("probe host runtime");

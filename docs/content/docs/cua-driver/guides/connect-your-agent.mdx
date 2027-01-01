@@ -85,10 +85,11 @@ loop instead, see [Gemini](/cua-driver/guides/gemini). MiniMax documents setups 
 [Claude Code](https://platform.minimax.io/docs/token-plan/claude-code).
 
 <Callout type="warn">
-  Set [permission limits](/cua-driver/guides/permissions) on the process that
-  owns the runtime. On macOS this is normally the `CuaDriver.app` daemon.
-  For a direct MCP runtime set `CUA_DRIVER_POLICY_FILE` in the client's `env`
-  block. Use `cua-driver mcp --socket <endpoint>` to reach a configured daemon.
+  Registering a client does not choose a [permission mode](/cua-driver/guides/permissions). On
+  macOS, `cua-driver mcp` proxies to the `CuaDriver.app` daemon, whose launch flags decide. On
+  Windows and Linux it owns its runtime: set `CUA_DRIVER_PERMISSION_MODE` in the client's `env`
+  block, or use `cua-driver mcp --socket <endpoint>` to reach a configured daemon. The default,
+  `standard`, allows input to every app.
 </Callout>
 
 ## Install the agent skill

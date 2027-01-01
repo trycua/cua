@@ -12,7 +12,7 @@ use std::{
 };
 
 use cua_driver_core::server::ToolProvider;
-use cua_driver_sdk::CuaDriver;
+use cua_driver_sdk::{CuaDriver, CuaDriverSession, TrustedSessionOptions};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -378,9 +378,6 @@ impl SdkAdapter {
     }
 
     pub fn end_transport_sessions(&self, transport_session: &str) -> usize {
-        if let Some(permissions) = self.driver.local_permissions() {
-            permissions.disconnect(transport_session);
-        }
         let owner = format!("{}{}", self.runtime_prefix, transport_session);
         cua_driver_core::session::end_sessions_for_owner(
             &owner,
@@ -425,6 +422,16 @@ impl SdkAdapter {
             "sessions": sessions,
             "count": count,
         })
+    }
+
+    pub fn create_trusted_session_for_transport(
+        &self,
+        options: TrustedSessionOptions,
+        transport_session: &str,
+    ) -> Result<Arc<CuaDriverSession>, String> {
+        self.driver
+            .create_trusted_session_for_transport(options, transport_session)
+            .map_err(|error| error.to_string())
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
@@ -525,8 +532,7 @@ pub(crate) fn host_driver() -> Arc<cua_driver_sdk::CuaDriver> {
         host_bundle_id: None,
         prepare_desktop_environment: false,
         register_host_tools: None,
-        managed_floor: None,
-        permission_ui: None,
+        authorization_host: None,
         activity_observer: None,
     })
 }
@@ -826,8 +832,7 @@ mod tests {
                 host_bundle_id: None,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_toggle_perception),
-                managed_floor: None,
-                permission_ui: None,
+                authorization_host: None,
                 activity_observer: None,
             });
         let sdk = SdkAdapter::load(driver).await.expect("SDK adapter");

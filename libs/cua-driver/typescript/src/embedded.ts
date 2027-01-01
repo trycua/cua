@@ -13,5 +13,5 @@ export {
   EmbeddedDriverHostState,
   EmbeddedEnvironmentVariable,
   EmbeddedMcpConfiguration,
-  DaemonStatus,
+  EmbeddedPermissionMode,
 } from "./native/cua_driver_sdk.js"

@@ -33,6 +33,7 @@ use cua_driver_contract::{
     StartSessionInput, ToolInput, TypeTextInput,
 };
 use cua_driver_core::protocol::{Request, Response, ToolResult};
+use cua_driver_core::restrictions::PermissionMode;
 use cua_driver_core::server::{
     handle_request, handle_request_with_transport_session, ToolProvider,
 };
@@ -471,7 +472,7 @@ pub fn tool_arguments(data: &[u8]) {
     }
     let _ = cua_driver_core::action_target::supports_typed_target(&tool);
 
-    let _ = cua_driver_core::policy::Policy::default().decision(&tool, &normalised);
+    let _ = cua_driver_core::restrictions::Restrictions::default().decision(&tool, &normalised);
     let _ = cua_driver_core::wire::risk_metadata_json(&tool);
     let _ = cua_driver_core::wire::advertised_capabilities_for(&tool, &Value::Null);
 
@@ -488,6 +489,7 @@ fn stub_registry() -> Arc<Wire> {
     REGISTRY
         .get_or_init(|| {
             let mut registry = Wire::new();
+            registry.mode = PermissionMode::Unrestricted;
             for contract in cua_driver_contract::manifest().tools {
                 // Not `ToolDef::from_contract`: that bridge refuses portable
                 // subset contracts, and stubs only need the advertised schema

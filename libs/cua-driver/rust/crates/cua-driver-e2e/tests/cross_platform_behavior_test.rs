@@ -1315,7 +1315,27 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         CuaDriver::connect(Some(fixture.driver.socket().to_owned()))
             .expect("connect SDK to the fixture's KWin daemon")
     } else {
-        CuaDriver::create(None).expect("create in-process native SDK runtime")
+        use cua_driver_sdk::{
+            ConfiguredDriverOptions, RuntimeAuthorizationOptions, SessionPermissionMode,
+        };
+
+        // Match the disposable desktop opt-in that McpDriver applies only to
+        // its child process, without changing this test process's environment.
+        if std::env::var_os("CUA_E2E_UNRESTRICTED_GUI").is_some() {
+            CuaDriver::create_configured(ConfiguredDriverOptions {
+                authorization: RuntimeAuthorizationOptions {
+                    allowed_modes: vec![SessionPermissionMode::Unrestricted],
+                    compatibility_mode: SessionPermissionMode::Unrestricted,
+                    compatibility_capability_manifest_path: None,
+                    unrestricted_acknowledged: true,
+                    max_session_ttl_seconds: 300,
+                    max_idle_ttl_seconds: 300,
+                },
+            })
+        } else {
+            CuaDriver::create(None)
+        }
+        .expect("create in-process native SDK runtime")
     };
 
     runtime.block_on(async {

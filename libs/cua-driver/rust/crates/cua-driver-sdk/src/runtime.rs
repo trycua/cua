@@ -28,9 +28,9 @@ impl RuntimeSession {
     }
 }
 use cua_driver_core::{
-    policy::Policy,
     protocol::ToolResult,
-    wire::{DelegatedSessionRequest, SessionAuthorizationError, Wire},
+    restrictions::{self, PermissionMode, Restrictions},
+    wire::{DelegatedSessionRequest, SessionAuthorizationError, SessionModeCeiling, Wire},
 };
 use cursor_overlay::CursorConfig;
 use serde_json::Value;
@@ -59,10 +59,9 @@ pub(crate) enum RuntimeCreateError {
 }
 
 #[derive(Clone)]
-pub struct RuntimeOptions {
+pub(crate) struct RuntimeOptions {
     pub cursor: CursorConfig,
-    /// Immutable host policy for all transports and delegated sessions.
-    pub managed_floor: Option<Policy>,
+    pub restrictions: Option<Arc<Restrictions>>,
     /// Whether the importing/embedding host owns the runtime (so macOS
     /// permission checks stay status-only without Cua-owned prompts, and
     /// Windows `check_permissions.source` attributes the reply to `host`
@@ -75,14 +74,18 @@ pub struct RuntimeOptions {
     )]
     pub prepare_desktop_environment: bool,
     pub register_host_tools: Option<fn(&mut Wire)>,
-    pub permission_ui: Option<Arc<dyn crate::PermissionUI>>,
+    pub authorization_ceiling: Option<SessionModeCeiling>,
+    pub compatibility_authorization: Option<(PermissionMode, Option<Arc<Restrictions>>)>,
+    /// Constructor-only authorization host. This object is never reachable from
+    /// public tool arguments or transport metadata.
+    pub authorization_host: Option<Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     pub activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
 
 impl RuntimeOptions {
-    pub fn embedded() -> Self {
+    pub(crate) fn embedded() -> Self {
         Self {
-            managed_floor: None,
+            restrictions: None,
             cursor: CursorConfig {
                 enabled: false,
                 ..CursorConfig::default()
@@ -91,8 +94,25 @@ impl RuntimeOptions {
             host_bundle_id: None,
             prepare_desktop_environment: true,
             register_host_tools: None,
-            permission_ui: None,
+            authorization_ceiling: None,
+            compatibility_authorization: None,
+            authorization_host: None,
             activity_observer: None,
+        }
+    }
+
+    pub(crate) fn embedded_with_ceiling(
+        authorization_ceiling: SessionModeCeiling,
+        compatibility_permission_mode: PermissionMode,
+        compatibility_manifest: Option<Arc<Restrictions>>,
+    ) -> Self {
+        Self {
+            authorization_ceiling: Some(authorization_ceiling),
+            compatibility_authorization: Some((
+                compatibility_permission_mode,
+                compatibility_manifest,
+            )),
+            ..Self::embedded()
         }
     }
 }
@@ -130,8 +150,24 @@ impl DriverRuntime {
             uuid::Uuid::new_v4().simple().to_string(),
             || build_registry(&options),
         );
-        wire.configure_permissions(options.managed_floor)
-            .map_err(RuntimeCreateError::Authorization)?;
+        let (mode, manifest) = match options.compatibility_authorization {
+            Some(v) => v,
+            None => (
+                restrictions::configured_permission_mode()
+                    .map_err(RuntimeCreateError::Authorization)?,
+                None,
+            ),
+        };
+        if let Some(m) = manifest {
+            m.validate_for_mode(mode)
+                .map_err(RuntimeCreateError::Authorization)?;
+            wire.narrow(&m)
+        }
+        if let Some(restrictions) = options.restrictions {
+            wire.narrow(&restrictions);
+        }
+        wire.mode = mode;
+        wire.ceiling = options.authorization_ceiling;
         let runtime = Arc::new(Self {
             surface: wire.shared(),
             observer: options.activity_observer,
@@ -326,14 +362,10 @@ pub(crate) fn tool_inventory(options: RuntimeOptions) -> Value {
 }
 
 fn build_registry(options: &RuntimeOptions) -> Wire {
-    let ui = options.permission_ui.clone().map(|ui| {
-        Arc::new(crate::authorization_host::Prompt(ui))
-            as Arc<dyn cua_driver_core::driver::PermissionUI>
-    });
     #[cfg(target_os = "macos")]
     let mut registry = {
         platform_macos::register_tools_with_cursor_and_provider(
-            ui,
+            options.authorization_host.clone(),
             options.cursor.clone(),
             options.host_owns_permission_ux,
             options.host_bundle_id.clone(),
@@ -343,7 +375,7 @@ fn build_registry(options: &RuntimeOptions) -> Wire {
     #[cfg(target_os = "windows")]
     let mut registry = {
         platform_windows::register_tools_with_cursor_and_provider(
-            ui,
+            options.authorization_host.clone(),
             options.cursor.clone(),
             options.host_owns_permission_ux,
             options.host_bundle_id.clone(),
@@ -353,7 +385,10 @@ fn build_registry(options: &RuntimeOptions) -> Wire {
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     let mut registry = {
         configure_linux_runtime(options.prepare_desktop_environment);
-        platform_linux::register_tools_with_cursor_and_provider(ui, options.cursor.clone())
+        platform_linux::register_tools_with_cursor_and_provider(
+            options.authorization_host.clone(),
+            options.cursor.clone(),
+        )
     };
 
     #[cfg(not(any(
@@ -392,8 +427,45 @@ fn configure_linux_runtime(prepare_desktop_environment: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use cua_driver_core::wire::{
+        ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision,
+    };
     use std::sync::Mutex;
     use std::time::Duration;
+
+    struct TestProtectedHost;
+
+    #[async_trait]
+    impl ProtectedConsentProvider for TestProtectedHost {
+        fn provider_id(&self) -> &'static str {
+            "test.runtime-protected-host"
+        }
+
+        async fn request_consent(
+            &self,
+            request: &ConsentRequest,
+        ) -> Result<ProviderDecision, String> {
+            Ok(ProviderDecision {
+                action: ConsentAction::Accept,
+                request_digest: request.request_digest.clone(),
+            })
+        }
+    }
+
+    fn standard_options() -> RuntimeOptions {
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Standard],
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let mut options =
+            RuntimeOptions::embedded_with_ceiling(ceiling, PermissionMode::Standard, None);
+        options.authorization_host = Some(Arc::new(TestProtectedHost));
+        options
+    }
 
     #[test]
     fn every_registered_tool_schema_matches_the_dispatch_argument_check() {
@@ -458,10 +530,9 @@ mod tests {
     #[test]
     fn tools_list_runs_cleanly_outside_and_inside_tokio_runtimes() {
         let _runtime_test = TEST_RUNTIME_LOCK.blocking_lock();
-        let runtime =
-            std::thread::spawn(|| DriverRuntime::create(RuntimeOptions::embedded()).unwrap())
-                .join()
-                .unwrap();
+        let runtime = std::thread::spawn(|| DriverRuntime::create(standard_options()).unwrap())
+            .join()
+            .unwrap();
         assert!(runtime.tools_list().unwrap().is_some());
 
         let current = tokio::runtime::Builder::new_current_thread()
@@ -551,8 +622,7 @@ mod tests {
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: Some(register_blocking_perception),
-            managed_floor: None,
-            permission_ui: None,
+            authorization_host: None,
             activity_observer: None,
         });
         let list_driver = driver.clone();

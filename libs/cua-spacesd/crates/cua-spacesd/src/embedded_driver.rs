@@ -203,7 +203,10 @@ impl EmbeddedDriver {
             socket_path: Some(config.socket.display().to_string()),
             startup_timeout_ms: None,
             shutdown_timeout_ms: None,
-            policy_file: None,
+            permission_mode: None,
+            capability_manifest_path: None,
+            approve_capability_manifest: false,
+            dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: true,
             // The child draws coding agents' cursors (see the module docs).

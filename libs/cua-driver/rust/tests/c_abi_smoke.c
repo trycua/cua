@@ -76,23 +76,15 @@ int main(void) {
 
   CuaDriverHandle *driver = NULL;
   CuaDriverBuffer error = {0};
-  const char *damaged = "{\"policy\":null}";
+  const char *damaged = "{\"excluded_apps\":null}";
   if (cua_driver_create_v1((const uint8_t *)damaged, strlen(damaged),
                            &driver, &error) != CUA_DRIVER_STATUS_INVALID_ARGUMENT ||
       driver != NULL) {
     return fail("damaged policy created a driver", &error);
   }
   cua_driver_buffer_free_v1(&error);
-  // Exercise the callbacks on macOS without inspecting the host desktop.
-  // All reviewed tools remain discoverable. A missing UI must fail closed.
-#ifdef __APPLE__
-  const char *config = "{\"policy\":\"{\\\"rules\\\":[{\\\"tool\\\":\\\"*\\\","
-                       "\\\"decision\\\":\\\"ask\\\"}]}\"}";
-#else
-  const char *config = NULL;
-#endif
-  if (cua_driver_create_v1((const uint8_t *)config, config ? strlen(config) : 0,
-                           &driver, &error) != CUA_DRIVER_STATUS_OK ||
+  if (cua_driver_create_v1(NULL, 0, &driver, &error) !=
+          CUA_DRIVER_STATUS_OK ||
       driver == NULL) {
     return fail("driver creation failed", &error);
   }
@@ -145,7 +137,7 @@ int main(void) {
   cua_driver_operation_release_v1(&operation);
 
   atomic_store(&completion.done, 0);
-  completion.expected = config ? "authorization_required" : "\"default_apps\"";
+  completion.expected = "\"default_apps\"";
   if (cua_driver_default_apps_v1(driver, complete, &completion, &operation,
                                  &error) != CUA_DRIVER_STATUS_OK ||
       operation == NULL || !wait_for_completion(&completion) ||
@@ -154,7 +146,7 @@ int main(void) {
   }
   cua_driver_operation_release_v1(&operation);
   atomic_store(&completion.done, 0);
-  completion.expected = config ? "authorization_required" : "frontmost_window_id";
+  completion.expected = "frontmost_window_id";
   if (cua_driver_active_context_v1(driver, complete, &completion, &operation,
                                    &error) != CUA_DRIVER_STATUS_OK ||
       operation == NULL || !wait_for_completion(&completion) ||
@@ -163,7 +155,7 @@ int main(void) {
   }
   cua_driver_operation_release_v1(&operation);
   atomic_store(&completion.done, 0);
-  completion.expected = config ? "authorization_required" : "screen_locked";
+  completion.expected = "screen_locked";
   if (cua_driver_screen_lock_v1(driver, (const uint8_t *)empty_arguments,
                                 strlen(empty_arguments), complete, &completion,
                                 &operation, &error) != CUA_DRIVER_STATUS_OK ||
@@ -172,29 +164,6 @@ int main(void) {
     return fail("lock status callback failed", &error);
   }
   cua_driver_operation_release_v1(&operation);
-
-  const char *bound_options =
-      "{\"public_session\":\"abi-smoke\",\"policy\":\"{\\\"rules\\\":[]}\"}";
-  CuaDriverSessionHandle *session = NULL;
-  if (cua_driver_session_create_v1(driver, (const uint8_t *)bound_options,
-                                   strlen(bound_options), &session, &error) !=
-          CUA_DRIVER_STATUS_OK || !session) {
-    return fail("trusted session creation failed", &error);
-  }
-  atomic_store(&completion.done, 0);
-  completion.expected = "permission_denied";
-  const char *tool = "health_report";
-  if (cua_driver_session_invoke_v1(
-          session, (const uint8_t *)tool, strlen(tool),
-          (const uint8_t *)empty_arguments, strlen(empty_arguments), complete,
-          &completion, &operation, &error) != CUA_DRIVER_STATUS_OK ||
-      !operation || !wait_for_completion(&completion) ||
-      atomic_load(&completion.status) != CUA_DRIVER_STATUS_OK) {
-    return fail("trusted session ignored deny-all policy", &error);
-  }
-  cua_driver_operation_release_v1(&operation);
-  cua_driver_session_destroy_v1(&session);
-  if (session != NULL) return fail("trusted session retained", NULL);
 
   // A missing filter must never be converted into an unrestricted screenshot.
   atomic_store(&completion.done, 0);
@@ -211,8 +180,7 @@ int main(void) {
   // Keep the required .json suffix without relying on mkstemps or /tmp.
   char path[64];
   snprintf(path, sizeof(path), "cua-abi-%lu.json", (unsigned long)getpid());
-  const char policy[] = "{\"rules\":[{\"tool\":\"*\",\"decision\":\"allow\"}],"
-                        "\"excluded_apps\":{\"password_managers\":true}}";
+  const char policy[] = "{\"excluded_apps\":{\"password_managers\":true}}";
   int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
   if (fd < 0) {
     return fail("create temporary policy", NULL);

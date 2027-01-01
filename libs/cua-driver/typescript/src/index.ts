@@ -5,12 +5,9 @@
  * MCP client instead of importing a language MCP facade.
  */
 import {
-  AskReply,
   CuaDriver as NativeCuaDriver,
   type CuaDriverLike,
   type DriverOptions,
-  type DriverActivityObserver,
-  type PermissionUi as PermissionUI,
   SdkClientKind,
 } from "./native/cua_driver_sdk.js"
 import { createDriver } from "./daemon.js"
@@ -25,7 +22,6 @@ export type CreateOptions = Partial<DriverOptions> & { embedded?: boolean }
 const CuaDriver = NativeCuaDriver as typeof NativeCuaDriver & {
   create(options?: CreateOptions): CuaDriverLike
   connect(socketPath?: string): CuaDriverLike
-  createWithPermissionUi(ui?: PermissionUI, observer?: DriverActivityObserver): CuaDriverLike
 }
 type CuaDriver = NativeCuaDriver
 
@@ -42,22 +38,32 @@ NativeCuaDriver.create = (options?: CreateOptions) => {
     claudeCodeCompatibility,
   )
 }
-const createWithUI = NativeCuaDriver.createWithPermissionUi.bind(NativeCuaDriver)
-NativeCuaDriver.createWithPermissionUi = (ui, observer) =>
-  createWithUI(ui && {
-    async showPrompt(request, options) {
-      try {
-        return (await ui.showPrompt(request, options)) ?? new AskReply.Deny()
-      } catch {
-        return new AskReply.Deny()
-      }
-    },
-  }, observer, SdkClientKind.Typescript)
+NativeCuaDriver.createConfigured = (options) =>
+  NativeCuaDriver.createConfiguredWithClientKind(options, SdkClientKind.Typescript)
+NativeCuaDriver.createConfiguredWithAuthorizationHost = (options, host) =>
+  NativeCuaDriver.createConfiguredWithAuthorizationHostAndClientKind(
+    options,
+    host,
+    SdkClientKind.Typescript,
+  )
+NativeCuaDriver.createConfiguredWithActivityObserver = (options, observer) =>
+  NativeCuaDriver.createConfiguredWithActivityObserverAndClientKind(
+    options,
+    observer,
+    SdkClientKind.Typescript,
+  )
+NativeCuaDriver.createConfiguredWithHostIntegrations = (options, host, observer) =>
+  NativeCuaDriver.createConfiguredWithHostIntegrationsAndClientKind(
+    options,
+    host,
+    observer,
+    SdkClientKind.Typescript,
+  )
 NativeCuaDriver.createPrivateWorker = (options) =>
   NativeCuaDriver.createPrivateWorkerWithClientKind(options, SdkClientKind.Typescript)
 NativeCuaDriver.connect = (socketPath?: string) =>
   NativeCuaDriver.connectWithClientKind(socketPath, SdkClientKind.Typescript)
 
 export * from "./native/index.js"
-export { CuaDriver, type PermissionUI }
+export { CuaDriver }
 export { default } from "./native/index.js"

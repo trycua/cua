@@ -108,6 +108,11 @@ pub(crate) struct DirectTransport {
 
 impl DirectTransport {
     pub async fn open(driver: Arc<cua_driver_sdk::CuaDriver>) -> anyhow::Result<Self> {
+        // Direct stdio is an action endpoint just like `serve`; enforce the same
+        // admin lock, bounded-manifest approval/expiry, and legacy-approval
+        // consistency before the first request can be read.
+        cua_driver_core::restrictions::validate_startup_authorization()?;
+        cua_driver_core::policy::validate_configured_policy()?;
         Ok(Self::from_adapter(SdkAdapter::load(driver).await?))
     }
 
@@ -117,10 +122,7 @@ impl DirectTransport {
     }
 
     pub fn attach(sdk: Arc<SdkAdapter>, transport: &str) -> Self {
-        let session = format!("{transport}-control-{}", uuid::Uuid::new_v4());
-        if let Some(permissions) = sdk.driver().local_permissions() {
-            permissions.client(Some(&session));
-        }
+        let session = format!("{transport}-{}", uuid::Uuid::new_v4());
         Self { sdk, session }
     }
 

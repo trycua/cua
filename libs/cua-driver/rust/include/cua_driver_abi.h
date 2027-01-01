@@ -124,9 +124,9 @@ CUA_DRIVER_API void cua_driver_buffer_free_v1(CuaDriverBuffer *buffer);
 
 /**
  * Create an in-process driver. `options_json` is empty or a UTF-8 JSON object.
- * Supply either a JSON policy string in `policy` or a path in `policy_file`
- * to constrain every session. Invalid or unknown options return
- * INVALID_ARGUMENT and leave the handle null.
+ * Optional `policy_file` and `excluded_apps` narrow every session. Invalid
+ * configuration returns INVALID_ARGUMENT and leaves the handle null.
+ * It accepts an optional immutable `authorization` ceiling. Unknown fields fail closed.
  */
 CUA_DRIVER_API
 CuaDriverStatus cua_driver_create_v1(const uint8_t *options_json,

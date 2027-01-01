@@ -2076,14 +2076,14 @@ async fn recorded_click_session(
     state_budget: Option<StateCaptureBudget>,
 ) -> (Arc<crate::driver::Session<ClickOs>>, Value) {
     use crate::{command::Pixels, driver::Driver, os::Os, wire::Bound, wire::Operation};
-    let mut driver = Driver::new(os, crate::Policy::allow_all());
+    let mut driver = Driver::new(os, Default::default());
     for op in [Operation::Window, Operation::Click] {
         driver.services.describe(op.definition(ClickOs::PLATFORM));
         driver.services.operations.insert(op.name().into(), op);
     }
     let recorder = driver.services.recording.clone();
     recorder.observe_with(Arc::new(driver.os.clone()));
-    let session = Arc::new(driver).session(crate::Policy::allow_all());
+    let session = Arc::new(driver).session(Default::default());
     let read = session
         .invoke(
             "get_window_state",

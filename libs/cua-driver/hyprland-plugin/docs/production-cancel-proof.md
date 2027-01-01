@@ -27,7 +27,7 @@ Only ordinary Driver calls target the apps. The trace connection uses `HELLO`,
 grant, or cancellation protocol commands. An independent `primary-grab`
 fixture holds the foreground button at a parked position. This fixture is the
 primary-seat oracle, not an actuator for either app. Every Driver runtime,
-including the observer, uses the legacy unrestricted launch flag with
+including the observer, uses the existing unrestricted permission mode with
 explicit approval bypass through `production_mcp.py`. This harness creates no
 signer, grant, approval panel, or permission profile.
 

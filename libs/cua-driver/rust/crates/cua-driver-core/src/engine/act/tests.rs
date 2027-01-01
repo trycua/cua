@@ -638,7 +638,7 @@ async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
         let sent = format!("{step} [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (20.0, 20.0)]");
         assert!(steps(&desk).contains(&sent));
 
-        let session = with_tools(&desk, &[Operation::Drag]).session(crate::Policy::allow_all());
+        let session = with_tools(&desk, &[Operation::Drag]).session(Default::default());
         let result = session
             .invoke(
                 "drag",
@@ -1226,7 +1226,7 @@ async fn foreground_after_runs_inside_in_turn_not_on_a_tokio_worker() {
 }
 
 pub(crate) fn with_tools(desk: &TestOs, tools: &[Operation]) -> Arc<crate::Driver<TestOs>> {
-    let mut driver = crate::Driver::new(desk.clone(), crate::Policy::allow_all());
+    let mut driver = crate::Driver::new(desk.clone(), Default::default());
     for op in tools {
         driver.services.operations.insert(op.name().into(), *op);
         driver.services.describe(op.definition(TestOs::PLATFORM));
@@ -1257,191 +1257,12 @@ pub(crate) async fn button(
     .await;
     reply.is_error != Some(true)
 }
-
-#[tokio::test]
-async fn approved_app_rules_bind_the_resolved_recipient() {
-    let mut screen = Screen::default();
-    screen.executable = Some("/usr/bin/example-editor");
-    let desk = Fake::on(screen);
-    let driver = with_tools(&desk, &[Operation::Click, Operation::Launch]);
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("policy.yaml");
-    let policy = |exe| {
-        let doc = json!({
-            "version":3, "expires_after":"8h", "idle_timeout":"30m",
-            "allow":{"tools":["click","launch_app"]},
-            "resources":{
-                "apps":[{"executable":exe,"launch":true,"windows":"all","terminate":"driver_launched"}],
-                "desktop":{"display":false}
-            }
-        });
-        std::fs::write(&file, doc.to_string()).unwrap();
-        crate::Policy::from_file(&file).unwrap()
-    };
-    let session = driver.session(policy("/usr/bin/example-editor"));
-    let click = json!({"pid":4,"window_id":9,"x":2,"y":3});
-    let launch = json!({"launch_path":"/usr/bin/example-editor"});
-    for (tool, args) in [("launch_app", launch.clone()), ("click", click.clone())] {
-        let ok = call(&session, tool, args).await;
-        assert_ne!(ok.is_error, Some(true), "{ok:?}");
-    }
-    assert!(!steps(&desk).is_empty());
-    let fail = |reply: crate::protocol::ToolResult| {
-        assert_eq!(
-            reply.structured_content.as_ref().unwrap()["refusal"]["code"],
-            "permission_denied",
-            "{reply:?}"
-        );
-    };
-    for extra in [
-        json!({"bundle_id":"org.example.Other"}),
-        json!({"launch_path":"/other"}),
-        json!({"additional_arguments":["--other"]}),
-    ] {
-        let mut bad = launch.clone();
-        bad.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        fail(call(&session, "launch_app", bad).await);
-    }
-    session.set_policy(policy("/some/other/app"));
-    fail(call(&session, "click", click).await);
-    assert!(steps(&desk).is_empty());
-}
-
-#[tokio::test]
-async fn approved_paths_check_both_the_request_and_the_filesystem() {
-    let (_, driver) = monitor_desktop();
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let output = root.join("images");
-    std::fs::create_dir(&output).unwrap();
-    let file = root.join("policy.yaml");
-    let denied = output.join("private");
-    let files =
-        json!({"write":[{"dir":output,"recursive":true}],"read":[{"dir":output}],"deny":[denied]});
-    let bad = vec![
-        denied.clone(),
-        output.join("../escape.png"),
-        root.join("outside.png"),
-    ];
-    #[cfg(unix)]
-    let (files, bad) = {
-        use std::os::unix::fs::symlink;
-        let (mut files, mut bad) = (files, bad);
-        symlink(&root, output.join("link")).unwrap();
-        symlink(root.join("missing.png"), output.join("broken")).unwrap();
-        symlink(&output, root.join("alias")).unwrap();
-        files["deny"] = json!([root.join("alias/private")]);
-        bad.extend([output.join("link/escape.png"), output.join("broken")]);
-        (files, bad)
-    };
-    for alias in ["files", "paths"] {
-        let doc = json!({"version":3,"allow":["get_desktop_state", "clipboard_write"],
-            "resources":{"desktop":{"display":true},(alias):files,
-              "clipboard":{"system_clipboard":{"content_kind":["file_url"]}}}});
-        std::fs::write(&file, doc.to_string()).unwrap();
-        let policy = crate::Policy::from_file(&file).unwrap();
-        let session = driver.session(policy.clone());
-        let shot = |path: &std::path::Path| {
-            call(
-                &session,
-                "get_desktop_state",
-                json!({"screenshot_out_file":path}),
-            )
-        };
-        let path = output.join(format!("{alias}.png"));
-        let ok = shot(&path).await;
-        assert_ne!(ok.is_error, Some(true), "{ok:?}");
-        assert!(path.is_file());
-        let read = |file| policy.decision("clipboard_write", &json!({"file_path":file}));
-        assert_eq!(read(&path), crate::Decision::Allow);
-        assert_eq!(read(&file), crate::Decision::Deny);
-        for path in &bad {
-            let reply = shot(path).await;
-            assert_eq!(
-                reply.structured_content.as_ref().unwrap()["refusal"]["code"],
-                "permission_denied",
-                "{path:?}: {reply:?}"
-            );
-            assert!(!path.exists());
-        }
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn approval_cannot_follow_a_redirected_output_directory() {
-    use crate::driver::{AskReply, AskRequest, PermissionUI};
-    use std::{os::unix::fs::symlink, path::PathBuf};
-    struct Redirect(PathBuf);
-    #[async_trait::async_trait]
-    impl PermissionUI for Redirect {
-        async fn show_prompt(&self, _: AskRequest) -> AskReply {
-            std::fs::remove_dir(&self.0).unwrap();
-            symlink(self.0.parent().unwrap().parent().unwrap(), &self.0).unwrap();
-            AskReply::AllowFor { ttl_ms: 60_000 }
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let output = root.join("images");
-    let child = output.join("child");
-    std::fs::create_dir_all(&child).unwrap();
-    let doc = json!({"version":3, "ask":["get_desktop_state"],
-        "resources":{"desktop":{"display":true}, "files":{"write":[{"dir":output,"recursive":true}]}}});
-    let file = root.join("policy.json");
-    std::fs::write(&file, doc.to_string()).unwrap();
-    let (_, mut driver) = monitor_desktop();
-    Arc::get_mut(&mut driver).unwrap().services.ui = Some(Arc::new(Redirect(child.clone())));
-    let session = driver.session(crate::Policy::from_file(&file).unwrap());
-    let reply = call(
-        &session,
-        "get_desktop_state",
-        json!({"screenshot_out_file":child.join("redirected.png")}),
-    )
-    .await;
-    assert!(child.is_symlink());
-    assert_eq!(
-        reply.structured_content.unwrap()["refusal"]["code"],
-        "permission_denied"
-    );
-    assert!(!root.join("redirected.png").exists());
-}
-
-#[tokio::test]
-async fn denied_click_coordinates_take_precedence_over_missing_scope() {
-    let desk = os(Acts::default());
-    let policy = crate::Policy::parse(
-        r#"{"rules":[{"tool":"click","decision":"allow","constraints":{"x":{"max":1920}}}]}"#,
-    )
-    .unwrap();
-    let session = with_tools(&desk, &[Operation::Click]).session(policy);
-    let click = |x| call(&session, "click", json!({"x":x, "y":100}));
-
-    let denied = click(1921).await;
-    assert_eq!(denied.is_error, Some(true));
-    assert_eq!(
-        denied.structured_content.unwrap()["refusal"]["code"],
-        "permission_denied"
-    );
-    assert!(matches!(
-        &denied.content[0],
-        crate::protocol::Content::Text { text, .. } if text.starts_with("Permission denied:")
-    ));
-    assert_eq!(
-        click(1920).await.structured_content.unwrap()["code"],
-        "desktop_coordinate_scope_required"
-    );
-    assert!(steps(&desk).is_empty());
-}
-
 #[tokio::test]
 async fn a_hold_is_owned_until_matching_up_or_session_drop() {
     let desk = os(Acts::default());
     let driver = with_tools(&desk, &[Operation::Click]);
-    let first = driver.session(crate::Policy::allow_all());
-    let second = driver.session(crate::Policy::allow_all());
+    let first = driver.session(Default::default());
+    let second = driver.session(Default::default());
     assert!(button(&first, 2, "left", "down").await);
     assert!(!button(&second, 2, "left", "up").await);
     assert!(!button(&second, 2, "left", "down").await);
@@ -1460,8 +1281,8 @@ async fn a_failed_release_stays_owned_until_cleanup_retries_it() {
     use std::sync::atomic::Ordering;
     let desk = os(Acts::default());
     let driver = with_tools(&desk, &[Operation::Click]);
-    let first = driver.session(crate::Policy::allow_all());
-    let second = driver.session(crate::Policy::allow_all());
+    let first = driver.session(Default::default());
+    let second = driver.session(Default::default());
     assert!(button(&first, 2, "left", "down").await);
     desk.0
         .acts
@@ -1483,7 +1304,7 @@ async fn a_lost_press_reply_requires_an_up_even_if_immediate_release_fails() {
         ..Acts::default()
     });
     let driver = with_tools(&desk, &[Operation::Click]);
-    let first = driver.session(crate::Policy::allow_all());
+    let first = driver.session(Default::default());
     assert!(!button(&first, 2, "left", "down").await);
     assert_eq!(steps(&desk), ["down left", "up left"]);
     desk.0
@@ -1499,7 +1320,7 @@ async fn a_lost_press_reply_requires_an_up_even_if_immediate_release_fails() {
 async fn cleanup_retries_a_failed_release_before_returning_the_button() {
     let desk = TestOs::default();
     let driver = with_tools(&desk, &[Operation::Click]);
-    let session = driver.session(crate::Policy::allow_all());
+    let session = driver.session(Default::default());
     assert!(button(&session, 2, "right", "down").await);
     desk.0
         .acts
@@ -1507,21 +1328,13 @@ async fn cleanup_retries_a_failed_release_before_returning_the_button() {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     drop(session);
     assert_eq!(steps(&desk), ["down right", "up right"]);
-    assert!(
-        button(
-            &driver.session(crate::Policy::allow_all()),
-            2,
-            "right",
-            "down"
-        )
-        .await
-    );
+    assert!(button(&driver.session(Default::default()), 2, "right", "down").await);
 }
 
 #[tokio::test]
 async fn invalid_holds_send_no_input() {
     let desk = os(Acts::default());
-    let session = with_tools(&desk, &[Operation::Click]).session(crate::Policy::allow_all());
+    let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
     for (field, value) in [
         ("hold", json!("other")),
         ("count", json!(2)),
@@ -1553,7 +1366,7 @@ async fn modifiers_that_cannot_be_read_send_no_input() {
     };
     let desk = os(Acts::default());
     let tools = [Operation::PressKey, Operation::Click, Operation::Drag];
-    let session = with_tools(&desk, &tools).session(crate::Policy::allow_all());
+    let session = with_tools(&desk, &tools).session(Default::default());
     for (tool, field, base) in [
         ("press_key", "modifiers", key("w")),
         ("press_key", "modifiers", key("shift+w")),
@@ -1591,7 +1404,7 @@ async fn modifiers_that_cannot_be_read_send_no_input() {
 async fn a_modifier_nobody_knows_sends_no_input_and_an_alias_is_translated() {
     let desk = os(Acts::default());
     let tools = [Operation::PressKey, Operation::Click, Operation::Drag];
-    let session = with_tools(&desk, &tools).session(crate::Policy::allow_all());
+    let session = with_tools(&desk, &tools).session(Default::default());
     let held = |reply: &crate::protocol::ToolResult| match &reply.content[0] {
         crate::protocol::Content::Text { text, .. } => text.contains("super"),
         other => panic!("{other:?}"),
@@ -1650,7 +1463,7 @@ async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
                 Operation::PressKey,
             ],
         )
-        .session(crate::Policy::allow_all());
+        .session(Default::default());
         let mut read = json!({"region":{"x":2,"y":1,"width":4,"height":2},"max_image_dimension":2});
         let mut action = json!({});
         let tool = if desktop {
@@ -1809,8 +1622,8 @@ fn a_named_capture_rechecks_the_monitor_geometry_before_publishing() {
 #[tokio::test]
 async fn desktop_reads_bind_the_latest_image_per_session_and_display() {
     let (desk, driver) = monitor_desktop();
-    let a = driver.session(crate::Policy::allow_all());
-    let b = driver.session(crate::Policy::allow_all());
+    let a = driver.session(Default::default());
+    let b = driver.session(Default::default());
     let main = desktop_image(&a, json!({})).await;
     assert_eq!(main["display"], "primary");
     assert_eq!(main["screen_width"], 4);
@@ -1853,7 +1666,7 @@ async fn desktop_reads_bind_the_latest_image_per_session_and_display() {
 #[tokio::test]
 async fn desktop_actions_apply_the_selected_origin_once_including_drag_waypoints() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(crate::Policy::allow_all());
+    let session = driver.session(Default::default());
     for (display, start, trail) in [
         ("left", (-6., 1.), "drag behind [(-4.0, 2.0), (-2.0, 0.0)]"),
         ("above", (2., -3.), "drag behind [(4.0, -2.0), (6.0, -4.0)]"),
@@ -1894,7 +1707,7 @@ async fn desktop_actions_apply_the_selected_origin_once_including_drag_waypoints
 #[tokio::test]
 async fn unavailable_displays_and_cross_display_capture_ids_refuse_before_input() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(crate::Policy::allow_all());
+    let session = driver.session(Default::default());
     let mut click = json!({"target":{"kind":"desktop","display_id":"left"},"x":1,"y":1});
     for id in ["", "missing", "asleep"] {
         let read = call(&session, "get_desktop_state", json!({"display_id":id})).await;
@@ -1950,7 +1763,7 @@ async fn unavailable_displays_and_cross_display_capture_ids_refuse_before_input(
 #[tokio::test]
 async fn a_named_action_cannot_cross_an_output_boundary() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(crate::Policy::allow_all());
+    let session = driver.session(Default::default());
     let target = json!({"kind":"desktop","display_id":"left"});
     let img = desktop_image(
         &session,
@@ -1991,7 +1804,7 @@ async fn a_named_action_cannot_cross_an_output_boundary() {
 #[tokio::test]
 async fn composite_and_named_output_land_at_the_same_global_point() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(crate::Policy::allow_all());
+    let session = driver.session(Default::default());
     {
         let mut report = desk.0.displays.lock().unwrap();
         report.width = 16;
@@ -2031,7 +1844,7 @@ async fn composite_and_named_output_land_at_the_same_global_point() {
 #[tokio::test]
 async fn crops_of_a_negative_origin_capture_stay_local_until_input() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(crate::Policy::allow_all());
+    let session = driver.session(Default::default());
     let left = desktop_image(
         &session,
         json!({"display_id":"left","max_image_dimension":4}),
@@ -2063,7 +1876,7 @@ async fn crops_of_a_negative_origin_capture_stay_local_until_input() {
 #[tokio::test]
 async fn nested_regions_compose_and_invalid_regions_never_publish() {
     let session = with_tools(&TestOs::default(), &[Operation::Window, Operation::Click])
-        .session(crate::Policy::allow_all());
+        .session(Default::default());
     let mut read = json!({"pid":4,"window_id":9,"region":{"x":2,"y":0,"width":6,"height":4},"max_image_dimension":3});
     let fields = call(&session, "get_window_state", read.clone())
         .await

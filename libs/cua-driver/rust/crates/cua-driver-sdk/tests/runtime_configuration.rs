@@ -1,122 +1,90 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_sdk::{AskReply, AskRequest, CuaDriver, DriverError, PermissionUI};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use std::process::Command;
+
+use cua_driver_sdk::{
+    ConfiguredDriverOptions, CuaDriver, RuntimeAuthorizationOptions, SessionPermissionMode,
 };
-use tokio::sync::Notify;
 
-// Exercise the approval path without waiting for desktop or session-bus probes.
-const ASK: &str = r#"{"rules":[{"tool":"get_config","decision":"ask"}]}"#;
+const PROBE_ENV: &str = "CUA_DRIVER_SDK_CONFIGURATION_PROBE";
 
-#[derive(Clone, Default)]
-struct Host {
-    asked: Arc<AtomicUsize>,
-    entered: Arc<Notify>,
-    ready: Arc<Notify>,
-}
-
-#[async_trait::async_trait]
-impl PermissionUI for Host {
-    async fn show_prompt(&self, request: AskRequest) -> AskReply {
-        assert_eq!(request.tool, "get_config");
-        self.entered.notify_one();
-        match self.asked.fetch_add(1, Ordering::SeqCst) {
-            0 => self.ready.notified().await,
-            1 => return AskReply::AllowOnce,
-            2 => {}
-            _ => return AskReply::Deny,
-        }
-        AskReply::AllowFor { ttl_ms: 30_000 }
+fn options(allowed_modes: Vec<SessionPermissionMode>) -> ConfiguredDriverOptions {
+    ConfiguredDriverOptions {
+        authorization: RuntimeAuthorizationOptions {
+            allowed_modes,
+            compatibility_mode: SessionPermissionMode::Standard,
+            compatibility_capability_manifest_path: None,
+            unrestricted_acknowledged: true,
+            max_session_ttl_seconds: 60,
+            max_idle_ttl_seconds: 30,
+        },
     }
 }
 
-#[tokio::test]
-async fn changing_a_policy_during_an_ask_neither_executes_nor_caches_the_reply() {
-    let host = Host::default();
-    let driver =
-        CuaDriver::create_with_permission_ui(Some(Box::new(host.clone())), None, None).unwrap();
-    driver.set_policy(ASK.into()).await.unwrap();
-    let call = || driver.call_tool("get_config".into(), "{}".into());
-    let replace = async {
-        host.entered.notified().await;
-        driver.set_policy(ASK.into()).await.unwrap();
-        host.ready.notify_one();
+#[test]
+fn child_configuration_probe() {
+    let Ok(case) = std::env::var(PROBE_ENV) else {
+        return;
     };
-    let (stale, ()) = tokio::join!(call(), replace);
-    assert_eq!(
-        stale.unwrap().error_code.as_deref(),
-        Some("permission_denied")
-    );
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
-    assert!(!call().await.unwrap().is_error);
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
-    assert!(!call().await.unwrap().is_error);
-    assert!(!call().await.unwrap().is_error);
-    assert_eq!(host.asked.load(Ordering::SeqCst), 3);
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 1);
-    assert!(matches!(
-        driver.set_policy("{}".into()).await,
-        Err(DriverError::Configuration { .. })
-    ));
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 1);
-    driver.set_policy(ASK.into()).await.unwrap();
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
-    assert_eq!(
-        call().await.unwrap().error_code.as_deref(),
-        Some("authorization_required")
-    );
-    driver.shutdown().await.unwrap();
-}
+    let result = match case.as_str() {
+        "matching" | "conflicting_mode" => {
+            CuaDriver::create_configured(options(vec![SessionPermissionMode::Standard]))
+        }
+        "managed_disable" => CuaDriver::create_configured(options(vec![
+            SessionPermissionMode::Standard,
+            SessionPermissionMode::Unrestricted,
+        ])),
+        other => panic!("unknown probe case {other}"),
+    };
 
-#[tokio::test]
-async fn no_ui_fails_closed_and_managed_rules_survive_replacement() {
-    use cua_driver_sdk::DriverHostOptions;
-    let driver = CuaDriver::try_create_for_host(DriverHostOptions {
-        managed_floor: Some(cua_driver_core::Policy::parse(ASK).unwrap()),
-        ..DriverHostOptions::embedded()
-    })
-    .unwrap();
-    driver
-        .set_policy(r#"{"rules":[{"tool":"*","decision":"allow"}]}"#.into())
-        .await
-        .unwrap();
-    for (tool, code) in [
-        ("get_config", "authorization_required"),
-        ("list_windows", "permission_denied"),
-    ] {
-        let result = driver.call_tool(tool.into(), "{}".into()).await.unwrap();
-        assert_eq!(result.error_code.as_deref(), Some(code));
+    match case.as_str() {
+        "matching" => {
+            if let Err(error) = result {
+                panic!("matching environment was rejected: {error}");
+            }
+        }
+        "conflicting_mode" | "managed_disable" => {
+            assert!(result.is_err(), "contradictory environment was accepted")
+        }
+        _ => unreachable!(),
     }
 }
 
-#[tokio::test]
-async fn idle_deadline_clears_timed_approval_before_status_or_reuse() {
-    let host = Host::default();
-    host.asked.store(2, Ordering::SeqCst);
-    let driver = CuaDriver::create_with_permission_ui(Some(Box::new(host)), None, None).unwrap();
-    driver
-        .set_policy(r#"{"idle_timeout":1,"rules":[{"tool":"get_config","decision":"ask"}]}"#.into())
-        .await
-        .unwrap();
-    let call = || driver.call_tool("get_config".into(), "{}".into());
-    assert!(!call().await.unwrap().is_error);
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 1);
-    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
-    assert_eq!(
-        call().await.unwrap().error_code.as_deref(),
-        Some("authorization_required")
+fn run_probe(case: &str, environment: &[(&str, &str)]) {
+    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+    command
+        .args(["--exact", "child_configuration_probe", "--nocapture"])
+        .env(PROBE_ENV, case)
+        .env_remove("CUA_DRIVER_PERMISSION_MODE")
+        .env_remove("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS")
+        .env_remove("CUA_DRIVER_DISABLE_UNRESTRICTED")
+        .env_remove("CUA_DRIVER_CAPABILITY_MANIFEST_FILE")
+        .env_remove("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED");
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    let output = command.output().expect("run configuration probe");
+    assert!(
+        output.status.success(),
+        "configuration probe {case} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
-    driver.shutdown().await.unwrap();
-    assert!(matches!(
-        driver.set_policy(ASK.into()).await,
-        Err(DriverError::Shutdown)
-    ));
-    assert!(matches!(
-        driver.daemon_status().await,
-        Err(DriverError::Shutdown)
-    ));
+}
+
+#[test]
+fn explicit_runtime_configuration_rejects_contradictory_environment() {
+    run_probe("matching", &[("CUA_DRIVER_PERMISSION_MODE", "standard")]);
+    run_probe(
+        "conflicting_mode",
+        &[
+            ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
+            ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
+        ],
+    );
+    run_probe(
+        "managed_disable",
+        &[("CUA_DRIVER_DISABLE_UNRESTRICTED", "1")],
+    );
 }

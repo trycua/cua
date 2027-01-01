@@ -1081,7 +1081,14 @@ def main():
     driver = str(Path(options.driver).resolve())
     socket = r"\\.\pipe\cua-driver-live-smoke" if WINDOWS else str(out / "d.sock")
     env = dict(os.environ)
-    env["CUA_DRIVER_RS_TELEMETRY_ENABLED"] = "false"
+    env.update(
+        {
+            "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
+            # Disposable CI desktop: no interactive approvals.
+            "CUA_DRIVER_PERMISSION_MODE": "unrestricted",
+            "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS": "1",
+        }
+    )
     daemon_log = open(out / "daemon.log", "w", encoding="utf-8")
     mcp_log = open(out / "mcp.log", "w", encoding="utf-8")
     fixture_log = open(out / "fixture.log", "w", encoding="utf-8")

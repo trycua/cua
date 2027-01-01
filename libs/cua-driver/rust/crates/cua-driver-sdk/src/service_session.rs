@@ -253,7 +253,7 @@ impl Drop for ServiceSessionClient {
 }
 
 /// Send one request and read its reply line within `reply_deadline`.
-pub(super) fn exchange(
+fn exchange(
     client: &mut LocalIpcClient,
     request: &DaemonRequest,
     reply_deadline: Duration,
@@ -264,14 +264,14 @@ pub(super) fn exchange(
 }
 
 /// Why `exchange` for `what` got no reply.
-pub(super) fn describe(error: ExchangeError, what: &str, reply_deadline: Duration) -> String {
+fn describe(error: ExchangeError, what: &str, reply_deadline: Duration) -> String {
     match error {
         ExchangeError::Write(error) => format!("write {what}: {error}"),
         ExchangeError::Read(error) => format!("read reply to {what}: {error}"),
         ExchangeError::TimedOut { .. } => {
             format!("timed out after {reply_deadline:?} waiting for the reply to {what}")
         }
-        ExchangeError::Closed => format!("service closed the connection during {what}"),
+        ExchangeError::Closed => format!("trusted service closed the connection during {what}"),
     }
 }
 
@@ -287,7 +287,7 @@ fn connect(socket_path: &str) -> Result<LocalIpcClient, DriverError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::TrustedSessionOptions;
+    use crate::{SessionPermissionMode, TrustedSessionOptions};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
@@ -439,7 +439,10 @@ mod tests {
             socket.to_string_lossy().into_owned(),
             TrustedSessionOptions {
                 public_session: "resume-test".into(),
-                policy: None,
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             },
             DaemonClientKind::Unknown,
         )

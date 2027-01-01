@@ -19,7 +19,6 @@ path = "src/bin/cua_launch_helper.rs"
 tempfile = "3"
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_yaml_ng = { workspace = true }
 # raw_value: a release catalog is signed over its payload text as sent.
 serde_json = { workspace = true, features = ["raw_value"] }
 clap = { version = "4.6", features = ["derive"] }
@@ -109,6 +108,7 @@ cua-driver-testkit = { path = "../cua-driver-testkit" }
 jsonschema = { version = "0.46", default-features = false }
 tokio = { workspace = true, features = ["full"] }
 base64 = { workspace = true }
+serde_yaml_ng = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Private session and accessibility buses for the AT-SPI listener tests: the

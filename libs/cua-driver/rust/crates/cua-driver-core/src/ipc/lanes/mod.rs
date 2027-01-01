@@ -303,7 +303,7 @@ pub async fn acknowledge(
     let mut fields = json!({
         "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
     });
-    let documents = crate::policy::exclusion_documents().map_err(anyhow::Error::msg)?;
+    let documents = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
     if !documents.is_empty() {
         fields["exclusion_documents"] = json!(documents);
     }
@@ -404,7 +404,7 @@ impl Client {
             result["version"] == VERSION,
             "the running daemon speaks another protocol version. Stop it with `cua-driver stop` and retry"
         );
-        let required = crate::policy::exclusion_documents().map_err(anyhow::Error::msg)?;
+        let required = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
         require_exclusions(&required, &result)?;
         let session: WindowSessionId = serde_json::from_value(result["session"].clone())?;
         ensure!(!session.0.is_empty(), "missing session id");

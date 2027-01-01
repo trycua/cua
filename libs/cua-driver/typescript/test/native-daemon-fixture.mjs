@@ -12,9 +12,8 @@ const server = net.createServer((connection) => {
     const newline = buffer.indexOf("\n")
     if (newline < 0) return
     const request = JSON.parse(buffer.slice(0, newline))
-    buffer = buffer.slice(newline + 1)
     if (request.method === "metadata") {
-      connection.write(
+      connection.end(
         `${JSON.stringify({
           ok: true,
           result: {
@@ -65,7 +64,7 @@ const server = net.createServer((connection) => {
       isError = true
       structuredContent = { code: request.args.element_token === "stale-token" ? "stale_element_token" : "element_target_mismatch" }
     }
-    connection.write(
+    connection.end(
       `${JSON.stringify({
         ok: true,
         result: {

@@ -53,6 +53,27 @@ def test_one_time_codes_and_links_that_grant_access_are_hidden():
     )
     assert "S3CR" not in f"{code} {code!r}"
     assert "pc_1" in str(code) and code.code == "S3CR-ET00-0000"
+    share = cua.Share(
+        id="share-1",
+        url="https://cua.sh/s/S3CR",
+        name="demo",
+        access=cua.ShareAccess.PUBLIC,
+        kind="port",
+        target="port 3000",
+        owner="acct",
+        created_at_unix=1,
+        expires_at_unix=2,
+        notices=[],
+        tcp_connect_with=None,
+        tcp_address=None,
+        route=None,
+        route_line=None,
+        allow=[],
+        waiting=None,
+        waiting_text=None,
+    )
+    assert "S3CR" not in f"{share} {share!r}"
+    assert "share-1" in str(share) and share.url == "https://cua.sh/s/S3CR"
     for shown in (
         cua.ViewerLink(url="https://v/?t=S3CR", expires_at_unix=1),
         cua.PublicUrl(id="1", url="https://S3CR.x", expires_at_unix=1, service="web", provider_details={}),

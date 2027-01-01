@@ -134,6 +134,11 @@ extension SandboxCreateOptions: CustomStringConvertible, CustomDebugStringConver
     public var debugDescription: String { description }
 }
 
+extension Share: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { redacted(self, ["url"]) }
+    public var debugDescription: String { description }
+}
+
 extension SpaceAgentOptions: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String { redacted(self, ["env"]) }
     public var debugDescription: String { description }

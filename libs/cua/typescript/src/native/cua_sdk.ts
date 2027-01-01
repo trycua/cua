@@ -42,6 +42,7 @@ const uniffiSecretFields = {
     "RegistrySecret.Basic": ["password"],
     "SandboxCreateOptions": ["token", "env"],
     "ServiceEndpoint": ["headers"],
+    "Share": ["url"],
     "SpaceAgentOptions": ["env"],
     "SpaceCreateOptions": ["env"],
     "SpaceServiceDef": ["env"],
@@ -18791,7 +18792,8 @@ export const Share = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<Share, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<Share, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("Share", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -18804,7 +18806,7 @@ const FfiConverterTypeShare = (() => {
     type TypeName = Share;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("Share", {
                 id: FfiConverterString.read(from),
                 url: FfiConverterString.read(from),
                 name: FfiConverterOptionalString.read(from),
@@ -18822,7 +18824,7 @@ const FfiConverterTypeShare = (() => {
                 allow: FfiConverterSequenceString.read(from),
                 waiting: FfiConverterOptionalString.read(from),
                 waitingText: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.id, into);

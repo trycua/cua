@@ -30,6 +30,7 @@ export const SECRET_FIELDS = {
   "RegistrySecret.Basic": ["password"],
   "SandboxCreateOptions": ["token", "env"],
   "ServiceEndpoint": ["headers"],
+  "Share": ["url"],
   "SpaceAgentOptions": ["env"],
   "SpaceCreateOptions": ["env"],
   "SpaceServiceDef": ["env"],

@@ -22,7 +22,7 @@ import { useStorageAccount } from "../account-storage";
 import { allowListAll, allowMachine, grantsFor, homeGrantsArg } from "./grants";
 import { isHomeSpaceId } from "./home-space";
 import { abilityOfAction } from "./prompt";
-import { covered, type AbilityRequest } from "./requests";
+import { covered, namedMachine, type AbilityRequest } from "./requests";
 
 type ApprovalItem = Extract<ThreadItem, { type: "approval" }>;
 
@@ -40,8 +40,8 @@ function requestOf(item: ApprovalItem, roster: Pick<Roster, "agents">): { req: A
 
 /** The machine a request names (by name or id in the agent's words), among the person's machines. */
 function machineFor(req: AbilityRequest, machines: ReadonlyMap<string, string>): [string, string] | null {
-  const named = req.detail.toLowerCase();
-  return [...machines].find(([id, n]) => named.includes(n.toLowerCase()) || named.includes(id.toLowerCase())) ?? null;
+  const m = namedMachine(req.detail, machines);
+  return m ? [m.id, m.name] : null;
 }
 
 /**

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.36](https://github.com/trycua/cua/compare/cua-sdk-v0.36.35...cua-sdk-v0.36.36) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** keep a stopped gateway from writing over the next one's state ([#11894](https://github.com/trycua/cua/issues/11894)) ([5cbca82](https://github.com/trycua/cua/commit/5cbca82ad721b820995599086e1a6300d4b34623))
+* **cua-compat:** keep PATH and give WORKDIR its owner in Daytona builds ([#11899](https://github.com/trycua/cua/issues/11899)) ([7ac8eb2](https://github.com/trycua/cua/commit/7ac8eb213173ebc030730dd72b288a0822ac8780))
+
 ## [0.36.35](https://github.com/trycua/cua/compare/cua-sdk-v0.36.34...cua-sdk-v0.36.35) (2027-01-01)
 
 

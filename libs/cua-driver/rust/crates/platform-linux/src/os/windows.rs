@@ -61,7 +61,7 @@ pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{test_env, wayland::ENABLE_WAYLAND_ENV, wayland_display::IpcCompositor};
     use cua_driver_core::wire::Operation;
@@ -106,7 +106,7 @@ mod tests {
     }
 
     /// Run each layout with its own pinned compositor and display socket.
-    fn session(
+    pub(in crate::os) fn session(
         test: &str,
         backend: IpcCompositor,
         cases: &[&str],
@@ -210,7 +210,7 @@ mod tests {
 
     /// Hyprland sends a command per socket, Umbriel a JSON line. Attestation
     /// probes close the connection without sending a command.
-    fn serve_queries(
+    pub(in crate::os) fn serve_queries(
         ipc: UnixListener,
         replies: [(&'static str, Value); 2],
     ) -> mpsc::Receiver<String> {

@@ -8,15 +8,29 @@ use crate::{
     input::delivery::{BackgroundUnavailable, DeliveryMode},
     os::element::{checked_local_center, element_local_center, element_screen_center},
     wayland::{
-        compositor, element_pointer_gap, is_inject_mode, window_local_to_output_with_frame,
-        AimedPoint,
+        compositor, element_pointer_gap, is_inject_mode, owner_window_with_origin,
+        window_local_to_output_with_frame, AimedPoint,
     },
 };
-use anyhow::{Error, Result};
+use anyhow::{Context as _, Error, Result};
 use cua_driver_core::{
     desktop_state::spawn_blocking,
     os::{Refusal, RefusalCode},
 };
+
+type Point = (f64, f64);
+
+pub(super) fn place_seat(
+    pid: u32,
+    xid: u64,
+    token: &TokenElement,
+) -> Result<(Point, Point, Option<Point>)> {
+    let (cx, cy) = element_screen_center(pid, token, Some(xid))?;
+    let (window, frame) =
+        owner_window_with_origin(xid)?.context("no compositor window geometry")?;
+    let relative = |(x, y)| (cx - f64::from(x), cy - f64::from(y));
+    Ok((relative(window), (cx, cy), frame.map(relative)))
+}
 
 type PlacedPoint = ((f64, f64), Option<AimedPoint>, Option<(i32, i32)>);
 

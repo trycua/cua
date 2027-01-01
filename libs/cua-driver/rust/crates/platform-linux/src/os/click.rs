@@ -406,17 +406,26 @@ impl Native {
         if aim.seat.is_none() {
             reach::admit_chromium(pid, delivery)?;
         }
-        if aim.seat.is_some() || !is_wayland() {
+        if !is_wayland() {
             return Ok(Attempt::Fallback);
         }
-        reach::admit_wayland_focus(delivery, true)?;
-        let (local, output, frame_point) =
-            wayland::place(pid, xid, (**token).clone(), delivery).await?;
-        act.aim.output = output;
-        if let Some(output) = output {
-            act.aim.screen = Some((f64::from(output.point.0), f64::from(output.point.1)));
-            act.aim.reported_screen = frame_point.map(|(x, y)| (f64::from(x), f64::from(y)));
-        }
+        let token = (**token).clone();
+        let local = if aim.seat.is_some() {
+            let (local, screen, reported) =
+                worked(spawn_blocking(move || wayland::place_seat(pid, xid, &token)).await)?;
+            act.aim.screen = Some(screen);
+            act.aim.reported_screen = reported;
+            local
+        } else {
+            reach::admit_wayland_focus(delivery, true)?;
+            let (local, output, frame_point) = wayland::place(pid, xid, token, delivery).await?;
+            act.aim.output = output;
+            if let Some(output) = output {
+                act.aim.screen = Some((f64::from(output.point.0), f64::from(output.point.1)));
+                act.aim.reported_screen = frame_point.map(|(x, y)| (f64::from(x), f64::from(y)));
+            }
+            local
+        };
         act.aim.target = Target::Pixel {
             local,
             accessible_only: false,

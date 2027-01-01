@@ -315,3 +315,149 @@ fn the_nested_compositor_clicks_elements_over_its_control_socket() {
     assert!(sent.lock().unwrap().is_empty());
     assert!(pointer_use(&display).is_none());
 }
+
+#[tokio::test]
+async fn seat_element_fallback_reports_the_frame_point_and_sends_the_local_point() {
+    use super::super::{
+        element::Way, Act, Aim, Attempt, Click, DeliveryRoute, Input, Native, Press, State, Target,
+    };
+    use crate::{
+        os::windows::tests::{serve_queries, session},
+        wayland_display::IpcCompositor,
+    };
+    use cua_driver_core::{command::Call, element_token::ResolvedElement};
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let test = "os::click::wayland::tests::seat_element_fallback_reports_the_frame_point_and_sends_the_local_point";
+    let Some((_display, ipc, case)) =
+        session(test, IpcCompositor::Hyprland, &["foreground", "background"])
+    else {
+        return;
+    };
+    let pid = std::process::id();
+    let (route, delivery, target, ack) = if case == "foreground" {
+        (
+            DeliveryRoute::Foreground,
+            DeliveryMode::Foreground,
+            "FOREGROUND_TARGET",
+            "primary_foreground",
+        )
+    } else {
+        (
+            DeliveryRoute::Background,
+            DeliveryMode::BackgroundStrict,
+            "TARGET",
+            "synthetic_events",
+        )
+    };
+    let monitors = json!([{
+        "activeWorkspace": {"id": 1}, "specialWorkspace": {},
+        "name": "DP-2", "x": 1920, "y": -730, "width": 2560, "height": 1440,
+        "scale": 1.0, "transform": 0
+    }]);
+    let clients = json!([{
+        "address": format!("0x{TARGET:x}"), "pid": pid, "title": "Editor", "xwayland": false,
+        "mapped": true, "hidden": false, "workspace": {"id": 1},
+        "class": "app", "at": [2020, -670], "size": [300, 200]
+    }]);
+    let queries = serve_queries(ipc, [("j/monitors", monitors), ("j/clients", clients)]);
+    let listener = Socket::new(Domain::UNIX, Type::from(libc::SOCK_SEQPACKET), None).unwrap();
+    listener
+        .bind(&SockAddr::unix(runtime("hypr/test/cua-input-v3.sock")).unwrap())
+        .unwrap();
+    listener.listen(1).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reply = |expected: &str, response: Value| {
+            let mut buf = [0; 2048];
+            let count = peer.read(&mut buf).unwrap();
+            assert_eq!(std::str::from_utf8(&buf[..count]).unwrap(), expected);
+            peer.send(response.to_string().as_bytes()).unwrap();
+        };
+        let token = "0123456789abcdef0123456789abcdef";
+        reply(
+            "HELLO",
+            json!({"ok":true,"protocol":3,"epoch":token,"foreground_target":true}),
+        );
+        reply("CLAIM", json!({"ok":true,"lane":0}));
+        let bind = format!("{target} {pid} {TARGET:x} 1");
+        reply(
+            &bind,
+            json!({"ok":true,"route":ack,"target":token,"revision":1,"width":300,"height":200}),
+        );
+        reply(
+            &format!("CLICK 1 {token} 1 10 20 273 1"),
+            json!({"ok":true,"effect":"unverifiable","route":ack}),
+        );
+        reply(
+            &bind,
+            json!({"ok":false,"code":"stale_geometry","detail":"moved"}),
+        );
+    });
+    let (_wire, id, _lease) = crate::wayland::admitted_worker().await;
+    let native = Native {
+        state: State::new(),
+    };
+    for refused in [false, true] {
+        let mut call = Call::parse(&json!({"session":id}));
+        call.delivery = delivery;
+        let action = Click {
+            hold: None,
+            button: "right".into(),
+            count: 1,
+            modifiers: vec![],
+            action: "click".into(),
+            debug_image_out: None,
+            recorded: None,
+        };
+        let aim = Aim {
+            xid: TARGET,
+            press: Press::of(&action),
+            seat: Some(route),
+            screen: None,
+            reported_screen: None,
+            target: Target::Element {
+                token: Box::new(element((2025, -655, 10, 10))),
+                way: Way::Press { redirected: None },
+            },
+            output: None,
+        };
+        let input = Input {
+            call,
+            action,
+            desktop: false,
+            pid,
+            window_id: Some(TARGET),
+            element: ResolvedElement::None,
+            point: None,
+        };
+        let mut act = Act { input, aim };
+        assert!(matches!(
+            native.control_press(&mut act).await.unwrap(),
+            Attempt::Fallback
+        ));
+        assert_eq!(act.aim.screen, Some((2030.0, -650.0)));
+        let listing = ["j/monitors", "j/clients"];
+        assert_eq!(queries.try_iter().collect::<Vec<_>>(), listing);
+        let sent = native.bg_pointer(act).await;
+        // Background admission independently checks the exact native client.
+        let expected = if route == DeliveryRoute::Background {
+            &listing[..]
+        } else {
+            &[]
+        };
+        assert_eq!(queries.try_iter().collect::<Vec<_>>(), expected);
+        if refused {
+            let refusal = sent.unwrap_err();
+            let fault = refusal.fault().unwrap();
+            assert_eq!(fault.reason, Some("stale_geometry"));
+            let at = fault.at.unwrap();
+            assert_eq!(at.window, (10, 20));
+            assert_eq!(at.screen, Some((110, 80)));
+        } else {
+            assert_eq!(sent.unwrap().screen, Some((110.0, 80.0)));
+        }
+    }
+    server.join().unwrap();
+}

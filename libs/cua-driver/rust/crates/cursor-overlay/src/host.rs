@@ -623,7 +623,8 @@ impl HostThread {
         if activity == Activity::Animating {
             return Ok(Some(FRAME.saturating_sub(started.elapsed())));
         }
-        let fade = next_fade.map(Duration::from_secs_f64);
+        // A fade further off than a `Duration` can hold never comes: park.
+        let fade = next_fade.and_then(|secs| Duration::try_from_secs_f64(secs).ok());
         if showing && self.restacks > 0 {
             self.restacks -= 1;
             return Ok(Some(fade.map_or(RESTACK_AFTER, |at| at.min(RESTACK_AFTER))));
@@ -880,6 +881,25 @@ mod tests {
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(screen.frames(), rested, "an idle overlay paints no frame");
         assert_eq!(host.frames() as usize, rested);
+    }
+
+    #[test]
+    fn an_idle_time_too_long_for_a_timer_keeps_the_overlay_drawing() {
+        for idle_hide_ms in [1e30, f64::MAX, f64::INFINITY] {
+            let (host, screen) = running(CursorConfig {
+                idle_hide_ms,
+                ..CursorConfig::default()
+            });
+            for x in [10.0, 90.0] {
+                assert!(host.send("long-idle", SnapTo { x, y: 10.0 }));
+                assert!(
+                    eventually(|| screen.last().first().is_some_and(|t| t.pose.at.0 == x)),
+                    "no frame at {x} with {idle_hide_ms} ms"
+                );
+                // Let the host schedule its next frame before the next command.
+                std::thread::sleep(FRAME * 3);
+            }
+        }
     }
 
     #[test]

@@ -72,6 +72,77 @@ fn channel_cli_fails_closed_on_invalid_saved_state() {
     assert!(stderr.contains("channel set stable"), "{stderr}");
 }
 
+/// The installers keep `release-channel` in `~/.cua-driver` and ignore an empty
+/// `CUA_DRIVER_RS_HOME`. The CLI must use that file wherever it runs from.
+#[test]
+fn channel_cli_ignores_an_empty_driver_home_as_the_installers_do() {
+    let user = tempfile::tempdir().expect("user home");
+    // Only the other platform reads this one.
+    let unused = tempfile::tempdir().expect("unused home");
+    let cwd = tempfile::tempdir().expect("working directory");
+    let (home, profile) = if cfg!(windows) {
+        (unused.path(), user.path())
+    } else {
+        (user.path(), unused.path())
+    };
+    let run = |args: &[&str]| -> serde_json::Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+            .args(args)
+            .current_dir(cwd.path())
+            .env("CUA_DRIVER_RS_HOME", "")
+            .env("HOME", home)
+            .env("USERPROFILE", profile)
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .output()
+            .expect("run cua-driver");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        serde_json::from_slice(&output.stdout).expect("channel json")
+    };
+    let installed = user.path().join(".cua-driver").join("release-channel");
+    let stray = cwd.path().join("release-channel");
+
+    let changed = run(&["channel", "set", "nightly", "--json"]);
+    assert_eq!(changed["selected_channel"], "nightly");
+    assert!(
+        !stray.exists(),
+        "the channel was saved in the working directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&installed).expect("saved preference"),
+        "nightly\n"
+    );
+
+    // A file of that name in the working directory is not the preference.
+    std::fs::write(&stray, "stable\n").expect("stray file");
+    let status = run(&["channel", "status", "--json"]);
+    assert_eq!(status["selected_channel"], "nightly");
+}
+
+/// On Windows the installer uses `USERPROFILE` even when a shell sets `HOME`.
+#[cfg(windows)]
+#[test]
+fn channel_cli_reads_the_channel_the_windows_installer_saved() {
+    let home = tempfile::tempdir().expect("shell home");
+    let profile = tempfile::tempdir().expect("user profile");
+    let package_home = profile.path().join(".cua-driver");
+    std::fs::create_dir(&package_home).expect("package home");
+    std::fs::write(package_home.join("release-channel"), "nightly\n").expect("installed channel");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .args(["channel", "status", "--json"])
+        .env_remove("CUA_DRIVER_RS_HOME")
+        .env("HOME", home.path())
+        .env("USERPROFILE", profile.path())
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .output()
+        .expect("run cua-driver");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status json");
+    assert_eq!(status["selected_channel"], "nightly");
+}
+
 #[cfg(target_os = "linux")]
 mod pacman {
     use super::*;

@@ -1665,6 +1665,48 @@ fn redact_values_never_reach_turn_files() {
     turn_files_contain_no_secret(root.path(), &secrets);
 }
 
+/// The action.json of a `set_value` turn recorded with `secret` in `redact_values`.
+fn recorded_set_value(secret: &str, value: Value, result: &str) -> Value {
+    let root = tempfile::tempdir().unwrap();
+    let session = RecordingSession::new();
+    session.inner.lock().unwrap().recorder = Recorder::Live(Live {
+        redactions: Redactions::new([secret.to_owned()]),
+        ..live_at(root.path())
+    });
+    let args = serde_json::json!({"pid": 7, "value": value});
+    let turn = session
+        .begin_private_turn("set_value", &args, now_ms(), RecordingCaller::default())
+        .unwrap();
+    session.finish_turn(turn, result);
+    let action = std::fs::read(root.path().join("turn-00001/action.json")).unwrap();
+    serde_json::from_slice(&action).unwrap()
+}
+
+#[test]
+fn a_secret_sent_as_a_number_is_redacted() {
+    let action = recorded_set_value("482913", serde_json::json!(482913), "");
+    assert_eq!(action["arguments"]["value"], REDACTED);
+    assert_eq!(action["redacted"], true);
+    assert_eq!(action["arguments"]["pid"], 7);
+
+    // The renderer reads the timings, so a digit in a secret must not hit them.
+    let action = recorded_set_value("0", serde_json::json!(10), "");
+    assert_eq!(action["arguments"]["value"], "1[redacted]");
+    assert!(action["t_ms_from_session_start"].is_number(), "{action}");
+}
+
+#[test]
+fn a_secret_echoed_in_quotes_is_redacted() {
+    // Refusals and read-backs quote the value, which escapes it.
+    let secret = "pa\"ss\\word";
+    let result = format!("the edit control reads {secret:?} after the write");
+    let action = recorded_set_value(secret, serde_json::json!(secret), &result);
+    assert_eq!(
+        action["result_summary"],
+        "the edit control reads \"[redacted]\" after the write"
+    );
+}
+
 #[test]
 fn redactions_replace_longest_value_first_and_ignore_empty() {
     let redactions = Redactions::new(["abc".to_owned(), "abcdef".to_owned(), String::new()]);

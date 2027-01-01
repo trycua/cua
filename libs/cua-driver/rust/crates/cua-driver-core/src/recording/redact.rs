@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Secret values given to `start_recording` that must never reach the
 /// recording's files. They live only in memory for the recording's lifetime
@@ -18,9 +18,19 @@ pub struct Redactions(Arc<Vec<String>>);
 /// Placeholder written in place of a redacted value.
 pub const REDACTED: &str = "[redacted]";
 
+/// The inside of a quoted string. Messages quote the values they name, so one
+/// with a quote, a backslash or a line break can also appear escaped.
+fn quoted(literal: &str) -> String {
+    literal[1..literal.len() - 1].to_owned()
+}
+
 impl Redactions {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
-        let mut values: Vec<String> = values.into_iter().filter(|v| !v.is_empty()).collect();
+        let mut values: Vec<String> = values
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .flat_map(|v| [quoted(&format!("{v:?}")), quoted(&json!(v).to_string()), v])
+            .collect();
         // Longest first, so a value that contains another is replaced whole.
         values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         values.dedup();
@@ -101,6 +111,28 @@ impl Redactions {
                 hit
             }
             _ => false,
+        }
+    }
+
+    /// Like [`Self::scrub_json`], but numbers too: `set_value` takes a PIN as
+    /// either. Numbers the recorder adds itself, such as timings, must stay.
+    pub(super) fn scrub_arguments(&self, arguments: &mut Value) -> bool {
+        self.spell_out_numbers(arguments);
+        self.scrub_json(arguments)
+    }
+
+    /// Turn each number that holds a secret into the string it reads as.
+    fn spell_out_numbers(&self, value: &mut Value) {
+        match value {
+            Value::Number(number) => {
+                let text = number.to_string();
+                if self.0.iter().any(|secret| text.contains(secret.as_str())) {
+                    *value = Value::String(text);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.spell_out_numbers(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.spell_out_numbers(v)),
+            _ => {}
         }
     }
 

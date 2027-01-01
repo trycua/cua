@@ -31,6 +31,7 @@ import { Input } from "@/components/ui/input";
 import { Menu } from "@/components/ui/menu";
 import { Segmented } from "@/components/ui/segmented";
 import { Select } from "@/components/ui/select";
+import { toastError } from "@/components/ui/toast";
 import { UpgradeCard } from "@/components/upgrade-card";
 import { t as tr, useT } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -642,7 +643,7 @@ function Footer({
           }
           items={[
             { label: t("computers.add.new_code"), onSelect: pairing.renew },
-            { label: t("computers.add.revoke"), onSelect: () => void pairing.revoke().catch(() => {}) },
+            { label: t("computers.add.revoke"), onSelect: () => void pairing.revoke().catch(toastError(t("computers.add.revoke_failed"), "revoke-code")) },
             { label: t("computers.add.set_up_by_hand"), onSelect: onByHand },
           ]}
         />

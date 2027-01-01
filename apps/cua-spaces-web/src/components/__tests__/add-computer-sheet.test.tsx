@@ -10,6 +10,7 @@ import { createDemoAdapter, type DemoOptions } from "@/bridge/adapters/demo";
 import { unavailableCore } from "@/bridge/core";
 import type { PairingCode } from "@/bridge/contracts/devices";
 import { AddComputerSheet, agentPrompt, type AddView } from "@/components/add-computer-sheet";
+import { ToastProvider } from "@/components/ui/toast";
 
 afterEach(() => {
   cleanup();
@@ -303,6 +304,40 @@ describe("Add a machine: states", () => {
     fireEvent.click(document.querySelector("[data-pairing-renew]")!);
     await waitFor(() => expect(phase()).toBe("ready"));
     expect(calls.filter((c) => c === "devices.createPairingCode")).toHaveLength(2);
+  });
+
+  it("says so when the code could not be revoked, keeps it shown as working, and revokes it on another try", async () => {
+    let refuse = true;
+    const { adapter, calls } = host({}, (base) => ({
+      ...neverUsed(base),
+      "devices.revokePairingCode": (args) =>
+        refuse ? Promise.reject(new Error("the relay did not answer")) : base.call("devices.revokePairingCode", args as { id: string }),
+    }));
+    render(
+      <ToastProvider>
+        <BridgeProvider adapter={adapter} core={unavailableCore("test: no core")}>
+          <Harness />
+        </BridgeProvider>
+      </ToastProvider>,
+    );
+    await waitFor(() => expect(phase()).toBe("ready"));
+    fireEvent.click(method("code"));
+    const revoke = async () => {
+      fireEvent.click(document.querySelector("[data-add-more]")!);
+      fireEvent.click(await screen.findByText("Revoke"));
+    };
+    await revoke();
+    expect(await screen.findByText("Couldn't revoke this code")).toBeTruthy();
+    expect(screen.getByText("the relay did not answer")).toBeTruthy();
+    // The code still adds a computer: nothing says it was revoked.
+    expect(phase()).toBe("ready");
+    expect(status()).not.toMatch(/revoked/);
+
+    refuse = false;
+    await revoke();
+    await waitFor(() => expect(phase()).toBe("revoked"));
+    expect(calls.filter((c) => c === "devices.revokePairingCode")).toHaveLength(2);
+    expect(status()).toMatch(/^You revoked this code\./);
   });
 
   it("Set it up by hand goes to Sign in there", async () => {

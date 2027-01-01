@@ -114,6 +114,21 @@ def test_everything_that_is_on_the_disk_is_in_the_key(base, tmp_path, monkeypatc
     assert all(key.startswith("v2-") for key in keys)
 
 
+@pytest.mark.parametrize("destination", ["/etc/app/", "/etc/app"])
+def test_the_name_a_copied_file_keeps_in_a_directory_is_in_the_key(base, tmp_path, destination):
+    """Only the guest knows whether a destination without a slash is a directory."""
+
+    def key(source):
+        image = Image(os_type="linux", distro="debian", version="12")
+        return _key(image.copy(str(source), destination), base)
+
+    staging = _file(tmp_path / "staging.conf", "same")
+    production = _file(tmp_path / "production.conf", "same")
+    assert key(staging) != key(production)
+    # The directory it comes from does not reach the disk.
+    assert key(staging) == key(_file(tmp_path / "elsewhere" / "staging.conf", "same"))
+
+
 def test_an_unreadable_file_has_no_key(base, tmp_path):
     with pytest.raises(FileNotFoundError):
         _key(Image.windows("11").copy(str(tmp_path / "missing"), "C:/a"), base)

@@ -17,7 +17,7 @@
 use std::sync::OnceLock;
 
 use cua_driver_core::accessibility::walk::visit_siblings;
-use windows::core::{Interface, Result, HRESULT};
+use windows::core::{Error, Interface, Result, HRESULT};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -61,8 +61,7 @@ unsafe impl Sync for Client {}
 
 impl Client {
     unsafe fn new() -> Result<Self> {
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let automation = new_automation().map_err(|(_, error)| error)?;
         let one = automation.CreateCacheRequest()?;
         one.SetTreeScope(TreeScope_Element)?;
         one.SetTreeFilter(&automation.ControlViewCondition()?)?;
@@ -193,6 +192,29 @@ fn joined_mta(hr: HRESULT) -> Result<bool> {
         return Ok(false);
     }
     hr.ok().map(|()| true)
+}
+
+/// Create a UIA client. UIA sets itself up on the first call to any client, and
+/// calls that overlap it can fail with `E_FAIL`, so that call is made here,
+/// alone. If it fails so does this, because going on to use the client could
+/// overlap the next caller's attempt. Losing the MTA pin is no error: UIA is
+/// set up for now, and the next caller makes sure of it again. `Err` says which
+/// call failed.
+pub(crate) fn new_automation() -> std::result::Result<IUIAutomation, (&'static str, Error)> {
+    static READY: crate::RetryablePin = crate::RetryablePin::new();
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| ("CoCreateInstance(CUIAutomation) failed", error))?;
+    let mut first_call = Ok(());
+    let _ = READY.ensure(|| {
+        first_call = unsafe { automation.CreateCacheRequest() }.map(drop);
+        first_call.clone()?;
+        crate::keep_mta_alive()
+    });
+    match first_call {
+        Ok(()) => Ok(automation),
+        Err(error) => Err(("CreateCacheRequest", error)),
+    }
 }
 
 /// Run `read` with this process's UIA client. Setting one up for each read

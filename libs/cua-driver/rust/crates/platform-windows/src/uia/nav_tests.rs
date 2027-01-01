@@ -6,14 +6,14 @@
 #![allow(non_upper_case_globals)]
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use super::*;
 use cua_driver_core::walk_budget::WalkBudget;
-use windows::core::{implement, w, Error, IUnknown, BSTR, PCWSTR};
+use windows::core::{implement, w, IUnknown, BSTR, PCWSTR};
 use windows::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::System::Com::{COINIT, COINIT_APARTMENTTHREADED, SAFEARRAY};
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -429,7 +429,7 @@ fn com_init_accepts_an_existing_apartment_of_either_mode() {
 
 #[test]
 fn uia_is_usable_on_a_thread_already_in_an_sta() {
-    use windows::Win32::System::Com::{CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::CoUninitialize;
     std::thread::spawn(|| unsafe {
         assert!(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         assert_eq!(ensure_com(), Ok(false));
@@ -438,4 +438,97 @@ fn uia_is_usable_on_a_thread_already_in_an_sta() {
     })
     .join()
     .unwrap();
+}
+
+/// Call `read` from one thread per apartment, all released together.
+fn at_once(
+    apartments: &[COINIT],
+    read: impl Fn() -> std::result::Result<bool, String> + Sync,
+) -> Vec<std::result::Result<bool, String>> {
+    let gate = Barrier::new(apartments.len());
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = apartments
+            .iter()
+            .map(|&apartment| {
+                let (gate, read) = (&gate, &read);
+                scope.spawn(move || {
+                    let joined = unsafe { CoInitializeEx(None, apartment) };
+                    gate.wait();
+                    joined.unwrap();
+                    read()
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| reader.join().unwrap())
+            .collect()
+    })
+}
+
+fn first_use(case: &str) {
+    let (mta, sta) = (COINIT_MULTITHREADED, COINIT_APARTMENTTHREADED);
+    let apartments = match case {
+        "mta" | "health probe" => [mta; 6],
+        "sta" => [sta; 6],
+        "mixed" => [mta, sta, mta, sta, mta, sta],
+        _ => panic!("unknown case {case}"),
+    };
+    let probes = AtomicU32::new((case == "health probe") as u32);
+    let all_read = vec![Ok(true); apartments.len()];
+    let first = at_once(&apartments, || {
+        if probes.swap(0, Ordering::Relaxed) == 1 {
+            return super::super::windows_enum::probe_desktop_availability().map(|()| true);
+        }
+        with_client(|_| with_client(|client| client.complete)).flatten()
+    });
+    assert_eq!(first, all_read);
+
+    // Every read has to be inside `with_client` before any may leave it.
+    let reading = Barrier::new(apartments.len());
+    let warm = at_once(&apartments, || {
+        with_client(|client| {
+            reading.wait();
+            client.complete
+        })
+    });
+    assert_eq!(warm, all_read);
+}
+
+/// #11715: UIA sets itself up once per process, so each case needs its own.
+#[test]
+fn overlapping_first_uses_of_uia_all_succeed() {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    const CASE: &str = "CUA_TEST_UIA_FIRST_USE";
+    if let Ok(case) = std::env::var(CASE) {
+        return first_use(&case);
+    }
+    for case in ["mta", "sta", "mixed", "health probe"] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "uia::nav::tests::overlapping_first_uses_of_uia_all_succeed",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ended = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 30_000) };
+        if ended != WAIT_OBJECT_0 {
+            child.kill().unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        // A filter that matches no test succeeds too.
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "{case}: {ended:?} {report}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

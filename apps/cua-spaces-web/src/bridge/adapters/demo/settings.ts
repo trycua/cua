@@ -35,6 +35,8 @@ export interface DemoSettingsContext {
   platform?: DemoPlatform;
   /** A machine joined with a pairing code: the host lists it from now on. */
   addMachine?: (machine: MachineRow) => void;
+  /** No other computer uses the pairing codes made here: they stay active until revoked or expired. */
+  pairingUnused?: boolean;
   /** This device is not on the relay until Enroll… signs in again. */
   unenrolled?: boolean;
   /** Where the updater is at start (idle: up to date). */
@@ -371,7 +373,7 @@ export function createDemoSettings(ctx: DemoSettingsContext): Handlers {
     },
 
     // Works like the relay: one code per machine, 30 minutes, shown once.
-    // The demo's other computer runs the command after a few reads.
+    // The demo's other computer runs the command after a few reads (unless `pairingUnused`).
     "devices.createPairingCode": async ({ team }) => {
       if (!ctx.signedIn()) throw new HostError("Sign in to Cua to add a machine", "signed_out");
       await wait(stepMs / 2);
@@ -391,7 +393,7 @@ export function createDemoSettings(ctx: DemoSettingsContext): Handlers {
         usedAt: null,
         machine: null,
       };
-      pairing = [{ code: made, polls: 0, joins: true }, ...pairing];
+      pairing = [{ code: made, polls: 0, joins: !ctx.pairingUnused }, ...pairing];
       return structuredClone(made);
     },
     "devices.pairingCodes": () => {

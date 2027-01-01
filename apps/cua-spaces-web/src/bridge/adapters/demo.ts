@@ -141,6 +141,8 @@ export interface DemoOptions {
   manyMachines?: boolean;
   /** This device is not enrolled on the relay yet (the enroll bar above every page). */
   unenrolled?: boolean;
+  /** No other computer uses a code made in "Add a computer" (tests): it waits until revoked or expired. */
+  pairingUnused?: boolean;
   /** The relay allowance: `idle` (free, no live session, so prompts can show),
    * `warn` (80% of the hours), `limit` (used up), `pro` or `teams`. */
   usage?: "idle" | "warn" | "limit" | "pro" | "teams";
@@ -1255,6 +1257,7 @@ export function createDemoAdapter(options: DemoOptions = {}): DataAdapter & { re
       stepMs: step,
       platform: state.platform,
       unenrolled: options.unenrolled,
+      pairingUnused: options.pairingUnused,
       update: options.update,
       experiments: state.volume.experiments,
       signedIn: () => Boolean(state.identity),

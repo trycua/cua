@@ -15,6 +15,29 @@ pub const DELIVERY_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub const DELIVERY_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// How much of a [`Delivery::Rewritten`] copy is quoted, and how much of that
+/// comes before the first change.
+const QUOTED_CHARS: usize = 200;
+const QUOTED_LEAD_CHARS: usize = 40;
+
+/// What the read-back said about typed keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Whether the field shows the text, and how many characters arrived.
+    Counted((bool, Option<usize>)),
+    /// The field shows the text with its own quotes or dashes in it, so not
+    /// as typed. Holds what it shows instead; of a long text, the part around
+    /// the first change.
+    Rewritten(String),
+}
+
+/// The old value on both sides of the selection that the text replaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub head: String,
+    pub tail: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypedProgress {
     Complete,
@@ -88,16 +111,71 @@ fn progress_when(
     }
 }
 
-/// Whether `after` shows a copy of `text` besides those in `kept`, the part of
+/// Whether `after` shows a copy of `text` besides the `copies` in the part of
 /// the old value that typing leaves in place. An app that reformats its value
-/// can merge copies, so growth by the whole text counts too.
-fn shows_new_copy(before: Option<&str>, kept: &str, after: &str, text: &str) -> bool {
-    let chars = |value: &str| value.chars().count();
+/// can merge copies, so reaching the `full` length counts too.
+fn shows_new_copy(
+    before: Option<&str>,
+    (copies, full): (usize, usize),
+    after: &str,
+    text: &str,
+) -> bool {
     Some(after) != before
         && after.contains(text)
-        && (after == text
-            || after.matches(text).count() > kept.matches(text).count()
-            || chars(after) >= chars(kept) + chars(text))
+        && (after == text || after.matches(text).count() > copies || after.chars().count() >= full)
+}
+
+/// Whether AppKit's smart quotes and dashes can change `text` as it is typed.
+pub fn may_be_rewritten(text: &str) -> bool {
+    text.contains(['\'', '"']) || text.contains("--")
+}
+
+/// What `value` shows between the kept sides, when that is `text` with at
+/// least one smart quote or dash and no other difference.
+fn rewritten_copy<'a>(kept: &Kept, value: &'a str, text: &str) -> Option<&'a str> {
+    let shown = value
+        .strip_prefix(kept.head.as_str())?
+        .strip_suffix(kept.tail.as_str())?;
+    (shown != text && after_rewriting(shown, text) == Some("")).then_some(shown)
+}
+
+/// What follows `text` in `shown`, which may have a smart quote for a straight
+/// one and an em dash for exactly two hyphens. In a longer run an em dash does
+/// not say how many hyphens it stands for, so that run must show as typed.
+fn after_rewriting<'a>(mut shown: &'a str, mut text: &str) -> Option<&'a str> {
+    while let Some(typed) = text.chars().next() {
+        let hyphens = text.len() - text.trim_start_matches('-').len();
+        let (unit, smart): (usize, &[char]) = match typed {
+            '-' if hyphens == 2 => (hyphens, &['\u{2014}']),
+            '-' => (hyphens, &[]),
+            '\'' => (
+                1,
+                &['\u{2018}', '\u{2019}', '\u{201a}', '\u{2039}', '\u{203a}'],
+            ),
+            '"' => (1, &['\u{201c}', '\u{201d}', '\u{201e}', '\u{ab}', '\u{bb}']),
+            _ => (typed.len_utf8(), &[]),
+        };
+        let (typed, rest) = text.split_at(unit);
+        shown = shown
+            .strip_prefix(typed)
+            .or_else(|| shown.strip_prefix(smart))?;
+        text = rest;
+    }
+    Some(shown)
+}
+
+/// At most [`QUOTED_CHARS`] of a rewritten copy, with its first change in them.
+fn quoted(shown: &str, text: &str) -> String {
+    let same = shown.chars().zip(text.chars()).take_while(|(a, b)| a == b);
+    let skipped = match shown.chars().count() {
+        0..=QUOTED_CHARS => 0,
+        _ => same.count().saturating_sub(QUOTED_LEAD_CHARS),
+    };
+    shown.chars().skip(skipped).take(QUOTED_CHARS).collect()
+}
+
+fn em_dashes(value: &str) -> usize {
+    value.matches('\u{2014}').count()
 }
 
 /// Read-back verification for the `AXSelectedText` write. An insert that must
@@ -121,18 +199,19 @@ pub fn ax_insert_progress(
 
 /// Poll the field until it shows the typed text, or `deadline`.
 ///
-/// `kept` is the old value without the selection that the text replaces. Give
-/// it when the field already held the text and typing must change the value:
-/// only a further copy then proves delivery. Without it, any copy does.
+/// Give `kept` when typing must change the value, and the field already held
+/// the text or the text [`may_be_rewritten`]: only a further copy then proves
+/// delivery, and a copy with smart punctuation ends the poll as
+/// [`Delivery::Rewritten`]. Without it, any copy of the exact text counts.
 pub fn await_typed_delivery(
     before: Option<&str>,
-    kept: Option<&str>,
+    kept: Option<&Kept>,
     text: &str,
     terminal: bool,
     deadline: Instant,
     read_value: impl FnMut() -> Option<String>,
     is_web: impl FnOnce() -> bool,
-) -> (bool, Option<usize>) {
+) -> Delivery {
     await_typed_delivery_on(
         before,
         kept,
@@ -148,25 +227,47 @@ pub fn await_typed_delivery(
 #[allow(clippy::too_many_arguments)]
 fn await_typed_delivery_on(
     before: Option<&str>,
-    kept: Option<&str>,
+    kept: Option<&Kept>,
     text: &str,
     terminal: bool,
     deadline: Instant,
     mut read_value: impl FnMut() -> Option<String>,
     is_web: impl FnOnce() -> bool,
     mut now: impl FnMut() -> Instant,
-) -> (bool, Option<usize>) {
+) -> Delivery {
     let terminal_copies =
         terminal.then(|| before.map_or(usize::MAX, |before| before.matches(text).count()));
+    // Each poll compares with these instead of searching the old value again.
+    let kept_value = kept.map(|Kept { head, tail }| format!("{head}{tail}"));
+    let held = kept_value.as_deref().map(|value| {
+        let full = value.chars().count() + text.chars().count();
+        (value.matches(text).count(), full)
+    });
+    let held_dashes = text
+        .contains("--")
+        .then(|| em_dashes(kept_value.as_deref().or(before).unwrap_or_default()));
+    // A selection that already showed the text with smart punctuation looks the
+    // same whether or not the keys replaced it.
+    let looks_typed = kept
+        .zip(before)
+        .is_some_and(|(kept, before)| rewritten_copy(kept, before, text).is_some());
     let mut best_partial = None;
     let mut last_value = None;
     let mut still_since = now();
     let mut deadline = deadline;
     loop {
         let after = read_value();
-        let progress = match kept {
-            Some(kept) => progress_when(before, after.as_deref(), text, |after| {
-                shows_new_copy(before, kept, after, text)
+        // Checked before the exact text: an older copy of that elsewhere in the
+        // field says nothing about this one.
+        let rewritten = kept
+            .zip(after.as_deref().filter(|after| Some(*after) != before))
+            .and_then(|(kept, after)| rewritten_copy(kept, after, text));
+        if let Some(shown) = rewritten {
+            return Delivery::Rewritten(quoted(shown, text));
+        }
+        let progress = match held {
+            Some(held) => progress_when(before, after.as_deref(), text, |after| {
+                shows_new_copy(before, held, after, text)
             }),
             None => typed_progress(before, after.as_deref(), text, terminal_copies),
         };
@@ -175,12 +276,22 @@ fn await_typed_delivery_on(
         }
         last_value = after;
         match progress {
-            TypedProgress::Complete => return (true, Some(text.chars().count())),
+            TypedProgress::Complete => {
+                return Delivery::Counted((true, Some(text.chars().count())));
+            }
+            // Growth does not count keys once a dash took the place of several.
+            TypedProgress::Partial(_)
+                if held_dashes
+                    .zip(last_value.as_deref())
+                    .is_some_and(|(held, after)| em_dashes(after) > held) =>
+            {
+                best_partial = None;
+            }
             TypedProgress::Partial(delivered) => {
                 best_partial =
                     Some(best_partial.map_or(delivered, |best: usize| best.max(delivered)));
             }
-            TypedProgress::Unverifiable => return (false, None),
+            TypedProgress::Unverifiable => return Delivery::Counted((false, None)),
             TypedProgress::Changed => best_partial = None,
             TypedProgress::Unchanged => {
                 // A stale read can echo the original value after a prefix.
@@ -193,10 +304,10 @@ fn await_typed_delivery_on(
             deadline = now();
         }
         if now() >= deadline {
-            if best_partial == Some(0) && is_web() {
+            if best_partial == Some(0) && (looks_typed || is_web()) {
                 best_partial = None;
             }
-            return (false, best_partial);
+            return Delivery::Counted((false, best_partial));
         }
         std::thread::sleep(DELIVERY_DRAIN_POLL_INTERVAL);
     }
@@ -319,7 +430,10 @@ mod tests {
             },
             || false,
         );
-        assert_eq!(delivery, (true, Some(text.chars().count())));
+        assert_eq!(
+            delivery,
+            Delivery::Counted((true, Some(text.chars().count())))
+        );
         assert_eq!(reads, 2, "completion must wait past the prefix readback");
     }
 
@@ -334,7 +448,7 @@ mod tests {
             || Some("BEGIN".to_owned()),
             || false,
         );
-        assert_eq!(delivery, (false, Some(5)));
+        assert_eq!(delivery, Delivery::Counted((false, Some(5))));
     }
 
     #[test]
@@ -402,7 +516,7 @@ mod tests {
             },
             || false,
         );
-        assert_eq!(outcome, (true, Some(2)));
+        assert_eq!(outcome, Delivery::Counted((true, Some(2))));
         assert_eq!(reads, 2);
     }
 
@@ -450,7 +564,7 @@ mod tests {
     #[test]
     fn a_first_character_per_event_read_back_is_not_retyped() {
         let text = "abcdefghijklmnopq";
-        let outcome = await_typed_delivery(
+        let outcome = counted(await_typed_delivery(
             Some(""),
             None,
             text,
@@ -458,7 +572,7 @@ mod tests {
             Instant::now(),
             || Some("aq".to_owned()),
             || false,
-        );
+        ));
         assert_eq!(outcome, (false, Some(2)));
         assert_eq!(
             retype_from(outcome, text.chars().count(), false, || false),
@@ -496,7 +610,7 @@ mod tests {
             ("one\ntwo\n$ vim", "one\n$ vim", "dd"),
             ("$ ", "$ \nfile-a  file-b", "a long command line"),
         ] {
-            let outcome = await_typed_delivery(
+            let outcome = counted(await_typed_delivery(
                 Some(before),
                 None,
                 text,
@@ -504,7 +618,7 @@ mod tests {
                 Instant::now(),
                 || Some(after.to_owned()),
                 || false,
-            );
+            ));
             assert_eq!(
                 retype_from(outcome, text.chars().count(), true, || false),
                 None,
@@ -547,7 +661,7 @@ mod tests {
                 || Some("$ git push".to_owned()),
                 || false,
             ),
-            (false, None)
+            Delivery::Counted((false, None))
         );
         assert_eq!(
             await_typed_delivery(
@@ -559,21 +673,21 @@ mod tests {
                 || Some("$ git push\nok\n$ git pu".to_owned()),
                 || false,
             ),
-            (false, Some(6))
+            Delivery::Counted((false, Some(6)))
         );
     }
 
     #[test]
     fn keys_that_never_landed_are_not_confirmed_by_text_already_in_the_field() {
         for (before, kept) in [
-            ("say hello", "say hello"),
-            ("hello", "hello"),
+            ("say hello", ("say hello", "")),
+            ("hello", ("hello", "")),
             // The selected "say" was to be replaced.
-            ("say hello", " hello"),
+            ("say hello", ("", " hello")),
         ] {
             assert_eq!(
-                reads_until_settled_keeping(Some(before), Some(kept), &[before], "hello"),
-                ((false, Some(0)), GIVE_UP_READS),
+                polled(before, kept, &[before], "hello"),
+                (Delivery::Counted((false, Some(0))), GIVE_UP_READS),
                 "before={before:?} kept={kept:?}"
             );
         }
@@ -583,16 +697,20 @@ mod tests {
     fn a_further_copy_of_text_already_in_the_field_is_awaited_and_confirmed() {
         for (before, kept, values) in [
             // The first reads still show the old value or part of the text.
-            ("hello", "hello", &["hello", "hellohe", "hellohello"][..]),
+            (
+                "hello",
+                ("hello", ""),
+                &["hello", "hellohe", "hellohello"][..],
+            ),
             // At a caret inside the copy that was there.
-            ("hello", "hello", &["hello", "helhellolo"]),
+            ("hello", ("hel", "lo"), &["hello", "helhellolo"]),
             // Over a selection: of the whole value, and of another word.
-            ("hello!", "", &["hello!", "hello"]),
-            ("say hello", " hello", &["say hello", "hello hello"]),
+            ("hello!", ("", ""), &["hello!", "hello"]),
+            ("say hello", ("", " hello"), &["say hello", "hello hello"]),
         ] {
             assert_eq!(
-                reads_until_settled_keeping(Some(before), Some(kept), values, "hello"),
-                ((true, Some(5)), values.len() as u32),
+                polled(before, kept, values, "hello"),
+                (Delivery::Counted((true, Some(5))), values.len() as u32),
                 "before={before:?} kept={kept:?}"
             );
         }
@@ -602,14 +720,168 @@ mod tests {
     fn a_partial_second_copy_reports_what_arrived() {
         let outcome = await_typed_delivery(
             Some("hello"),
-            Some("hello"),
+            Some(&kept("hello", "")),
             "hello",
             false,
             Instant::now(),
             || Some("hellohe".to_owned()),
             || false,
         );
-        assert_eq!(outcome, (false, Some(2)));
+        assert_eq!(outcome, Delivery::Counted((false, Some(2))));
+    }
+
+    #[test]
+    fn smart_punctuation_ends_the_poll_as_rewritten_and_never_as_the_text() {
+        for (text, shown) in [
+            (
+                "Don't forget: the \"Q4\" plan isn't final -- ask Sam.",
+                "Don\u{2019}t forget: the \u{201c}Q4\u{201d} plan isn\u{2019}t final \u{2014} ask Sam.",
+            ),
+            ("x 'y' z", "x \u{2018}y\u{2019} z"),
+            ("a -- b", "a \u{2014} b"),
+            // Only some of it is rewritten.
+            ("x--y 'z'", "x\u{2014}y 'z'"),
+            ("a --- b -- c", "a --- b \u{2014} c"),
+            // A smart character that was typed shows as itself.
+            ("\u{2014} it's", "\u{2014} it\u{2019}s"),
+        ] {
+            for (selected, head, tail) in [
+                ("", "", ""),
+                ("", "Hi. ", " Bye."),
+                ("a longer selection that typing replaces, so it shrinks", "", "."),
+                // Copies that were there already, as typed and rewritten.
+                ("", text, ""),
+                ("", shown, shown),
+            ] {
+                let before = [head, selected, tail].concat();
+                let after = [head, shown, tail].concat();
+                assert_eq!(
+                    polled(&before, (head, tail), &[&before, &after], text),
+                    (Delivery::Rewritten(shown.to_owned()), 2),
+                    "before={before:?} after={after:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_back_that_smart_punctuation_does_not_explain_is_not_confirmed() {
+        for (before, sides, after, text, count) in [
+            // Three hyphens typed beside a dash, of which only two landed.
+            (
+                "\u{2014}",
+                ("\u{2014}", ""),
+                "\u{2014}\u{2014}",
+                "---",
+                None,
+            ),
+            (
+                "\u{2014}",
+                ("", "\u{2014}"),
+                "\u{2014}\u{2014}",
+                "---",
+                None,
+            ),
+            // The same value for two and for three typed hyphens.
+            ("\u{2014}", ("", ""), "a \u{2014} b", "a --- b", None),
+            ("", ("", ""), "a \u{2014} b", "a --- b", None),
+            ("", ("", ""), "\u{2014}", "---", None),
+            ("", ("", ""), "\u{2014}-", "---", None),
+            ("", ("", ""), "\u{2014}", "----", None),
+            ("", ("", ""), "\u{2014}\u{2014}", "----", None),
+            ("", ("", ""), "\u{2014}\u{2014}", "-----", None),
+            // Only the start of the text arrived.
+            ("", ("", ""), "a \u{2014}", "a -- b", None),
+            // One hyphen stays one, and quotes keep their kind.
+            ("", ("", ""), "a \u{2014} b", "a - b", Some(5)),
+            ("", ("", ""), "\u{201c}a\u{201d}", "'a'", Some(3)),
+            (
+                "",
+                ("", ""),
+                "say \u{201c}ho\u{201d}",
+                "say \"hi\"",
+                Some(8),
+            ),
+            // A field does not straighten quotes that were typed smart.
+            ("", ("", ""), "it's", "it\u{2019}s", Some(4)),
+            // Not at the caret, and not with the rest of the value kept.
+            ("ab", ("ab", ""), "it\u{2019}sab", "it's", Some(4)),
+            ("ab", ("ab", ""), "xbit\u{2019}s", "it's", Some(4)),
+        ] {
+            let (delivery, _) = polled(before, sides, &[after], text);
+            assert_eq!(
+                delivery,
+                Delivery::Counted((false, count)),
+                "before={before:?} after={after:?} text={text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rewritten_copy_that_was_there_before_the_keys_proves_nothing() {
+        let shown = "it\u{2019}s";
+        assert_eq!(
+            polled(shown, (shown, ""), &[shown], "it's"),
+            (Delivery::Counted((false, Some(0))), GIVE_UP_READS)
+        );
+        // Selected, it looks the same with and without the keys.
+        assert_eq!(
+            polled(shown, ("", ""), &[shown], "it's"),
+            (Delivery::Counted((false, None)), GIVE_UP_READS)
+        );
+    }
+
+    #[test]
+    fn a_literal_read_back_of_rewritable_text_is_still_confirmed() {
+        for text in ["it's", "a -- b", "---", "git log --oneline"] {
+            for (head, tail) in [("", ""), ("x ", " y"), (text, ""), ("\u{2014}", "-")] {
+                let before = [head, tail].concat();
+                let after = [head, text, tail].concat();
+                assert_eq!(
+                    polled(&before, (head, tail), &[&before, &after], text),
+                    (Delivery::Counted((true, Some(text.chars().count()))), 2),
+                    "before={before:?} after={after:?}"
+                );
+            }
+        }
+    }
+
+    /// Without the selection nothing says where the text went.
+    #[test]
+    fn smart_punctuation_without_a_known_selection_is_not_confirmed() {
+        assert_eq!(
+            reads_until_settled(Some(""), &["it\u{2019}s"], "it's").0,
+            (false, Some(4))
+        );
+        assert_eq!(
+            reads_until_settled(Some(""), &["a \u{2014} b"], "a -- b"),
+            ((false, None), GIVE_UP_READS)
+        );
+    }
+
+    #[test]
+    fn a_long_rewritten_text_is_quoted_around_its_first_change() {
+        let text = format!("{}it's{}", "a".repeat(500), "b".repeat(500));
+        let shown = text.replace('\'', "\u{2019}");
+        let quote = format!("{}it\u{2019}s{}", "a".repeat(38), "b".repeat(158));
+        assert_eq!(
+            polled("", ("", ""), &[&shown], &text),
+            (Delivery::Rewritten(quote), 1)
+        );
+    }
+
+    fn kept(head: &str, tail: &str) -> Kept {
+        Kept {
+            head: head.to_owned(),
+            tail: tail.to_owned(),
+        }
+    }
+
+    fn counted(delivery: Delivery) -> (bool, Option<usize>) {
+        match delivery {
+            Delivery::Counted(read) => read,
+            Delivery::Rewritten(shown) => panic!("rewritten as {shown:?}"),
+        }
     }
 
     fn reads_until_settled(
@@ -617,15 +889,26 @@ mod tests {
         values: &[&str],
         text: &str,
     ) -> ((bool, Option<usize>), u32) {
-        reads_until_settled_keeping(before, None, values, text)
+        let (delivery, reads) = polled_keeping(before, None, values, text);
+        (counted(delivery), reads)
     }
 
-    fn reads_until_settled_keeping(
-        before: Option<&str>,
-        kept: Option<&str>,
+    /// Poll with `text` going between the `(head, tail)` of `before`.
+    fn polled(
+        before: &str,
+        (head, tail): (&str, &str),
         values: &[&str],
         text: &str,
-    ) -> ((bool, Option<usize>), u32) {
+    ) -> (Delivery, u32) {
+        polled_keeping(Some(before), Some(&kept(head, tail)), values, text)
+    }
+
+    fn polled_keeping(
+        before: Option<&str>,
+        kept: Option<&Kept>,
+        values: &[&str],
+        text: &str,
+    ) -> (Delivery, u32) {
         let start = Instant::now();
         let reads = std::cell::Cell::new(0);
         let outcome = await_typed_delivery_on(

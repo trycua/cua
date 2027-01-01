@@ -17,7 +17,7 @@ use super::{
     },
     pixel_focus::focus_by_pixel,
     refuse::{input_failed, needs_window, refuse_if_disabled},
-    value::is_binding_target_role,
+    value::{is_binding_target_role, is_secure_field},
     Native,
 };
 use crate::{
@@ -39,6 +39,7 @@ use crate::{
         skylight::{self, ForegroundTarget, WindowKeyScope},
     },
     key_focus_guard::KEY_FOCUS,
+    security_prompt::read_string,
     windows::OnScreenWindows,
 };
 use cua_driver_contract::ActionCommit;
@@ -48,8 +49,9 @@ use cua_driver_core::{
     background_input::BackgroundAction,
     os::{notes, Aimed, Attempt, DeliveryOutcome, ElementName, Input, Refusal, RefusalCode, Text},
     typed_text::{
-        appends_prefix, await_typed_delivery, ax_insert_progress, normalize_newlines,
-        reported_delivery, retype_from, TypedProgress, DELIVERY_DRAIN_TIMEOUT,
+        appends_prefix, await_typed_delivery, ax_insert_progress, may_be_rewritten,
+        normalize_newlines, reported_delivery, retype_from, Delivery, Kept, TypedProgress,
+        DELIVERY_DRAIN_TIMEOUT,
     },
 };
 use std::{
@@ -309,7 +311,9 @@ impl Native {
                 // semantics.
                 let before = insert.read_value();
                 let read = type_keys_verified(&insert, text, before.as_deref(), None)?;
-                Ok(Typed::new(Via::Keys, read))
+                Ok(Typed::read_back(Via::Keys, read, |shown| {
+                    insert.may_quote(shown)
+                }))
             },
         )
         .await;
@@ -382,7 +386,9 @@ impl TextAim {
             let shown = "the field shows the text";
             sent = sent.verified(EvidenceKind::AccessibilityReadback, shown);
         } else {
-            let doubt = if self.under_lock {
+            let doubt = if typed.rewritten {
+                Unconfirmed::Rewritten
+            } else if self.under_lock {
                 Unconfirmed::UnderLock
             } else if self.terminal {
                 Unconfirmed::Terminal
@@ -463,7 +469,7 @@ fn type_in_front(
     } else {
         Via::Keys
     };
-    Ok(Typed::new(via, read))
+    Ok(Typed::read_back(via, read, |shown| insert.may_quote(shown)))
 }
 
 /// What carried the text.
@@ -523,6 +529,8 @@ fn is_binding_target(element: usize) -> bool {
 /// Why an insert is reported unverified, which decides what to try next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unconfirmed {
+    /// The field replaced typed quotes or dashes, and would again.
+    Rewritten,
     /// Sent while the screen is locked.
     UnderLock,
     /// A terminal may not echo what it reads (a password prompt).
@@ -535,6 +543,9 @@ enum Unconfirmed {
     Background,
 }
 
+const REWRITTEN: &str = "The app replaced typed quotes or dashes with its own, so the field does \
+     not show the text as it was sent.";
+
 /// Accessibility shows a page's text whether or not the page took it.
 pub(super) const PAGE_MAY_NOT_KNOW: &str =
     "The page shows the text, but its scripts may not have been told; read the page before \
@@ -546,7 +557,7 @@ impl Unconfirmed {
             Self::UnderLock => sent.note(notes::SCREEN_LOCKED),
             Self::Terminal => sent.note(notes::TERMINAL),
             Self::WebEcho { .. } => sent.note(PAGE_MAY_NOT_KNOW),
-            Self::Foreground | Self::Background => sent,
+            Self::Rewritten | Self::Foreground | Self::Background => sent,
         };
         match self.next() {
             Some((way, why)) => sent.escalate(way, why),
@@ -575,7 +586,11 @@ impl Unconfirmed {
                 EscalationKind::RetryWithForegroundDelivery,
                 "the text did not read back",
             )),
-            Self::UnderLock | Self::Terminal | Self::Foreground | Self::WebEcho { .. } => None,
+            Self::Rewritten
+            | Self::UnderLock
+            | Self::Terminal
+            | Self::Foreground
+            | Self::WebEcho { .. } => None,
         }
     }
 }
@@ -629,6 +644,8 @@ async fn keys_allowed(
 struct Typed {
     via: Via,
     verified: bool,
+    /// The field shows the text with its own quotes or dashes.
+    rewritten: bool,
     element: Option<ElementName>,
     notes: Vec<Cow<'static, str>>,
     /// Exact when AX exposed the target value. `None` means delivery could not
@@ -641,10 +658,36 @@ impl Typed {
         Self {
             via,
             verified,
+            rewritten: false,
             element: None,
             notes: Vec::new(),
             delivered_chars,
         }
+    }
+
+    /// `may_quote` decides whether the result may hold what the field shows. It is asked only
+    /// about a rewritten text, so that other typing reads no more attributes.
+    fn read_back(via: Via, delivery: Delivery, may_quote: impl FnOnce(&str) -> bool) -> Self {
+        match delivery {
+            Delivery::Counted(read) => Self::new(via, read),
+            Delivery::Rewritten(shown) => {
+                let quote = may_quote(&shown).then(|| notes::reads_back(&shown).into());
+                Self {
+                    rewritten: true,
+                    notes: std::iter::once(REWRITTEN.into()).chain(quote).collect(),
+                    ..Self::new(via, (false, None))
+                }
+            }
+        }
+    }
+}
+
+/// Whether a field with this role and subrole is known not to be secure. Each is as
+/// [`read_string`] gives it: `None` when the read failed.
+fn known_not_secure(role: Option<Option<String>>, subrole: Option<Option<String>>) -> bool {
+    match (role.flatten(), subrole) {
+        (Some(role), Some(subrole)) => !is_secure_field(&role, subrole.as_deref().unwrap_or("")),
+        _ => false,
     }
 }
 
@@ -840,14 +883,14 @@ pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
 
 pub(super) const SELECTED_RANGE: &str = "AXSelectedTextRange";
 
-/// Type the text at the caret, then read it back: whether that confirmed it, and how much landed.
+/// Type the text at the caret, then read it back.
 /// With `exact_keys_window` no key is sent while another window of the app has the focus.
 fn type_keys_verified(
     insert: &Insert,
     text: &str,
     before: Option<&str>,
     exact_keys_window: Option<u32>,
-) -> anyhow::Result<(bool, Option<usize>)> {
+) -> anyhow::Result<Delivery> {
     let &Insert {
         pid,
         window_id,
@@ -890,7 +933,7 @@ fn type_keys_verified(
     insert.focus()?;
     // Focusing can move the selection, so it is read now. A terminal's screen has its own rule.
     let kept = before
-        .filter(|value| !terminal && value.contains(text))
+        .filter(|value| !terminal && (may_be_rewritten(text) || value.contains(text)))
         .and_then(|value| {
             let element = addressed_or_focused(pid, window_id, insert.element)?;
             kept_value(value, unsafe { selected_range(*element) }?, text)
@@ -899,7 +942,7 @@ fn type_keys_verified(
     let read_back = |web: &dyn Fn() -> bool| {
         await_typed_delivery(
             before,
-            kept.as_deref(),
+            kept.as_ref(),
             text,
             terminal,
             Instant::now() + DELIVERY_DRAIN_TIMEOUT,
@@ -912,22 +955,25 @@ fn type_keys_verified(
     if let Some(error) = stopped(sent, insert.chars, sent > 0) {
         return Err(error.into());
     }
-    let outcome = read_back(&|| insert.in_web_area());
+    let outcome = match read_back(&|| insert.in_web_area()) {
+        Delivery::Counted(read) => read,
+        rewritten => return Ok(rewritten),
+    };
     // An app that reads one character per event took part of a batch: send the rest one by one.
     // Where the read-back proves nothing (web content, terminals) that could double the text.
     let retype = batched
         .then(|| retype_from(outcome, insert.chars, terminal, || insert.in_web_area()))
         .flatten();
     let Some(done) = retype else {
-        return Ok(reported_delivery(outcome, terminal));
+        return Ok(Delivery::Counted(reported_delivery(outcome, terminal)));
     };
     if !appends_prefix(before, insert.read_value().as_deref(), text, done) {
-        return Ok((false, None));
+        return Ok(Delivery::Counted((false, None)));
     }
     // The first batch already went out, so lost focus reports the partial
     // delivery instead of a refusal.
     if insert.focus().is_err() {
-        return Ok(outcome);
+        return Ok(Delivery::Counted(outcome));
     }
     let tail: String = text.chars().skip(done).collect();
     let (sent, _) = send(&tail, RETYPE_TAIL_DELAY_MS)?;
@@ -955,6 +1001,19 @@ impl Insert {
     fn read_value(&self) -> Option<String> {
         let element = addressed_or_focused(self.pid, self.window_id, self.element)?;
         unsafe { copy_string_attr(*element, "AXValue") }
+    }
+
+    /// Whether a result may quote `shown`, read from the target field. The focus can have moved
+    /// since, so the field that is checked must still show it.
+    fn may_quote(&self, shown: &str) -> bool {
+        let Some(element) = addressed_or_focused(self.pid, self.window_id, self.element) else {
+            return false;
+        };
+        let read = |name| unsafe { read_string(*element, name) };
+        known_not_secure(read("AXRole"), read("AXSubrole"))
+            && read("AXValue")
+                .flatten()
+                .is_some_and(|value| value.contains(shown))
     }
 
     fn in_web_area(&self) -> bool {
@@ -1289,9 +1348,12 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
 
 /// What stays of `value` when `text` replaces the UTF-16 selection `(location, length)`. `None`
 /// when that leaves the value as it is, so a read-back can't tell, or the range is not in `value`.
-fn kept_value(value: &str, (location, length): (usize, usize), text: &str) -> Option<String> {
-    let typed = replace_utf16_range(value, location, length, text)?;
-    (typed != value).then(|| replace_utf16_range(value, location, length, ""))?
+fn kept_value(value: &str, (location, length): (usize, usize), text: &str) -> Option<Kept> {
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let side = |range| String::from_utf16(units.get(range)?).ok();
+    let head = side(0..location)?;
+    let tail = side(location.checked_add(length)?..units.len())?;
+    (format!("{head}{text}{tail}") != value).then_some(Kept { head, tail })
 }
 
 pub(crate) fn is_text_input_role(role: &str) -> bool {
@@ -1546,17 +1608,22 @@ mod tests {
     #[test]
     fn typing_keeps_the_value_around_the_selection() {
         for (value, selection, text, kept) in [
-            ("say hello", (9, 0), "hello", Some("say hello")),
-            ("say hello", (0, 3), "hello", Some(" hello")),
-            ("say hello", (0, 9), "hello", Some("")),
+            ("say hello", (9, 0), "hello", Some(("say hello", ""))),
+            ("say hello", (2, 0), "hello", Some(("sa", "y hello"))),
+            ("say hello", (0, 3), "hello", Some(("", " hello"))),
+            ("say hello", (0, 9), "hello", Some(("", ""))),
             ("say hello", (4, 5), "hello", None),
             ("hello", (0, 5), "hello", None),
-            ("\u{1F600}hello", (0, 2), "hello", Some("hello")),
+            ("\u{1F600}hello", (0, 2), "hello", Some(("", "hello"))),
+            ("\u{1F600}hello", (1, 0), "hello", None),
             ("hello", (9, 0), "hello", None),
         ] {
             assert_eq!(
-                kept_value(value, selection, text).as_deref(),
-                kept,
+                kept_value(value, selection, text),
+                kept.map(|(head, tail)| Kept {
+                    head: head.to_owned(),
+                    tail: tail.to_owned(),
+                }),
                 "{text:?} over {selection:?} of {value:?}"
             );
         }
@@ -1575,6 +1642,42 @@ mod tests {
             ("AXTextArea", "line\n", None),
         ] {
             assert_eq!(single_line_submit_body(role, text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn rewritten_punctuation_is_reported_unverified_with_what_the_field_shows() {
+        let shown = "git log \u{2014}oneline";
+        let typed = Typed::read_back(Via::Keys, Delivery::Rewritten(shown.to_owned()), |_| true);
+        assert!(typed.rewritten && !typed.verified);
+        assert_eq!(typed.delivered_chars, None);
+        assert_eq!(typed.notes, [REWRITTEN, &notes::reads_back(shown)]);
+
+        let typed = Typed::read_back(Via::Keys, Delivery::Counted((true, Some(3))), |_| {
+            unreachable!("only a rewritten text reads the field's role")
+        });
+        assert!(typed.verified && !typed.rewritten && typed.notes.is_empty());
+    }
+
+    #[test]
+    fn rewritten_text_is_quoted_only_from_a_field_known_not_to_be_secure() {
+        let is = |name: &str| Some(Some(name.to_owned()));
+        let (none, failed) = (Some(None), None);
+        for (role, subrole, quoted) in [
+            (is("AXTextArea"), none.clone(), true),
+            (is("AXTextField"), is("AXSearchField"), true),
+            (is("AXTextField"), is("AXSecureTextField"), false),
+            (is("AXSecureTextField"), none.clone(), false),
+            (is("AXTextField"), failed.clone(), false),
+            (none.clone(), none.clone(), false),
+            (failed, none, false),
+        ] {
+            let field = format!("{role:?} {subrole:?}");
+            let delivery = Delivery::Rewritten("it\u{2019}s".to_owned());
+            let typed = Typed::read_back(Via::Keys, delivery, |_| known_not_secure(role, subrole));
+            let mut notes = vec![Cow::from(REWRITTEN)];
+            notes.extend(quoted.then(|| notes::reads_back("it\u{2019}s").into()));
+            assert_eq!(typed.notes, notes, "{field}");
         }
     }
 
@@ -1599,6 +1702,8 @@ mod tests {
             ),
             (Unconfirmed::Foreground, None),
             (Unconfirmed::Terminal, None),
+            // Typing it again would only double the text.
+            (Unconfirmed::Rewritten, None),
         ] {
             assert_eq!(doubt.next().map(|(kind, _)| kind), next, "{doubt:?}");
         }

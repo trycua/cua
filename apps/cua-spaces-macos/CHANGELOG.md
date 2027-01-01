@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.78](https://github.com/trycua/cua/compare/cua-spaces-v0.46.77...cua-spaces-v0.46.78) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** match Basic auth scheme case-insensitively in E2B envd requests ([#11944](https://github.com/trycua/cua/issues/11944)) ([9622f81](https://github.com/trycua/cua/commit/9622f81560dc48de25fba30bce5ea843871a2ee9))
+
 ## [0.46.77](https://github.com/trycua/cua/compare/cua-spaces-v0.46.76...cua-spaces-v0.46.77) (2027-01-01)
 
 

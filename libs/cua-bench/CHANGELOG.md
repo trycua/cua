@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.81](https://github.com/trycua/cua/compare/bench-v0.4.80...bench-v0.4.81) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** count only clicks in DatasetSession.points ([#11770](https://github.com/trycua/cua/issues/11770)) ([5f2901f](https://github.com/trycua/cua/commit/5f2901fefb94b93a0ea10a85473441fa5fc763d5))
+* **cua-bench:** export Gemini actions as agent tool calls in trajectory.json ([#11746](https://github.com/trycua/cua/issues/11746)) ([890b709](https://github.com/trycua/cua/commit/890b70977d6da4e197c3bfb6f43d6faad634362b))
+* **cua-bench:** expose a task's ports on built-in images ([#11779](https://github.com/trycua/cua/issues/11779)) ([aa11939](https://github.com/trycua/cua/commit/aa1193907c09f400bd334669b5fc2638e290d34b))
+* **cua-bench:** open dataset tasks without a sandbox in cb interact ([#11768](https://github.com/trycua/cua/issues/11768)) ([24a5b0b](https://github.com/trycua/cua/commit/24a5b0b430d555d7a756fd4a1e26f0423963dcc6))
+* **cua-bench:** open dataset tasks without a sandbox in Environment.reset ([#11753](https://github.com/trycua/cua/issues/11753)) ([6d8f5fc](https://github.com/trycua/cua/commit/6d8f5fcfdc28d29419545dd2566f958322e4122c))
+* **cua-bench:** run the agent --agent-import-path names ([#11799](https://github.com/trycua/cua/issues/11799)) ([23fd8b5](https://github.com/trycua/cua/commit/23fd8b5a99a8ebe3eb14de90b0e25dc2120e618e))
+
 ## [0.4.80](https://github.com/trycua/cua/compare/bench-v0.4.79...bench-v0.4.80) (2026-12-31)
 
 

@@ -1177,6 +1177,11 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
             Op::Ins(n) => inss.push(n),
             Op::Equal(o, n) => {
                 flush_hunk(&mut dels, &mut inss, &mut run, &mut report);
+                // The same text, but the row became addressable or stopped
+                // being so.
+                if old[o].index.is_some() != new[n].index.is_some() {
+                    report.changed.push(new[n].report());
+                }
                 if let Some(oi) = old[o].index {
                     let delta = shift(o, n);
                     match &mut run {
@@ -1397,8 +1402,14 @@ fn sparse_diff(a: &[Row], b: &[Row], prefix: usize, ops: &mut Vec<Op>) -> Result
 }
 
 impl DiffReport {
+    /// Whether every row is as it was, index included. Rows can move without
+    /// another row changing: a `query` read keeps whole-tree indices and does
+    /// not show what was added above its matches.
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+        self.added.is_empty()
+            && self.changed.is_empty()
+            && self.removed.is_empty()
+            && self.reindexed.is_empty()
     }
 
     fn render_len(&self) -> usize {
@@ -2808,6 +2819,46 @@ mod tests {
         let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- AXButton \"Middle\"\n- [3] AXButton \"Bottom\"";
         let report = diff_markdown(old, new).unwrap();
         assert_eq!(report.reindexed, [(0, 0, 1), (2, 2, 1)]);
+    }
+
+    /// A query read shows only matching rows but keeps their indices in the
+    /// whole tree, so a control that appears above them moves them unseen.
+    #[test]
+    fn rows_that_only_moved_are_not_reported_as_no_change() {
+        let first =
+            "- [0] AXWindow \"Doc\"\n  - [40] AXButton \"Save\"\n  - [41] AXButton \"Save As\"";
+        let moved =
+            "- [0] AXWindow \"Doc\"\n  - [41] AXButton \"Save\"\n  - [42] AXButton \"Save As\"";
+        let context = query_ctx(7040, "save");
+        let (mut c1, mut s1) = payload("s00000f01", first);
+        apply(&opts(json!({})), &context, &mut c1, &mut s1);
+        let (mut c2, mut s2) = payload("s00000f02", moved);
+        apply(
+            &opts(json!({"since": "latest"})),
+            &context,
+            &mut c2,
+            &mut s2,
+        );
+        assert_eq!(s2["since_status"], "diff");
+        let text = text_of(&c2);
+        assert!(!text.contains("indices are as before"), "{text}");
+        assert!(text.contains("reindexed: [40-41] -> [41-42]"), "{text}");
+        assert_ne!(s1["ui_tree_revision"], s2["ui_tree_revision"]);
+    }
+
+    #[test]
+    fn a_row_that_gains_or_loses_its_index_is_a_change() {
+        let plain = "- [0] AXWindow \"Doc\"\n  - AXButton \"Save\"\n  - AXStaticText = \"a\"";
+        let indexed = "- [0] AXWindow \"Doc\"\n  - [1] AXButton \"Save\"\n  - AXStaticText = \"a\"";
+        for (old, new, row) in [
+            (plain, indexed, "~ [1] AXButton \"Save\""),
+            (indexed, plain, "~ AXButton \"Save\""),
+        ] {
+            let report = diff_markdown(old, new).unwrap();
+            assert!(report.added.is_empty() && report.removed.is_empty());
+            let text = report.render("sA", Some("sB"), None);
+            assert!(text.lines().any(|line| line == row), "{text}");
+        }
     }
 
     #[test]

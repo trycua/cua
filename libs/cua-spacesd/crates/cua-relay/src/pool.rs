@@ -79,7 +79,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -169,6 +169,22 @@ const _: () = assert!(
 /// goes alone).
 const TAKE_MAX: usize = 64;
 const TAKE_MAX_BYTES: usize = 16 << 20;
+/// Request bodies being read or worked on, of one account and of all: one may
+/// be [`BODY_LIMIT`], and a device that sends slowly holds what it has sent.
+const BODIES_RELAY_BYTES: usize = 256 << 20;
+/// What an account's bodies may take though [`BODIES_RELAY_BYTES`] is spent:
+/// a few accounts sending large ones do not keep the calls of every other
+/// one out.
+const BODIES_SHARE_BYTES: usize = 1 << 20;
+/// The largest body, and the account's other calls beside it.
+const BODIES_ACCOUNT_BYTES: usize = BODY_LIMIT + BODIES_SHARE_BYTES;
+const _: () = assert!(BODIES_RELAY_BYTES >= BODIES_ACCOUNT_BYTES);
+/// A pool nobody has used for this long leaves memory: its files stay, and it
+/// is opened again when asked for. Longer than any lease.
+const IDLE_MAX: Duration = Duration::from_secs(600);
+const _: () = assert!(IDLE_MAX.as_secs() > TTL_MAX.as_secs());
+/// How often idle pools are looked for.
+const IDLE_SWEEP: Duration = Duration::from_secs(60);
 /// Mailbox bytes are handed to the connection in pieces of this size, so
 /// what it buffers past their charge stays small.
 const FRAME_BYTES: usize = 64 << 10;
@@ -305,6 +321,15 @@ impl Budget {
             bytes,
         })
     }
+
+    /// Counts `bytes` also past the limit.
+    fn charge_over(self: &Arc<Self>, bytes: usize) -> Charge {
+        self.used.fetch_add(bytes, Ordering::AcqRel);
+        Charge {
+            budget: self.clone(),
+            bytes,
+        }
+    }
 }
 
 /// Bytes counted in a [`Budget`] until this is dropped: the only way they
@@ -312,6 +337,13 @@ impl Budget {
 struct Charge {
     budget: Arc<Budget>,
     bytes: usize,
+}
+
+impl Charge {
+    /// Takes over what `other`, of the same budget, counts.
+    fn absorb(&mut self, mut other: Self) {
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
 }
 
 impl Drop for Charge {
@@ -382,6 +414,128 @@ impl Budgets {
             json,
             _charges: charges,
         }))
+    }
+}
+
+/// The account a [`PoolCaller`] belongs to, for [`PoolJson`].
+#[derive(Clone)]
+struct PoolAccount(String);
+
+/// A JSON request body. Its bytes are counted as they arrive and until the
+/// second field is dropped.
+struct PoolJson<T>(T, Arc<BodyBytes>);
+
+/// What a request body holds of the account's budget and the relay's.
+struct BodyBytes {
+    budgets: Budgets,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// Of the body, as it arrived.
+    bytes: usize,
+    charges: Option<[Charge; 2]>,
+    /// The limit it did not fit.
+    full: Option<Full>,
+}
+
+impl BodyBytes {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, bytes: usize) -> Result<(), Full> {
+        let Budgets { account, relay } = &self.budgets;
+        let charge = || {
+            let of_account = account.charge(bytes).ok_or(Full::Account)?;
+            let has_little = account.used.load(Ordering::Acquire) <= BODIES_SHARE_BYTES;
+            let of_relay = relay
+                .charge(bytes)
+                .or_else(|| has_little.then(|| relay.charge_over(bytes)))
+                .ok_or(Full::Relay)?;
+            Ok([of_account, of_relay])
+        };
+        let mut held = self.held();
+        held.bytes += bytes;
+        // Too large for any call: the extractor says so (413), which a client
+        // does not retry. It reads no further.
+        if held.bytes > BODY_LIMIT {
+            return Ok(());
+        }
+        let [account, relay] = charge().inspect_err(|full| held.full = Some(*full))?;
+        match &mut held.charges {
+            Some([a, r]) => {
+                a.absorb(account);
+                r.absorb(relay);
+            }
+            none => *none = Some([account, relay]),
+        }
+        Ok(())
+    }
+}
+
+/// A request body counted in `bytes`.
+struct CountedBody {
+    body: Body,
+    bytes: Arc<BodyBytes>,
+}
+
+impl http_body::Body for CountedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        if let Some(Ok(data)) = frame.as_ref().map(|f| f.as_ref().map(|f| f.data_ref())) {
+            if self.bytes.add(data.map_or(0, Bytes::len)).is_err() {
+                return Poll::Ready(Some(Err(axum::Error::new("no room for the body"))));
+            }
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> FromRequest<Relay> for PoolJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        relay: &Relay,
+    ) -> Result<Self, Self::Rejection> {
+        // Set by `PoolCaller`, which every handler takes first.
+        let account = request.extensions().get::<PoolAccount>().cloned();
+        let Some(PoolAccount(account)) = account else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        };
+        let bytes = Arc::new(BodyBytes {
+            budgets: relay.pool.bodies(&account),
+            held: Mutex::default(),
+        });
+        let counted = request.map(|body| {
+            Body::new(CountedBody {
+                body,
+                bytes: bytes.clone(),
+            })
+        });
+        match Json::<T>::from_request(counted, relay).await {
+            Ok(Json(body)) => Ok(Self(body, bytes)),
+            Err(rejection) => Err(match bytes.held().full {
+                Some(full) => full.into_response(),
+                None => rejection.into_response(),
+            }),
+        }
     }
 }
 
@@ -1131,13 +1285,41 @@ impl std::io::Write for Counted<'_> {
     }
 }
 
+/// One account's pool in memory.
+struct Open {
+    /// Opened once, on the blocking pool (an open reads the files and may cut
+    /// a torn tail).
+    pool: Arc<tokio::sync::OnceCell<AccountRef>>,
+    /// The request bodies being read for it.
+    bodies: Arc<Budget>,
+    used: Instant,
+}
+
+impl Open {
+    /// Nothing refers to it, waits in it or holds its lease: reading its
+    /// files again finds the same pool.
+    fn is_idle(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.used) >= IDLE_MAX
+            && Arc::strong_count(&self.pool) == 1
+            && Arc::strong_count(&self.bodies) == 1
+            && self.pool.get().is_none_or(|pool| {
+                Arc::strong_count(pool) == 1
+                    && pool.try_lock().is_ok_and(|a| {
+                        !a.holder_live(now)
+                            && Arc::strong_count(&a.mailbox) == 1
+                            // A page on its way to a slow reader.
+                            && Arc::strong_count(&a.reads.account) == 1
+                    })
+            })
+    }
+}
+
 /// Every account's pool on this relay.
 pub struct PoolState {
     dir: Option<PathBuf>,
     storage: Arc<Storage>,
-    /// Opened once each, on the blocking pool (an open reads the files and
-    /// may cut a torn tail).
-    accounts: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<AccountRef>>>>,
+    started: Instant,
+    accounts: Mutex<HashMap<String, Open>>,
     /// Wakes holders waiting for mailbox requests.
     notify: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Every account's mailbox bytes: requests, and answers.
@@ -1145,6 +1327,8 @@ pub struct PoolState {
     answer_bytes: Arc<Budget>,
     /// Every account's log pages and snapshots being read.
     read_bytes: Arc<Budget>,
+    /// Every account's request bodies.
+    body_bytes: Arc<Budget>,
 }
 
 impl PoolState {
@@ -1163,11 +1347,13 @@ impl PoolState {
         Ok(Self {
             dir,
             storage,
+            started: Instant::now(),
             accounts: Mutex::default(),
             notify: Mutex::default(),
             request_bytes: Budget::new(MAILBOX_RELAY_BYTES),
             answer_bytes: Budget::new(MAILBOX_RELAY_BYTES),
             read_bytes: Budget::new(READS_RELAY_BYTES),
+            body_bytes: Budget::new(BODIES_RELAY_BYTES),
         })
     }
 
@@ -1183,14 +1369,48 @@ impl PoolState {
         })
     }
 
-    async fn account(&self, id: &str) -> Result<AccountRef, String> {
-        let cell = self
-            .accounts
+    fn open_pool<T>(&self, id: &str, get: impl FnOnce(&Open) -> T) -> T {
+        let mut accounts = self.accounts.lock().expect("pool accounts");
+        let open = accounts.entry(id.to_string()).or_insert_with(|| Open {
+            pool: Arc::default(),
+            bodies: Budget::new(BODIES_ACCOUNT_BYTES),
+            used: Instant::now(),
+        });
+        open.used = Instant::now();
+        get(open)
+    }
+
+    fn bodies(&self, id: &str) -> Budgets {
+        Budgets {
+            account: self.open_pool(id, |open| open.bodies.clone()),
+            relay: self.body_bytes.clone(),
+        }
+    }
+
+    /// Takes the pools nobody uses out of memory. Only those with files: one
+    /// kept in memory alone would be lost.
+    fn forget_idle(&self, now: Instant) -> usize {
+        if self.dir.is_none() {
+            return 0;
+        }
+        let idle: Vec<Open> = {
+            let mut accounts = self.accounts.lock().expect("pool accounts");
+            accounts
+                .extract_if(|_, open| open.is_idle(now))
+                .map(|(_, open)| open)
+                .collect()
+        };
+        // Nobody waits on a notifier that only this map holds.
+        self.notify
             .lock()
-            .expect("pool accounts")
-            .entry(id.to_string())
-            .or_default()
-            .clone();
+            .expect("pool notify")
+            .retain(|_, notify| Arc::strong_count(notify) > 1);
+        // A log may be large: freed without the locks.
+        idle.len()
+    }
+
+    async fn account(&self, id: &str) -> Result<AccountRef, String> {
+        let cell = self.open_pool(id, |open| open.pool.clone());
         cell.get_or_try_init(|| async {
             let dir = self.dir.as_ref().map(|d| {
                 let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
@@ -1203,13 +1423,18 @@ impl PoolState {
                 account: Budget::new(READS_ACCOUNT_BYTES),
                 relay: self.read_bytes.clone(),
             };
-            crate::erasure::spawn_blocking(move || {
-                Account::open(dir, TTL_DEFAULT, storage, mailbox, reads)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .map(|a| Arc::new(tokio::sync::Mutex::new(a)))
-            .map_err(|e| e.to_string())
+            // A lease from before a restart is honoured for a while, until its
+            // holder is back. Later, one that was not renewed has lapsed.
+            let ttl = if self.started.elapsed() < TTL_MAX {
+                TTL_DEFAULT
+            } else {
+                Duration::ZERO
+            };
+            crate::erasure::spawn_blocking(move || Account::open(dir, ttl, storage, mailbox, reads))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|a| Arc::new(tokio::sync::Mutex::new(a)))
+                .map_err(|e| e.to_string())
         })
         .await
         .cloned()
@@ -1249,6 +1474,20 @@ impl PoolState {
             .or_default()
             .clone()
     }
+}
+
+/// Starts the sweep of idle pools.
+pub(crate) fn spawn(relay: &Relay) {
+    let pool = relay.pool.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(IDLE_SWEEP);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let pool = pool.clone();
+            let _ = tokio::task::spawn_blocking(move || pool.forget_idle(Instant::now())).await;
+        }
+    });
 }
 
 fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -1348,6 +1587,7 @@ impl FromRequestParts<Relay> for PoolCaller {
 
     async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
         let (who, device) = caller(state, &parts.headers).await?;
+        parts.extensions.insert(PoolAccount(who.account.clone()));
         Ok(Self(who, device))
     }
 }
@@ -1629,7 +1869,7 @@ struct AppendBody {
 async fn append(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<AppendBody>,
+    PoolJson(body, _bytes): PoolJson<AppendBody>,
 ) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
@@ -1914,7 +2154,7 @@ struct SnapshotBody {
 async fn put_snapshot(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<SnapshotBody>,
+    PoolJson(body, _bytes): PoolJson<SnapshotBody>,
 ) -> Response {
     use base64::Engine as _;
     let pool = match pool_of(&relay, &who).await {
@@ -2047,7 +2287,7 @@ struct RpcBody {
 async fn rpc(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<RpcBody>,
+    PoolJson(body, bytes): PoolJson<RpcBody>,
 ) -> Response {
     if let Err(r) = admit(&relay, 0) {
         return r;
@@ -2116,6 +2356,7 @@ async fn rpc(
         ticket
     };
     drop(meta);
+    drop(bytes);
     relay.pool.notifier(&who.account).notify_waiters();
     match ticket.answer(RPC_WAIT).await {
         Ok((status, parts)) => metered(&relay, status, parts).await,
@@ -2221,7 +2462,7 @@ fn ok() -> u16 {
 async fn reply(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<ReplyBody>,
+    PoolJson(body, _bytes): PoolJson<ReplyBody>,
 ) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
@@ -2431,7 +2672,7 @@ fn check_keyring(
 async fn put_keys(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<PutKeysBody>,
+    PoolJson(body, _bytes): PoolJson<PutKeysBody>,
 ) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
@@ -2520,6 +2761,127 @@ pub async fn describe(state: &PoolState, account: &str) -> Option<BTreeMap<Strin
     let v = status_view(&a, Instant::now());
     v.as_object()
         .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    /// An idle pool leaves memory and is the same one when it is asked for
+    /// again; one that is used, waited in or leased stays.
+    #[tokio::test]
+    async fn an_idle_pool_leaves_memory_and_comes_back_from_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PoolState::open(Some(dir.path().to_path_buf())).unwrap();
+        let later = || Instant::now() + IDLE_MAX + TTL_MAX;
+        let open = |state: &PoolState| state.accounts.lock().unwrap().len();
+        {
+            let pool = state.account("ada").await.unwrap();
+            let mut a = pool.lock().await;
+            a.keys.version = 7;
+            let keys = serde_json::to_vec(&a.keys).unwrap();
+            std::fs::write(a.dir.clone().unwrap().join("keys.json"), keys).unwrap();
+        }
+        state.notifier("ada");
+
+        assert_eq!(state.forget_idle(Instant::now()), 0, "used just now");
+        let used = state.account("ada").await.unwrap();
+        assert_eq!(state.forget_idle(later()), 0, "in use");
+        let mailbox = used.lock().await.mailbox.clone();
+        drop(used);
+        assert_eq!(state.forget_idle(later()), 0, "a request waits");
+        drop(mailbox);
+        let body = state.bodies("ada");
+        assert_eq!(state.forget_idle(later()), 0, "a body is being read");
+        drop(body);
+        let page = {
+            let pool = state.account("ada").await.unwrap();
+            let a = pool.lock().await;
+            a.reads.json(&"a page").unwrap()
+        };
+        assert_eq!(state.forget_idle(later()), 0, "a page is being sent");
+        drop(page);
+
+        assert_eq!(state.forget_idle(later()), 1);
+        assert_eq!(open(&state), 0);
+        assert!(state.notify.lock().unwrap().is_empty());
+        let again = state.account("ada").await.unwrap();
+        assert_eq!(again.lock().await.keys.version, 7);
+    }
+
+    #[tokio::test]
+    async fn a_leased_pool_and_one_without_files_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PoolState::open(Some(dir.path().to_path_buf())).unwrap();
+        {
+            let pool = state.account("ada").await.unwrap();
+            let mut a = pool.lock().await;
+            a.lease.holder = Some(Holder {
+                device: "dev_1".into(),
+                name: String::new(),
+                machine: String::new(),
+                priority: 0,
+            });
+            a.expires = Instant::now() + IDLE_MAX * 9;
+        }
+        assert_eq!(state.forget_idle(Instant::now() + IDLE_MAX * 2), 0);
+
+        let in_memory = PoolState::open(None).unwrap();
+        in_memory.account("ada").await.unwrap();
+        assert_eq!(in_memory.forget_idle(Instant::now() + IDLE_MAX * 9), 0);
+    }
+
+    #[test]
+    fn a_body_is_counted_as_it_arrives_and_given_back() {
+        let (account, relay) = (Budget::new(100), Budget::new(150));
+        let body = |account: &Arc<Budget>| BodyBytes {
+            budgets: Budgets {
+                account: account.clone(),
+                relay: relay.clone(),
+            },
+            held: Mutex::default(),
+        };
+        let used = |b: &Arc<Budget>| b.used.load(Ordering::Relaxed);
+        let first = body(&account);
+        assert!(first.add(40).is_ok() && first.add(40).is_ok());
+        assert_eq!((used(&account), used(&relay)), (80, 80));
+        // Past the account's.
+        let over = body(&account);
+        assert_eq!(over.add(30), Err(Full::Account));
+        assert_eq!(over.held().full, Some(Full::Account));
+        assert_eq!((used(&account), used(&relay)), (80, 80), "nothing leaks");
+        drop(first);
+        assert_eq!((used(&account), used(&relay)), (0, 0));
+    }
+
+    /// Accounts that send the largest bodies, slowly, fill the relay's limit.
+    /// The calls of everyone else are far smaller, and go on.
+    #[test]
+    fn a_few_large_bodies_do_not_keep_small_ones_out() {
+        let relay = Budget::new(BODIES_RELAY_BYTES);
+        let body = || BodyBytes {
+            budgets: Budgets {
+                account: Budget::new(BODIES_ACCOUNT_BYTES),
+                relay: relay.clone(),
+            },
+            held: Mutex::default(),
+        };
+        let large: Vec<_> = (0..BODIES_RELAY_BYTES / BODY_LIMIT)
+            .map(|_| {
+                let body = body();
+                body.add(BODY_LIMIT).unwrap();
+                body
+            })
+            .collect();
+        for _ in 0..100 {
+            let small = body();
+            small.add(BODIES_SHARE_BYTES / 2).unwrap();
+            small.add(BODIES_SHARE_BYTES / 2).unwrap();
+            assert_eq!(small.add(1), Err(Full::Relay), "no more than its share");
+        }
+        drop(large);
+        assert_eq!(relay.used.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[cfg(test)]

@@ -1646,6 +1646,7 @@ impl Relay {
         #[cfg(feature = "hosted")]
         crate::team_sharing::spawn(&self);
         crate::tcp_shares::spawn(&self);
+        crate::pool::spawn(&self);
         let router = self.router();
         let tracker = tokio_util::task::TaskTracker::new();
         let closing = CancellationToken::new();

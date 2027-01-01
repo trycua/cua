@@ -665,6 +665,30 @@ async fn the_mailbox_holds_a_limited_number_of_bytes() {
     waiting(0).await;
 }
 
+/// Without a length, its size shows only as it arrives. A client that is told
+/// "busy" would send it again, and again.
+#[tokio::test]
+async fn a_body_past_the_limit_is_too_large_and_not_busy() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let holder = device(&issuer, &base, "ada").await;
+    let chunk = bytes::Bytes::from(vec![b' '; 1 << 20]);
+    let chunks = (0..70).map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
+    let body = reqwest::Body::wrap(http_body_util::StreamBody::new(futures_util::stream::iter(
+        chunks.map(|c| c.map(http_body::Frame::data)),
+    )));
+    let r = reqwest::Client::new()
+        .post(format!("{base}/v1/pool/log"))
+        .bearer_auth(&holder.token)
+        .header("x-cua-device-session", &holder.session)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 /// What one computer sends another through the pool spends the relay's
 /// monthly budget, and stops at it with the reason; the lease and the log's
 /// writes, which are passed on to nobody, go on.

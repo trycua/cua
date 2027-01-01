@@ -415,7 +415,7 @@ impl WaylandCompositor for Adapter {
         super::is_wayland()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, _with_frame: bool) -> Outcome<Listing> {
         generic_windows(pid).map(|ws| (ws, None, None)).into()
     }
 

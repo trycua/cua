@@ -507,7 +507,7 @@ impl WaylandCompositor for Adapter {
         super::is_wayland()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, _with_frame: bool) -> Outcome<Listing> {
         capture_listing().map_or(Outcome::NotApplicable, |windows| {
             Outcome::Done((foreign_windows(windows, pid, Backend::Ext), None, None))
         })

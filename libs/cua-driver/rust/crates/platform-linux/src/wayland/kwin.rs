@@ -23,7 +23,7 @@ impl WaylandCompositor for Adapter {
         super::is_wayland() && kwin_capture::may_be_session()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, _with_frame: bool) -> Outcome<Listing> {
         Outcome::optional(windows())
             .map(|(ws, note, frame)| (super::windows::apply_pid_filter(ws, pid), note, frame))
     }

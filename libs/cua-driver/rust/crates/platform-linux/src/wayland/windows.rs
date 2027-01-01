@@ -55,7 +55,7 @@ pub(crate) fn window_origins(id: u64, report: bool) -> Result<FramedPoint<(i32, 
         return Ok(((x, y), frame.map(|f| f.map_or((0, 0), |f| (f.x, f.y)))));
     };
     let missing = || anyhow!("foreground_unavailable: window {id} has no on-screen geometry");
-    let (windows, _, frame) = match owner.list_windows(None) {
+    let (windows, _, frame) = match owner.list_windows(None, report) {
         Outcome::Done(listing) => listing,
         Outcome::Refused(e) => bail!("foreground_unavailable: window {id} geometry: {e:#}"),
         Outcome::NotApplicable => return Err(missing()),
@@ -214,7 +214,7 @@ pub(super) fn apply_pid_filter(
 /// `Err` instead of collapsing them to an empty list, so security-critical
 /// guards (such as [`crate::security_prompt`]) fail closed.
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
-    list_windows_checked_with_note(filter_pid).map(|(windows, ..)| windows)
+    list_windows_checked_with_note(filter_pid, false).map(|(windows, ..)| windows)
 }
 
 fn check_missing_wayland_display() -> Option<String> {
@@ -283,7 +283,10 @@ fn check_missing_wayland_display() -> Option<String> {
 /// Like [`list_windows_checked`], also returning an optional plain-text note
 /// (for example when native KWin enumeration falls back to the read-only KWin
 /// helper because of a desktop-entry mismatch).
-pub(crate) fn list_windows_checked_with_note(filter_pid: Option<u32>) -> anyhow::Result<Listing> {
+pub(crate) fn list_windows_checked_with_note(
+    filter_pid: Option<u32>,
+    with_frame: bool,
+) -> anyhow::Result<Listing> {
     if let Some(message) = check_missing_wayland_display() {
         anyhow::bail!("{message}");
     }
@@ -294,7 +297,7 @@ pub(crate) fn list_windows_checked_with_note(filter_pid: Option<u32>) -> anyhow:
     }
     let full_since = filter_pid.is_none().then(std::time::Instant::now);
     let result = ask(&LISTING_ROUTES, |compositor| {
-        compositor.list_windows(filter_pid)
+        compositor.list_windows(filter_pid, with_frame)
     })
     .unwrap_or_refuse(|| {
         anyhow::anyhow!("no Linux window enumeration route applies to this desktop")

@@ -411,7 +411,7 @@ impl WaylandCompositor for Adapter {
         is_session()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, with_frame: bool) -> Outcome<Listing> {
         if !is_session() {
             return Outcome::NotApplicable;
         }
@@ -425,11 +425,13 @@ impl WaylandCompositor for Adapter {
                         window_info(w.id, Some(w.pid), w.app_id, w.title, w.visible, bounds)
                     })
                     .collect();
-                let frame = outputs.and_then(|o| {
-                    let rects = o.iter().filter_map(powered_output).map(Ok);
-                    Backend::Umbriel.frame_bounds(rects).map(|b| (b.0, b.1))
+                let frame = with_frame.then(|| {
+                    outputs.and_then(|o| {
+                        let rects = o.iter().filter_map(powered_output).map(Ok);
+                        Backend::Umbriel.frame_bounds(rects).map(|b| (b.0, b.1))
+                    })
                 });
-                (apply_pid_filter(windows, pid), None, Some(frame))
+                (apply_pid_filter(windows, pid), None, frame)
             })
             .into()
     }

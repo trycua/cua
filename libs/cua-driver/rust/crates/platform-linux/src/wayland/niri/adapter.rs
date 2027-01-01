@@ -32,7 +32,7 @@ impl WaylandCompositor for Adapter {
         is_session()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, with_frame: bool) -> Outcome<Listing> {
         here(|| {
             let unavailable = "niri window enumeration unavailable";
             let scene = ipc().scene().context(unavailable)?;
@@ -45,7 +45,7 @@ impl WaylandCompositor for Adapter {
                 })
                 .collect();
             let windows = apply_pid_filter(windows, pid);
-            Ok((windows, None, Some(frame_origin_in(&scene))))
+            Ok((windows, None, with_frame.then(|| frame_origin_in(&scene))))
         })
     }
 

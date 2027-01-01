@@ -83,12 +83,22 @@ struct Monitor {
     dpms_status: bool,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(transparent)]
+struct Borrowed<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+impl AsRef<str> for Borrowed<'_> {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
-struct DisplayMonitor {
+struct DisplayMonitor<S = String> {
     #[serde(default)]
     id: Option<i64>,
     #[serde(default)]
-    name: String,
+    name: S,
     width: u32,
     height: u32,
     scale: f64,
@@ -101,7 +111,7 @@ struct DisplayMonitor {
     dpms_status: bool,
     /// Name of the output this one mirrors, or `"none"`.
     #[serde(rename = "mirrorOf", default)]
-    mirror_of: String,
+    mirror_of: S,
     #[serde(rename = "activeWorkspace", default)]
     active_workspace: Option<Workspace>,
     #[serde(rename = "specialWorkspace", default)]
@@ -116,11 +126,11 @@ fn not_in_focus_history() -> i64 {
     -1
 }
 
-impl DisplayMonitor {
+impl<S: AsRef<str>> DisplayMonitor<S> {
     /// A mirror repeats another output's content and has no area of its own
     /// in the layout.
     fn in_layout(&self) -> bool {
-        !self.disabled && matches!(self.mirror_of.as_str(), "" | "none")
+        !self.disabled && matches!(self.mirror_of.as_ref(), "" | "none")
     }
 
     /// In the layout and not in DPMS standby: the user can actually see it.
@@ -129,10 +139,10 @@ impl DisplayMonitor {
     }
 
     fn display_name(&self) -> &str {
-        if self.name.is_empty() {
+        if self.name.as_ref().is_empty() {
             "<unnamed>"
         } else {
-            &self.name
+            self.name.as_ref()
         }
     }
 
@@ -717,8 +727,21 @@ pub fn single_output_transform() -> Result<u32> {
 
 type FrameOrigin = Result<(i32, i32)>;
 
+fn frame_origin_from_monitors<S: AsRef<str>>(monitors: &[DisplayMonitor<S>]) -> FrameOrigin {
+    let awake = monitors.iter().any(DisplayMonitor::powered);
+    let mut active = monitors
+        .iter()
+        .filter(|m| m.in_layout() && (!awake || m.dpms_status))
+        .peekable();
+    if active.peek().is_none() {
+        bail!("Hyprland has no enabled output: every monitor is disabled or mirrors another");
+    }
+    let rects = active.map(|m| m.logical_size().map(|(w, h)| (m.x, m.y, w, h)));
+    Backend::Hyprland.frame_bounds(rects).map(|b| (b.0, b.1))
+}
+
 fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, FrameOrigin)> {
-    if let Ok(ms) = serde_json::from_slice::<Vec<DisplayMonitor>>(bytes) {
+    if let Ok(ms) = serde_json::from_slice::<Vec<DisplayMonitor<Borrowed<'_>>>>(bytes) {
         let any = ms.iter().any(|m| m.dpms_status);
         if let Some(active) = ms.iter().try_fold(HashSet::new(), |mut set, m| {
             let (a, s) = (m.active_workspace.as_ref()?, m.special_workspace.as_ref()?);
@@ -726,7 +749,7 @@ fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, FrameOrigin)
             set.extend([a.id, s.id].into_iter().filter(|&id| on && id != 0));
             Some(set)
         }) {
-            return Ok((active, desktop_frame_from_monitors(&ms).map(|f| (f.x, f.y))));
+            return Ok((active, frame_origin_from_monitors(&ms)));
         }
     }
     let ms = serde_json::from_slice(bytes).context("invalid Hyprland IPC JSON")?;

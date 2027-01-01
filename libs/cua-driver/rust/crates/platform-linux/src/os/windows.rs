@@ -23,7 +23,7 @@ impl From<&WindowInfo> for WindowRecord {
 }
 
 pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
-    let (mut windows, kwin, frame) = wayland::list_windows_checked_with_note(scope.pid)
+    let (mut windows, kwin, frame) = wayland::list_windows_checked_with_note(scope.pid, true)
         .map_err(|error| Refusal::failed(format!("{error:#}")))?;
     let unlisted = scope.pid.filter(|_| windows.is_empty());
     // An exited application can stay in AT-SPI and X11 as a zombie.

@@ -56,7 +56,7 @@ pub(super) trait WaylandCompositor: Sync {
 
     // ── Windows ──────────────────────────────────────────────────────────
 
-    fn list_windows(&self, _pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, _pid: Option<u32>, _with_frame: bool) -> Outcome<Listing> {
         Outcome::NotApplicable
     }
 
